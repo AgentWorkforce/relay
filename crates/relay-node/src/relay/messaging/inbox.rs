@@ -99,9 +99,10 @@ impl Core {
     }
 
     /// Marks `message_id` and everything before it in its conversation read
-    /// for you, on every device. Paced like a read: refused while the
-    /// workspace's Relaycast pause lasts.
-    pub async fn mark_read(&self, message_id: &str) -> Result<Done, RpcError> {
+    /// for you, on every device, and then acknowledges that conversation's
+    /// deliveries up to it (see `acks`). Paced like a read: refused while
+    /// the workspace's Relaycast pause lasts.
+    pub async fn mark_read(self: &Arc<Self>, message_id: &str) -> Result<Done, RpcError> {
         let message_id = message_id.trim();
         if message_id.is_empty() {
             return Err(RpcError::invalid_params("Name the message to mark read."));
@@ -112,7 +113,7 @@ impl Core {
         let mark = |identity: PersonIdentity| async move {
             let scope = self.person_scope(&identity);
             let marked = client::mark_read(&identity.base_url, &identity.token, message_id);
-            self.person_read(&scope, marked).await
+            self.person_read(&scope, marked).await.map(|()| identity)
         };
         let marked = match mark(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
@@ -122,7 +123,16 @@ impl Core {
             other => other,
         };
         match marked {
-            Ok(()) => {
+            Ok(identity) => {
+                // Its deliveries, in a task of their own: the read position
+                // has already moved, so this one does not move it again.
+                self.settle_read(acks::ConversationRead {
+                    scope: self.person_scope(&identity),
+                    identity,
+                    conversation: message_id.to_string(),
+                    on_page: HashSet::from([message_id.to_string()]),
+                    latest: false,
+                });
                 // Every client on this computer reads the inbox again now,
                 // without waiting for Relaycast's `message.read` echo.
                 self.hub.invalidated(Listing::Messages);

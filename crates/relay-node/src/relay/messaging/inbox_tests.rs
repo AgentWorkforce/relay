@@ -580,37 +580,56 @@ async fn reading_one_conversation_leaves_the_others_unread() {
         return;
     }
     let h = two_conversations(ids(500, 2), ids(100, 3)).await;
-    let history = h.core.history(&peer("a"), None).await.unwrap();
-    assert_eq!(history.messages.len(), 2);
+    h.core.mark_read("501").await.unwrap();
     h.core.reads_settled().await;
     {
         let script = h.script.lock().unwrap();
+        assert_eq!(acked_in(&script, "a"), 2);
         assert_eq!(acked_in(&script, "b"), 0);
     }
     let inbox = h.core.inbox().await.unwrap();
-    let unread: Vec<(&str, u64)> = inbox
-        .unread
-        .iter()
-        .map(|c| (c.conversation_id.as_str(), c.unread_count))
-        .collect();
-    assert_eq!(unread, [("b", 3)]);
+    assert_eq!(unread_in(&inbox), [("b".to_string(), 3)]);
+}
+
+/// An app that follows a conversation in the background reads its history
+/// over and over: that must not read it for you, or your phone shows
+/// nothing unread and clears its notifications.
+#[tokio::test]
+async fn reading_the_history_reads_nothing_on_relaycast() {
+    if ran_without_file_roots("reading_the_history_reads_nothing_on_relaycast") {
+        return;
+    }
+    let h = two_conversations(ids(500, 60), ids(100, 1)).await;
+    let history = h.core.history(&peer("a"), None).await.unwrap();
+    assert_eq!(history.messages.len(), HISTORY_LIMIT as usize);
+    h.core.history(&peer("a"), Some("510")).await.unwrap();
+    h.core.reads_settled().await;
+    {
+        let script = h.script.lock().unwrap();
+        assert!(script.acked.is_empty());
+        assert!(script.read.is_empty());
+    }
+    let inbox = h.core.inbox().await.unwrap();
+    assert_eq!(
+        unread_in(&inbox),
+        [("a".to_string(), 60), ("b".to_string(), 1)]
+    );
 }
 
 #[tokio::test]
-async fn reading_a_conversation_acknowledges_its_own_deliveries() {
-    if ran_without_file_roots("reading_a_conversation_acknowledges_its_own_deliveries") {
+async fn marking_a_conversation_read_acknowledges_its_own_deliveries() {
+    if ran_without_file_roots("marking_a_conversation_read_acknowledges_its_own_deliveries") {
         return;
     }
-    // 60 messages: the page holds the newest 50, and the 10 before it are
-    // the same conversation's too.
+    // 60 messages, all before the one marked: the same conversation's.
     let h = two_conversations(ids(500, 60), ids(100, 1)).await;
-    // One that arrives after the page is read is not yet seen.
+    // A newer one, after the message marked read, stays queued.
     h.script
         .lock()
         .unwrap()
         .deliveries
         .push(("del_999".into(), "999".into(), "ch_a".into()));
-    h.core.history(&peer("a"), None).await.unwrap();
+    h.core.mark_read("559").await.unwrap();
     h.core.reads_settled().await;
     let script = h.script.lock().unwrap();
     assert_eq!(acked_in(&script, "a"), 60);
@@ -626,13 +645,12 @@ async fn a_queue_led_by_other_conversations_is_read_on_past_them() {
     // 180 of b's come first, so each list of 200 holds only 20 of a's
     // 150: acknowledging those lets the next list reach the next 20.
     let h = two_conversations(ids(5_000, 150), ids(1_000, 180)).await;
-    h.core.history(&peer("a"), None).await.unwrap();
+    h.core.mark_read("5149").await.unwrap();
     h.core.reads_settled().await;
     let script = h.script.lock().unwrap();
     assert_eq!(acked_in(&script, "a"), 150);
     assert_eq!(acked_in(&script, "b"), 0);
-    // One list before the page (for new replies), the rest after it.
-    assert!(script.count("GET", "/v1/deliveries") <= 1 + acks::QUEUE_PASSES);
+    assert!(script.count("GET", "/v1/deliveries") <= acks::QUEUE_PASSES);
 }
 
 #[tokio::test]
@@ -643,13 +661,12 @@ async fn a_queue_full_of_other_conversations_is_never_read_away() {
     // 200 of b's fill the whole list: a's cannot be reached without
     // reading b, so a's stay queued and b stays unread.
     let h = two_conversations(ids(5_000, 3), ids(1_000, 200)).await;
-    h.core.history(&peer("a"), None).await.unwrap();
+    h.core.mark_read("5002").await.unwrap();
     h.core.reads_settled().await;
     {
         let script = h.script.lock().unwrap();
         assert!(script.acked.is_empty());
-        // Before the page, and once after it.
-        assert_eq!(script.count("GET", "/v1/deliveries"), 2);
+        assert_eq!(script.count("GET", "/v1/deliveries"), 1);
         // a is read all the same, by its read position.
         assert_eq!(script.read, ["5002"]);
     }
@@ -671,8 +688,8 @@ fn unread_in(inbox: &crate::relay::contract::directory::MessageInbox) -> Vec<(St
 }
 
 #[tokio::test]
-async fn reading_a_conversation_whose_deliveries_expired_reads_it() {
-    if ran_without_file_roots("reading_a_conversation_whose_deliveries_expired_reads_it") {
+async fn marking_a_conversation_whose_deliveries_expired_read_reads_it() {
+    if ran_without_file_roots("marking_a_conversation_whose_deliveries_expired_read_reads_it") {
         return;
     }
     // a's messages are stored, but their deliveries expired: nothing to ack.
@@ -684,71 +701,26 @@ async fn reading_a_conversation_whose_deliveries_expired_reads_it() {
         .retain(|(_, _, c)| c != "ch_a");
     let before = h.core.inbox().await.unwrap();
     assert_eq!(unread_in(&before), [("a".into(), 2), ("b".into(), 1)]);
-    h.core.history(&peer("a"), None).await.unwrap();
+    h.core.mark_read("501").await.unwrap();
     h.core.reads_settled().await;
     let after = h.core.inbox().await.unwrap();
     assert_eq!(unread_in(&after), [("b".to_string(), 1)]);
-    // Read once: reading it again with nothing new sends no second read.
-    h.core.history(&peer("a"), None).await.unwrap();
-    h.core.reads_settled().await;
     let script = h.script.lock().unwrap();
     assert_eq!(script.read, ["501"]);
     assert_eq!(acked_in(&script, "b"), 0);
 }
 
 #[tokio::test]
-async fn an_older_page_moves_no_read_position() {
-    if ran_without_file_roots("an_older_page_moves_no_read_position") {
+async fn marking_read_acknowledges_what_is_queued_by_then() {
+    if ran_without_file_roots("marking_read_acknowledges_what_is_queued_by_then") {
         return;
     }
-    let h = two_conversations(ids(500, 60), ids(100, 1)).await;
-    let history = h.core.history(&peer("a"), Some("510")).await.unwrap();
-    let mut page: Vec<&str> = history.messages.iter().map(|m| m.id.as_str()).collect();
-    page.sort();
-    assert_eq!(page, ids(500, 10));
-    h.core.reads_settled().await;
-    let script = h.script.lock().unwrap();
-    assert!(script.read.is_empty());
-    // Only the older page's deliveries: none from 510 on.
-    let acked: Vec<&str> = script
-        .deliveries
-        .iter()
-        .filter(|(d, _, _)| script.acked.contains(d))
-        .map(|(_, m, _)| m.as_str())
-        .collect();
-    assert_eq!(acked, ids(500, 10));
-}
-
-#[tokio::test]
-async fn history_returns_before_the_conversation_is_read() {
-    if ran_without_file_roots("history_returns_before_the_conversation_is_read") {
-        return;
-    }
-    let h = two_conversations(ids(500, 60), ids(100, 1)).await;
-    let history = h.core.history(&peer("a"), None).await.unwrap();
-    assert_eq!(history.messages.len(), HISTORY_LIMIT as usize);
-    {
-        // The page came back with no ack or read sent yet.
-        let script = h.script.lock().unwrap();
-        assert!(script.acked.is_empty());
-        assert!(script.read.is_empty());
-    }
-    h.core.reads_settled().await;
-    let script = h.script.lock().unwrap();
-    assert_eq!(acked_in(&script, "a"), 60);
-    assert_eq!(script.read, ["559"]);
-}
-
-#[tokio::test]
-async fn a_delivery_listed_after_the_page_is_acknowledged() {
-    if ran_without_file_roots("a_delivery_listed_after_the_page_is_acknowledged") {
-        return;
-    }
-    // The queue is empty when history starts: the delivery arrives while
-    // the page is read, and the page shows its message.
+    // The history was read before its deliveries were listed: marking it
+    // read lists the queue itself.
     let h = two_conversations(ids(500, 2), Vec::new()).await;
     h.script.lock().unwrap().hidden_lists = 1;
     h.core.history(&peer("a"), None).await.unwrap();
+    h.core.mark_read("501").await.unwrap();
     h.core.reads_settled().await;
     let script = h.script.lock().unwrap();
     assert_eq!(acked_in(&script, "a"), 2);
@@ -765,14 +737,14 @@ async fn a_pause_stops_the_read_before_any_ack() {
         .unwrap()
         .failures
         .insert("/v1/messages/502/read".into(), VecDeque::from([429]));
-    h.core.history(&peer("a"), None).await.unwrap();
-    // The 429 pauses the workspace; the read waits it out, sending nothing.
+    // The 429 pauses the workspace: the mark is refused, and nothing is
+    // acknowledged or listed.
+    assert!(h.core.mark_read("502").await.is_err());
     tokio::time::sleep(Duration::from_millis(200)).await;
     let script = h.script.lock().unwrap();
     assert_eq!(script.count("POST", "/v1/messages/502/read"), 1);
     assert!(script.acked.is_empty());
-    // Only the list made before the page: none after it.
-    assert_eq!(script.count("GET", "/v1/deliveries"), 1);
+    assert_eq!(script.count("GET", "/v1/deliveries"), 0);
 }
 
 #[tokio::test]
@@ -781,7 +753,7 @@ async fn a_read_left_from_before_sign_out_leaves_the_next_reads_alone() {
         return;
     }
     let h = two_conversations(ids(500, 2), ids(100, 1)).await;
-    h.core.history(&peer("a"), None).await.unwrap();
+    h.core.mark_read("501").await.unwrap();
     // Signed out and in again before the read ran: the identity's reads now
     // belong to a task started since, with one read waiting.
     let key = {

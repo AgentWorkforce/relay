@@ -1,31 +1,26 @@
-//! Reading a conversation on Relaycast, after its history has been returned.
+//! Acknowledging a conversation's deliveries on Relaycast, once you marked
+//! it read (`messages.mark_read`). Reading its history acknowledges nothing:
+//! an app following a conversation in the background must not read it for
+//! you on every device.
 //!
 //! On Relaycast acking a delivery is also reading it: the ack writes a read
 //! receipt and moves your read position in its channel, which is what
-//! `GET /v1/inbox` counts unread from, on every device. So reading one
-//! conversation acknowledges only that conversation's deliveries: those in
-//! its channel up to the newest message on the page read. The channel is
-//! what `GET /v1/messages/{id}` names for that newest message (DM history
-//! and the conversation list do not name it); when it cannot be read, only
-//! the deliveries of messages on the page are acknowledged. A message that
-//! arrived after the page was read stays queued.
+//! `GET /v1/inbox` counts unread from, on every device. So marking one
+//! conversation read acknowledges only that conversation's deliveries: those
+//! in its channel up to the message marked. The channel is what
+//! `GET /v1/messages/{id}` names for that message; when it cannot be read,
+//! only that message's delivery is acknowledged. A message that arrived
+//! after it stays queued.
 //!
-//! The read position does not depend on the queue: a delivery that expired,
-//! or one that cannot be reached (below), would leave the conversation
-//! unread. So reading a conversation's newest page also marks its newest
-//! message read (`POST /v1/messages/{id}/read`), once per newest message.
-//!
-//! None of this holds up `messages.history`: the page is returned first and
-//! the conversation is read in a task of its own, one at a time per identity
-//! (reads made meanwhile wait their turn). The queue is listed in that task,
-//! after the page was read, so a delivery that arrived while it was read is
-//! among those acknowledged.
+//! The ack runs in a task of its own, after `messages.mark_read` answered,
+//! one conversation at a time per identity (marks made meanwhile wait their
+//! turn).
 //!
 //! Every call goes through the workspace's Relaycast pause: once a pause
 //! starts, by one of these calls or anyone else's, the task stops sending,
 //! waits the pause out and starts over, up to [`SETTLE_ATTEMPTS`] times.
 //! What it did not acknowledge stays queued (not lost, only redriven) and
-//! the conversation's next read acknowledges it.
+//! the conversation's next mark acknowledges it.
 //!
 //! `GET /v1/deliveries` has neither a cursor nor a channel filter: it lists
 //! your oldest pending deliveries, at most 200. Acked ones leave the list,
@@ -52,16 +47,17 @@ fn id_order(id: &str) -> (usize, &str) {
     (id.len(), id)
 }
 
-/// A conversation's history page, returned, and still to be read on
-/// Relaycast.
+/// A conversation marked read, whose deliveries are still to be
+/// acknowledged on Relaycast.
 #[derive(Clone, Debug)]
 pub(super) struct ConversationRead {
     pub identity: PersonIdentity,
     pub scope: WorkspaceScope,
     pub conversation: String,
-    /// The ids of the messages on the page.
+    /// The ids of the messages read: the newest is acknowledged up to.
     pub on_page: HashSet<String>,
-    /// Whether the page is the conversation's newest (read without `before`).
+    /// Whether the newest is still to be marked read (it is not when
+    /// `messages.mark_read` already marked it).
     pub latest: bool,
 }
 
