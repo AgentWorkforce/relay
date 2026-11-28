@@ -398,9 +398,9 @@ impl Core {
         });
     }
 
-    /// Sends `notice` to the verified owner and, when they may answer, the
-    /// spawning agent; with approvals from workspace leaders on, it goes to
-    /// the listed leaders too (`notify_leaders`), once, apart from the
+    /// Sends `notice` to the spawning agent when it may answer, otherwise to
+    /// the verified owner (never both: `send_approval`); with approvals from
+    /// workspace leaders on, it goes to the listed leaders too (`notify_leaders`), once, apart from the
     /// others. Only the owner's or the requester's copy marks it forwarded:
     /// with neither it is tried again each tick (the leaders' copies are
     /// not) until the request expires to a refusal.
@@ -486,9 +486,15 @@ impl Core {
         planned
     }
 
-    /// Sends an approval DM about `reference` to the verified owner and to
-    /// `requester`. True once someone may answer it and everyone it is for
-    /// has it; until then it is sent again, under the same keys.
+    /// Sends an approval DM about `reference`: to the spawning agent when it
+    /// may answer (`requester`, from `approving_requester`), and otherwise to
+    /// the verified owner. A session with an approving spawner never DMs the
+    /// signed-in person: its spawner answers, the owner can still answer from
+    /// the session itself, and an unanswered request expires as a refusal.
+    /// No spawner (or one that may not answer: interactive or full-access
+    /// profile, taken over, requester approvals off) keeps the owner's copy.
+    /// True once someone may answer it and everyone it is for has it; until
+    /// then it is sent again, under the same keys.
     pub(crate) async fn send_approval(
         &self,
         registration: &Registration,
@@ -497,25 +503,25 @@ impl Core {
         text: &str,
         requester: Option<SpawnRequester>,
     ) -> bool {
-        let owner = self.verified_owner(registration).await;
-        // A name can be taken again: the requester's copy goes to its saved
-        // name only while Relaycast still gives it the requester's id.
-        let (requester, mut sent) = match requester {
-            None => (None, true),
+        let recipients: Vec<(String, String)> = match requester {
+            None => self
+                .verified_owner(registration)
+                .await
+                .into_iter()
+                .collect(),
+            // A name can be taken again: the requester's copy goes to its
+            // saved name only while Relaycast still gives it the requester's
+            // id. Otherwise no one is sent a copy, and it is tried again until
+            // the request expires; it never falls back to the owner.
             Some(requester) => match self
                 .holds_name(registration, &requester.name, &requester.agent_id)
                 .await
             {
-                Some(true) => (Some(requester), true),
-                Some(false) => (None, true),
-                None => (None, false),
+                Some(true) => vec![(requester.name, requester.agent_id)],
+                Some(false) | None => Vec::new(),
             },
         };
-        let recipients: Vec<(String, String)> = owner
-            .into_iter()
-            .chain(requester.map(|r| (r.name, r.agent_id)))
-            .collect();
-        sent &= !recipients.is_empty();
+        let mut sent = !recipients.is_empty();
         for (name, id) in recipients {
             sent &= send_approval_dm(&registration.base_url, token, reference, text, &name, &id)
                 .await

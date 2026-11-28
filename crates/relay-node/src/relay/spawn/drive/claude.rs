@@ -213,9 +213,9 @@ impl Core {
             .filter(|(current, _)| current.agent_id == agent_id && spawned_claude(current))
     }
 
-    /// Sends `notice` to the verified owner and, when they may answer, the
-    /// spawning agent; with approvals from workspace leaders on, it goes to
-    /// the listed leaders too (`Core::notify_leaders`), once, apart from
+    /// Sends `notice` to the spawning agent when it may answer, otherwise to
+    /// the verified owner (never both: `send_approval`); with approvals from
+    /// workspace leaders on, it goes to the listed leaders too (`Core::notify_leaders`), once, apart from
     /// the others. Only the owner's or the requester's copy marks it
     /// forwarded: with neither it is tried again each poll (the leaders'
     /// copies are not) until the request expires to a refusal.
