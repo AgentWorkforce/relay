@@ -10,7 +10,7 @@ import {
   type ZodLikeSchema,
 } from '../index.js';
 import type { ActionCompletedEvent, RelayMessageEvent, TypedActionHandle } from '../listeners.js';
-import type { RelayMessagingEventsSurface } from '../messaging/index.js';
+import type { RelayMessaging, RelayMessagingEventsSurface } from '../messaging/index.js';
 
 declare const relay: AgentRelay;
 
@@ -24,6 +24,18 @@ describe('registered and reconnected agent client types', () => {
     const customStream = { ...existing, scope: 'agent' };
     expectTypeOf(customStream.scope).toEqualTypeOf<string>();
     expectTypeOf(customStream).toExtend<RelayMessagingEventsSurface>();
+  });
+
+  it('accepts custom adapters with unrelated object and function scope properties', () => {
+    const existing = {} as Omit<RelayMessagingEventsSurface, 'scope'>;
+    const adapter = {} as RelayMessaging;
+    const objectStream = { ...existing, scope: { channels: ['general'] } };
+    const functionStream = { ...existing, scope: (channel: string) => channel === 'general' };
+
+    expectTypeOf(objectStream).toExtend<RelayMessagingEventsSurface>();
+    expectTypeOf(functionStream).toExtend<RelayMessagingEventsSurface>();
+    new AgentRelay({ messaging: { ...adapter, events: objectStream } });
+    new AgentRelay({ messaging: { ...adapter, events: functionStream } });
   });
 
   it('exposes the complete agent surface from single and array registration and reconnect', async () => {

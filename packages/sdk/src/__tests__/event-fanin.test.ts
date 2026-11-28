@@ -351,6 +351,39 @@ describe('AgentRelay listener fan-in', () => {
     expect(String(onError.mock.calls[0][0])).toContain('no registered agent');
   });
 
+  it.each([
+    ['object', { channels: ['general'] }],
+    ['function', (channel: string) => channel === 'general'],
+  ])('treats an unrelated %s scope as a workspace fallback', async (_label, scope) => {
+    const fallback = createFakeEventsSurface();
+    const agent = createFakeEventsSurface();
+    const events = { ...fallback.surface, scope };
+    const onError = vi.fn();
+    const relay = new AgentRelay({
+      messaging: createFakeMessaging(events),
+      createAgentMessaging: () => createFakeMessaging(agent.surface),
+      onError,
+    });
+    const handler = vi.fn();
+    relay.addListener('message.created', handler);
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(String(onError.mock.calls[0][0])).toContain('no registered agent');
+    expect(fallback.surface.connect).toHaveBeenCalledTimes(1);
+    fallback.emit(messageCreated('before-register'));
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    await relay.workspace.register({ name: 'late' });
+    expect(fallback.surface.disconnect).toHaveBeenCalledTimes(1);
+    expect(agent.surface.connect).toHaveBeenCalledTimes(1);
+    fallback.emit(messageCreated('detached-fallback'));
+    expect(handler).toHaveBeenCalledTimes(1);
+    agent.emit(messageCreated('after-register'));
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenCalledTimes(1);
+    await relay.messaging.events.disconnect();
+  });
+
   it('reuses the root agent transport when resolving the same sender token', async () => {
     const connect = vi.fn();
     const send = vi.fn(async () => ({ id: 'sent', text: 'hello', agent_id: 'listener' }));
