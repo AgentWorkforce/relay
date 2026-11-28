@@ -1536,7 +1536,7 @@ fn unclaim_and_drain_handle_legacy_inbox_migrated_while_claimed() {
         send(
             &legacy_config,
             &table,
-            501,
+            uid(),
             SESSION,
             "m-rollback",
             "retry me"
@@ -1561,7 +1561,7 @@ fn unclaim_and_drain_handle_legacy_inbox_migrated_while_claimed() {
     assert_eq!(redelivered.output["followup_message"], "retry me");
     drain(&redelivered.claimed);
     assert_eq!(
-        send(&config, &table, 501, SESSION, "m-rollback", "retry me"),
+        send(&config, &table, uid(), SESSION, "m-rollback", "retry me"),
         InjectOutcome::Delivered
     );
 
@@ -1572,7 +1572,7 @@ fn unclaim_and_drain_handle_legacy_inbox_migrated_while_claimed() {
         send(
             &legacy_config,
             &table,
-            501,
+            uid(),
             SESSION,
             "m-drain",
             "deliver me"
@@ -1597,7 +1597,7 @@ fn unclaim_and_drain_handle_legacy_inbox_migrated_while_claimed() {
         .join(&name2)
         .is_file());
     assert_eq!(
-        send(&config, &table, 501, SESSION, "m-drain", "deliver me"),
+        send(&config, &table, uid(), SESSION, "m-drain", "deliver me"),
         InjectOutcome::Delivered
     );
 }
