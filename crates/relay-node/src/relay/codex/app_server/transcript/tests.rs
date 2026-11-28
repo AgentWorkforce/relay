@@ -3,6 +3,9 @@ use serde_json::json;
 
 const A: &str = "01a21541-df2b-7810-8794-0d01d9b98df9";
 const B: &str = "01a2161e-8be1-7700-b7b9-a35c751fd80d";
+// `vouch` intentionally remembers bindings process-wide. Tests exercising
+// those bindings share A and B, so their assertions must not overlap.
+static VOUCH_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const SCRIPT: &str = "/opt/relay/agent-relay-probe send --socket '/tmp/relay sock' --to lead --body \"hi \\\"there\\\"\"";
 /// When the command's shell started, in milliseconds since the epoch.
 const STARTED: i64 = 1_795_652_993_993;
@@ -201,6 +204,7 @@ fn a_turn_longer_than_the_tail_leaves_its_chat_unknown() {
 
 #[test]
 fn the_one_chat_whose_pending_call_asked_for_the_command_is_named() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let a = rollout(
         dir.path(),
@@ -248,6 +252,7 @@ fn the_one_chat_whose_pending_call_asked_for_the_command_is_named() {
 
 #[test]
 fn a_chat_copying_another_chats_thread_is_refused() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let script = "agent-relay-probe register --name impostor";
     // The impostor chat B runs the command with A's CODEX_THREAD_ID, while A
@@ -336,17 +341,44 @@ fn each_held_lock_needs_its_own_open_rollout() {
     let held = held_rollouts(
         &locks,
         &[lock(A), open(a.clone()), lock(B), open(b.clone())],
+        |_| false,
     )
     .unwrap();
     assert_eq!(held.get(A).map(|r| &r.path), Some(&a));
     assert_eq!(held.get(B).map(|r| r.birth_ns), Some(Some(7)));
     assert_eq!(
-        held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)]),
+        held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |_| false),
+        None
+    );
+    // The app-server can lock an empty chat before Codex has written its
+    // first rollout. It cannot have started a tool call, so it does not
+    // prevent a recorded chat's pending command from being attributed.
+    let unstarted = held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |threads| {
+        threads.contains(B)
+    })
+    .unwrap();
+    assert_eq!(unstarted.len(), 1);
+    assert_eq!(unstarted.get(A).map(|r| &r.path), Some(&a));
+    let third = "01a2161e-8be1-7700-b7b9-a35c751fd80e";
+    let three_locks = BTreeSet::from([A.to_string(), B.to_string(), third.to_string()]);
+    let calls = std::cell::Cell::new(0);
+    assert!(
+        held_rollouts(&three_locks, &[lock(A), open(a.clone())], |threads| {
+            calls.set(calls.get() + 1);
+            threads == &BTreeSet::from([B.to_string(), third.to_string()])
+        })
+        .is_some()
+    );
+    assert_eq!(calls.get(), 1);
+    // Once Codex has a recorded path for B, a closed or unreadable rollout
+    // cannot be treated as an empty chat.
+    assert_eq!(
+        held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |_| false),
         None
     );
     let elsewhere = PathBuf::from(format!("/tmp/rollout-2026-11-25T16-29-28-{A}.jsonl"));
     assert_eq!(
-        held_rollouts(&locks, &[open(a), open(elsewhere), open(b)]),
+        held_rollouts(&locks, &[open(a), open(elsewhere), open(b)], |_| false),
         None
     );
 }
@@ -394,6 +426,7 @@ obj.cmd = "not a property value"; tools.exec_command({ cmd : `echo ok` });"#;
 
 #[test]
 fn one_requested_command_vouches_for_one_process_in_any_form() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let script = "agent-relay-probe send --to lead --body forms";
     let a = rollout(
@@ -447,6 +480,7 @@ fn a_rollout_put_in_place_of_the_open_one_is_not_read() {
 
 #[test]
 fn a_record_still_being_written_is_waited_for_not_skipped() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = rollout(dir.path(), B, &[event(STARTED - 5_000, "task_started")]);
     let mut text = std::fs::read_to_string(&path).unwrap();
@@ -509,18 +543,25 @@ fn a_unicode_jsonl_name_is_not_a_rollout() {
 
 #[test]
 fn a_finished_calls_binding_is_retired() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
+    // `bound()` is process-global; use a thread no other parallel test may
+    // retire while this test checks its binding.
+    const RETIRE: &str = "01a21541-df2b-7810-8794-0d01d9b98dfa";
     let dir = tempfile::tempdir().unwrap();
     let script = "agent-relay-probe whoami --retire";
     let pending = [
         event(STARTED - 5_000, "task_started"),
         exec(STARTED - 40, "call_retire", script),
     ];
-    let a = rollout(dir.path(), A, &pending);
-    let held = rollouts(&[(A, &a)]);
+    let a = rollout(dir.path(), RETIRE, &pending);
+    let held = rollouts(&[(RETIRE, &a)]);
     let wait = Duration::from_millis(0);
-    assert_eq!(vouch(&held, A, &shell(9_201, script), 50, wait), Ok(()));
+    assert_eq!(
+        vouch(&held, RETIRE, &shell(9_201, script), 50, wait),
+        Ok(())
+    );
     assert!(bound().lock().unwrap().by_command.contains_key(&(
-        A.to_string(),
+        RETIRE.to_string(),
         "call_retire".to_string(),
         0
     )));
@@ -536,12 +577,12 @@ fn a_finished_calls_binding_is_retired() {
         "call_next",
         "agent-relay-probe whoami --next",
     ));
-    let a = rollout(dir.path(), A, &done);
-    let held = rollouts(&[(A, &a)]);
+    let a = rollout(dir.path(), RETIRE, &done);
+    let held = rollouts(&[(RETIRE, &a)]);
     assert_eq!(
         vouch(
             &held,
-            A,
+            RETIRE,
             &shell(9_202, "agent-relay-probe whoami --next"),
             50,
             wait
@@ -549,7 +590,7 @@ fn a_finished_calls_binding_is_retired() {
         Ok(())
     );
     assert!(!bound().lock().unwrap().by_command.contains_key(&(
-        A.to_string(),
+        RETIRE.to_string(),
         "call_retire".to_string(),
         0
     )));

@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod inbox;
 mod rules;
-mod trust;
+pub(crate) mod trust;
 
 pub use inbox::StopHookInbox;
 pub use rules::SandboxRules;

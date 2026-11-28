@@ -10,7 +10,7 @@ use super::threads;
 use super::CodexConfig;
 use crate::relay::delivery::policy::MessageRef;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +398,56 @@ pub fn rollout_path(config: &CodexConfig, thread: &str) -> Option<PathBuf> {
     }
     let suffix = format!("-{}.jsonl", thread.to_lowercase());
     find_rollout(&config.home.join("sessions"), &suffix, 0)
+}
+
+/// A writer lock can precede a chat's first turn. Only a thread absent from
+/// both Codex's database and its session files is known to have made no tool
+/// call. Any unreadable state is unknown and keeps caller admission closed.
+pub(crate) fn never_written(config: &CodexConfig, threads: &BTreeSet<String>) -> bool {
+    if threads.is_empty()
+        || threads
+            .iter()
+            .any(|thread| !crate::relay::store::is_uuid(thread))
+        || !threads::none_recorded(config, threads)
+    {
+        return false;
+    }
+    let suffixes: BTreeSet<String> = threads
+        .iter()
+        .map(|thread| format!("-{}.jsonl", thread.to_lowercase()))
+        .collect();
+    no_rollout(&config.home.join("sessions"), &suffixes, 0) == Some(true)
+}
+
+/// A complete scan of Codex's session tree. Unlike `find_rollout`, this
+/// distinguishes no match from a directory that could not be inspected.
+fn no_rollout(directory: &Path, suffixes: &BTreeSet<String>, depth: usize) -> Option<bool> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return None,
+    };
+    for entry in entries {
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("rollout-") {
+                let lower = name.to_lowercase();
+                if suffixes.iter().any(|suffix| lower.ends_with(suffix)) {
+                    return Some(false);
+                }
+            }
+        } else if kind.is_dir() {
+            if depth >= SESSION_DEPTH || !no_rollout(&entry.path(), suffixes, depth + 1)? {
+                return Some(false);
+            }
+        } else {
+            // A symlink or an unknown entry could hide another rollout.
+            return None;
+        }
+    }
+    Some(true)
 }
 
 /// Codex files rollouts as `sessions/<year>/<month>/<day>/`.
@@ -1079,6 +1129,36 @@ mod tests {
         std::fs::write(&rollout, FIXTURE).unwrap();
         assert!(idle(&config, THREAD));
         assert_eq!(rollout_path(&config, "not-a-thread"), None);
+    }
+
+    #[test]
+    fn an_empty_locked_chat_has_never_written_only_while_both_codex_stores_are_readable() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let other = "01a0e91e-da81-7632-8367-789d27af58be";
+        let empty = BTreeSet::from([THREAD.to_string(), other.to_string()]);
+        let db = rusqlite::Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("create table threads (id text primary key, rollout_path text)")
+            .unwrap();
+        let day = home.path().join("sessions/2026/11/28");
+        std::fs::create_dir_all(&day).unwrap();
+        assert!(never_written(&config, &empty));
+
+        let path = day.join(format!("rollout-2026-11-28T13-16-21-{other}.jsonl"));
+        std::fs::write(&path, b"{}\n").unwrap();
+        assert!(!never_written(&config, &empty));
+        std::fs::remove_file(&path).unwrap();
+        db.execute(
+            "insert into threads (id, rollout_path) values (?1, ?2)",
+            (THREAD, path.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+        assert!(!never_written(&config, &empty));
+        db.execute("delete from threads", []).unwrap();
+        std::fs::remove_dir_all(home.path().join("sessions")).unwrap();
+        assert!(!never_written(&config, &empty));
+        std::fs::write(home.path().join("sessions"), b"not a directory").unwrap();
+        assert!(!never_written(&config, &empty));
     }
 
     // A driven turn's claim ends with the turn its message started, finished
