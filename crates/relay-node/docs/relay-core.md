@@ -1260,12 +1260,17 @@ included. Otherwise the line keeps its limits: within the task, nothing
 destructive, and no such changes. Either line is only ever written by the
 core, on the second line of the message; a body that copies it is still the
 body. Who may answer the session's permission requests is separate
-(`spawn_requester_approvals`). When the spawning agent may answer, a
-request's approval DM goes to it alone: the signed-in person is not sent
-one, though they can still answer from the session itself, and a request no
-one answers expires as a refusal, never falling back to the owner. With no
-spawning agent, or one that may not answer, the DM goes to the signed-in
-person. Ids
+(`spawn_requester_approvals`). Who is sent a request's approval DM follows
+what each may answer. When the spawning agent may answer, an approvable
+request (a permission prompt it may `approve` or `deny`) goes to it alone:
+the signed-in person is not sent one, though they can still answer from the
+session, and an unanswered one expires as a refusal. A request that is not
+approvable (a choice, form, input, dialog or local verification, where
+`choose` or input is the owner's alone) keeps the owner's copy beside the
+spawning agent's. With no spawning agent, or one that may not answer, the DM
+goes to the signed-in person. A spawning agent whose saved name Relaycast now
+gives another id cannot answer, so the owner is sent it instead; a name
+lookup that fails is tried again. Ids
 are compared, never names. Release ownership and fork authorization accept
 either id too.
 

@@ -1035,9 +1035,9 @@ async fn a_request_that_is_not_approvable_is_never_sent_to_a_leader() {
     f.core.forward_request(&claude, &f.token(), &notice).await;
     let dms = f.approval_dms();
     let to: Vec<&str> = dms.iter().map(|(to, _, _)| to.as_str()).collect();
-    // The spawning agent may answer (deny) it, so it alone is sent it: never
-    // the signed-in person, who can still answer the dialog in the session.
-    assert_eq!(to, ["grokbot"]);
+    // Not approvable: a dialog is the owner's to answer, so the owner keeps
+    // a copy beside the spawning agent's (which may only deny it).
+    assert_eq!(to, ["owner", "grokbot"]);
     assert_eq!(
         dms[0].1,
         crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, Some("grokbot"))
@@ -2095,4 +2095,31 @@ async fn the_owner_is_dmed_only_when_the_spawning_agent_may_not_answer() {
         .map(|(to, _, _)| to.clone())
         .collect();
     assert_eq!(to, vec!["owner".to_string()], "{to:?}");
+}
+
+// A spawning agent whose saved name Relaycast now gives another id provably
+// cannot answer: the owner is sent the request instead, and it is forwarded.
+#[tokio::test]
+async fn a_spawner_whose_name_is_now_another_agents_falls_back_to_the_owner() {
+    let f = fixture().await;
+    f.set(None, None, None);
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f2";
+    let mut registration = f.spawned("codex", THREAD);
+    // The saved requester keeps the name `grokbot`, but under an id Relaycast
+    // no longer gives that name.
+    registration
+        .spawn
+        .as_mut()
+        .unwrap()
+        .requester
+        .as_mut()
+        .unwrap()
+        .agent_id = "agent_grokbot_before".into();
+    let notice = codex_request(THREAD, 903);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    let to: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
+    assert_eq!(to, vec!["owner".to_string()], "{to:?}");
+    assert!(codex_drive::unforwarded(THREAD).is_empty(), "forwarded");
 }

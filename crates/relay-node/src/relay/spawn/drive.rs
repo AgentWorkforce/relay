@@ -431,7 +431,14 @@ impl Core {
             },
         );
         if self
-            .send_approval(registration, token, &notice.reference, &text, requester)
+            .send_approval(
+                registration,
+                token,
+                &notice.reference,
+                &text,
+                requester,
+                notice.approvable,
+            )
             .await
         {
             drive::mark_forwarded(&notice.reference);
@@ -486,13 +493,24 @@ impl Core {
         planned
     }
 
-    /// Sends an approval DM about `reference`: to the spawning agent when it
-    /// may answer (`requester`, from `approving_requester`), and otherwise to
-    /// the verified owner. A session with an approving spawner never DMs the
-    /// signed-in person: its spawner answers, the owner can still answer from
-    /// the session itself, and an unanswered request expires as a refusal.
-    /// No spawner (or one that may not answer: interactive or full-access
-    /// profile, taken over, requester approvals off) keeps the owner's copy.
+    /// Sends an approval DM about `reference`, choosing recipients by what
+    /// the request lets each of them answer.
+    ///
+    /// - An `approvable` request (a permission prompt the spawning agent may
+    ///   `approve` or `deny`) goes to the spawning agent alone when it may
+    ///   answer (`requester`, from `approving_requester`): the signed-in
+    ///   person is not sent a copy, though they can still answer from the
+    ///   session itself.
+    /// - A request that is not approvable (a choice, form, input, dialog or
+    ///   local verification, where `choose` or input is the owner's alone)
+    ///   keeps the owner's copy, and the spawning agent's too.
+    /// - No spawning agent, or one that may not answer (interactive or
+    ///   full-access profile, taken over, requester approvals off): the
+    ///   owner's copy, as before.
+    /// - A spawning agent whose saved name Relaycast now gives another id
+    ///   provably cannot answer: the owner is sent it instead. A failed name
+    ///   lookup sends the owner nothing new and is tried again.
+    ///
     /// True once someone may answer it and everyone it is for has it; until
     /// then it is sent again, under the same keys.
     pub(crate) async fn send_approval(
@@ -502,26 +520,35 @@ impl Core {
         reference: &str,
         text: &str,
         requester: Option<SpawnRequester>,
+        approvable: bool,
     ) -> bool {
-        let recipients: Vec<(String, String)> = match requester {
-            None => self
-                .verified_owner(registration)
-                .await
-                .into_iter()
-                .collect(),
+        let mut sent = true;
+        let (owner_copy, requester) = match requester {
+            None => (true, None),
             // A name can be taken again: the requester's copy goes to its
-            // saved name only while Relaycast still gives it the requester's
-            // id. Otherwise no one is sent a copy, and it is tried again until
-            // the request expires; it never falls back to the owner.
+            // saved name only while Relaycast still gives it the requester's id.
             Some(requester) => match self
                 .holds_name(registration, &requester.name, &requester.agent_id)
                 .await
             {
-                Some(true) => vec![(requester.name, requester.agent_id)],
-                Some(false) | None => Vec::new(),
+                Some(true) => (!approvable, Some(requester)),
+                Some(false) => (true, None),
+                None => {
+                    sent = false;
+                    (!approvable, None)
+                }
             },
         };
-        let mut sent = !recipients.is_empty();
+        let owner = if owner_copy {
+            self.verified_owner(registration).await
+        } else {
+            None
+        };
+        let recipients: Vec<(String, String)> = owner
+            .into_iter()
+            .chain(requester.map(|r| (r.name, r.agent_id)))
+            .collect();
+        sent &= !recipients.is_empty();
         for (name, id) in recipients {
             sent &= send_approval_dm(&registration.base_url, token, reference, text, &name, &id)
                 .await

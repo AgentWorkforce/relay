@@ -241,7 +241,14 @@ impl Core {
             },
         );
         if self
-            .send_approval(registration, token, &notice.reference, &text, requester)
+            .send_approval(
+                registration,
+                token,
+                &notice.reference,
+                &text,
+                requester,
+                notice.approvable,
+            )
             .await
         {
             requests::mark_forwarded(&notice.reference);
