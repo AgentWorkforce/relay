@@ -1035,7 +1035,9 @@ async fn a_request_that_is_not_approvable_is_never_sent_to_a_leader() {
     f.core.forward_request(&claude, &f.token(), &notice).await;
     let dms = f.approval_dms();
     let to: Vec<&str> = dms.iter().map(|(to, _, _)| to.as_str()).collect();
-    assert_eq!(to, ["owner", "grokbot"]);
+    // The spawning agent may answer (deny) it, so it alone is sent it: never
+    // the signed-in person, who can still answer the dialog in the session.
+    assert_eq!(to, ["grokbot"]);
     assert_eq!(
         dms[0].1,
         crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, Some("grokbot"))
