@@ -1523,3 +1523,81 @@ fn an_immediate_stop_that_becomes_stale_during_take_neither_writes_nor_acknowled
     assert_eq!(writes.get(), 0);
     assert_eq!(acks.get(), 0);
 }
+
+#[test]
+fn unclaim_and_drain_handle_legacy_inbox_migrated_while_claimed() {
+    let (_temp, config, table) = world();
+    let legacy_inbox = config.inbox().parent().unwrap().join("inbox-dev.d");
+    let legacy_config = config.clone().with_inbox(legacy_inbox.clone());
+    let stop = completed("gen-1");
+
+    // Stage and claim a message under the legacy `inbox-dev.d` queue.
+    assert!(matches!(
+        send(
+            &legacy_config,
+            &table,
+            501,
+            SESSION,
+            "m-rollback",
+            "retry me"
+        ),
+        InjectOutcome::Accepted(_)
+    ));
+    let answer = hook_answer(&legacy_config, &stop).unwrap();
+    let name = answer.claimed[0].file_name().unwrap().to_os_string();
+    assert!(legacy_inbox.join(inbox::CLAIMED_DIR).join(&name).is_file());
+
+    // Simulate Dev startup migration moving `inbox-dev.d` -> `inbox.d` while
+    // the claim is still open, followed by a failed hook write rolling back.
+    std::fs::rename(&legacy_inbox, config.inbox()).unwrap();
+    unclaim(&legacy_config, &answer.claimed);
+
+    assert!(!legacy_inbox.exists());
+    assert!(!config.inbox().join(inbox::CLAIMED_DIR).join(&name).exists());
+    assert!(config.inbox().join(&name).is_file());
+
+    // A later hook boundary delivers the restored message from `inbox.d`.
+    let redelivered = hook_answer(&config, &stop).unwrap();
+    assert_eq!(redelivered.output["followup_message"], "retry me");
+    drain(&redelivered.claimed);
+    assert_eq!(
+        send(&config, &table, 501, SESSION, "m-rollback", "retry me"),
+        InjectOutcome::Delivered
+    );
+
+    // Also verify post-migration `drain` tombstones into `inbox.d/drained/`
+    // without recreating `inbox-dev.d`.
+    std::fs::remove_dir_all(config.inbox()).unwrap();
+    assert!(matches!(
+        send(
+            &legacy_config,
+            &table,
+            501,
+            SESSION,
+            "m-drain",
+            "deliver me"
+        ),
+        InjectOutcome::Accepted(_)
+    ));
+    let answer2 = hook_answer(&legacy_config, &stop).unwrap();
+    let name2 = answer2.claimed[0].file_name().unwrap().to_os_string();
+    std::fs::rename(&legacy_inbox, config.inbox()).unwrap();
+
+    drain(&answer2.claimed);
+
+    assert!(!legacy_inbox.exists());
+    assert!(!config
+        .inbox()
+        .join(inbox::CLAIMED_DIR)
+        .join(&name2)
+        .exists());
+    assert!(config
+        .inbox()
+        .join(inbox::DRAINED_DIR)
+        .join(&name2)
+        .is_file());
+    assert_eq!(
+        send(&config, &table, 501, SESSION, "m-drain", "deliver me"),
+        InjectOutcome::Delivered
+    );
+}

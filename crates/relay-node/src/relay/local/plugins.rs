@@ -500,7 +500,10 @@ fn merge_inbox_dir(from: &Path, into: &Path, allow_subdirs: bool) {
             }
         } else if allow_subdirs
             && meta.file_type().is_dir()
-            && matches!(entry.file_name().to_str(), Some("drained" | "claimed"))
+            && matches!(
+                entry.file_name().to_str(),
+                Some("drained" | "claimed" | "waiting")
+            )
         {
             merge_inbox_dir(&src, &dst, false);
             let _ = std::fs::remove_dir(&src);

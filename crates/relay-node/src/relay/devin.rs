@@ -755,27 +755,55 @@ const DRAINED_DIR: &str = "drained";
 /// lifetime of any delivery still retrying.
 const DRAINED_KEPT: usize = 1024;
 
+fn migrated_legacy_inbox(inbox: &Path) -> Option<PathBuf> {
+    (inbox.file_name().and_then(|name| name.to_str()) == Some("inbox-dev.d"))
+        .then(|| inbox.parent().map(|parent| parent.join("inbox.d")))
+        .flatten()
+        .filter(|migrated| {
+            std::fs::symlink_metadata(migrated).is_ok_and(|meta| {
+                meta.file_type().is_dir() && crate::platform::fs::owned_by_current_user(&meta)
+            })
+        })
+}
+
 /// Moves the inbox files a written hook answer consumed into `drained/` —
 /// the tombstone `send` dedupes retries against. A file that resists the
 /// move is removed outright; a resisted removal delivers again at a later
 /// boundary — a possible repeat, never a loss.
 pub fn settle(paths: &[PathBuf]) {
-    for path in paths {
-        let moved = path
-            .parent()
-            .zip(path.file_name())
-            .and_then(|(inbox, name)| {
-                let drained = inbox.join(DRAINED_DIR);
-                std::fs::create_dir_all(&drained).ok()?;
-                let _ = platform::set_mode(&drained, 0o700);
-                std::fs::rename(path, drained.join(name)).ok()
-            })
-            .is_some();
-        if !moved {
-            let _ = std::fs::remove_file(path);
+    let settle_in = |inbox: &Path, name: &std::ffi::OsStr| -> std::io::Result<()> {
+        let src = inbox.join(name);
+        if !src.exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
-        if let Some(inbox) = path.parent() {
-            prune_drained(&inbox.join(DRAINED_DIR));
+        let drained = inbox.join(DRAINED_DIR);
+        let moved = std::fs::create_dir_all(&drained).and_then(|()| {
+            let _ = platform::set_mode(&drained, 0o700);
+            std::fs::rename(&src, drained.join(name))
+        });
+        match moved {
+            Ok(()) => {
+                prune_drained(&drained);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(error),
+            Err(error) => {
+                let _ = std::fs::remove_file(&src);
+                prune_drained(&drained);
+                Err(error)
+            }
+        }
+    };
+    for path in paths {
+        let Some((inbox, name)) = path.parent().zip(path.file_name()) else {
+            continue;
+        };
+        if let Err(error) = settle_in(inbox, name) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                if let Some(migrated) = migrated_legacy_inbox(inbox) {
+                    let _ = settle_in(&migrated, name);
+                }
+            }
         }
     }
 }
@@ -2029,5 +2057,36 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    #[test]
+    fn settle_handles_legacy_inbox_migrated_to_inbox_d() {
+        let home = tempfile::tempdir().unwrap();
+        let config = DevinConfig::from_env(&|_| None, home.path());
+        let legacy_inbox = config.data_dir.join("relay").join("inbox-dev.d");
+        std::fs::create_dir_all(&legacy_inbox).unwrap();
+        let session = "tested-cardboard";
+        let file_name = format!("{session}.msg-1.msg");
+        std::fs::write(legacy_inbox.join(&file_name), "hello from dev").unwrap();
+
+        let payload = serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": session,
+        });
+        let (output, consumed) = hook_answer_in(&legacy_inbox, &payload).unwrap();
+        assert_eq!(output["decision"], "block");
+        assert_eq!(consumed, vec![legacy_inbox.join(&file_name)]);
+
+        // Simulate Dev startup migrating `inbox-dev.d` -> `inbox.d` while the
+        // hook still holds the pre-migration path to settle.
+        let current_inbox = config.inbox();
+        std::fs::rename(&legacy_inbox, &current_inbox).unwrap();
+
+        settle(&consumed);
+
+        assert!(!legacy_inbox.exists());
+        assert!(!current_inbox.join(&file_name).exists());
+        assert!(current_inbox.join(DRAINED_DIR).join(&file_name).is_file());
+        assert!(hook_answer(&config, &payload).is_none());
     }
 }

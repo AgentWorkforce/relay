@@ -468,11 +468,13 @@ pub(super) fn wait_with_take(
         Some(Some(ended)) => ended,
         Some(None) => waiting.poll(payload, watch, write),
     };
-    locked(config, waiting.session, || {
-        if waiting.mine() {
-            let _ = std::fs::remove_file(waiter_file(config, waiting.session));
-        }
-    });
+    if waiter_file(config, waiting.session).exists() {
+        locked(config, waiting.session, || {
+            if waiting.mine() {
+                let _ = std::fs::remove_file(waiter_file(config, waiting.session));
+            }
+        });
+    }
     ended
 }
 

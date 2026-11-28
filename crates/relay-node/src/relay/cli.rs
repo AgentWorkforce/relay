@@ -553,8 +553,19 @@ pub fn devin_hook(development: bool) -> Result<()> {
     }
     let config = crate::relay::devin::DevinConfig::from_env(&|key| std::env::var(key).ok(), &home);
     let legacy_dev_inbox = config.data_dir.join("relay").join("inbox-dev.d");
-    let mut answer = if development && owned_real_dir(&legacy_dev_inbox) {
-        crate::relay::devin::hook_answer_in(&legacy_dev_inbox, &payload)
+    // Hold a shared migration lock across reading, printing, and settling a
+    // legacy `inbox-dev.d` queue so Dev startup migration (which takes an
+    // exclusive lock) cannot move pending files underneath a running hook.
+    let _migrate_guard = (development && owned_real_dir(&legacy_dev_inbox))
+        .then(|| legacy_dev_inbox.parent())
+        .flatten()
+        .and_then(|parent| {
+            crate::platform::fs::lock_shared(&parent.join(".inbox-migrate.lock")).ok()
+        });
+    let mut answer = if development {
+        owned_real_dir(&legacy_dev_inbox)
+            .then(|| crate::relay::devin::hook_answer_in(&legacy_dev_inbox, &payload))
+            .flatten()
     } else {
         crate::relay::devin::hook_answer(&config, &payload)
     };
@@ -685,73 +696,83 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
             &config,
             CursorSettings::command_for(&std::env::current_exe().unwrap_or_default()),
         );
-        let interrupts = wait.then(waiting::Interrupts::install);
-        let stopping = || {
-            interrupts
-                .as_ref()
-                .is_some_and(waiting::Interrupts::requested)
-        };
-        let installed = || settings.waits();
-        let claiming = |claim: &mut dyn FnMut() -> Option<waiting::Ended>| {
-            settings
-                .while_waiting(claim)
-                .unwrap_or(Some(waiting::Ended::Removed))
-        };
-        let watch = wait.then(|| waiting::Watch {
-            pid,
-            until: std::time::Instant::now() + waiting::WAIT,
-            poll: waiting::POLL,
-            stopping: &stopping,
-            installed: &installed,
-            claiming: &claiming,
-        });
-        let mut write = |output: &Value| {
-            answered = true;
-            serde_json::to_vec(output)
-                .map_err(std::io::Error::other)
-                .and_then(|bytes| {
-                    stdout.write_all(&bytes)?;
-                    stdout.write_all(b"\n")?;
-                    stdout.flush()
-                })
-                .is_ok()
-        };
-        // The build's turn-end advisory, asked of the core only once
-        // `run_hook_with` has proved this hook runs under the conversation's
-        // holder and its turn completed.
-        let socket = std::cell::OnceCell::new();
-        let socket = || {
-            socket
-                .get_or_init(|| session_hook_socket(None, &hook_build(development)))
-                .clone()
-        };
-        let take = |session: &str| turn_end_take(&socket()?, SessionKind::CursorCli, session);
-        let shown = |session: &str, ids: &[String]| {
-            if let Some(socket) = socket() {
-                turn_end_shown(&socket, SessionKind::CursorCli, session, ids);
-            }
-        };
-        let turn_end = crate::relay::cursor_cli::TurnEnd {
-            take: &take,
-            shown: &shown,
-        };
         let legacy_dev_inbox = home
             .join(".agentworkforce")
             .join("desktop")
             .join("cursor")
             .join("inbox-dev.d");
-        if development && owned_real_dir(&legacy_dev_inbox) {
-            crate::relay::cursor_cli::drain_legacy_inbox(
-                &config,
-                &legacy_dev_inbox,
-                &table,
-                pid,
-                &payload,
-                &mut write,
-            );
+        let effective_config = if development {
+            owned_real_dir(&legacy_dev_inbox)
+                .then(|| config.clone().with_inbox(legacy_dev_inbox.clone()))
         } else {
+            Some(config.clone())
+        };
+        if let Some(hook_config) = effective_config {
+            let interrupts = wait.then(waiting::Interrupts::install);
+            let stopping = || {
+                interrupts
+                    .as_ref()
+                    .is_some_and(waiting::Interrupts::requested)
+            };
+            let installed =
+                || settings.waits() && (!development || owned_real_dir(&legacy_dev_inbox));
+            let claiming = |claim: &mut dyn FnMut() -> Option<waiting::Ended>| {
+                if development {
+                    let _migrate_guard = legacy_dev_inbox.parent().and_then(|parent| {
+                        crate::platform::fs::lock_shared(&parent.join(".inbox-migrate.lock")).ok()
+                    });
+                    if !owned_real_dir(&legacy_dev_inbox) {
+                        return Some(waiting::Ended::Removed);
+                    }
+                    settings
+                        .while_waiting(claim)
+                        .unwrap_or(Some(waiting::Ended::Removed))
+                } else {
+                    settings
+                        .while_waiting(claim)
+                        .unwrap_or(Some(waiting::Ended::Removed))
+                }
+            };
+            let watch = wait.then(|| waiting::Watch {
+                pid,
+                until: std::time::Instant::now() + waiting::WAIT,
+                poll: waiting::POLL,
+                stopping: &stopping,
+                installed: &installed,
+                claiming: &claiming,
+            });
+            let mut write = |output: &Value| {
+                answered = true;
+                serde_json::to_vec(output)
+                    .map_err(std::io::Error::other)
+                    .and_then(|bytes| {
+                        stdout.write_all(&bytes)?;
+                        stdout.write_all(b"\n")?;
+                        stdout.flush()
+                    })
+                    .is_ok()
+            };
+            // The build's turn-end advisory, asked of the core only once
+            // `run_hook_with` has proved this hook runs under the conversation's
+            // holder and its turn completed.
+            let socket = std::cell::OnceCell::new();
+            let socket = || {
+                socket
+                    .get_or_init(|| session_hook_socket(None, &hook_build(development)))
+                    .clone()
+            };
+            let take = |session: &str| turn_end_take(&socket()?, SessionKind::CursorCli, session);
+            let shown = |session: &str, ids: &[String]| {
+                if let Some(socket) = socket() {
+                    turn_end_shown(&socket, SessionKind::CursorCli, session, ids);
+                }
+            };
+            let turn_end = crate::relay::cursor_cli::TurnEnd {
+                take: &take,
+                shown: &shown,
+            };
             crate::relay::cursor_cli::run_hook_with(
-                &config,
+                &hook_config,
                 &table,
                 pid,
                 &payload,

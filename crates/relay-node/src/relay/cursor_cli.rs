@@ -49,6 +49,10 @@ pub struct CursorConfig {
     /// The user's home. Cursor reads user hooks from `~/.cursor/hooks.json`
     /// whatever the data and config directories are.
     pub home: PathBuf,
+    /// Optional inbox override used by legacy `--dev` hooks to run the full
+    /// hook lifecycle against an unmigrated `inbox-dev.d` without reading
+    /// production's `inbox.d`.
+    inbox_override: Option<PathBuf>,
 }
 
 impl CursorConfig {
@@ -65,7 +69,16 @@ impl CursorConfig {
                 .or_else(|| set("XDG_CONFIG_HOME").map(|dir| dir.join("cursor")))
                 .unwrap_or_else(|| home.join(".cursor")),
             home: home.to_path_buf(),
+            inbox_override: None,
         }
+    }
+
+    /// Directs this config at a specific inbox directory (used by legacy
+    /// `--dev` hooks to keep the full hook lifecycle against an unmigrated
+    /// `inbox-dev.d` without reading production's `inbox.d`).
+    pub(crate) fn with_inbox(mut self, inbox: PathBuf) -> Self {
+        self.inbox_override = Some(inbox);
+        self
     }
 
     /// One directory per workspace, one per conversation inside it.
@@ -80,11 +93,13 @@ impl CursorConfig {
 
     /// The queue hooks drain into the conversation.
     pub fn inbox(&self) -> PathBuf {
-        self.home
-            .join(".agentworkforce")
-            .join("desktop")
-            .join("cursor")
-            .join("inbox.d")
+        self.inbox_override.clone().unwrap_or_else(|| {
+            self.home
+                .join(".agentworkforce")
+                .join("desktop")
+                .join("cursor")
+                .join("inbox.d")
+        })
     }
 
     /// Cursor CLI has run on this computer (it writes `cli-config.json`),
@@ -513,35 +528,6 @@ pub fn record_editor_hook(
 /// (`wait::wait`), once its `stop` noted the turn ended, and named it when
 /// it ran no `beforeSubmitPrompt` (`wait::stop_seen`). `true` once it
 /// answered.
-/// Drains pending messages from a legacy `inbox-dev.d` directory for a
-/// pre-upgrade `--dev` hook without touching production's `inbox.d`, after
-/// proving the hook runs under the conversation's holder.
-pub(crate) fn drain_legacy_inbox(
-    config: &CursorConfig,
-    legacy_inbox: &Path,
-    table: &dyn ProcessTable,
-    pid: i32,
-    payload: &Value,
-    write: &mut dyn FnMut(&Value) -> bool,
-) -> bool {
-    let Some(session) = payload_session(payload) else {
-        return false;
-    };
-    if hook_caller(config, table, pid, session).is_none() {
-        return false;
-    }
-    let Some(answer) = inbox::hook_answer_in(legacy_inbox, payload) else {
-        return false;
-    };
-    if write(&answer.output) {
-        drain(&answer.claimed);
-        true
-    } else {
-        inbox::unclaim_in(legacy_inbox, &answer.claimed);
-        false
-    }
-}
-
 pub fn run_hook(
     config: &CursorConfig,
     table: &dyn ProcessTable,
