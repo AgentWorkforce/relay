@@ -33,6 +33,14 @@
 //! the hook. Taking the hook out leaves the file as the person had it: their
 //! own copy (`.relay-desktop-backup`) goes back byte for byte when nothing
 //! else changed, and a file Agent Relay created goes once it is empty.
+//!
+//! Beside it goes a PreToolUse hook for `AskUserQuestion`
+//! ([`QUESTION_SUBCOMMAND`]), which hands a question to
+//! `POST /claude/question` before Claude shows it: with question escalation
+//! on, the question goes to the question inbox and the tool call is refused
+//! with the reason; otherwise, or on any failure, the dialog is shown as
+//! usual. It comes and goes with the SessionStart hook and the same build
+//! marker, and Claude waits for it at most [`QUESTION_HOOK_TIMEOUT`].
 
 use crate::relay::agents::SettingsExtension;
 use crate::relay::claude::ClaudeConfig;
@@ -49,9 +57,9 @@ mod permission_tests;
 mod permissions;
 mod rollback;
 pub use output::{
-    claude_ancestor, has_person, hook_output, joining, nudge, read_probe, read_status,
-    registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON, OBSERVE_HEADER,
-    OBSERVE_VALUE,
+    claude_ancestor, has_person, hook_output, joining, nudge, question_hook_output, read_probe,
+    read_status, registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON,
+    OBSERVE_HEADER, OBSERVE_VALUE,
 };
 #[cfg(test)]
 pub use permissions::covers;
@@ -67,6 +75,50 @@ pub const SETTING: &str = "claude_session_hook";
 
 /// The subcommand the hook runs; also how the hook is recognized as ours.
 pub const SUBCOMMAND: &str = "claude-session-hook";
+pub const STOP_SUBCOMMAND: &str = "claude-stop-hook";
+
+/// The subcommand the `AskUserQuestion` PreToolUse hook runs; also how that
+/// hook is recognized as ours.
+pub const QUESTION_SUBCOMMAND: &str = "claude-question-hook";
+
+/// How long Claude Code waits for the question hook (its `timeout`). The
+/// route answers within `question::ROUTE_LIMIT`, well inside it, so Claude
+/// never gives up on a hook whose question was sent.
+pub const QUESTION_HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The tool the question hook matches.
+const QUESTION_TOOL: &str = "AskUserQuestion";
+
+/// The hooks this extension installs, by Claude Code hook event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    /// The session start hook ([`SUBCOMMAND`]).
+    Start,
+    /// The coordination advisory Stop hook.
+    Stop,
+    /// The `AskUserQuestion` PreToolUse hook ([`QUESTION_SUBCOMMAND`]).
+    Question,
+}
+
+impl Event {
+    const ALL: [Event; 3] = [Event::Start, Event::Question, Event::Stop];
+
+    fn key(self) -> &'static str {
+        match self {
+            Event::Start => "SessionStart",
+            Event::Stop => "Stop",
+            Event::Question => "PreToolUse",
+        }
+    }
+
+    fn subcommand(self) -> &'static str {
+        match self {
+            Event::Start => SUBCOMMAND,
+            Event::Stop => STOP_SUBCOMMAND,
+            Event::Question => QUESTION_SUBCOMMAND,
+        }
+    }
+}
 
 /// Installs and removes the hook. The files are the source of truth, so the
 /// setting is on when any known login has this build's hook.
@@ -79,6 +131,9 @@ pub struct ClaudeSessionHookSettings {
     /// The space-free link the rules name when the probe's path needs
     /// quoting (`probe_alias`), as the reply hints do.
     alias: Option<std::sync::Arc<crate::relay::probe_alias::ProbeAlias>>,
+    /// The core's data folder, which keeps this build's On/Off choice
+    /// (`hook_owner::Desired`).
+    state_dir: Option<PathBuf>,
     lock: Mutex<()>,
 }
 
@@ -89,6 +144,7 @@ impl ClaudeSessionHookSettings {
             command,
             permissions: None,
             alias: None,
+            state_dir: None,
             lock: Mutex::new(()),
         }
     }
@@ -97,6 +153,14 @@ impl ClaudeSessionHookSettings {
     /// ones it adds in `state_dir` (the core's data folder).
     pub fn with_permission_rules(mut self, rules: PermissionRules, state_dir: PathBuf) -> Self {
         self.permissions = Some((rules, state_dir));
+        self
+    }
+
+    /// Keeps this build's On/Off choice for the hook in `state_dir` (the
+    /// core's data folder), so a hook another process took out comes back
+    /// and one turned off stays off.
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
         self
     }
 
@@ -175,14 +239,48 @@ impl ClaudeSessionHookSettings {
 
     /// The shell command for `executable`, with `--dev` for Agent Relay Dev.
     pub fn command_for(executable: &Path, development: bool) -> String {
-        let mut command = format!(
-            "{} {SUBCOMMAND}",
-            crate::relay::outbound::shell_quote(&executable.to_string_lossy())
-        );
-        if development {
-            command.push_str(" --dev");
+        let build = if development {
+            crate::relay::outbound::Build::Development
+        } else {
+            crate::relay::outbound::Build::Production
+        };
+        Self::command_for_build(executable, &build, Path::new(""))
+    }
+
+    /// The shell command for `executable` in `build`, which serves the
+    /// session socket `socket`: a profile build's names that socket
+    /// (`hook_owner`).
+    pub fn command_for_build(
+        executable: &Path,
+        build: &crate::relay::outbound::Build,
+        socket: &Path,
+    ) -> String {
+        crate::relay::hook_owner::command(
+            &crate::relay::outbound::shell_quote(&executable.to_string_lossy()),
+            SUBCOMMAND,
+            build,
+            socket,
+        )
+    }
+
+    /// The question hook's command: this build's hook command running
+    /// [`QUESTION_SUBCOMMAND`] with the same program and build marker.
+    fn question_command(&self) -> String {
+        let command = self.command.trim();
+        let (_, body) = crate::relay::hook_owner::owner(command);
+        match body.strip_suffix(SUBCOMMAND) {
+            Some(program) => format!("{program}{QUESTION_SUBCOMMAND}{}", &command[body.len()..]),
+            None => format!("{command} {QUESTION_SUBCOMMAND}"),
         }
-        command
+    }
+
+    fn stop_command(&self) -> String {
+        let command = self.command.trim();
+        let (_, body) = crate::relay::hook_owner::owner(command);
+        match body.strip_suffix(SUBCOMMAND) {
+            Some(program) => format!("{program}{STOP_SUBCOMMAND}{}", &command[body.len()..]),
+            None => format!("{command} {STOP_SUBCOMMAND}"),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -286,12 +384,14 @@ impl ClaudeSessionHookSettings {
             .map_err(|_| Self::fail(&path, "cannot be written"))
     }
 
-    /// Whether `value` holds this build's hook. Its permission rules come
-    /// and go with it; a rule alone may be the person's own.
+    /// Whether `value` holds either of this build's hooks. Its permission
+    /// rules come and go with them; a rule alone may be the person's own.
     fn holds_ours(&self, value: &Value) -> bool {
-        value["hooks"]["SessionStart"]
-            .as_array()
-            .is_some_and(|groups| !self.our_commands(groups).is_empty())
+        Event::ALL.into_iter().any(|event| {
+            value["hooks"][event.key()]
+                .as_array()
+                .is_some_and(|groups| !self.our_commands(groups, event).is_empty())
+        })
     }
 
     /// `value` with this build's hook and its permission rules (the current
@@ -307,31 +407,41 @@ impl ClaudeSessionHookSettings {
         Value::Object(object)
     }
 
-    /// This build's hook, in any version of the executable. Agent Relay and
-    /// Agent Relay Dev (`--dev`) each keep their own.
-    fn is_ours(&self, command: &str) -> bool {
-        let dev = |command: &str| command.trim_end().ends_with(" --dev");
-        let body = command.trim();
-        let body = body.strip_suffix(" --dev").unwrap_or(body).trim_end();
-        body.ends_with(SUBCOMMAND) && dev(command) == dev(&self.command)
+    /// This build's hook, in any version of the executable: Agent Relay,
+    /// Agent Relay Dev (`--dev`) and each profile build (`--profile=<id>
+    /// --socket <its session socket>`, matched by its id) keep their own
+    /// (`hook_owner`). Agent Relay's slot is
+    /// every unmarked hook, so it takes back one a profile build released
+    /// before the marker wrote in its place (a legacy "Agent Relay Dev
+    /// Helper" hook, say) as a displaced copy of its own, at `refresh`; a
+    /// profile build never matches it, nor a hook naming another build's
+    /// socket.
+    fn is_ours(&self, command: &str, event: Event) -> bool {
+        crate::relay::hook_owner::same_build(command, &self.command, |body| {
+            body.ends_with(event.subcommand())
+        })
     }
 
-    fn our_commands<'a>(&self, groups: &'a [Value]) -> Vec<&'a str> {
+    fn our_commands<'a>(&self, groups: &'a [Value], event: Event) -> Vec<&'a str> {
         groups
             .iter()
             .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
             .filter_map(|hook| hook["command"].as_str())
-            .filter(|command| self.is_ours(command))
+            .filter(|command| self.is_ours(command, event))
             .collect()
     }
 
-    /// Removes this build's hooks from `groups`, and any group that held
-    /// only them. Whether anything changed.
-    fn take_out(&self, groups: &mut Vec<Value>) -> bool {
+    /// Removes this build's `event` hooks from `groups`, and any group that
+    /// held only them. Whether anything changed.
+    fn take_out(&self, groups: &mut Vec<Value>, event: Event) -> bool {
         let before = groups.clone();
         for group in groups.iter_mut() {
             if let Some(hooks) = group["hooks"].as_array_mut() {
-                hooks.retain(|hook| !hook["command"].as_str().is_some_and(|c| self.is_ours(c)));
+                hooks.retain(|hook| {
+                    !hook["command"]
+                        .as_str()
+                        .is_some_and(|c| self.is_ours(c, event))
+                });
             }
         }
         groups.retain(|group| {
@@ -342,8 +452,23 @@ impl ClaudeSessionHookSettings {
         *groups != before
     }
 
-    fn entry(&self) -> Value {
-        json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
+    fn entry(&self, event: Event) -> Value {
+        match event {
+            Event::Stop => {
+                json!({"hooks":[{"type":"command","command":self.stop_command(),"timeout":5}]})
+            }
+            Event::Start => {
+                json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
+            }
+            Event::Question => json!({
+                "matcher": QUESTION_TOOL,
+                "hooks": [{
+                    "type": "command",
+                    "command": self.question_command(),
+                    "timeout": QUESTION_HOOK_TIMEOUT.as_secs(),
+                }],
+            }),
+        }
     }
 
     fn file_has_hook(&self, path: &Path) -> bool {
@@ -352,7 +477,7 @@ impl ClaudeSessionHookSettings {
                 .get("hooks")
                 .and_then(|hooks| hooks.get("SessionStart"))
                 .and_then(Value::as_array)
-                .is_some_and(|groups| !self.our_commands(groups).is_empty())
+                .is_some_and(|groups| !self.our_commands(groups, Event::Start).is_empty())
         })
     }
 
@@ -376,18 +501,33 @@ impl ClaudeSessionHookSettings {
                 "has a hooks value that is not an object, so it was left unchanged",
             ));
         };
-        let start = hooks.entry("SessionStart").or_insert_with(|| json!([]));
-        let Some(groups) = start.as_array_mut() else {
-            return Err(Self::fail(
-                path,
-                "has a SessionStart value that is not a list, so it was left unchanged",
-            ));
-        };
-        let entry = self.entry();
-        let current = groups.contains(&entry) && self.our_commands(groups).len() == 1;
-        if !current {
-            self.take_out(groups);
-            groups.push(entry);
+        // Both lists are checked before either changes, so a bad one
+        // leaves the file as it was.
+        for event in Event::ALL {
+            if hooks
+                .get(event.key())
+                .is_some_and(|value| !value.is_array())
+            {
+                return Err(Self::fail(
+                    path,
+                    &format!(
+                        "has a {} value that is not a list, so it was left unchanged",
+                        event.key()
+                    ),
+                ));
+            }
+        }
+        for event in Event::ALL {
+            let list = hooks.entry(event.key()).or_insert_with(|| json!([]));
+            let Some(groups) = list.as_array_mut() else {
+                continue;
+            };
+            let entry = self.entry(event);
+            let current = groups.contains(&entry) && self.our_commands(groups, event).len() == 1;
+            if !current {
+                self.take_out(groups, event);
+                groups.push(entry);
+            }
         }
         Ok(())
     }
@@ -396,16 +536,20 @@ impl ClaudeSessionHookSettings {
         let Some(hooks) = object.get_mut("hooks").and_then(Value::as_object_mut) else {
             return;
         };
-        let Some(groups) = hooks.get_mut("SessionStart").and_then(Value::as_array_mut) else {
-            return;
-        };
-        if !self.take_out(groups) {
-            return;
+        let mut changed = false;
+        for event in Event::ALL {
+            let Some(groups) = hooks.get_mut(event.key()).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            if !self.take_out(groups, event) {
+                continue;
+            }
+            changed = true;
+            if groups.is_empty() {
+                hooks.remove(event.key());
+            }
         }
-        if groups.is_empty() {
-            hooks.remove("SessionStart");
-        }
-        if hooks.is_empty() {
+        if changed && hooks.is_empty() {
             object.remove("hooks");
         }
     }
@@ -607,14 +751,21 @@ impl ClaudeSessionHookSettings {
         self.write(path, value)
     }
 
+    /// This build's own On/Off choice for the hook.
+    fn desired(&self) -> crate::relay::hook_owner::Desired {
+        crate::relay::hook_owner::Desired::new(self.state_dir.as_deref(), SETTING, &self.command)
+    }
+
     /// At core start: a hook the person turned on is brought up to date (a
-    /// moved app runs a different executable) and copied to a shared login
-    /// added since. A copy left on a login that is no longer shared is
-    /// removed. When no shared login has it, off stays off, including a
-    /// leftover on an unshared login.
+    /// moved app runs a different executable), copied to a shared login
+    /// added since, and put back when another process took out every copy.
+    /// A copy left on a login that is no longer shared is removed. Before a
+    /// choice was recorded, a hook no shared login has is off; off stays
+    /// off, including a leftover on an unshared login.
     pub fn refresh(&self) {
         let _guard = self.lock();
-        if self.shared_has_hook() {
+        let wanted = self.desired().or_present(|| self.shared_has_hook());
+        if wanted && !self.install_targets().is_empty() {
             let _ = self.edit_with_alias(true);
         } else if self.hook_enabled() {
             let _ = self.edit_with_alias(false);
@@ -626,12 +777,22 @@ impl ClaudeSessionHookSettings {
 }
 
 impl SettingsExtension for ClaudeSessionHookSettings {
+    /// [`Self::refresh`]: a displaced copy of this build's hook (a legacy
+    /// unmarked one, for Agent Relay) is rewritten; it writes only files
+    /// that change, and never another build's hook.
+    fn reclaim(&self) {
+        self.refresh();
+    }
+
     fn default_on(&self) -> Vec<&'static str> {
         // Only shared logins count: with none there is nowhere to install
         // (the edit would fail every pass), and a stale copy on a login no
         // longer shared must not keep the hook off the shared ones, since
         // `refresh` removes that copy and would leave none.
-        if !self.install_targets().is_empty() && !self.shared_has_hook() {
+        if !self.install_targets().is_empty()
+            && self.desired().load().is_none()
+            && !self.shared_has_hook()
+        {
             vec![SETTING]
         } else {
             Vec::new()
@@ -655,7 +816,13 @@ impl SettingsExtension for ClaudeSessionHookSettings {
             return Some(Err(format!("{SETTING} must be true or false.")));
         };
         let _guard = self.lock();
-        Some(self.edit_with_alias(enabled))
+        let outcome = self.edit_with_alias(enabled);
+        // Off is kept even when taking the copies out failed; On only once
+        // the hook is in.
+        if !enabled || outcome.is_ok() {
+            self.desired().save(enabled);
+        }
+        Some(outcome)
     }
 }
 
@@ -1116,6 +1283,185 @@ mod tests {
         assert_eq!(std::fs::read(&primary).unwrap(), kept);
     }
 
+    fn question_commands(value: &Value) -> Vec<(&str, &str, u64)> {
+        value["hooks"]["PreToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| {
+                let matcher = group["matcher"].as_str().unwrap_or("");
+                group["hooks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |hook| {
+                        (
+                            matcher,
+                            hook["command"].as_str().unwrap_or(""),
+                            hook["timeout"].as_u64().unwrap_or(0),
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    // Review on question escalation (finding 4b): the Claude path needs a
+    // PreToolUse hook for AskUserQuestion, installed with the SessionStart
+    // hook, with the same build marker, and removed with it, leaving the
+    // person's own PreToolUse hooks alone.
+    #[test]
+    fn start_question_and_stop_hooks_coexist_and_preserve_the_persons_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let primary = root.path().join(".claude/settings.json");
+        let own = json!({"hooks":[{"type":"command","command":"my-stop-hook"}]});
+        std::fs::write(
+            &primary,
+            serde_json::to_vec(&json!({"hooks":{"Stop":[own.clone()]}})).unwrap(),
+        )
+        .unwrap();
+        let settings = settings(root.path());
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        let installed = read(&primary);
+        assert_eq!(installed["hooks"]["Stop"][0], own);
+        for event in Event::ALL {
+            assert_eq!(
+                settings
+                    .our_commands(installed["hooks"][event.key()].as_array().unwrap(), event)
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(installed["hooks"]["Stop"][1]["hooks"][0]["timeout"], 5);
+        let before = std::fs::read(&primary).unwrap();
+        settings.refresh();
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+        let removed = read(&primary);
+        assert_eq!(removed["hooks"]["Stop"], json!([own]));
+        assert!(removed["hooks"]["PreToolUse"].is_null());
+    }
+
+    #[test]
+    fn the_question_hook_comes_and_goes_with_the_session_hook() {
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let primary = root.path().join(".claude/settings.json");
+        let own = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]});
+        std::fs::write(
+            &primary,
+            serde_json::to_vec(&json!({"hooks": {"PreToolUse": [own.clone()]}})).unwrap(),
+        )
+        .unwrap();
+        let settings = settings(root.path());
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        let installed = read(&primary);
+        assert_eq!(installed["hooks"]["PreToolUse"][0], own, "{installed}");
+        assert_eq!(
+            question_commands(&installed),
+            vec![
+                ("Bash", "lint", 0),
+                (
+                    "AskUserQuestion",
+                    "'/Apps/Agent Relay.app/probe' claude-question-hook",
+                    QUESTION_HOOK_TIMEOUT.as_secs()
+                )
+            ],
+            "{installed}"
+        );
+        assert!(
+            QUESTION_HOOK_TIMEOUT > crate::relay::question::ROUTE_LIMIT,
+            "Claude waits for the hook longer than the route takes"
+        );
+        let bytes = std::fs::read(&primary).unwrap();
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes, "idempotent");
+
+        // A question hook taken out alone is put back at refresh.
+        let mut value = read(&primary);
+        value["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        std::fs::write(&primary, serde_json::to_vec(&value).unwrap()).unwrap();
+        settings.refresh();
+        assert_eq!(question_commands(&read(&primary)).len(), 2);
+
+        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+        let removed = read(&primary);
+        assert_eq!(
+            removed,
+            json!({"hooks": {"PreToolUse": [own]}}),
+            "{removed}"
+        );
+    }
+
+    #[test]
+    fn each_build_has_its_own_question_hook() {
+        for (build, socket) in [
+            (Build::Development, ""),
+            (Build::Profile("acme".into()), "/run/acme/relay.sock"),
+        ] {
+            let hooks = ClaudeSessionHookSettings::new(
+                &ClaudeConfig {
+                    home: PathBuf::from("/nowhere/.claude"),
+                    executable: None,
+                    app_sessions: None,
+                    dirs: ClaudeDirs::default(),
+                },
+                ClaudeSessionHookSettings::command_for_build(
+                    Path::new("/p/probe"),
+                    &build,
+                    Path::new(socket),
+                ),
+            );
+            let expected = crate::relay::hook_owner::command(
+                "/p/probe",
+                QUESTION_SUBCOMMAND,
+                &build,
+                Path::new(socket),
+            );
+            assert_eq!(hooks.question_command(), expected);
+            assert!(hooks.is_ours(&expected, Event::Question));
+            assert!(!hooks.is_ours(&expected, Event::Start));
+            assert!(!hooks.is_ours("/p/probe claude-question-hook", Event::Question));
+        }
+    }
+
+    #[test]
+    fn a_question_hook_answer_refuses_the_dialog_only_when_escalated() {
+        let sent = json!({"ok": true, "data": {"escalated": true, "ref": "q1",
+            "inbox": "triage", "reason": "Sent to @triage as q1."}});
+        let out = question_hook_output(200, sent.to_string().as_bytes());
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            out["hookSpecificOutput"]["permissionDecisionReason"],
+            "Sent to @triage as q1."
+        );
+        for (status, body) in [
+            (
+                200,
+                json!({"ok": true, "data": {"escalated": false}}).to_string(),
+            ),
+            (
+                200,
+                json!({"ok": true, "data": {"escalated": false, "reason": "late"}}).to_string(),
+            ),
+            (
+                404,
+                json!({"ok": false, "data": {"escalated": true, "reason": "x"}}).to_string(),
+            ),
+            (200, "not json".into()),
+        ] {
+            assert_eq!(
+                question_hook_output(status, body.as_bytes()),
+                json!({}),
+                "{body}"
+            );
+        }
+    }
+
     #[test]
     fn an_older_copy_is_replaced_and_the_other_build_is_left() {
         let root = tempfile::tempdir().unwrap();
@@ -1158,6 +1504,266 @@ mod tests {
         let removed = read(&root.path().join(".claude/settings.json"));
         let left = command(&removed);
         assert_eq!(left, vec!["echo theirs", dev.as_str()]);
+    }
+
+    use crate::relay::outbound::Build;
+
+    /// The four builds of the coexisting-build incident, each with its own
+    /// executable and session socket.
+    fn builds() -> Vec<(Build, &'static str, &'static str)> {
+        vec![
+            (
+                Build::Production,
+                "/Apps/Agent Relay.app/probe",
+                "/run/agent-relay/relay.sock",
+            ),
+            (
+                Build::Development,
+                "/Apps/Agent Relay Dev.app/probe",
+                "/run/agent-relay-dev/relay.sock",
+            ),
+            (
+                Build::Profile("devaws".into()),
+                "/Apps/Agent Relay Dev.app/Agent Relay Dev Helper",
+                "/Users/a/Library/Application Support/com.agentrelay.desktop.devaws/run/relay.sock",
+            ),
+            (
+                Build::Profile("acme".into()),
+                "/Apps/Acme Relay.app/probe",
+                "/run/agent-relay-acme/relay.sock",
+            ),
+        ]
+    }
+
+    fn hooks_for(
+        root: &Path,
+        build: &Build,
+        executable: &str,
+        socket: &str,
+    ) -> ClaudeSessionHookSettings {
+        let config = ClaudeConfig {
+            home: root.join(".claude"),
+            executable: None,
+            app_sessions: None,
+            dirs: ClaudeDirs::default(),
+        };
+        ClaudeSessionHookSettings::new(
+            &config,
+            ClaudeSessionHookSettings::command_for_build(
+                Path::new(executable),
+                build,
+                Path::new(socket),
+            ),
+        )
+    }
+
+    fn write_hooks(path: &Path, commands: &[String]) {
+        let hooks: Vec<Value> = commands
+            .iter()
+            .map(|c| json!({"type": "command", "command": c}))
+            .collect();
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&json!({"hooks": {"SessionStart": [{"hooks": hooks}]}}))
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
+    // Install, refresh and remove for each of Agent Relay, Agent Relay Dev
+    // and two profile builds, with every other build's hook in the file: a
+    // build touches only its own.
+    #[test]
+    fn each_build_installs_refreshes_and_removes_only_its_own_hook() {
+        let builds = builds();
+        let older = |build: &Build, socket: &str| {
+            ClaudeSessionHookSettings::command_for_build(
+                Path::new("/old/probe"),
+                build,
+                Path::new(socket),
+            )
+        };
+        for (i, (build, executable, socket)) in builds.iter().enumerate() {
+            let root = tempfile::tempdir().unwrap();
+            login(root.path(), ".claude");
+            let path = root.path().join(".claude/settings.json");
+            let others: Vec<String> = builds
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, (b, e, s))| {
+                    ClaudeSessionHookSettings::command_for_build(Path::new(e), b, Path::new(s))
+                })
+                .collect();
+            let hooks = hooks_for(root.path(), build, executable, socket);
+            let ours = hooks.command.clone();
+
+            // Install beside the others.
+            write_hooks(&path, &others);
+            assert_eq!(hooks.get()[SETTING], false, "{build:?}");
+            assert_eq!(hooks.set(SETTING, &json!(true)), Some(Ok(())));
+            let mut expected = others.clone();
+            expected.push(ours.clone());
+            assert_eq!(command(&read(&path)), expected, "{build:?}");
+
+            // Refresh replaces an older copy of its own, nothing else.
+            let mut stale = others.clone();
+            stale.insert(1, older(build, socket));
+            write_hooks(&path, &stale);
+            assert_eq!(hooks.get()[SETTING], true, "{build:?}");
+            hooks.refresh();
+            assert_eq!(command(&read(&path)), expected, "{build:?}");
+            hooks.refresh();
+            assert_eq!(command(&read(&path)), expected, "{build:?}");
+
+            // Remove takes only its own.
+            assert_eq!(hooks.set(SETTING, &json!(false)), Some(Ok(())));
+            assert_eq!(command(&read(&path)), others, "{build:?}");
+            // With only the others there, a refresh changes nothing.
+            let bytes = std::fs::read(&path).unwrap();
+            hooks.refresh();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{build:?}");
+        }
+    }
+
+    // The incident: a profile build released before the marker wrote an
+    // unmarked hook in Agent Relay's place. Agent Relay's refresh (on setup
+    // and on the tick) takes its slot back; the profile build never touches
+    // it, and a hook naming another profile build's socket stays.
+    #[test]
+    fn agent_relay_reclaims_a_legacy_unmarked_hook_and_a_profile_build_does_not() {
+        let builds = builds();
+        let legacy = format!(
+            "'/Applications/Agent Relay Dev.app/Contents/Helpers/Agent Relay Dev Helper' {SUBCOMMAND}"
+        );
+        let (acme, acme_exe, acme_socket) = &builds[3];
+        let acme_hook = ClaudeSessionHookSettings::command_for_build(
+            Path::new(acme_exe),
+            acme,
+            Path::new(acme_socket),
+        );
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let path = root.path().join(".claude/settings.json");
+        write_hooks(&path, &[legacy.clone(), acme_hook.clone()]);
+
+        let (devaws, devaws_exe, devaws_socket) = &builds[2];
+        let profile = hooks_for(root.path(), devaws, devaws_exe, devaws_socket);
+        assert_eq!(profile.get()[SETTING], false);
+        let bytes = std::fs::read(&path).unwrap();
+        SettingsExtension::reclaim(&profile);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "a profile build leaves Agent Relay's slot"
+        );
+
+        let (production, exe, socket) = &builds[0];
+        let agent_relay = hooks_for(root.path(), production, exe, socket);
+        assert_eq!(
+            agent_relay.get()[SETTING],
+            true,
+            "the unmarked hook is Agent Relay's slot"
+        );
+        SettingsExtension::reclaim(&agent_relay);
+        assert_eq!(
+            command(&read(&path)),
+            vec![acme_hook.clone(), agent_relay.command.clone()]
+        );
+        // The profile build installing its own leaves Agent Relay's and
+        // the other profile build's.
+        assert_eq!(profile.set(SETTING, &json!(true)), Some(Ok(())));
+        assert_eq!(
+            command(&read(&path)),
+            vec![
+                acme_hook,
+                agent_relay.command.clone(),
+                profile.command.clone()
+            ]
+        );
+        assert!(profile.command.ends_with(&format!(
+            " {SUBCOMMAND} --profile=devaws --socket '{devaws_socket}'"
+        )));
+    }
+
+    // Another process took every copy out of the settings: the build that
+    // has the hook on puts it back on the next reclaim (and at the next
+    // start), and a build whose hook was turned off leaves it off.
+    #[test]
+    fn a_hook_taken_out_comes_back_and_one_turned_off_stays_off() {
+        for (build, executable, socket) in builds() {
+            let root = tempfile::tempdir().unwrap();
+            login(root.path(), ".claude");
+            let path = root.path().join(".claude/settings.json");
+            let app_data = root.path().join("app-data");
+            let hooks =
+                hooks_for(root.path(), &build, executable, socket).with_state_dir(app_data.clone());
+            let ours = hooks.command.clone();
+            assert_eq!(hooks.default_on(), vec![SETTING], "{build:?}");
+            assert_eq!(hooks.set(SETTING, &json!(true)), Some(Ok(())));
+            assert!(hooks.default_on().is_empty(), "{build:?}");
+
+            write_hooks(&path, &[]);
+            assert_eq!(hooks.get()[SETTING], false, "{build:?}");
+            SettingsExtension::reclaim(&hooks);
+            assert_eq!(command(&read(&path)), vec![ours.as_str()], "{build:?}");
+            write_hooks(&path, &[]);
+            let restarted =
+                hooks_for(root.path(), &build, executable, socket).with_state_dir(app_data.clone());
+            restarted.refresh();
+            assert_eq!(command(&read(&path)), vec![ours.as_str()], "{build:?}");
+
+            assert_eq!(hooks.set(SETTING, &json!(false)), Some(Ok(())));
+            SettingsExtension::reclaim(&hooks);
+            restarted.refresh();
+            assert!(command(&read(&path)).is_empty(), "{build:?}");
+            assert!(
+                hooks.default_on().is_empty(),
+                "an Off is not a default to turn on"
+            );
+        }
+    }
+
+    // A profile build's hook names its session socket, which can move (a
+    // changed runtime folder, a path too long for a socket). Its hook
+    // written for the old socket, marked or from before the id marker, is
+    // still its own: refresh rewrites it in place, Off takes it out, and a
+    // socket-only hook naming another socket stays.
+    #[test]
+    fn a_profile_build_keeps_its_hook_when_its_socket_moves() {
+        let builds = builds();
+        let (devaws, executable, socket) = &builds[2];
+        let moved = "/tmp/agent-relay-devaws/relay.sock";
+        let hooks = |root: &Path| hooks_for(root, devaws, executable, moved);
+        let marked_old = ClaudeSessionHookSettings::command_for_build(
+            Path::new(executable),
+            devaws,
+            Path::new(socket),
+        );
+        let current = hooks(Path::new("/")).command.clone();
+        let socket_only = current.replace(" --profile=devaws", "");
+        assert_ne!(socket_only, current);
+        let socket_only_old = marked_old.replace(" --profile=devaws", "");
+        for (old, ours) in [
+            (marked_old.clone(), true),
+            (socket_only.clone(), true),
+            (socket_only_old, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            login(root.path(), ".claude");
+            let path = root.path().join(".claude/settings.json");
+            write_hooks(&path, std::slice::from_ref(&old));
+            let hooks = hooks(root.path());
+            assert_eq!(hooks.get()[SETTING], ours, "{old}");
+            hooks.refresh();
+            if !ours {
+                assert_eq!(command(&read(&path)), vec![old.as_str()]);
+                continue;
+            }
+            assert_eq!(command(&read(&path)), vec![current.as_str()], "{old}");
+            assert_eq!(hooks.set(SETTING, &json!(false)), Some(Ok(())));
+            assert!(!path.exists() || command(&read(&path)).is_empty(), "{old}");
+        }
     }
 
     #[test]

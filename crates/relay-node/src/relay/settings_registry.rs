@@ -26,7 +26,11 @@ pub fn writing() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Keys of `settings.get` that are records, not settings.
-pub const RECORDS: [&str; 2] = ["agent_changes", "detected_tools"];
+pub const RECORDS: [&str; 3] = [
+    "agent_changes",
+    "detected_tools",
+    crate::relay::settings_policy::SETTING,
+];
 
 /// Settings only the person turns on, in Settings: each widens who can
 /// reach the person's agents or act as the person on this computer (a
@@ -35,12 +39,15 @@ pub const RECORDS: [&str; 2] = ["agent_changes", "detected_tools"];
 /// something (Claude Code cloud sessions raise macOS's prompt to read
 /// Claude Code's Keychain login; mobile handoff changes where sessions
 /// run; mobile continuation permits native owner input; approvals from the
-/// spawning agent let it answer its session's permission prompts;
-/// `connect_detected_tools` turns on the routes into the tools found here).
-/// An agent may turn them off.
-pub const PERSON_TURNS_ON: [&str; 27] = [
+/// spawning agent let it answer its session's permission prompts, and
+/// approvals from workspace leaders let them answer those of any session
+/// spawned here, as approvals from the owner's delegates let theirs; `connect_detected_tools` turns on the routes into the tools found here).
+/// An agent may turn them off. A setting whose
+/// value is `"on"`/`"off"` rather than a boolean counts `"on"` as on.
+pub const PERSON_TURNS_ON: [&str; 31] = [
     "accept_spawns",
     "allow_self_registration",
+    crate::relay::antigravity::DIRECT_DELIVERY_SETTING,
     "auto_activate",
     crate::relay::claude_dirs::CLOUD_SETTING,
     "codex_stop_hook",
@@ -59,9 +66,12 @@ pub const PERSON_TURNS_ON: [&str; 27] = [
     "opencode_plugin",
     "pi_auto_activate",
     "pi_extension",
+    crate::relay::store_settings::SESSION_SEND_TOKENS,
     "spawn_allow_teammates",
+    crate::relay::delegation::SPAWN_SETTING,
     "spawn_full_access_claude",
     "spawn_full_access_codex",
+    "spawn_leader_approvals",
     "spawn_native_input",
     "spawn_requester_approvals",
     "teammate_native_input",
@@ -77,6 +87,18 @@ pub const PERSON_ADDS: [&str; 3] = [
     "spawn_repositories",
     crate::relay::trusted::SETTING,
 ];
+
+/// Settings only the person sets to a value, in Settings: the inbox whose
+/// replies are typed into the person's sessions as answers. An agent may
+/// clear it. (An agent may turn `question_escalation` itself on and off:
+/// with the inbox unset, questions go to the person.)
+pub const PERSON_SETS: [&str; 1] = ["question_escalation_inbox"];
+
+/// Settings whose choices run from narrow to wide, of which only the person
+/// picks a wider one, in Settings: whose delegates' approvals this computer
+/// accepts (`off` < `own_owner` < `code_owners`, `relay::delegation`). An
+/// agent may narrow it.
+pub const PERSON_WIDENS: [&str; 1] = [crate::relay::delegation::SETTING];
 
 /// Settings with a part only the person turns on: a watched folder's
 /// sharing, a spawned harness's full access.
@@ -98,6 +120,16 @@ pub fn person_only(key: &str) -> Option<String> {
             "Only the person can add to {key}, in Agent Relay's Settings. An agent may remove entries."
         ));
     }
+    if PERSON_SETS.contains(&key) {
+        return Some(format!(
+            "Only the person can set {key}, in Agent Relay's Settings. An agent may clear it."
+        ));
+    }
+    if PERSON_WIDENS.contains(&key) {
+        return Some(format!(
+            "Only the person can widen {key}, in Agent Relay's Settings. An agent may narrow it."
+        ));
+    }
     PERSON_TURNS_ON_PART
         .iter()
         .find(|(setting, _)| *setting == key)
@@ -114,7 +146,9 @@ pub fn person_only(key: &str) -> Option<String> {
 /// shape), what only the person may do to it (`person_only`) and, where a
 /// type cannot say, its allowed values. A setting a tool owns is absent
 /// until that tool has run here: it is listed with `available: false` and
-/// cannot be changed. Keys in alphabetical order.
+/// cannot be changed. A setting the organization locked is not writable and
+/// says so in `organization`, as does one it defaulted. Keys in alphabetical
+/// order.
 pub fn describe(values: &Map<String, Value>) -> Vec<Value> {
     let change = schemars::schema_for!(SettingsChange);
     let definitions = change
@@ -126,6 +160,17 @@ pub fn describe(values: &Map<String, Value>) -> Vec<Value> {
     let writable = properties(change);
     let readable = properties(schemars::schema_for!(SettingsValues));
     let keys: BTreeSet<&String> = writable.keys().chain(readable.keys()).collect();
+    let policy = values.get(crate::relay::settings_policy::SETTING);
+    let named = |tier: &str| -> BTreeSet<&str> {
+        policy
+            .and_then(|policy| policy.get(tier))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    };
+    let (locked, defaulted) = (named("locked"), named("defaults"));
     keys.into_iter()
         .filter(|key| !RECORDS.contains(&key.as_str()))
         .map(|key| {
@@ -149,6 +194,12 @@ pub fn describe(values: &Map<String, Value>) -> Vec<Value> {
             if !available {
                 entry["unavailable"] = json!(unavailable(key));
             }
+            if locked.contains(key.as_str()) {
+                entry["writable"] = json!(false);
+                entry["organization"] = json!(crate::relay::settings_policy::LOCKED);
+            } else if defaulted.contains(key.as_str()) {
+                entry["organization"] = json!(crate::relay::settings_policy::DEFAULTED);
+            }
             if let Some(allowed) = allowed(key) {
                 entry["allowed"] = allowed;
             }
@@ -159,8 +210,22 @@ pub fn describe(values: &Map<String, Value>) -> Vec<Value> {
 
 /// Why a setting is absent from `settings.get`: on Windows, a setting of a
 /// harness whose local tools are Unix-only says so, as its adapter does
-/// (`existing_session::platform::unavailable`), since it never appears there.
+/// (`existing_session::platform::unavailable`), since it never appears there;
+/// approvals from workspace leaders say they cannot work on a gate-only
+/// install (`leaders::GATE_ONLY`), the one place they are absent.
 fn unavailable(key: &str) -> String {
+    // Absent only where it cannot work: a gate-only install.
+    if key == crate::relay::leaders::SETTING {
+        return crate::relay::leaders::GATE_ONLY.to_string();
+    }
+    if key == crate::relay::delegation::SETTING || key == crate::relay::delegation::SPAWN_SETTING {
+        return crate::relay::delegation::GATE_ONLY.to_string();
+    }
+    if key == crate::relay::antigravity::DIRECT_DELIVERY_SETTING
+        && !crate::relay::antigravity::proof::SUPPORTED
+    {
+        return "Antigravity hook delivery is currently available only on macOS.".to_string();
+    }
     let harness = match key {
         "grok_leader" => Some("Grok"),
         "opencode_plugin" => Some("OpenCode"),
@@ -270,6 +335,11 @@ fn allowed(key: &str) -> Option<Value> {
         "history_retention_days" => Some(json!(
             crate::relay::contract::agents::history_retention::CHOICES
         )),
+        crate::relay::question::settings::ESCALATION => Some(json!(["off", "on"])),
+        crate::relay::delegation::SETTING => Some(json!(crate::relay::delegation::Accept::ALL
+            .iter()
+            .map(|accept| accept.name())
+            .collect::<Vec<_>>())),
         _ => None,
     }
 }
@@ -323,8 +393,10 @@ mod tests {
         let agents_may = [
             "analytics_enabled",
             "auto_join_general",
+            "auto_join_repositories",
             "claude_session_hook",
             "history_retention_days",
+            "question_escalation",
             "show_relay_messages",
             "spawn_billing_claude",
             "spawn_billing_codex",

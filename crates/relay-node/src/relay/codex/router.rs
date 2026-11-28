@@ -81,6 +81,33 @@ pub trait CodexRoutes: Send + Sync {
     ) -> Result<bool, TurnError> {
         Ok(false)
     }
+    /// Reserved for an exact Cloud-attested owner voice delivery. Implementers
+    /// must not infer authorization from the message text or Relaycast data.
+    #[allow(dead_code)]
+    fn native_window_fast(
+        &self,
+        _thread: &str,
+        _text: &str,
+        _message_id: &str,
+        _owner: &str,
+        _admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        Ok(false)
+    }
+    /// Emits a receipt only when the exact window confirms a turn ID. The
+    /// default can still deliver, but cannot authorize delta publication.
+    #[allow(dead_code)]
+    fn native_window_fast_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        _accepted: &(dyn Fn(super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        self.native_window_fast(thread, text, message_id, owner, admit)
+    }
     /// Whether the rollout records a turn for the message carrying
     /// `message_ref`.
     fn recorded(&self, thread: &str, message_ref: &str) -> bool;
@@ -163,6 +190,7 @@ pub trait CodexRoutes: Send + Sync {
 }
 
 pub const NOT_RUNNING: &str = "Waiting — session not running";
+pub const WAITING_FOR_CODEX_TURN: &str = "Waiting — start a turn in Codex to receive this message";
 pub const NOT_CONSUMED: &str = "Waiting — terminal session has not consumed the message";
 pub const BEHIND_TURN: &str = "Waiting — queued behind the session's active turn";
 pub const HANDED_NOT_RUNNING: &str = "Waiting — handed off; session not running";
@@ -172,9 +200,10 @@ pub const QUEUE_UNREADABLE: &str = "Waiting — Codex queue state is unavailable
 pub const HIDDEN_TURN_PENDING: &str =
     "Waiting — the session holds the message; its turn starts when the session is idle";
 pub const BEHIND_HIDDEN: &str = "Waiting — behind an earlier relay message the session holds";
+pub const BEHIND_QUEUE: &str = "Waiting — earlier Codex queue messages must finish first.";
 
 /// How long a handoff is given to show up in the rollout.
-const HANDOFF_GRACE: Duration = Duration::from_secs(45);
+pub(crate) const HANDOFF_GRACE: Duration = Duration::from_secs(45);
 /// How long a handoff is remembered at all.
 const HANDOFF_MEMORY: Duration = Duration::from_secs(60 * 60);
 
@@ -182,7 +211,9 @@ const HANDOFF_MEMORY: Duration = Duration::from_secs(60 * 60);
 pub struct CodexRouter {
     routes: Arc<dyn CodexRoutes>,
     handed_off: Mutex<HashMap<String, Instant>>,
-    now: Box<dyn Fn() -> Instant + Send + Sync>,
+    /// Proven no-handoff claims whose guarded release needs another I/O attempt.
+    pending_probe_releases: Mutex<HashMap<String, super::turn_hook::ProbeClaim>>,
+    pub(crate) now: Box<dyn Fn() -> Instant + Send + Sync>,
     /// Messages for Conductor chats, handed over by Agent Relay's Codex Stop
     /// hook as a turn Conductor shows ends (`stop_hook`).
     stop_hook: Option<Arc<StopHookInbox>>,
@@ -197,6 +228,7 @@ impl CodexRouter {
         CodexRouter {
             routes,
             handed_off: Mutex::default(),
+            pending_probe_releases: Mutex::default(),
             now: Box::new(Instant::now),
             stop_hook: None,
             hidden: HiddenOrder::default(),
@@ -383,6 +415,9 @@ impl CodexRouter {
         if !queue::is_thread_id(thread) {
             return InjectOutcome::Refused("not a Codex thread id".into());
         }
+        if let Err(outcome) = self.retry_host_probe_release(message_id) {
+            return outcome;
+        }
         if let Some(outcome) = self.previous_native(thread, message_id) {
             return outcome;
         }
@@ -454,6 +489,12 @@ impl CodexRouter {
                 return outcome;
             }
         }
+        if hooks
+            && self.stop_hook.as_ref().is_some_and(|hook| hook.is_ready())
+            && routes.thread_live(thread)
+        {
+            return InjectOutcome::Waiting(WAITING_FOR_CODEX_TURN.into());
+        }
         InjectOutcome::Waiting(NOT_RUNNING.into())
     }
 
@@ -471,12 +512,13 @@ impl CodexRouter {
         if !self.routes.idle(thread) {
             return Some(self.wait_for_turn(thread, message_id, text, spawned));
         }
-        if let Err(outcome) = self.leave_turn_hook(message_id) {
-            return Some(outcome);
-        }
+        let claim = match self.claim_host_probe(message_id) {
+            Ok(claim) => claim,
+            Err(outcome) => return Some(outcome),
+        };
         match route(self.routes.as_ref(), thread, text, message_id) {
             Ok(true) => Some(self.delivered(thread, message_id, &MessageRef::of(message_id))),
-            Ok(false) => None,
+            Ok(false) => self.release_host_probe(message_id, claim).err(),
             Err(TurnError::Refused(reason)) => Some(self.refused_turn(thread, message_id, reason)),
             Err(TurnError::InDoubt(reason)) => Some(InjectOutcome::InDoubt(reason)),
         }
@@ -761,6 +803,25 @@ mod tests {
         fn thread_live(&self, _: &str) -> bool {
             self.live.load(Ordering::SeqCst)
         }
+    }
+
+    #[test]
+    fn an_idle_hook_only_chat_waits_for_a_codex_turn() {
+        let routes = Fake::new();
+        routes.live.store(true, Ordering::SeqCst);
+        let inbox = Arc::new(StopHookInbox::default());
+        inbox.set_ready(true);
+        let router = CodexRouter::new(routes.clone()).with_stop_hook(inbox);
+        assert_eq!(
+            router.inject_with(THREAD, "idle-hook", "hello", &|| None),
+            InjectOutcome::Waiting(WAITING_FOR_CODEX_TURN.into())
+        );
+        assert_eq!(routes.queue_sends.load(Ordering::SeqCst), 0);
+        routes.live.store(false, Ordering::SeqCst);
+        assert_eq!(
+            router.inject_with(THREAD, "closed-hook", "hello", &|| None),
+            InjectOutcome::Waiting(NOT_RUNNING.into())
+        );
     }
 
     // A Conductor chat that is working gets the message from Agent Relay's
@@ -1764,6 +1825,56 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(|run| run.0 == codex()));
         assert_eq!(runs[0].1, ["queue", "--help"]);
+    }
+
+    // A chat open in the Codex desktop app (the ChatGPT app) is live and
+    // queued with the app's own bundled Codex, which runs it once idle.
+    // Unix paths: macOS app bundles are recognised only there.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_app_chat_is_live_and_queued_with_the_apps_codex() {
+        use crate::relay::codex::processes::tests::{lock, process};
+        let home = tempfile::tempdir().unwrap();
+        let bundled = std::path::PathBuf::from(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        );
+        let table = crate::relay::process::FakeProcesses::default();
+        table.trust(bundled.clone());
+        table.insert(
+            501,
+            FakeProcess {
+                executable: Some(std::path::PathBuf::from(
+                    "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)",
+                )),
+                ..process(1, 6)
+            },
+        );
+        table.insert(
+            600,
+            FakeProcess {
+                executable: Some(bundled.clone()),
+                parent: 501,
+                open_files: vec![lock(THREAD)],
+                ..codex_process(10, &["codex", "app-server", "--analytics-default-enabled"])
+            },
+        );
+        let ok = || RunOutcome::Exited {
+            code: 0,
+            stdout: format!("Queued message q1 for thread {THREAD}.\n"),
+            stderr: String::new(),
+        };
+        let runner = Arc::new(FakeRunner::answering([ok(), ok()]));
+        let mut config = config(home.path());
+        config.executable = None;
+        let routes = SystemCodexRoutes::with_runner(config, Arc::new(table), UID, runner.clone());
+        assert!(routes.terminal_live(THREAD));
+        assert!(!routes.conductor_owned(THREAD));
+        assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+        let runs = runner.runs.lock().unwrap().clone();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.0 == bundled));
+        assert_eq!(runs[0].1, ["queue", "--help"]);
+        assert_eq!(runs[1].1, ["queue", "--thread", THREAD, "--message=hello"]);
     }
 
     // CodexQueueBridge: an older Codex without `queue`, a slow one, a

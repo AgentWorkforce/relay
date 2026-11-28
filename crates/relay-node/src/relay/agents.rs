@@ -19,7 +19,7 @@ use crate::relay::managed_sessions::ManagedAuthority;
 use crate::relay::people::identity_hash;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::push::{PushState, PushTarget};
-use crate::relay::sessions::DiscoveredSession;
+use crate::relay::sessions::{AutomaticCandidate, DiscoveredSession};
 use crate::relay::state::{Level, Listing};
 use crate::relay::store::{
     iso8601_now, random_hex, AgentAlias, CleanupKind, PendingCleanup, Registration, SessionKind,
@@ -33,10 +33,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 mod activation_journal;
+mod gate_enrolment;
+pub(crate) use gate_enrolment::{GateCleanup, GateRenewals, Renewal};
 mod naming;
 mod registration_routes;
 mod removal;
-mod roster_publication;
+mod reply_setting;
+pub(crate) mod roster_publication;
 use activation_journal::auto_activation_allowance;
 pub use naming::suggested_name;
 use naming::suggested_name_numbered;
@@ -55,12 +58,17 @@ const NAME_ATTEMPTS: usize = 100;
 fn store_setting(key: &str) -> bool {
     crate::relay::store_settings::STORE_SETTINGS.contains(&key)
         || crate::relay::spawn::settings::KEYS.contains(&key)
+        || crate::relay::question::settings::KEYS.contains(&key)
 }
 
 /// The settings that are lists or values, not true or false: their owners
 /// check them.
 fn checked_by_owner(key: &str) -> bool {
-    is_list_setting(key) || crate::relay::spawn::CONFIGURED_KEYS.contains(&key)
+    is_list_setting(key)
+        || crate::relay::spawn::CONFIGURED_KEYS.contains(&key)
+        || crate::relay::question::settings::KEYS.contains(&key)
+        || key == crate::relay::repositories::SETTING
+        || key == crate::relay::delegation::SETTING
 }
 
 /// Settings whose value is a list (or, for session history, a number of
@@ -68,6 +76,17 @@ fn checked_by_owner(key: &str) -> bool {
 /// default pass could reverse.
 fn is_list_setting(key: &str) -> bool {
     claude_dirs::is_folder_setting(key) || trusted::is_list_key(key) || key == retention::SETTING
+}
+
+/// The `auto_join_repositories` list a change gives, as it is saved.
+fn repositories_change(value: &Value) -> Result<Vec<String>, RpcError> {
+    let entries: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| {
+        RpcError::invalid_params(format!(
+            "{} must be a list of owner/name or owner/* entries.",
+            crate::relay::repositories::SETTING
+        ))
+    })?;
+    crate::relay::repositories::list(&entries).map_err(RpcError::invalid_params)
 }
 
 fn parse_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -211,6 +230,14 @@ fn not_registered(name: &str) -> RpcError {
     )
 }
 
+/// A session a spawn here started, asked to register on its own.
+fn spawned_session() -> RpcError {
+    RpcError::new(
+        ErrorKind::Refused,
+        "This session is being spawned by Agent Relay and is registered as its spawned agent once the spawn completes.",
+    )
+}
+
 fn name_rules() -> RpcError {
     RpcError::invalid_params("Use 2–48 lowercase letters, digits and single dashes.")
 }
@@ -242,6 +269,34 @@ fn is_name_taken(error: &relaycast::RelayError) -> bool {
 }
 
 impl Core {
+    /// A trusted host can request a global pass, but cannot name the chat
+    /// to register. Coalesce signals and leave network work off hook calls.
+    pub(crate) fn request_codex_discovery(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.codex_discovery_refresh.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let core = self.clone();
+        struct Reset(Arc<Core>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0
+                    .codex_discovery_refresh
+                    .store(false, Ordering::Release);
+            }
+        }
+        let reset = Reset(core.clone());
+        tokio::spawn(async move {
+            let _reset = reset;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                core.activate_new_sessions().await;
+            }
+        });
+    }
+
     /// The agents or the sign-in changed: the spawn node is claimed for them,
     /// the people in the workspace are trusted like the person, and the
     /// account hears of it.
@@ -283,10 +338,15 @@ impl Core {
     /// The key a registration acts with in its own workspace: the one it
     /// was registered with, or (for stores from the first build) the
     /// current key when the origin matches.
+    /// An agent enrolled through relaygate has none, and an empty key (a
+    /// gate-only workspace's) is never one.
     pub(crate) fn key_for(&self, registration: &Registration) -> Option<Secret> {
+        if registration.gate.is_some() {
+            return None;
+        }
         registration.workspace_key.clone().or_else(|| {
             self.workspace()
-                .filter(|w| w.base_url == registration.base_url)
+                .filter(|w| !w.is_gate_only() && w.base_url == registration.base_url)
                 .map(|w| w.key)
         })
     }
@@ -331,6 +391,14 @@ impl Core {
         if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
             let one_line = description.split_whitespace().collect::<Vec<_>>().join(" ");
             metadata.insert("objective".into(), json!(one_line));
+        }
+        let repository = self.store.read(|store| {
+            store
+                .registration_for(target)
+                .and_then(|r| store.agent_repositories.get(&r.agent_id).cloned())
+        });
+        if let Some(repository) = repository {
+            metadata.insert("repository".into(), json!(repository));
         }
         if let Some(owner) = owner {
             metadata.extend(owner.metadata());
@@ -422,6 +490,26 @@ impl Core {
         added_by_session: bool,
         auto_activated: bool,
     ) -> Result<Registered, RpcError> {
+        self.register_session_authorized(
+            session,
+            raw_name,
+            description,
+            added_by_session,
+            auto_activated,
+            None,
+        )
+        .await
+    }
+
+    async fn register_session_authorized(
+        &self,
+        session: &DiscoveredSession,
+        raw_name: Option<&str>,
+        description: Option<&str>,
+        added_by_session: bool,
+        auto_activated: bool,
+        candidate: Option<&AutomaticCandidate>,
+    ) -> Result<Registered, RpcError> {
         let target = &session.target;
         let lock = self.target_locks.get(&target.key());
         let _changing = lock.lock().await;
@@ -432,6 +520,16 @@ impl Core {
                 self.verify_managed_registration_authority(target).await?;
             }
             return self.answer_registered(existing, raw_name, _changing).await;
+        }
+        // A session a spawn here has started is that spawn's agent: its own
+        // connection (its SessionStart hook, an activation pass, its own
+        // registration request) binds to the spawn's registration once the
+        // spawn saves it, and never gets a second identity.
+        if self.spawning_targets().contains(target) {
+            return match self.saved_spawn_registration(target).await {
+                Some(existing) => self.answer_registered(existing, raw_name, _changing).await,
+                None => Err(spawned_session()),
+            };
         }
         // An already-open Grok agent is pinned to the exact binding it is
         // registered against; delivery refuses any other. A Grok TUI session
@@ -454,7 +552,16 @@ impl Core {
         if is_managed(target.kind) {
             self.verify_managed_registration_authority(target).await?;
         }
-        if !session.live {
+        let runtime_admission = if let Some(candidate) = candidate {
+            let directory = self.plugins.sessions.clone();
+            let candidate = candidate.clone();
+            tokio::task::spawn_blocking(move || directory.automatic_candidate_current(&candidate))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !session.live && !runtime_admission {
             return Err(RpcError::new(
                 ErrorKind::Refused,
                 "This session is not running.",
@@ -496,6 +603,31 @@ impl Core {
                 "No Agent Relay workspace key on this computer.",
             )
         })?;
+        let still_admitted = if let Some(candidate) = candidate {
+            let directory = self.plugins.sessions.clone();
+            let candidate = candidate.clone();
+            tokio::task::spawn_blocking(move || directory.automatic_candidate_current(&candidate))
+                .await
+                .unwrap_or(false)
+        } else {
+            runtime_admission
+        };
+        if candidate.is_some()
+            && (!still_admitted
+                || !(auto_activation::activation_applies(
+                    &self.store.read(auto_activation::ActivationSettings::of),
+                    target.kind,
+                ) || crate::relay::repositories::matched(
+                    &self.forced_repositories(),
+                    session.directory.as_deref(),
+                )
+                .is_some()))
+        {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                "Automatic admission is disabled or its runtime proof expired.",
+            ));
+        }
         let mut candidate = name;
         let mut attempt = 1;
         let registration = loop {
@@ -539,7 +671,14 @@ impl Core {
                     attempt += 1;
                     candidate = suggested_name_numbered(session, attempt);
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // A spawn saved this session's registration meanwhile:
+                    // it is answered as that agent.
+                    if let Some(existing) = self.saved_spawn_registration_now(target) {
+                        return Ok(already_registered(&existing, &self.machine_prefix));
+                    }
+                    return Err(error);
+                }
             }
         };
         self.sync_agents().await;
@@ -660,29 +799,60 @@ impl Core {
         route_binding: Option<String>,
     ) -> Result<Registration, RpcError> {
         let owner = self.agent_owner();
-        let workspace_scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
-        let result = client::register_agent(
-            &workspace.base_url,
-            &workspace.key,
-            name,
-            self.joining(),
-            self.metadata(&session.target, &session.title, description, owner.as_ref()),
-        )
-        .await;
-        self.observe_relaycast_write_result(&workspace_scope, &result);
-        let agent = result.map_err(|error| {
-            if is_name_taken(&error) {
-                RpcError::new(
-                    ErrorKind::Conflict,
-                    format!("@{name} is already taken in this workspace. Choose another name."),
-                )
-            } else {
-                relaycast_error(
-                    &error,
-                    format!("Could not register @{name} on Agent Relay."),
-                )
+        let repository = self.repository_label(session.directory.as_deref());
+        let (agent, gate) = match workspace.gate_url.as_deref() {
+            // A gate-only install enrols at relaygate with the device token;
+            // there is no workspace key to register with.
+            Some(gate_url) => {
+                let (issued, enrolment) = self.enrol_at_gate(gate_url, name).await?;
+                let agent = crate::relay::sdk_gaps::RegisteredAgent {
+                    // relaygate's answer names no agent: it is the name asked for.
+                    name: name.to_string(),
+                    id: issued.agent_id,
+                    token: issued.token,
+                };
+                (agent, Some(enrolment))
             }
-        })?;
+            None => {
+                let workspace_scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
+                let result = client::register_agent(
+                    &workspace.base_url,
+                    &workspace.key,
+                    name,
+                    self.joining(),
+                    {
+                        let mut metadata = self.metadata(
+                            &session.target,
+                            &session.title,
+                            description,
+                            owner.as_ref(),
+                        );
+                        if let Some(repository) = &repository {
+                            metadata.insert("repository".into(), json!(repository));
+                        }
+                        metadata
+                    },
+                )
+                .await;
+                self.observe_relaycast_write_result(&workspace_scope, &result);
+                let agent = result.map_err(|error| {
+                    if is_name_taken(&error) {
+                        RpcError::new(
+                            ErrorKind::Conflict,
+                            format!(
+                                "@{name} is already taken in this workspace. Choose another name."
+                            ),
+                        )
+                    } else {
+                        relaycast_error(
+                            &error,
+                            format!("Could not register @{name} on Agent Relay."),
+                        )
+                    }
+                })?;
+                (agent, None)
+            }
+        };
         let registration = Registration {
             name: agent.name.clone(),
             agent_id: agent.id.clone(),
@@ -690,7 +860,7 @@ impl Core {
             title: session.title.clone(),
             base_url: workspace.base_url.clone(),
             registered_at: iso8601_now(),
-            workspace_key: Some(workspace.key.clone()),
+            workspace_key: gate.is_none().then(|| workspace.key.clone()),
             machine_prefix: Some(self.machine_prefix.clone()),
             added_by_session: Some(added_by_session),
             auto_activated: auto_activated.then_some(true),
@@ -707,8 +877,20 @@ impl Core {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            gate,
+            control_url: workspace.control_url.clone(),
         };
+        let mut spawned = false;
         let saved = self.store.update(|store| {
+            // A spawn saved its registration for this session meanwhile:
+            // the session is that agent, so this one is never added.
+            if store
+                .registration_for(&registration.target)
+                .is_some_and(|existing| existing.spawn.is_some())
+            {
+                spawned = true;
+                return false;
+            }
             let added = store.add(registration.clone(), agent.token.clone());
             if added {
                 if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
@@ -716,14 +898,39 @@ impl Core {
                         .agent_owners
                         .insert(registration.agent_id.clone(), owner.clone());
                 }
+                if let Some(repository) = &repository {
+                    store
+                        .agent_repositories
+                        .insert(registration.agent_id.clone(), repository.clone());
+                }
             }
             added
         });
-        match saved {
-            Ok(true) => Ok(registration),
-            Ok(false) => {
+        let undo = || async {
+            if registration.gate.is_some() {
+                self.undo_gate_enrolment(&workspace.base_url, &agent.token, &agent.name, &agent.id)
+                    .await;
+            } else {
                 self.delete_or_retry(&workspace.base_url, &workspace.key, &agent.name)
                     .await;
+            }
+        };
+        match saved {
+            Ok(true) => {
+                if registration.gate.is_some() {
+                    self.forget_gate_renewal(&registration.name);
+                    // relaygate's register takes no metadata: it follows.
+                    self.publish_gate_registration(&registration, description)
+                        .await;
+                }
+                Ok(registration)
+            }
+            Ok(false) if spawned => {
+                undo().await;
+                Err(spawned_session())
+            }
+            Ok(false) => {
+                undo().await;
                 Err(RpcError::new(
                     ErrorKind::Conflict,
                     format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
@@ -732,8 +939,7 @@ impl Core {
             Err(error) => {
                 // Without its token on disk the agent would outlive this
                 // computer unreachable: take it back down, or keep retrying.
-                self.delete_or_retry(&workspace.base_url, &workspace.key, &agent.name)
-                    .await;
+                undo().await;
                 Err(RpcError::new(
                     ErrorKind::StoreFailed,
                     format!(
@@ -748,7 +954,7 @@ impl Core {
     /// Deletes an agent this computer no longer holds the token of; when
     /// Relaycast cannot be reached, records the deletion to retry (in memory
     /// at least, when the store cannot be saved either).
-    async fn delete_or_retry(&self, base_url: &str, key: &Secret, name: &str) {
+    pub(crate) async fn delete_or_retry(&self, base_url: &str, key: &Secret, name: &str) {
         let workspace = self.relaycast_scope(base_url, key);
         let result = client::delete_agent(base_url, key, name).await;
         self.observe_relaycast_write_result(&workspace, &result);
@@ -762,6 +968,64 @@ impl Core {
                 })
             });
         }
+    }
+
+    /// Deletes an agent whose removal `cleanup` already records (saved in
+    /// the same store update that let go of its token), and drops the record
+    /// once it is gone. It goes through `delete_agent_cleanup`, as the retry
+    /// pass does: when Relaycast writes are paused, the name is held by
+    /// another removal or registration, or the deletion fails, the record
+    /// stays for `retry_pending_cleanups`, across a restart too.
+    pub(crate) async fn delete_recorded_cleanup(&self, cleanup: PendingCleanup) {
+        let workspace = self.relaycast_scope(&cleanup.base_url, &cleanup.workspace_key);
+        if !self.relaycast_write_allowed(&workspace) {
+            return;
+        }
+        let Some(result) = self.delete_agent_cleanup(&cleanup).await else {
+            return;
+        };
+        self.observe_relaycast_write_result(&workspace, &result);
+        if result.is_ok() {
+            let _ = self.store.update(|store| {
+                if let Some(list) = store.pending_cleanups.as_mut() {
+                    list.retain(|c| *c != cleanup);
+                    if list.is_empty() {
+                        store.pending_cleanups = None;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Carries out a recorded agent removal under its name's claim: `None`
+    /// when the name is held (a registration or another removal in flight;
+    /// tried again next pass). An agent answering to the name here again
+    /// (a rename back, a new registration) is kept, and the removal counts
+    /// as done without a DELETE.
+    async fn delete_agent_cleanup(
+        &self,
+        cleanup: &PendingCleanup,
+    ) -> Option<relaycast::Result<()>> {
+        // The name is held for the removal, as a registration holds it
+        // until saved: one in flight is waited out, and none starts
+        // meanwhile.
+        if !self.claim_cleanup_name(&cleanup.name) {
+            return None;
+        }
+        // Re-read before the removal: the name may have been taken again
+        // since the cleanup was recorded, and that agent is kept.
+        let kept = self.store.read(|s| {
+            s.registrations
+                .iter()
+                .any(|r| r.answers_to(&cleanup.name) && r.base_url == cleanup.base_url)
+        });
+        let result = if kept {
+            Ok(())
+        } else {
+            client::delete_agent(&cleanup.base_url, &cleanup.workspace_key, &cleanup.name).await
+        };
+        self.release_name(&cleanup.name);
+        Some(result)
     }
 
     /// Deletes a channel this computer created but recorded nowhere, or
@@ -800,34 +1064,10 @@ impl Core {
                     client::delete_channel(&cleanup.base_url, &cleanup.workspace_key, &cleanup.name)
                         .await
                 }
-                CleanupKind::Agent => {
-                    // The name is held for the removal, as a registration
-                    // holds it until saved: one in flight is waited out (and
-                    // tried next pass), and none starts meanwhile.
-                    if !self.claim_cleanup_name(&cleanup.name) {
-                        continue;
-                    }
-                    // Re-read before the removal: the name may have been
-                    // taken again here (a rename back, a new registration)
-                    // since the cleanup was recorded, and that agent is kept.
-                    let kept = self.store.read(|s| {
-                        s.registrations
-                            .iter()
-                            .any(|r| r.answers_to(&cleanup.name) && r.base_url == cleanup.base_url)
-                    });
-                    let result = if kept {
-                        Ok(())
-                    } else {
-                        client::delete_agent(
-                            &cleanup.base_url,
-                            &cleanup.workspace_key,
-                            &cleanup.name,
-                        )
-                        .await
-                    };
-                    self.release_name(&cleanup.name);
-                    result
-                }
+                CleanupKind::Agent => match self.delete_agent_cleanup(&cleanup).await {
+                    Some(result) => result,
+                    None => continue,
+                },
             };
             self.observe_relaycast_write_result(&workspace, &result);
             if result.is_ok() {
@@ -971,36 +1211,6 @@ impl Core {
         Ok(false)
     }
 
-    /// Whether the agent answers automatically with the session's final
-    /// answer: `Some(true)` always, `Some(false)` never, `None` only when
-    /// the session cannot reply itself. Turning it off drops pending work.
-    pub async fn set_reply_setting(
-        &self,
-        name: &str,
-        enabled: Option<bool>,
-    ) -> Result<(), RpcError> {
-        let target = self.registration_named(name)?.target;
-        let lock = self.target_locks.get(&target.key());
-        let _changing = lock.lock().await;
-        let mut registration = self.registration_named(name)?;
-        registration.reply_with_final_answer = enabled;
-        let agent_id = registration.agent_id.clone();
-        self.store
-            .update(|store| {
-                if enabled == Some(false) {
-                    for reply in store.replies.iter_mut().flatten() {
-                        if reply.agent_id == agent_id {
-                            reply.claimed = Some(true);
-                        }
-                    }
-                }
-                store.update(registration);
-            })
-            .map_err(|e| RpcError::store(&e))?;
-        self.hub.invalidated(Listing::Agents);
-        Ok(())
-    }
-
     /// Sends `text` to the agent through Relaycast, so it takes exactly the
     /// path a teammate's message does: as you when signed in to Agent Relay
     /// (it lands in your one conversation history), otherwise as this
@@ -1027,7 +1237,7 @@ impl Core {
         let base = &registration.base_url;
         let sender = self.test_sender(base, &key).await?;
         let sent = match client::send_dm(base, &sender.token, &endpoint, &body, None).await {
-            Err(error) if error.is_auth_rejection() => {
+            Err(error) if crate::relay::node_credential::rejects_credential(&error) => {
                 // The sender was removed elsewhere: make a new one, once.
                 let id = crate::relay::delivery::policy::MessageRef::of(key.expose());
                 let _ = self.store.update(|store| {
@@ -1108,16 +1318,50 @@ impl Core {
     pub fn settings(&self) -> Map<String, Value> {
         let mut settings = self.store_settings();
         settings.extend(self.spawn_setting_values());
+        // Not available on a gate-only install (`leaders::GATE_ONLY`):
+        // absent, so `GET /settings` lists it unavailable and says why.
+        if self.leader_approvals_unavailable().is_some() {
+            settings.remove(crate::relay::leaders::SETTING);
+        }
+        // Likewise approvals from owners' delegates (`delegation::GATE_ONLY`).
+        if self.delegation_unavailable().is_some() {
+            settings.remove(crate::relay::delegation::SETTING);
+            settings.remove(crate::relay::delegation::SPAWN_SETTING);
+        }
+        settings.extend(self.store.read(crate::relay::question::settings::values));
         for extension in &self.plugins.settings {
             settings.extend(extension.get());
         }
         settings.insert("detected_tools".into(), json!(self.detected_tools()));
+        settings.insert(
+            crate::relay::repositories::SETTING.into(),
+            json!(self.auto_join_repositories()),
+        );
+        if let Some(policy) = self.settings_policy_state(&settings) {
+            settings.insert(crate::relay::settings_policy::SETTING.into(), policy);
+        }
+        // Read only, once the list has been read (`relay::leaders`).
+        if let Some(leaders) = self.workspace_leaders_status() {
+            settings.insert("workspace_leaders".into(), json!(leaders));
+        }
         settings
     }
 
-    /// Applies each given setting; an unknown key or a wrong type changes
-    /// nothing.
+    /// Applies each given setting; an unknown key, a wrong type or a
+    /// setting the organization locked (`settings_policy`) changes nothing.
     pub fn set_settings(
+        &self,
+        changes: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, RpcError> {
+        if let Some(refused) = self.settings_policy_refusal(&self.settings(), changes) {
+            return Err(refused);
+        }
+        self.write_settings(changes)
+    }
+
+    /// [`Self::set_settings`] without the organization's locks: how the
+    /// organization's own values are written.
+    pub(crate) fn write_settings(
         &self,
         changes: &Map<String, Value>,
     ) -> Result<Map<String, Value>, RpcError> {
@@ -1129,7 +1373,29 @@ impl Core {
                 .any(|extension| extension.write_only().contains(&key))
         };
         for (key, value) in changes {
-            if !known.contains_key(key) && !write_only(key) {
+            // Approvals from workspace leaders cannot work on a gate-only
+            // install: turning them on is refused, saying why; turning
+            // them off is still taken.
+            let leader_approvals = key == crate::relay::leaders::SETTING;
+            if let Some(reason) = self
+                .leader_approvals_unavailable()
+                .filter(|_| leader_approvals)
+            {
+                if value.as_bool() == Some(true) {
+                    return Err(RpcError::setting_refused(reason.to_string()));
+                }
+            }
+            // Approvals from owners' delegates likewise: only `off` is taken.
+            let delegated = key == crate::relay::delegation::SETTING
+                || key == crate::relay::delegation::SPAWN_SETTING;
+            if let Some(reason) = self.delegation_unavailable().filter(|_| delegated) {
+                let off = value.as_str() == Some(crate::relay::delegation::Accept::Off.name())
+                    || value.as_bool() == Some(false);
+                if !off {
+                    return Err(RpcError::setting_refused(reason.to_string()));
+                }
+            }
+            if !known.contains_key(key) && !write_only(key) && !leader_approvals && !delegated {
                 return Err(RpcError::invalid_params(format!(
                     "There is no setting named {key}."
                 )));
@@ -1140,6 +1406,9 @@ impl Core {
                 return Err(RpcError::invalid_params(format!(
                     "{key} must be true or false."
                 )));
+            }
+            if key == crate::relay::repositories::SETTING {
+                repositories_change(value)?;
             }
             // A refusal known now refuses the whole batch before anything
             // is saved.
@@ -1193,6 +1462,14 @@ impl Core {
                     |e| RpcError::store(&e),
                 )?;
             }
+            if let Some(value) = changes.get(crate::relay::repositories::SETTING) {
+                let list = repositories_change(value)?;
+                self.store
+                    .update(|store| {
+                        store.auto_join_repositories = (!list.is_empty()).then_some(list);
+                    })
+                    .map_err(|e| RpcError::store(&e))?;
+            }
             Ok(())
         })();
         if let (Err(_), Some(write)) = (&applied, &write) {
@@ -1225,6 +1502,7 @@ impl Core {
                 address: r.current_address(&self.machine_prefix),
                 target: r.target.clone(),
                 title: r.title.clone(),
+                repository: store.agent_repositories.get(&r.agent_id).cloned(),
                 registered_at: r.registered_at.clone(),
                 added_by_session: r.added_by_session == Some(true),
                 reply_with_final_answer: r.reply_with_final_answer,
@@ -1237,7 +1515,9 @@ impl Core {
                     .collect(),
                 push: agent_push(&status.push, r),
                 // Under any name still delivering, retired ones included.
-                delivery_error: r.names().iter().find_map(|n| errors.get(n)).cloned(),
+                delivery_error: self
+                    .gate_error(&r.name)
+                    .or_else(|| r.names().iter().find_map(|n| errors.get(n)).cloned()),
                 spawn: self.spawned_agent_state(r),
                 inbox_stall: stalls.get(&r.name).cloned(),
             })
@@ -1339,12 +1619,18 @@ impl Core {
     pub(crate) async fn activate_new_sessions(&self) -> Vec<String> {
         let mut reconciling = self.auto_activation.lock().await;
         let sessions = self.plugins.sessions.clone();
-        let registered: Vec<(String, Target)> = self.store.read(|s| {
-            s.registrations
-                .iter()
-                .filter(|r| r.archived_at.is_none())
-                .map(|r| (r.name.clone(), r.target.clone()))
-                .collect()
+        let (registered, manual): (Vec<(String, Target)>, Vec<Target>) = self.store.read(|s| {
+            let active = s.registrations.iter().filter(|r| r.archived_at.is_none());
+            (
+                active
+                    .clone()
+                    .map(|r| (r.name.clone(), r.target.clone()))
+                    .collect(),
+                active
+                    .filter(|r| r.auto_activated != Some(true) && r.spawn.is_none())
+                    .map(|r| r.target.clone())
+                    .collect(),
+            )
         });
         let title_revision = self
             .roster_revision
@@ -1357,11 +1643,8 @@ impl Core {
         let discovered = tokio::task::spawn_blocking(move || {
             sessions.pi_auto_join(pi_auto_join);
             let all = sessions.sessions();
-            let live: HashSet<Target> = all
-                .iter()
-                .filter(|session| session.live)
-                .map(|session| session.target.clone())
-                .collect();
+            let mut live = sessions.present_targets(&all);
+            live.extend(sessions.registered_present(&manual));
             let targets: Vec<Target> = registered.iter().map(|(_, t)| t.clone()).collect();
             let archived = sessions.archived(&targets);
             let archived: Vec<String> = registered
@@ -1369,13 +1652,23 @@ impl Core {
                 .filter(|(_, target)| archived.contains(target))
                 .map(|(name, _)| name)
                 .collect();
-            let found = sessions.auto_activation_sessions();
+            let found = sessions.automatic_candidates();
             (found, all, live, archived, sessions.cleared(&targets))
         })
         .await;
         if let Ok((_, _, live, _, _)) = &discovered {
+            *self
+                .runtime_presence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some((std::time::Instant::now(), live.clone()));
             // Relay Connect credentials follow the same running sessions.
             self.connect.lock().unwrap().observe_live_targets(live);
+        } else {
+            *self
+                .runtime_presence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         let (found, all, mut live, archived, cleared) = discovered.unwrap_or_default();
         self.mark_sessions_archived(&archived);
@@ -1385,10 +1678,10 @@ impl Core {
         let spawned_live = self.spawned_live();
         live.retain(|target| !spawned.contains(target));
         live.extend(spawned_live);
-        let mut found: HashMap<Target, DiscoveredSession> = found
+        let mut found: HashMap<Target, AutomaticCandidate> = found
             .into_iter()
-            .filter(|session| !spawned.contains(&session.target))
-            .map(|session| (session.target.clone(), session))
+            .filter(|candidate| !spawned.contains(&candidate.session.target))
+            .map(|candidate| (candidate.session.target.clone(), candidate))
             .collect();
         let moved = self.follow_cleared(&cleared);
         let now = chrono::Utc::now();
@@ -1503,12 +1796,22 @@ impl Core {
         // re-proved on every send — though an explicit Auto-activate off is
         // still honored. Every other provider needs the setting on, and an
         // open Pi or OpenCode session its own opt-in too.
+        // A session in a repository the organization makes join (a locked
+        // `auto_join_repositories`) joins whatever automatic activation says.
         let settings = self.store.read(auto_activation::ActivationSettings::of);
         let setting = settings.auto_activate;
-        if setting == Some(false) {
+        let forced = self.forced_repositories();
+        if setting == Some(false) && forced.is_empty() {
             return failures;
         }
-        found.retain(|target, _| auto_activation::activation_applies(&settings, target.kind));
+        found.retain(|target, candidate| {
+            auto_activation::activation_applies(&settings, target.kind)
+                || crate::relay::repositories::matched(
+                    &forced,
+                    candidate.session.directory.as_deref(),
+                )
+                .is_some()
+        });
         if setting.is_none() && found.is_empty() {
             return failures;
         }
@@ -1555,7 +1858,15 @@ impl Core {
         registration: &Registration,
     ) -> Result<usize, RpcError> {
         let Some((registration, token)) = self.agent_credential(&registration.name) else {
-            return Ok(0);
+            // No credential is not an empty queue. A gate launch keeps its
+            // token in memory, so a restart cannot read what is still queued.
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                format!(
+                    "Could not read @{}'s messages. Agent Relay has no credential for it.",
+                    registration.name
+                ),
+            ));
         };
         let queue = client::deliveries(&registration.base_url, &token)
             .await
@@ -1565,12 +1876,25 @@ impl Core {
                     format!("Could not read @{}'s messages.", registration.name),
                 )
             })?;
-        Ok(self.store.read(|store| {
+        let pending = self.store.read(|store| {
             queue
                 .iter()
                 .filter(|d| d.is_pending() && !store.was_handled(&d.id))
                 .count()
-        }))
+        });
+        // One read is the oldest slice, not the whole queue. Handled
+        // entries can fill that slice and hide a later message, so an
+        // empty count on a full page is not an empty queue.
+        if pending == 0 && queue.len() >= client::QUEUE_PAGE as usize {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                format!(
+                    "Could not read @{}'s messages. The queue page was full, so a later message may still be waiting.",
+                    registration.name
+                ),
+            ));
+        }
+        Ok(pending)
     }
 }
 
@@ -1803,6 +2127,7 @@ mod tests {
             (SessionKind::Devin, "Devin session"),
             (SessionKind::CursorCli, "Cursor CLI session"),
             (SessionKind::Copilot, "Copilot chat"),
+            (SessionKind::Antigravity, "Antigravity session"),
             (SessionKind::OpenClaw, "OpenClaw agent"),
             (SessionKind::Hermes, "Hermes"),
             (SessionKind::Pi, "Pi session"),
@@ -1899,7 +2224,36 @@ mod tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            gate: None,
+            control_url: None,
         }
+    }
+
+    #[tokio::test]
+    async fn droid_final_answer_setting_is_rejected_without_changing_the_registration() {
+        let (core, _temp) = test_core();
+        let mut registration = automatic_registration(
+            "droid-worker",
+            "11111111-2222-4333-8444-555555555555",
+            "now",
+        );
+        registration.target.kind = SessionKind::Droid;
+        core.store
+            .update(|store| store.registrations.push(registration))
+            .unwrap();
+        assert!(core
+            .set_reply_setting("droid-worker", Some(true))
+            .await
+            .is_err());
+        assert_eq!(
+            core.registration_named("droid-worker")
+                .unwrap()
+                .reply_with_final_answer,
+            None
+        );
+        core.set_reply_setting("droid-worker", Some(false))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2202,19 +2556,89 @@ mod tests {
         *core.workspace.lock().unwrap() = Some(signed_in());
         core.integration_defaults.store(false, Ordering::SeqCst);
 
+        // A CLI-managed core returns at once, starting no pass.
         core.connect_detected_tools_soon();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!codex.on.load(Ordering::SeqCst));
         assert_eq!(
             core.store.read(|s| s.integration_defaults_applied.clone()),
             None
         );
 
-        // The same sign-in in a core the app hosts does connect it.
+        // The same sign-in in a core the app hosts does connect it, on a
+        // blocking thread that may wait behind other tests.
         core.integration_defaults.store(true, Ordering::SeqCst);
         core.connect_detected_tools_soon();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(codex.on.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !codex.on.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the default pass connects the tool");
+    }
+
+    /// An organization's lock decides a tool's setting: the default pass
+    /// never turns on what the organization locked off, even when the lock
+    /// needed no write because the setting was already off.
+    #[tokio::test]
+    async fn a_locked_integration_is_not_turned_on_by_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, claude) = core_with_claude(temp.path());
+        let policy: crate::relay::settings_policy::SettingsPolicy =
+            serde_json::from_value(json!({"locked": {"direct_delivery": false}})).unwrap();
+        core.apply_settings_policy(Some(policy)).unwrap();
+        assert_eq!(claude.sets.load(Ordering::SeqCst), 0);
+        core.apply_integration_defaults();
+        assert!(!claude.on.load(Ordering::SeqCst));
+        assert!(!core
+            .pending_integration_defaults()
+            .contains(&"direct_delivery"));
+        // Without the lock, the default pass connects it as before.
+        core.apply_settings_policy(None).unwrap();
+        core.apply_integration_defaults();
+        assert!(claude.on.load(Ordering::SeqCst));
+    }
+
+    /// A default whose write fails is not recorded, so the next apply tries
+    /// it again once the tool accepts it.
+    #[tokio::test]
+    async fn a_default_that_failed_is_tried_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, claude) = core_with_claude(temp.path());
+        claude.refuse.store(true, Ordering::SeqCst);
+        let policy: crate::relay::settings_policy::SettingsPolicy =
+            serde_json::from_value(json!({"defaults": {"direct_delivery": true}})).unwrap();
+        core.apply_settings_policy(Some(policy.clone())).unwrap();
+        assert!(!claude.on.load(Ordering::SeqCst));
+        claude.refuse.store(false, Ordering::SeqCst);
+        core.apply_settings_policy(Some(policy)).unwrap();
+        assert!(claude.on.load(Ordering::SeqCst));
+    }
+
+    /// A default dropped from the policy and added back later still sees
+    /// the person's choice made in between.
+    #[tokio::test]
+    async fn a_default_added_back_keeps_the_persons_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _claude) = core_with_claude(temp.path());
+        let with = |n: u64| -> crate::relay::settings_policy::SettingsPolicy {
+            serde_json::from_value(json!({"defaults": {"spawn_max_agents": n}})).unwrap()
+        };
+        core.apply_settings_policy(Some(with(4))).unwrap();
+        assert_eq!(core.settings()["spawn_max_agents"], 4);
+        let mut chosen = Map::new();
+        chosen.insert("spawn_max_agents".into(), json!(6));
+        core.set_settings(&chosen).unwrap();
+        core.apply_settings_policy(Some(
+            crate::relay::settings_policy::SettingsPolicy::default(),
+        ))
+        .unwrap();
+        core.apply_settings_policy(Some(with(2))).unwrap();
+        assert_eq!(core.settings()["spawn_max_agents"], 6);
+        // Lifted altogether and given again: the choice still stands.
+        core.apply_settings_policy(None).unwrap();
+        core.apply_settings_policy(Some(with(3))).unwrap();
+        assert_eq!(core.settings()["spawn_max_agents"], 6);
     }
 
     #[tokio::test]
@@ -2322,6 +2746,8 @@ mod tests {
             base_url: "https://cast.test".into(),
             workspace_id: None,
             source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
         }
     }
 

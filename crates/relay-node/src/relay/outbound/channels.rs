@@ -1,9 +1,10 @@
-//! Channel routes on the session socket: subscribing to a channel (joining
-//! it as the calling session's agent, so its posts are delivered) and
-//! replying in a channel post's thread; and the hosted-MCP word a session
-//! may add when it registers itself.
+//! Channel routes on the session socket: creating a channel, subscribing to
+//! one (joining it as the calling session's agent, so its posts are
+//! delivered) and replying in a channel post's thread; and the hosted-MCP
+//! word a session may add when it registers itself.
 //!
 //! ```text
+//! POST   /channels {"channel":"swarm","topic":"…"}      create #swarm and join it
 //! POST   /channels/subscribe {"channel":"swarm"}        join #swarm
 //! DELETE /channels/subscribe {"channel":"swarm"}        leave it
 //! POST   /send {"channel":"swarm","thread_id":"<id>","text":"…"}
@@ -24,11 +25,15 @@ use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::Registration;
 use crate::relay::store::SessionKind;
 use crate::relay::workspace::Secret;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
 /// The longest channel name accepted.
 const MAX_FIELD: usize = 200;
+
+/// The longest channel topic accepted, in characters.
+const MAX_TOPIC: usize = 500;
 
 /// A channel name as a session may write it (`#swarm` or `swarm`): one
 /// token without whitespace or control characters.
@@ -43,6 +48,47 @@ pub(crate) fn channel_field(value: Option<&Value>) -> Option<String> {
 
 fn invalid(code: &str, message: &str) -> OutboundError {
     OutboundError::new(400, code, message)
+}
+
+/// The channel and optional topic of `POST /channels`. A blank topic is no
+/// topic.
+fn create_fields(
+    channel: Option<&Value>,
+    topic: Option<&Value>,
+) -> Result<(String, Option<String>), OutboundError> {
+    let channel = channel_field(channel).ok_or_else(|| {
+        invalid(
+            "invalid_channel",
+            "Name the channel: {\"channel\":\"name\"}.",
+        )
+    })?;
+    let topic = match topic {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.chars().count() > MAX_TOPIC || text.chars().any(char::is_control) {
+                return Err(invalid(
+                    "invalid_topic",
+                    "The topic takes at most 500 characters, without control characters.",
+                ));
+            }
+            (!text.is_empty()).then(|| text.to_string())
+        }
+        Some(_) => {
+            return Err(invalid("invalid_topic", "The topic is text."));
+        }
+    };
+    Ok((channel, topic))
+}
+
+/// The last value of `key` in the request's query.
+fn query_value(request: &Request, key: &str) -> Option<Value> {
+    request
+        .query
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| Value::String(value.clone()))
 }
 
 /// The channel, thread and text of a channel thread reply.
@@ -124,19 +170,54 @@ impl Outbound {
     }
 
     /// `POST /send`: a channel thread reply when both `channel` and
-    /// `thread_id` are named, otherwise [`Outbound::send`].
+    /// `thread_id` are named, otherwise [`Outbound::send`]. Each one is
+    /// logged and has a deadline (`send_trace`, #2289).
     pub(super) async fn send_route(
         &self,
         pid: i32,
         uid: u32,
         request: &Request,
     ) -> Result<Value, OutboundError> {
-        let fields = payload(request, Purpose::Send)?;
+        let key = request.header("idempotency-key");
+        super::send_trace::Trace::start(key)
+            .run(
+                super::send_trace::DEADLINE,
+                self.traced_send(pid, uid, request),
+            )
+            .await
+    }
+
+    async fn traced_send(
+        &self,
+        pid: i32,
+        uid: u32,
+        request: &Request,
+    ) -> Result<Value, OutboundError> {
+        let mut fields = payload(request, Purpose::Send)?;
         let key = request.header("idempotency-key").map(str::to_string);
-        if fields.contains_key("channel") && fields.contains_key("thread_id") {
-            return self.send_thread_reply(pid, uid, &fields, key).await;
-        }
-        self.send(pid, uid, &fields, key).await
+        // A send token (`relay::session_tokens`) is the request's, never a
+        // message field: in a header or the query.
+        let from_query = fields
+            .remove(crate::relay::session_tokens::QUERY)
+            .and_then(|value| value.as_str().map(str::to_string));
+        let token = request
+            .header(crate::relay::session_tokens::HEADER)
+            .map(str::to_string)
+            .or(from_query);
+        super::with_send_token(token, async {
+            if fields.contains_key("channel") && fields.contains_key("thread_id") {
+                if fields.contains_key("owner_approval") {
+                    return Err(OutboundError::new(
+                        400,
+                        "invalid_owner_approval",
+                        "An owner approval goes on a direct message or channel post, not a reply.",
+                    ));
+                }
+                return self.send_thread_reply(pid, uid, &fields, key).await;
+            }
+            self.send(pid, uid, &fields, key).await
+        })
+        .await
     }
 
     async fn send_thread_reply(
@@ -147,6 +228,7 @@ impl Outbound {
         key: Option<String>,
     ) -> Result<Value, OutboundError> {
         let (channel, thread, text) = thread_reply_fields(fields)?;
+        super::send_trace::recipient(&format!("#{channel}"));
         let (session, registration, token) = self.authorize_sender(pid, uid).await?;
         let route = thread_route(&channel, &thread);
         if !self.core.reply_parents(&registration.name).contains(&route) {
@@ -157,9 +239,10 @@ impl Outbound {
             ));
         }
         self.admit(&session.target.key())?;
-        let sent = client::reply(&registration.base_url, &token, &thread, &text, key)
-            .await
-            .map_err(|error| OutboundError::relaycast(&error))?;
+        super::send_trace::mark(super::send_trace::Stage::Writing);
+        let sent = client::reply(&registration.base_url, &token, &thread, &text, key).await;
+        super::send_trace::mark(super::send_trace::Stage::Receipt);
+        let sent = sent.map_err(|error| OutboundError::relaycast(&error))?;
         Ok(json!({
             "from": registration.name,
             "channel": channel,
@@ -208,8 +291,63 @@ impl Outbound {
         if !subscribe || result.is_ok() {
             self.leave_as_forwarder(&registration, &channel).await;
         }
-        result.map_err(|error| OutboundError::relaycast(&error))?;
+        result.map_err(|error| {
+            let mut refused = OutboundError::relaycast(&error);
+            if subscribe && refused.status == 404 && refused.code == "channel_not_found" {
+                refused.message = format!(
+                    "{} To create it and join, use subscribe-channel {channel} --create \
+                     (POST /channels).",
+                    refused.message.trim_end()
+                );
+            }
+            refused
+        })?;
         Ok(json!({"from": registration.name, "channel": channel, "subscribed": subscribe}))
+    }
+
+    /// `POST /channels` creates the channel as the calling session's agent
+    /// and joins it. A channel that already exists is joined instead
+    /// (`created` false), so asking again is harmless. The channel and its
+    /// optional topic are named in the query or a JSON body.
+    ///
+    /// Boxed here, outside [`Outbound::handle`]: an unoptimised build lays
+    /// every route's future out in `handle`'s own stack frame, and this one
+    /// tipped a long-polling session request over a 2 MiB test stack.
+    pub(super) fn create_channel_route<'a>(
+        &'a self,
+        pid: i32,
+        uid: u32,
+        request: &'a Request,
+    ) -> BoxFuture<'a, Result<Value, OutboundError>> {
+        Box::pin(self.create_and_join_channel(pid, uid, request))
+    }
+
+    async fn create_and_join_channel(
+        &self,
+        pid: i32,
+        uid: u32,
+        request: &Request,
+    ) -> Result<Value, OutboundError> {
+        let (channel, topic) = match query_value(request, "channel") {
+            Some(channel) => create_fields(Some(&channel), query_value(request, "topic").as_ref())?,
+            None => {
+                let fields = payload(request, Purpose::Json)?;
+                create_fields(fields.get("channel"), fields.get("topic"))?
+            }
+        };
+        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        self.admit(&session.target.key())?;
+        let created =
+            client::create_channel(&registration.base_url, &token, &channel, topic.as_deref())
+                .await
+                .map_err(|error| OutboundError::relaycast(&error))?;
+        self.leave_as_forwarder(&registration, &channel).await;
+        Ok(json!({
+            "from": registration.name,
+            "channel": channel,
+            "created": created,
+            "subscribed": true,
+        }))
     }
 }
 
@@ -269,7 +407,7 @@ impl Outbound {
 
     /// Takes every forwarding name out of `channel` once the current one is
     /// in it (or on leaving), so each post reaches the session once.
-    async fn leave_as_forwarder(&self, current: &Registration, channel: &str) {
+    pub(super) async fn leave_as_forwarder(&self, current: &Registration, channel: &str) {
         for token in self.forwarder_tokens(current) {
             let _ = client::leave_channel(&current.base_url, &token, channel).await;
         }
@@ -299,7 +437,7 @@ impl Outbound {
     }
 }
 
-fn not_a_member(error: &relaycast::RelayError) -> bool {
+pub(super) fn not_a_member(error: &relaycast::RelayError) -> bool {
     matches!(error, relaycast::RelayError::Api { status: 403, code, .. } if code == "not_channel_member")
 }
 
@@ -325,7 +463,10 @@ pub fn socket_command(
         || (cfg!(target_os = "macos")
             && matches!(
                 kind,
-                SessionKind::Codex | SessionKind::OpenCodeOpen | SessionKind::GrokOpen
+                SessionKind::Codex
+                    | SessionKind::OpenCodeOpen
+                    | SessionKind::GrokOpen
+                    | SessionKind::CursorCli
             )
             && needs_probe);
     // Claude Code's permission rules from Agent Relay allow the probe's
@@ -372,15 +513,35 @@ pub fn channel_reply_command(
     kind: SessionKind,
     needs_probe: bool,
 ) -> Option<String> {
-    let request_path = format!(
+    channel_reply_command_with_token(socket, channel, thread_id, kind, needs_probe, None)
+}
+
+/// [`channel_reply_command`] carrying the session's send token, when one is
+/// given (`relay::session_tokens`).
+pub fn channel_reply_command_with_token(
+    socket: &Path,
+    channel: &str,
+    thread_id: &str,
+    kind: SessionKind,
+    needs_probe: bool,
+    session_token: Option<&str>,
+) -> Option<String> {
+    let session_token =
+        session_token.filter(|token| crate::relay::session_tokens::well_formed(token));
+    let mut request_path = format!(
         "/send?channel={}&thread_id={}",
         query_encode(channel),
         query_encode(thread_id)
     );
+    if let Some(token) = session_token {
+        request_path.push_str(&format!("&{}={token}", crate::relay::session_tokens::QUERY));
+    }
     let reply = SessionCommand::Send {
         recipient: Recipient::Channel(channel.to_string()),
         reply_to: None,
         thread: Some(thread_id.to_string()),
+        owner_approval: None,
+        session_token: session_token.map(str::to_string),
     };
     socket_command(
         socket,
@@ -459,6 +620,41 @@ mod tests {
     }
 
     #[test]
+    fn a_new_channel_takes_a_name_and_an_optional_plain_topic() {
+        let (channel, topic) = create_fields(Some(&json!("#swarm")), None).unwrap();
+        assert_eq!((channel.as_str(), topic), ("swarm", None));
+        let (_, topic) =
+            create_fields(Some(&json!("swarm")), Some(&json!(" Release work "))).unwrap();
+        assert_eq!(topic.as_deref(), Some("Release work"));
+        let (_, topic) = create_fields(Some(&json!("swarm")), Some(&json!("  "))).unwrap();
+        assert_eq!(topic, None);
+        let (_, topic) = create_fields(Some(&json!("swarm")), Some(&Value::Null)).unwrap();
+        assert_eq!(topic, None);
+        let longest = "t".repeat(MAX_TOPIC);
+        assert!(create_fields(Some(&json!("swarm")), Some(&json!(longest))).is_ok());
+        for channel in [json!("two words"), json!("#"), json!(7)] {
+            assert_eq!(
+                create_fields(Some(&channel), None).unwrap_err().code,
+                "invalid_channel"
+            );
+        }
+        assert_eq!(
+            create_fields(None, None).unwrap_err().code,
+            "invalid_channel"
+        );
+        for topic in [
+            json!("t".repeat(MAX_TOPIC + 1)),
+            json!("line\nbreak"),
+            json!("bell\u{7}"),
+            json!(5),
+            json!(["a"]),
+        ] {
+            let error = create_fields(Some(&json!("swarm")), Some(&topic)).unwrap_err();
+            assert_eq!((error.status, error.code.as_str()), (400, "invalid_topic"));
+        }
+    }
+
+    #[test]
     fn a_thread_reply_names_only_channel_thread_and_text() {
         let fields = |value: Value| value.as_object().unwrap().clone();
         let ok = thread_reply_fields(&fields(
@@ -527,5 +723,29 @@ mod tests {
             "curl -s -X DELETE --unix-socket /run/user/1000/agent-relay/relay.sock \
              'http://relay/channels/subscribe?channel=a%20b'"
         );
+    }
+
+    // A Cursor editor conversation's tools are named by
+    // `CURSOR_CONVERSATION_ID`, which Apple's curl hides; a Cursor CLI
+    // session's by the `cursor-agent` holding it, which curl reaches too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_cursor_editor_channel_commands_use_the_probe_client() {
+        let socket = PathBuf::from("/tmp/relay.sock");
+        let reply =
+            channel_reply_command(&socket, "swarm", "123", SessionKind::CursorCli, true).unwrap();
+        assert!(reply.contains(" send --socket /tmp/relay.sock "), "{reply}");
+        assert!(reply.contains("swarm") && reply.contains("123"), "{reply}");
+        assert!(!reply.contains("curl"), "{reply}");
+        for join in [true, false] {
+            let command =
+                channel_subscription_command(&socket, "swarm", join, SessionKind::CursorCli, true)
+                    .unwrap();
+            assert!(command.contains(" subscribe-channel "), "{command}");
+            assert!(!command.contains("curl"), "{command}");
+        }
+        let cli =
+            channel_reply_command(&socket, "swarm", "123", SessionKind::CursorCli, false).unwrap();
+        assert!(cli.starts_with("curl "), "{cli}");
     }
 }

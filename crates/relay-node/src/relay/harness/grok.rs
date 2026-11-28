@@ -18,11 +18,18 @@
 
 mod credentials;
 mod diagnostics;
+mod fork;
+mod install;
 mod leader;
 mod record;
 
-pub use leader::{LeaderRuntime, LeaderStart, Opened, SessionOpen, SystemLeaders};
+pub use install::{find_executable, too_old, version_of};
+pub use leader::{
+    ForkFrom, LeaderRuntime, LeaderStart, OpenError, Opened, SessionOpen, SystemLeaders,
+};
+pub(crate) use record::private_folder as grok_record_folder;
 pub(crate) use record::read as read_spawned_record;
+pub(crate) use record::write as write_spawned_record;
 pub use record::SpawnedGrok;
 
 use super::{
@@ -52,6 +59,7 @@ use crate::relay::spawn::observe::{read_tail, Watched};
 use crate::relay::state::{ProcessLiveness, WorkState};
 use crate::relay::store::{random_hex, SessionKind, Target};
 use std::collections::BTreeMap;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,50 +98,72 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a session's events is read.
 const EVENTS_TAIL: u64 = 64 * 1024;
+
+/// The last turn in a spawned Grok's session log, when the core has the
+/// record and the log can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IdleTurn {
+    pub work: WorkState,
+    pub mark: Option<u64>,
+}
+
+/// One look at that log. A missing record is not a failed read: an idle
+/// observation then has no turn to compare. A record or log that cannot be
+/// read is not evidence the leader is idle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleSample {
+    Absent,
+    Unreadable,
+    Seen(IdleTurn),
+}
+
+pub(crate) fn idle_sample(folder: &Path, session: &str) -> IdleSample {
+    let Some(record_path) =
+        crate::relay::store::is_uuid(session).then(|| folder.join(format!("{session}.json")))
+    else {
+        return IdleSample::Absent;
+    };
+    match std::fs::metadata(&record_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return IdleSample::Absent,
+        Err(_) => return IdleSample::Unreadable,
+        Ok(_) => {}
+    }
+    let Some(saved) = record::read(folder, session) else {
+        return IdleSample::Unreadable;
+    };
+    let mut file = match std::fs::File::open(saved.events()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return IdleSample::Seen(IdleTurn {
+                work: WorkState::Unknown,
+                mark: None,
+            });
+        }
+        Err(_) => return IdleSample::Unreadable,
+    };
+    // Length and bytes come from this handle. A second open can start
+    // later, and a mark measured from the earlier length then collides
+    // with a turn that was appended in between.
+    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
+        return IdleSample::Unreadable;
+    };
+    let start = length.saturating_sub(EVENTS_TAIL);
+    if file.seek(std::io::SeekFrom::Start(start)).is_err() {
+        return IdleSample::Unreadable;
+    }
+    let mut tail = Vec::new();
+    if file.take(length - start).read_to_end(&mut tail).is_err() {
+        return IdleSample::Unreadable;
+    }
+    IdleSample::Seen(IdleTurn {
+        work: record::work_state(&tail).unwrap_or(WorkState::Unknown),
+        mark: record::last_turn_mark(&tail, start),
+    })
+}
 /// The route fields a spawned Grok's binding names in place of a Relaycast
 /// workspace and owner: its leader is proven by its marker, and only the
 /// agent's spawn registration reaches it.
 const SPAWN_ROUTE: &str = "agent-relay-spawn";
-
-/// Why Grok is installed but cannot be spawned here.
-pub fn too_old(version: (u32, u32, u32)) -> String {
-    let (major, minor, patch) = version;
-    let (min_major, min_minor, min_patch) = MIN_VERSION;
-    format!(
-        "Grok here is version {major}.{minor}.{patch}, older than {min_major}.{min_minor}.{min_patch}, the first that spawned Grok agents run on. Update it with `grok update`, then try again."
-    )
-}
-
-/// The version of the Grok at `executable`, from the file Grok's installer
-/// names for it (`~/.grok/bin/grok` links to
-/// `~/.grok/downloads/grok-1.0.46-macos-aarch64`); `None` for a Grok
-/// installed some other way. Files only: Grok is never run to ask.
-pub fn version_of(executable: &Path) -> Option<(u32, u32, u32)> {
-    let resolved = std::fs::canonicalize(executable).ok()?;
-    let name = resolved.file_name()?.to_str()?;
-    let version = name.strip_prefix("grok-")?.split('-').next()?;
-    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
-    let found = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(found)
-}
-
-/// The `grok` this computer runs: `bin/grok` in Grok's home, where Grok
-/// installs itself, else the first on `PATH`.
-pub fn find_executable(path: Option<&str>, grok_home: &Path) -> Option<PathBuf> {
-    std::iter::once(grok_home.join("bin/grok"))
-        .chain(
-            path.unwrap_or_default()
-                .split(':')
-                .filter(|dir| dir.starts_with('/'))
-                .map(|dir| Path::new(dir).join("grok")),
-        )
-        .find(|candidate| {
-            std::fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file()
-                    && platform::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
-            })
-        })
-}
 
 /// Grok on this computer.
 pub struct GrokAdapter {
@@ -182,9 +212,21 @@ impl GrokAdapter {
             Some(version) if version < MIN_VERSION => {
                 Err(LaunchError::Unavailable(too_old(version)))
             }
-            _ => std::fs::canonicalize(&executable).map_err(|error| {
-                LaunchError::Failed(format!("Grok's executable cannot be read: {error}"))
-            }),
+            _ => {
+                let canonical = std::fs::canonicalize(&executable).map_err(|error| {
+                    LaunchError::Failed(format!("Grok's executable cannot be read: {error}"))
+                })?;
+                // The same rule the session socket recognises a leader by
+                // (`process::trusted_grok_executable`): a leader it would not
+                // recognise could never name its own session's tools.
+                if !crate::relay::process::trusted_grok_executable(&canonical) {
+                    return Err(LaunchError::Unavailable(format!(
+                        "Grok's executable {} is not one Agent Relay trusts: it must be named grok or grok-…, owned by you or root, and writable by no one else",
+                        canonical.display()
+                    )));
+                }
+                Ok(canonical)
+            }
         }
     }
 
@@ -195,6 +237,7 @@ impl GrokAdapter {
         if let Some(agent_environment) = &self.environment {
             environment = agent_environment("grok", environment);
         }
+        let mut environment = crate::relay::workspace::without_workspace_key_env(environment);
         environment.insert(MANAGED_MARKER.into(), marker.into());
         if full_access {
             environment.remove("GROK_SANDBOX");
@@ -381,13 +424,21 @@ impl SpawnFacet for GrokAdapter {
         target.kind == SessionKind::Grok
     }
 
+    /// Its ACP `session/prompt` is the session's own user input.
+    fn native_input(&self, target: &Target) -> bool {
+        self.owns(target)
+    }
+
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
         let executable = self.usable()?;
+        let fork = fork::source(launch)?;
         let failed = |what: &str, error: &dyn std::fmt::Display| {
             LaunchError::Failed(format!("{what}: {error}"))
         };
-        let directory = std::fs::canonicalize(&launch.directory)
-            .map_err(|error| failed("could not read the folder", &error))?;
+        let directory = std::fs::canonicalize(&launch.directory).map_err(|error| match fork {
+            Some(_) => LaunchError::Fork(fork::FOLDER_GONE.into()),
+            None => failed("could not read the folder", &error),
+        })?;
         record::private_folder(&self.folder)
             .map_err(|error| failed("could not make the spawn folder", &error))?;
         // Under `/tmp`, which Grok's workspace sandbox still lets the leader
@@ -511,6 +562,7 @@ impl SpawnFacet for GrokAdapter {
             directory: &directory,
             text: &launch.text,
             timeout: OPEN_TIMEOUT,
+            fork,
         };
         let refused = |failure: String| {
             // Capture evidence before cleanup can replace the original exit.
@@ -521,7 +573,15 @@ impl SpawnFacet for GrokAdapter {
         let (opened, outcome) = self
             .leaders
             .open(&open, &accept)
-            .map_err(|error| refused(format!("Grok did not open a session: {error}")))?;
+            .map_err(|error| match error {
+                OpenError::Failed(error) => {
+                    refused(format!("Grok did not open a session: {error}"))
+                }
+                OpenError::Fork(code) => {
+                    stop_process(self.table.as_ref(), leader.pid, Some(leader.start));
+                    LaunchError::Fork(code)
+                }
+            })?;
         let task = match outcome {
             Outcome::Delivered { .. } => TaskHandoff::Confirmed,
             Outcome::InDoubt(_) => TaskHandoff::Unconfirmed("in_doubt"),
@@ -535,6 +595,11 @@ impl SpawnFacet for GrokAdapter {
             process: Some(leader),
             task,
         })
+    }
+
+    /// A Grok session in the Grok home spawned leaders run with.
+    fn fork_directory(&self, target: &Target) -> Option<PathBuf> {
+        fork::directory(self, target)
     }
 
     /// By the session its record names. A spawn interrupted before its

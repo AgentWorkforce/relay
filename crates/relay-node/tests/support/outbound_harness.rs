@@ -94,7 +94,11 @@ struct FakeJoin {
     /// Cloud's participant roster, as each participant token reads it.
     roster: Mutex<Result<Vec<RosterEntry>, OutboundError>>,
     roster_tokens: Mutex<Vec<String>>,
+    /// The site each roster, availability and expiry read was sent to.
+    read_sites: Mutex<Vec<String>>,
     calls: Mutex<Vec<JoinCall>>,
+    /// Cloud's current expiry for the Connect, as its roster reports it.
+    expiry: Mutex<Result<Option<String>, OutboundError>>,
 }
 
 /// One participant of Cloud's roster.
@@ -119,8 +123,14 @@ impl FakeJoin {
             availability: Mutex::new(Ok(ConnectAvailability::Active)),
             roster: Mutex::new(Ok(roster)),
             roster_tokens: Mutex::default(),
+            read_sites: Mutex::default(),
             calls: Mutex::default(),
+            expiry: Mutex::new(Ok(None)),
         }
+    }
+
+    fn set_expiry(&self, expiry: Result<Option<String>, OutboundError>) {
+        *self.expiry.lock().unwrap() = expiry;
     }
 
     fn set_roster(&self, roster: Vec<RosterEntry>) {
@@ -178,12 +188,24 @@ impl ConnectJoinClient for FakeJoin {
         self.response.lock().unwrap().clone()
     }
 
-    fn availability(&self, _: &str) -> Result<ConnectAvailability, OutboundError> {
+    fn availability(&self, site: &str, _: &str) -> Result<ConnectAvailability, OutboundError> {
+        self.read_sites.lock().unwrap().push(site.into());
         self.availability.lock().unwrap().clone()
     }
 
+    fn expiry(&self, site: &str, _: &str, _: &Secret) -> Result<Option<String>, OutboundError> {
+        self.read_sites.lock().unwrap().push(site.into());
+        self.expiry.lock().unwrap().clone()
+    }
+
     /// Like Cloud, a roster read of an ended Connect answers its gone code.
-    fn roster(&self, _: &str, token: &Secret) -> Result<Vec<RosterEntry>, OutboundError> {
+    fn roster(
+        &self,
+        site: &str,
+        _: &str,
+        token: &Secret,
+    ) -> Result<Vec<RosterEntry>, OutboundError> {
+        self.read_sites.lock().unwrap().push(site.into());
         self.roster_tokens
             .lock()
             .unwrap()
@@ -232,19 +254,26 @@ impl Harness {
     }
 
     async fn start_full(serve: bool, agent_led_defaults_at_start: bool) -> Harness {
-        Harness::start_inner(serve, agent_led_defaults_at_start, true).await
+        Harness::start_inner(serve, agent_led_defaults_at_start, true, false).await
     }
 
     /// A core whose person never chose Auto-activate: live sessions join
     /// on their own in the background.
     async fn start_unchosen() -> Harness {
-        Harness::start_inner(true, false, false).await
+        Harness::start_inner(true, false, false, false).await
+    }
+
+    /// A gate-only install: the account's workspace names a relaygate (the
+    /// fake) and no key, and the sign-in hands out a device token.
+    async fn start_gate() -> Harness {
+        Harness::start_inner(true, false, true, true).await
     }
 
     async fn start_inner(
         serve: bool,
         agent_led_defaults_at_start: bool,
         opt_out: bool,
+        gate: bool,
     ) -> Harness {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let connect_fake = FakeRelaycast::start(Behaviour::default()).await;
@@ -281,6 +310,16 @@ impl Harness {
         let home = temp.path().to_path_buf();
         let relay = home.join(".agentworkforce/relay");
         std::fs::create_dir_all(&relay).unwrap();
+        if gate {
+            std::fs::create_dir_all(home.join("app-data")).unwrap();
+            std::fs::write(
+                home.join("app-data/injectable-agents.json"),
+                json!({"cloud": {"key": "", "baseURL": fake.base_url,
+                    "relaygateURL": fake.base_url, "workspaceID": "rw_fake"}})
+                .to_string(),
+            )
+            .unwrap();
+        }
         support::fake_relaycast::sign_in_store(
             &home.join("app-data"),
             WORKSPACE_KEY,
@@ -358,7 +397,9 @@ impl Harness {
             injector: injector.clone(),
             sessions: sessions.clone(),
             connect_cloud: join.clone(),
-            codex_stop_hook: Some(Arc::new(agent_relay_node::relay::codex::stop_hook::StopHookInbox::default())),
+            codex_stop_hook: Some(Arc::new(
+                agent_relay_node::relay::codex::stop_hook::StopHookInbox::default(),
+            )),
             relay_send: serve.then(|| RelaySend {
                 socket: relay_socket.clone(),
                 pointer: outbound::pointer_path(&home, &home.join("app-data")),
@@ -366,6 +407,14 @@ impl Harness {
                 serving: serving.clone(),
                 agent_led_defaults_at_start,
             }),
+            cloud: if gate {
+                let cloud = support::bridge::FakeCloud::new("user-1");
+                *cloud.device_token.lock().unwrap() =
+                    Some(Secret::new("sh_at_test_device_session"));
+                Arc::new(cloud)
+            } else {
+                Plugins::default().cloud
+            },
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(config.clone(), plugins);
@@ -485,7 +534,9 @@ impl Harness {
             injector: self.injector.clone(),
             sessions: self.sessions.clone(),
             connect_cloud: self.join.clone(),
-            codex_stop_hook: Some(Arc::new(agent_relay_node::relay::codex::stop_hook::StopHookInbox::default())),
+            codex_stop_hook: Some(Arc::new(
+                agent_relay_node::relay::codex::stop_hook::StopHookInbox::default(),
+            )),
             relay_send: self.serve.then(|| RelaySend {
                 socket: self.relay_socket.clone(),
                 pointer: outbound::pointer_path(&self.home, &self.home.join("app-data")),
@@ -786,4 +837,3 @@ fn inbox_stall(h: &Harness, name: &str) -> Option<u32> {
         .and_then(|a| a.inbox_stall)
         .map(|s| s.undrained_count)
 }
-

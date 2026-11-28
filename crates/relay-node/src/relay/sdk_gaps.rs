@@ -34,15 +34,33 @@
 //!   the immutable `agent_id` exact-address proof needs.
 //! - `GET /v1/dm/{id}/messages` and `GET /v1/messages/{id}`:
 //!   `MessageWithMeta` has no `agent_address` or `thread_id`.
+//! - `GET /v1/inbox`: `UnreadDm.last_message` is a string where Relaycast
+//!   sends `{id, text, created_at}`, so the SDK cannot read an inbox with an
+//!   unread DM in it.
 //! - `RelayCast` and `AgentClient` cannot set the origin client and version;
 //!   the clients here send `relay-desktop` and the desktop's version.
+//!
+//! The relaygate calls (`POST /v1/register`, `PATCH`/`DELETE /v1/agent`)
+//! are in [`gate`]: they are relaygate's, not Relaycast's, so no SDK will
+//! have them, and they are read outside the SDK's `HttpClient` (one attempt,
+//! either answer shape, both forms of `Retry-After`).
+
+mod gate;
+pub use gate::{
+    gate_delete_self, gate_patch_self, gate_refresh, gate_register, gate_register_launch,
+    new_recovery, GateError, GateRefresh, GateRegistration, GateSelfPatch, GATE_DENIED,
+    GATE_NAME_SCOPE, GATE_NAME_TAKEN, GATE_UNAUTHENTICATED, GATE_UNAVAILABLE,
+};
+// For the agent-token calls to classify an expired `rg_` token by (re-register).
+pub(crate) use gate::is_gate_unauthenticated;
 
 use crate::relay::diagnostic_http::HttpClient;
-use crate::relay::workspace::Secret;
+use crate::relay::workspace::{Secret, Workspace, WorkspaceRoute};
 use futures_util::{SinkExt, StreamExt};
 use relaycast::types::DirectNodeToken;
 use relaycast::{AgentClient, ClientOptions, RelayError, RequestOptions};
 use serde_json::{json, Map, Value};
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
@@ -73,6 +91,21 @@ pub fn http(base_url: &str, credential: &Secret) -> relaycast::Result<HttpClient
     )
 }
 
+/// An SDK HTTP client for `route`'s workspace-key calls: Relaycast for a
+/// workspace key, the Control broker for a node-scoped one.
+#[allow(clippy::result_large_err)] // the SDK's own error type
+pub fn route_http(route: &WorkspaceRoute) -> relaycast::Result<HttpClient> {
+    http(&route.base(), &route.credential)
+}
+
+/// [`route_http`] for `workspace`'s own route. Use it for the calls Control
+/// brokers for a node-scoped credential: `GET /v1/workspace`,
+/// `GET /v1/nodes[/{name}]`, `POST /v1/nodes`, `GET /v1/agents[/{name}]`.
+#[allow(clippy::result_large_err)] // the SDK's own error type
+pub fn workspace_http(workspace: &Workspace) -> relaycast::Result<HttpClient> {
+    route_http(&workspace.route())
+}
+
 /// The workspace a key belongs to: `GET /v1/workspace`, read leniently, as
 /// the SDK's `Workspace` requires fields the server stopped sending.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,8 +118,16 @@ pub struct WorkspaceIdentity {
 
 /// `GET /v1/workspace` with the workspace key. Only `id`, `name` and `plan`
 /// are read; the answer must carry `id` and `name` as non-empty strings.
+/// A node-scoped credential asks its Control broker, whose answer is read
+/// leniently ([`crate::relay::node_credential::broker_data`]): broker images
+/// older than relay-control 01614898 send a bare `{id,name}`, which the SDK
+/// cannot read.
 pub async fn workspace_identity(workspace: &HttpClient) -> relaycast::Result<WorkspaceIdentity> {
-    let data: Value = workspace.get("/v1/workspace", None, None).await?;
+    let data: Value = if workspace.node_scoped() {
+        workspace.get_broker("/v1/workspace").await?
+    } else {
+        workspace.get("/v1/workspace", None, None).await?
+    };
     workspace_identity_of(&data)
 }
 
@@ -353,6 +394,24 @@ pub async fn dm_address(
         .await
 }
 
+/// `POST path` with `body` exactly as given: a direct message (`/v1/dm`) or
+/// channel post (`/v1/channels/{name}/messages`) carrying a delegate's
+/// `owner_approval`, which the SDK's typed sends do not take.
+pub async fn post_message(
+    agent: &HttpClient,
+    path: &str,
+    body: Value,
+    idempotency_key: Option<String>,
+) -> relaycast::Result<Value> {
+    agent
+        .post(
+            path,
+            Some(body),
+            idempotency_key.map(RequestOptions::with_idempotency_key),
+        )
+        .await
+}
+
 /// `POST /v1/dm` by name or exact address, carrying uploaded files.
 pub async fn dm_with_attachments(
     agent: &HttpClient,
@@ -446,6 +505,31 @@ pub async fn message(agent: &HttpClient, id: &str) -> relaycast::Result<Value> {
         .await
 }
 
+/// `GET /v1/inbox` with an agent token, raw: what Relaycast counts as
+/// unread for the caller (`unread_dms`, `unread_channels`, `mentions`).
+pub async fn inbox(agent: &HttpClient) -> relaycast::Result<Value> {
+    let data: Value = agent.get("/v1/inbox", None, None).await?;
+    if data.is_object() {
+        Ok(data)
+    } else {
+        Err(RelayError::InvalidResponse("unreadable inbox".into()))
+    }
+}
+
+/// `GET /v1/deliveries/by-message/{id}` with an agent token: the calling
+/// agent's own queued or delivered, unacknowledged delivery of one message,
+/// with its `owner_approval` (or `null`). `404 delivery_not_found` once it is
+/// acknowledged or expired, or for anyone else's.
+pub async fn delivery_by_message(agent: &HttpClient, id: &str) -> relaycast::Result<Value> {
+    agent
+        .get(
+            &format!("/v1/deliveries/by-message/{}", segment(id)),
+            None,
+            None,
+        )
+        .await
+}
+
 fn array(data: Value, what: &str) -> relaycast::Result<Vec<Value>> {
     match data {
         Value::Array(items) => Ok(items),
@@ -463,22 +547,30 @@ pub fn segment(value: &str) -> String {
 /// `{ws|wss}://host/v1/node/ws?token=…&origin_surface=desktop&…` for an
 /// already validated origin.
 pub fn node_socket_url(base_url: &str, node_token: &str, version: &str) -> String {
-    node_socket(base_url, Some(node_token), version)
+    node_socket(base_url, "/v1/node/ws", Some(node_token), version)
 }
 
 /// `{ws|wss}://host/v1/node/ws?origin_surface=desktop&…`: the spawn node's
 /// socket, whose token goes in the `Authorization` header instead.
 pub fn broker_node_socket_url(base_url: &str, version: &str) -> String {
-    node_socket(base_url, None, version)
+    node_socket(base_url, "/v1/node/ws", None, version)
 }
 
-fn node_socket(base_url: &str, node_token: Option<&str>, version: &str) -> String {
+/// `{ws|wss}://host/relay-node/v1/ws?origin_surface=desktop&…`: Control's
+/// bridge of the spawn node's socket on a gate-only install, where Control
+/// holds the node token. The relay-node credential goes in the
+/// `Authorization` header only, never in the URL.
+pub fn control_node_socket_url(control_url: &str, version: &str) -> String {
+    node_socket(control_url, "/relay-node/v1/ws", None, version)
+}
+
+fn node_socket(base_url: &str, path: &str, node_token: Option<&str>, version: &str) -> String {
     let (scheme, host) = match base_url.split_once("://") {
         Some(("http", host)) => ("ws", host),
         Some((_, host)) => ("wss", host),
         None => ("wss", base_url),
     };
-    let socket = format!("{scheme}://{}/v1/node/ws", host.trim_end_matches('/'));
+    let socket = format!("{scheme}://{}{path}", host.trim_end_matches('/'));
     // A validated origin always forms a URL; anything else is returned as
     // it is, for the connection to refuse, rather than stopping the core.
     let Ok(mut url) = url::Url::parse(&socket) else {
@@ -498,7 +590,15 @@ fn node_socket(base_url: &str, node_token: Option<&str>, version: &str) -> Strin
 }
 
 /// The first frame on a direct node socket.
-pub fn register_frame(node: &DirectNodeToken, version: &str, machine_id: &str) -> Value {
+/// `instance_id` names this install's provider for the node, so two
+/// installs serving one agent are told apart instead of superseding each
+/// other.
+pub fn register_frame(
+    node: &DirectNodeToken,
+    version: &str,
+    machine_id: &str,
+    instance_id: &str,
+) -> Value {
     json!({
         "v": 1,
         "id": format!("register-{}", node.node_id),
@@ -511,6 +611,7 @@ pub fn register_frame(node: &DirectNodeToken, version: &str, machine_id: &str) -
         "tags": ["implicit", "direct", "sdk"],
         "version": format!("relay-desktop/{version}"),
         "resume_cursor": null,
+        "provider": {"name": "default", "instance_id": instance_id},
     })
 }
 
@@ -545,6 +646,55 @@ pub fn is_register_reply(frame: &Value) -> bool {
             .is_some_and(|id| id.starts_with("register-"))
 }
 
+/// Whether a frame is Relaycast refusing this socket's `node.register`.
+pub fn is_register_refusal(frame: &Value) -> bool {
+    matches!(frame["type"].as_str(), Some("reply" | "error"))
+        && frame["ok"] == false
+        && frame["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("register-"))
+}
+
+/// Whether a register refusal says another install's provider instance
+/// holds the node (409 `provider_instance_conflict`).
+pub fn is_instance_conflict(frame: &Value) -> bool {
+    let code = refusal_code(frame);
+    let status = frame["status"]
+        .as_u64()
+        .or_else(|| frame["error"]["status"].as_u64());
+    code == Some("provider_instance_conflict") || status == Some(409)
+}
+
+/// The least wait a register refusal asks for: `retry_after_ms`, or
+/// `retry_after` in seconds, on the frame or its `error`.
+pub fn refusal_retry_after(frame: &Value) -> Option<Duration> {
+    retry_after_of(frame).or_else(|| retry_after_of(&frame["error"]))
+}
+
+fn retry_after_of(value: &Value) -> Option<Duration> {
+    if let Some(ms) = value["retry_after_ms"].as_u64() {
+        return Some(Duration::from_millis(ms));
+    }
+    let seconds = &value["retry_after"];
+    seconds.as_u64().map(Duration::from_secs).or_else(|| {
+        // A wait too long for a `Duration` (`1e100`) is the longest one,
+        // as an integer's would be; callers cap it.
+        seconds
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .map(|seconds| {
+                Duration::try_from_secs_f64(seconds).unwrap_or(Duration::from_secs(u64::MAX))
+            })
+    })
+}
+
+/// The error code of a register refusal, on the frame or its `error`.
+pub fn refusal_code(frame: &Value) -> Option<&str> {
+    frame["code"]
+        .as_str()
+        .or_else(|| frame["error"]["code"].as_str())
+}
+
 pub type NodeSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Opens the socket and sends `node.register`. The caller drives the rest.
@@ -553,10 +703,12 @@ pub async fn open_node_socket(
     node: &DirectNodeToken,
     version: &str,
     machine_id: &str,
+    instance_id: &str,
 ) -> Result<NodeSocket, tokio_tungstenite::tungstenite::Error> {
     let url = node_socket_url(base_url, &node.token, version);
     let (mut socket, _) = crate::relay::websocket_tls::connect(url, None).await?;
-    send_frame(&mut socket, &register_frame(node, version, machine_id)).await?;
+    let register = register_frame(node, version, machine_id, instance_id);
+    send_frame(&mut socket, &register).await?;
     Ok(socket)
 }
 
@@ -572,16 +724,92 @@ pub async fn send_frame(
 pub async fn next_frame(
     socket: &mut NodeSocket,
 ) -> Option<Result<Value, tokio_tungstenite::tungstenite::Error>> {
+    match next_read(socket).await {
+        NodeRead::Frame(value) => Some(Ok(value)),
+        NodeRead::Closed(_) => None,
+        NodeRead::Failed(error) => Some(Err(error)),
+    }
+}
+
+/// What the next read of a node socket brought.
+pub enum NodeRead {
+    Frame(Value),
+    /// The socket ended: with the peer's close frame, if it sent one.
+    Closed(Option<NodeClose>),
+    Failed(tokio_tungstenite::tungstenite::Error),
+}
+
+/// The close frame a peer ended a node socket with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeClose {
+    pub code: u16,
+    pub reason: String,
+}
+
+impl NodeClose {
+    /// Relaycast closing a socket whose `node.register` lost to another
+    /// install's provider instance, or held during a flap: 4009
+    /// `provider_instance_conflict`. 4001 (registration rejected) and 4000
+    /// (superseded by a newer socket of this instance) are not.
+    pub fn is_instance_conflict(&self) -> bool {
+        self.code == INSTANCE_CONFLICT_CLOSE
+    }
+
+    /// Relaycast's close after any refused `node.register`: 4009 or 4001.
+    pub fn is_register_refusal(&self) -> bool {
+        matches!(self.code, INSTANCE_CONFLICT_CLOSE | REGISTER_REJECTED_CLOSE)
+    }
+
+    /// The least wait the close's reason asks for, when it is a JSON object
+    /// with `retry_after_ms` or `retry_after`, or carries
+    /// `retry_after_ms=<n>` / `retry_after=<n>`.
+    pub fn retry_after(&self) -> Option<Duration> {
+        if let Ok(reason) = serde_json::from_str::<Value>(&self.reason) {
+            if let Some(wait) = refusal_retry_after(&reason) {
+                return Some(wait);
+            }
+        }
+        let number = |key: &str| {
+            let at = self.reason.find(key)? + key.len();
+            let rest = self.reason[at..].trim_start_matches([' ', '=', ':', '"']);
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        };
+        number("retry_after_ms")
+            .map(Duration::from_millis)
+            .or_else(|| {
+                // `retry_after_ms` also contains `retry_after`.
+                (!self.reason.contains("retry_after_ms"))
+                    .then(|| number("retry_after"))
+                    .flatten()
+                    .map(Duration::from_secs)
+            })
+    }
+}
+
+/// Relaycast's close code for a `provider_instance_conflict` refusal.
+pub const INSTANCE_CONFLICT_CLOSE: u16 = 4009;
+/// Relaycast's close code for any other refused `node.register`.
+pub const REGISTER_REJECTED_CLOSE: u16 = 4001;
+
+/// [`next_frame`], keeping the close frame the peer ended the socket with.
+pub async fn next_read(socket: &mut NodeSocket) -> NodeRead {
     loop {
-        match socket.next().await? {
-            Ok(Message::Text(text)) => {
+        match socket.next().await {
+            None => return NodeRead::Closed(None),
+            Some(Ok(Message::Text(text))) => {
                 if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                    return Some(Ok(value));
+                    return NodeRead::Frame(value);
                 }
             }
-            Ok(Message::Close(_)) => return None,
-            Ok(_) => {}
-            Err(error) => return Some(Err(error)),
+            Some(Ok(Message::Close(frame))) => {
+                return NodeRead::Closed(frame.map(|frame| NodeClose {
+                    code: u16::from(frame.code),
+                    reason: frame.reason.into_owned(),
+                }))
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return NodeRead::Failed(error),
         }
     }
 }
@@ -589,6 +817,80 @@ pub async fn next_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Control broker answering one request with `status` and `body`;
+    /// returns its base URL and the request it got (lower case).
+    fn broker(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/relay-node", listener.local_addr().unwrap());
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let count = stream.read(&mut request).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request[..count]).to_lowercase()
+        });
+        (base, server)
+    }
+
+    const NODE_KEY: &str = "sh_wk_fixture0123456789";
+
+    async fn broker_identity(status: &str, body: &str) -> relaycast::Result<WorkspaceIdentity> {
+        let (base, server) = broker(status, body);
+        let http = http(&base, &Secret::new(NODE_KEY.to_string())).unwrap();
+        let identity = workspace_identity(&http).await;
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("get /relay-node/v1/workspace "),
+            "{request}"
+        );
+        assert!(request.contains(&format!("authorization: bearer {NODE_KEY}")));
+        identity
+    }
+
+    #[tokio::test]
+    async fn a_node_credential_reads_the_brokers_workspace_envelope() {
+        let identity =
+            broker_identity("200 OK", r#"{"ok":true,"data":{"id":"rw_1","name":"One"}}"#)
+                .await
+                .unwrap();
+        assert_eq!(identity.id, "rw_1");
+        assert_eq!(identity.name, "One");
+    }
+
+    /// Today's relay-control answers `GET /relay-node/v1/workspace` with a
+    /// bare `{id,name}`, which the SDK cannot read.
+    #[tokio::test]
+    async fn a_node_credential_reads_todays_bare_workspace_body() {
+        let identity = broker_identity("200 OK", r#"{"id":"rw_1","name":"One"}"#)
+            .await
+            .unwrap();
+        assert_eq!(identity.id, "rw_1");
+        assert_eq!(identity.name, "One");
+    }
+
+    /// Today's relay-control answers its own errors as a flat
+    /// `{error,message}`.
+    #[tokio::test]
+    async fn a_node_credential_reads_todays_flat_broker_error() {
+        let error = broker_identity(
+            "401 Unauthorized",
+            r#"{"error":"token_invalid","message":"Node credential revoked"}"#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Some("token_invalid"));
+        assert_eq!(error.status(), Some(401));
+        assert!(crate::relay::node_credential::rejects(
+            crate::relay::workspace::KeyKind::NodeScoped,
+            &error
+        ));
+    }
 
     #[test]
     fn a_workspace_is_read_without_the_fields_the_server_dropped() {
@@ -627,6 +929,20 @@ mod tests {
     }
 
     #[test]
+    fn the_control_bridge_socket_never_carries_a_credential_in_its_url() {
+        assert_eq!(
+            control_node_socket_url("https://control.example.com/", "1.2"),
+            "wss://control.example.com/relay-node/v1/ws?origin_surface=desktop&origin_client=relay-desktop&origin_version=1.2"
+        );
+        assert_eq!(
+            broker_node_socket_url("https://cast.example.com", "1.2"),
+            "wss://cast.example.com/v1/node/ws?origin_surface=desktop&origin_client=relay-desktop&origin_version=1.2"
+        );
+        assert!(control_node_socket_url("http://127.0.0.1:9", "1")
+            .starts_with("ws://127.0.0.1:9/relay-node/v1/ws?"));
+    }
+
+    #[test]
     fn socket_url_and_frames() {
         assert_eq!(
             node_socket_url("https://cast.agentrelay.com", "nt_live_a b", "1.2"),
@@ -637,12 +953,16 @@ mod tests {
         let origin = crate::relay::workspace::validated_base_url("https://[2001:db8::1]").unwrap();
         assert!(node_socket_url(&origin, "t", "1").starts_with("wss://[2001:db8::1]/v1/node/ws?"));
 
-        let register = register_frame(&node(), "1", "desk-agent-1");
+        let register = register_frame(&node(), "1", "desk-agent-1", "desk-agent-1-install-a");
         assert_eq!(register["type"], "node.register");
         assert_eq!(register["id"], "register-node_direct_agent-1");
         assert_eq!(register["machine_id"], "desk-agent-1");
         assert_eq!(register["version"], "relay-desktop/1");
         assert_eq!(register["resume_cursor"], Value::Null);
+        assert_eq!(
+            register["provider"],
+            json!({"name": "default", "instance_id": "desk-agent-1-install-a"})
+        );
 
         let heartbeat = heartbeat_frame(&node(), "1");
         assert_eq!(heartbeat["type"], "node.heartbeat");
@@ -663,5 +983,99 @@ mod tests {
         assert!(!is_register_reply(
             &json!({"type":"deliver","id":"register-x"})
         ));
+    }
+
+    #[test]
+    fn a_refused_registration_is_told_apart_from_an_instance_conflict() {
+        let conflict = json!({"v": 1, "type": "reply", "id": "register-node_direct_a",
+            "ok": false, "error": {"code": "provider_instance_conflict", "status": 409}});
+        assert!(is_register_refusal(&conflict));
+        assert!(is_instance_conflict(&conflict));
+        let by_status = json!({"type": "error", "id": "register-node_direct_a",
+            "ok": false, "status": 409});
+        assert!(is_register_refusal(&by_status));
+        assert!(is_instance_conflict(&by_status));
+        let other = json!({"type": "reply", "id": "register-node_direct_a",
+            "ok": false, "code": "node_token_invalid"});
+        assert!(is_register_refusal(&other));
+        assert!(!is_instance_conflict(&other));
+        assert!(!is_register_refusal(
+            &json!({"type": "reply", "id": "register-node_direct_a", "ok": true})
+        ));
+        assert!(!is_register_refusal(
+            &json!({"type": "reply", "id": "presence-1", "ok": false})
+        ));
+        assert_eq!(refusal_retry_after(&conflict), None);
+        let hinted = json!({"type": "reply", "id": "register-node_direct_a", "ok": false,
+            "error": {"code": "provider_instance_conflict", "retry_after_ms": 45000}});
+        assert_eq!(refusal_retry_after(&hinted), Some(Duration::from_secs(45)));
+        let in_seconds = json!({"type": "error", "id": "register-node_direct_a", "ok": false,
+            "code": "provider_instance_conflict", "retry_after": 31});
+        assert_eq!(
+            refusal_retry_after(&in_seconds),
+            Some(Duration::from_secs(31))
+        );
+        assert_eq!(refusal_code(&other), Some("node_token_invalid"));
+        assert_eq!(refusal_code(&conflict), Some("provider_instance_conflict"));
+    }
+
+    #[test]
+    fn a_retry_after_too_long_for_a_duration_is_the_longest_wait() {
+        for huge in ["1e100", "1e30", "2e19"] {
+            let frame: Value = serde_json::from_str(&format!(
+                r#"{{"type": "reply", "id": "register-a", "ok": false, "retry_after": {huge}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                refusal_retry_after(&frame),
+                Some(Duration::from_secs(u64::MAX)),
+                "{huge}"
+            );
+        }
+        let close = NodeClose {
+            code: 4009,
+            reason: r#"{"retry_after": 1e100}"#.into(),
+        };
+        assert_eq!(close.retry_after(), Some(Duration::from_secs(u64::MAX)));
+        assert_eq!(
+            refusal_retry_after(&json!({"retry_after": 1.5})),
+            Some(Duration::from_millis(1500))
+        );
+    }
+
+    #[test]
+    fn a_conflict_close_is_told_apart_from_a_supersede() {
+        let close = |code: u16, reason: &str| NodeClose {
+            code,
+            reason: reason.into(),
+        };
+        assert!(close(4009, "provider_instance_conflict").is_instance_conflict());
+        assert!(close(4009, "").is_instance_conflict());
+        assert!(!close(4001, "node registration rejected").is_instance_conflict());
+        assert!(!close(4000, "superseded").is_instance_conflict());
+        assert!(!close(1013, "conflict").is_instance_conflict());
+        assert!(close(4009, "").is_register_refusal());
+        assert!(close(4001, "node registration rejected").is_register_refusal());
+        assert!(!close(4000, "superseded").is_register_refusal());
+        assert_eq!(
+            close(4009, "provider_instance_conflict").retry_after(),
+            None
+        );
+        assert_eq!(
+            close(
+                4009,
+                r#"{"code":"provider_instance_conflict","retry_after_ms":45000}"#
+            )
+            .retry_after(),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            close(4009, "provider_instance_conflict retry_after_ms=1500").retry_after(),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            close(4009, "provider_instance_conflict; retry_after: 40").retry_after(),
+            Some(Duration::from_secs(40))
+        );
     }
 }

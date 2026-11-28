@@ -128,8 +128,10 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
     std::fs::write(&cli, "").unwrap();
     let intent = Intent {
         invocation_id: "test-invocation".into(),
+        gate_launch: false,
         name: "worker".into(),
         harness: ID,
+        approval_profile: None,
         node_id: "test-node".into(),
         node_name: "test-desktop".into(),
         title: "Test".into(),
@@ -147,8 +149,10 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
         agent_id: None,
         token: None,
         requester: None,
+        launcher: None,
         target: None,
         process: None,
+        control_url: None,
     };
     let env = std::collections::HashMap::from([(MARKER.into(), intent.session_id.clone())]);
     table.insert(
@@ -250,6 +254,7 @@ fn timeout_host_fixture() {
         Path::new(&runtime),
         &marker,
         false,
+        &crate::relay::outbound::Build::Production,
     );
 }
 
@@ -318,6 +323,7 @@ fn startup_timeout_stops_owned_acp_child_even_when_it_ignores_stdin_eof() {
             full_access: false,
             message_id: "timeout-initial".into(),
             session_id: launch_id.clone(),
+            fork: None,
         },
         &|_, process| *started.lock().unwrap() = process,
     );

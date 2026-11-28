@@ -14,17 +14,21 @@ use crate::relay::workspace::{Secret, Workspace};
 use relaycast::types::{
     CreateChannelRequest, CreateWebhookRequest, EventSubscription, FailDeliveryRequest, Webhook,
 };
-use relaycast::{AgentClient, DmOptions, RelayCast, RelayCastOptions, RelayError};
+use relaycast::{AgentClient, ClientOptions, DmOptions, RelayCast, RelayError};
 use serde_json::{Map, Value};
 
 /// A workspace-key client for `base_url`.
 pub fn workspace_client(base_url: &str, key: &Secret) -> relaycast::Result<RelayCast> {
-    RelayCast::new(RelayCastOptions::new(key.expose()).with_base_url(base_url))
+    RelayCast::from_client(super::sdk_http::client(
+        ClientOptions::new(key.expose()).with_base_url(base_url),
+    )?)
 }
 
 /// An agent-token client for `base_url`.
 pub fn agent_client(base_url: &str, token: &Secret) -> relaycast::Result<AgentClient> {
-    AgentClient::new(token.expose(), Some(base_url.to_string()))
+    Ok(AgentClient::from_client(super::sdk_http::client(
+        ClientOptions::new(token.expose()).with_base_url(base_url),
+    )?))
 }
 
 /// The workspace a key belongs to, as Relaycast reports it.
@@ -38,8 +42,9 @@ pub struct WorkspaceInfo {
 /// `GET /v1/workspace` with the workspace key. Read through `sdk_gaps`,
 /// since the SDK's `Workspace` requires `api_key_hash`, which the server no
 /// longer sends.
+/// A node-scoped credential asks its Control broker.
 pub async fn workspace_info(workspace: &Workspace) -> relaycast::Result<WorkspaceInfo> {
-    let http = sdk_gaps::http(&workspace.base_url, &workspace.key)?;
+    let http = sdk_gaps::workspace_http(workspace)?;
     let info = sdk_gaps::workspace_identity(&http).await?;
     Ok(WorkspaceInfo {
         id: info.id,
@@ -172,8 +177,17 @@ pub const QUEUE_PAGE: u32 = 50;
 
 /// The agent's delivery queue, oldest first.
 pub async fn deliveries(base_url: &str, token: &Secret) -> relaycast::Result<Vec<Delivery>> {
+    deliveries_up_to(base_url, token, QUEUE_PAGE).await
+}
+
+/// The oldest `limit` pending deliveries (Relaycast answers at most 200).
+pub async fn deliveries_up_to(
+    base_url: &str,
+    token: &Secret,
+    limit: u32,
+) -> relaycast::Result<Vec<Delivery>> {
     let http = sdk_gaps::http(base_url, token)?;
-    let items = sdk_gaps::deliveries(&http, QUEUE_PAGE).await?;
+    let items = sdk_gaps::deliveries(&http, limit).await?;
     Ok(Delivery::list(&Value::Array(items)))
 }
 
@@ -186,6 +200,25 @@ pub async fn ack(base_url: &str, token: &Secret, delivery_id: &str) -> relaycast
         async {
             agent_client(base_url, token)?
                 .ack_delivery(delivery_id)
+                .await
+                .map(drop)
+        },
+    )
+    .await
+}
+
+/// Marks `message_id` read for the agent `token` authenticates as:
+/// Relaycast records a receipt, acks its delivery and moves the
+/// conversation's read position up to it.
+pub async fn mark_read(base_url: &str, token: &Secret, message_id: &str) -> relaycast::Result<()> {
+    crate::relay::request_log::observe(
+        "SDK: mark_read",
+        base_url,
+        serde_json::json!({"message_id": message_id}),
+        token.expose(),
+        async {
+            agent_client(base_url, token)?
+                .mark_read(message_id)
                 .await
                 .map(drop)
         },
@@ -246,6 +279,35 @@ pub async fn ensure_channel(
                 })
                 .await?;
             Ok(agent.get_channel(name).await?.channel.id)
+        },
+    )
+    .await
+}
+
+/// Creates the channel as the agent holding `token` and joins it; a
+/// channel of that name that already exists is joined instead, and a
+/// membership it already holds is kept. Returns whether this call created
+/// the channel.
+pub async fn create_channel(
+    base_url: &str,
+    token: &Secret,
+    name: &str,
+    topic: Option<&str>,
+) -> relaycast::Result<bool> {
+    crate::relay::request_log::observe(
+        "SDK: create_channel",
+        base_url,
+        serde_json::json!({"name": name}),
+        token.expose(),
+        async {
+            let outcome = agent_client(base_url, token)?
+                .ensure_joined_channel(CreateChannelRequest {
+                    name: name.into(),
+                    topic: topic.map(str::to_string),
+                    metadata: None,
+                })
+                .await?;
+            Ok(outcome.created)
         },
     )
     .await
@@ -479,6 +541,48 @@ pub async fn reply(
         },
     )
     .await
+}
+
+/// Where a message carrying a delegate's owner approval goes.
+pub enum ApprovalDestination<'a> {
+    Direct(&'a Endpoint),
+    Channel(&'a str),
+}
+
+/// Sends a message with a delegate's `owner_approval` beside its text,
+/// passed to Relaycast exactly as the session gave it (Relaycast stores it
+/// immutably and validates it, `400 invalid_owner_approval`).
+pub async fn send_with_owner_approval(
+    base_url: &str,
+    token: &Secret,
+    destination: ApprovalDestination<'_>,
+    text: &str,
+    attachments: &[String],
+    owner_approval: &serde_json::Map<String, serde_json::Value>,
+    idempotency_key: Option<String>,
+) -> relaycast::Result<Sent> {
+    let mut body = serde_json::json!({"text": text, "owner_approval": owner_approval});
+    if !attachments.is_empty() {
+        body["attachments"] = serde_json::json!(attachments);
+    }
+    let path = match destination {
+        ApprovalDestination::Direct(Endpoint::Name(name)) => {
+            body["to"] = serde_json::json!(name);
+            "/v1/dm".to_string()
+        }
+        ApprovalDestination::Direct(Endpoint::Address(address)) => {
+            body["address"] = serde_json::json!(address);
+            "/v1/dm".to_string()
+        }
+        ApprovalDestination::Channel(channel) => format!(
+            "/v1/channels/{}/messages",
+            // Already normalized by the caller (one leading `#` removed).
+            sdk_gaps::segment(channel)
+        ),
+    };
+    let http = sdk_gaps::http(base_url, token)?;
+    let value = sdk_gaps::post_message(&http, &path, body, idempotency_key).await?;
+    Ok(Sent::from_value(&value))
 }
 
 /// Sends a direct message carrying uploaded files (their Relaycast ids).

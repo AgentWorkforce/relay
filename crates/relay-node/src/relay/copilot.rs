@@ -1,14 +1,21 @@
-//! Copilot in VS Code: native, kernel-held sessions and lifecycle-hook delivery.
+//! Copilot desktop and VS Code: kernel-held sessions and lifecycle-hook delivery.
 //! History acquisition remains in RelayHistory's `copilot` provider.
 use crate::relay::codex::turn_hook::TurnInbox;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+/// Copilot's ask-the-user tool, as its hooks name it (`ask_user`, Copilot
+/// runtime 1.0.94): its `preToolUse` hands the question to question
+/// escalation (`relay::question`).
+pub const QUESTION_TOOL: &str = "ask_user";
+
+mod desktop;
 pub mod proof;
 mod settings;
 pub use settings::CopilotSettings;
 mod sessions;
 pub use sessions::{discover, hook_answer, session};
 mod receipts;
+pub(crate) mod stop_wait;
 pub use receipts::{context_accepted, final_answer};
 mod delivery;
 pub use delivery::send;

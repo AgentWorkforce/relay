@@ -40,8 +40,10 @@ mod actions;
 mod claim;
 mod completions;
 pub(crate) mod control;
+mod credit;
 pub(crate) mod drive;
 mod failed;
+pub mod fork;
 pub mod handover;
 mod host;
 pub mod intents;
@@ -69,6 +71,11 @@ pub use settings::{configured_values, ConfiguredChange, SpawnSettings, CONFIGURE
 use crate::relay::daemon::Core;
 use crate::relay::store::{Registration, Target};
 use std::collections::HashSet;
+
+/// How long a spawned session's own registration waits for its spawn to
+/// save the registration it binds to.
+const SPAWN_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const SPAWN_SAVE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The spawn node's name, distinct from a broker node this computer may
 /// also run: `<machine prefix>-desktop`.
@@ -114,16 +121,60 @@ impl Core {
     }
 
     /// The sessions this computer spawned, so discovery never registers
-    /// them a second time.
+    /// them a second time: those with a saved spawn registration, and those
+    /// a spawn in flight has started but not yet saved. A spawned session
+    /// can start (and Codex run its SessionStart hook) before its spawn's
+    /// registration is saved; it is never given an identity of its own in
+    /// that window.
     pub(crate) fn spawned_targets(&self) -> HashSet<Target> {
-        self.store.read(|store| {
+        let mut targets: HashSet<Target> = self.store.read(|store| {
             store
                 .registrations
                 .iter()
                 .filter(|r| r.spawn.is_some())
                 .map(|r| r.target.clone())
                 .collect()
+        });
+        targets.extend(self.spawning_targets());
+        targets
+    }
+
+    /// The spawn registration saved for `target`, if any.
+    pub(crate) fn saved_spawn_registration_now(&self, target: &Target) -> Option<Registration> {
+        self.store.read(|store| {
+            store
+                .registration_for(target)
+                .filter(|registration| registration.spawn.is_some())
+                .cloned()
         })
+    }
+
+    /// The spawn registration saved for `target`, waiting briefly while a
+    /// spawn in flight has started the session and not yet saved it.
+    pub(crate) async fn saved_spawn_registration(&self, target: &Target) -> Option<Registration> {
+        let deadline = tokio::time::Instant::now() + SPAWN_SAVE_WAIT;
+        loop {
+            // In flight first, the registration second: a spawn that saves
+            // and settles between the two reads is then found saved, never
+            // taken for one that is neither saved nor in flight.
+            let spawning = self.spawning_targets().contains(target);
+            if let Some(registration) = self.saved_spawn_registration_now(target) {
+                return Some(registration);
+            }
+            if !spawning || tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(SPAWN_SAVE_POLL).await;
+        }
+    }
+
+    /// The sessions spawns in flight here have started and not yet saved.
+    pub(crate) fn spawning_targets(&self) -> HashSet<Target> {
+        intents::load(&self.config.app_data_dir)
+            .into_iter()
+            .filter(|intent| !intent.ended && !intent.launch_failed)
+            .filter_map(|intent| intent.target)
+            .collect()
     }
 
     /// Saves a spawned agent's receipt before it is taken off the relay
@@ -182,11 +233,12 @@ pub fn owner_of(registration: &Registration) -> Ownership {
 }
 
 /// Whether `delivery` is a direct message from the agent that asked for
-/// `registration`'s spawn, matched by the immutable Relaycast sender id the
-/// spawn recorded (`spawn.requester`), never by name: a name can be taken
-/// again, and a body can claim anything. Such a message is framed as the
-/// owner's (`policy::OWNER_LINE`). An agent not spawned here, or one the
-/// person took over, has no requester.
+/// `registration`'s spawn, matched by an immutable Relaycast sender id the
+/// spawn recorded (`spawn.requester`, or `spawn.launcher` that invoked it
+/// for the requester), never by name: a name can be taken again, and a
+/// body can claim anything. Such a message is framed as the owner's
+/// (`policy::OWNER_LINE`). An agent not spawned here, or one the person
+/// took over, has no requester.
 pub fn from_requester(
     registration: &Registration,
     delivery: &crate::relay::delivery::policy::Delivery,
@@ -195,9 +247,11 @@ pub fn from_requester(
         .spawn
         .as_ref()
         .filter(|spawn| spawn.taken_over_at.is_none())
-        .and_then(|spawn| spawn.requester.as_ref())
-        .map(|requester| requester.agent_id.as_str())
-        .is_some_and(|id| !id.is_empty() && drive::direct_from(delivery, Some(id)))
+        .is_some_and(|spawn| {
+            spawn
+                .asker_ids()
+                .any(|id| drive::direct_from(delivery, Some(id)))
+        })
 }
 
 #[cfg(test)]
@@ -217,6 +271,7 @@ mod tests {
     use crate::relay::state::{ProcessLiveness, SpawnSlots, SpawnState, SpawnStatus};
     use crate::relay::store::SessionKind;
     use crate::relay::store::Store;
+    use crate::relay::workspace::{Secret, Workspace};
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -229,7 +284,14 @@ mod tests {
     struct FakeSpawner {
         launched: Mutex<Vec<Launch>>,
         stopped: Mutex<Vec<Target>>,
+        /// Every `available` call announces itself when set.
+        available_calls: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        /// The first `available` call waits for this receiver when set.
+        pause_first_available: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         refuse: bool,
+        /// Its refusals say the harness is not here, rather than that it
+        /// did not start.
+        unavailable: bool,
         unconfirmed: bool,
         /// Every session it is asked about has ended.
         dead: bool,
@@ -243,6 +305,12 @@ mod tests {
         pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         /// Its agents take native user turns.
         native: bool,
+        /// A paused launch starts its session (`THREAD`) before it pauses,
+        /// as Codex starts a thread before its first turn is confirmed.
+        starts_before_pause: bool,
+        /// The `RELAY_LAUNCH_CREDENTIAL` each launch's agent would start
+        /// with (`launch::agent_environment`): never one.
+        credentials: Mutex<Vec<Option<String>>>,
     }
 
     /// Answers each agent by name; `Running`/`Idle` for one not set.
@@ -280,6 +348,13 @@ mod tests {
 
     impl Spawner for FakeSpawner {
         fn available(&self) -> Vec<HarnessId> {
+            let pause = self.pause_first_available.lock().unwrap().take();
+            if let Some(calls) = self.available_calls.lock().unwrap().as_ref() {
+                calls.send(()).unwrap();
+            }
+            if let Some(proceed) = pause {
+                proceed.recv().unwrap();
+            }
             vec![codex::ID]
         }
 
@@ -288,27 +363,48 @@ mod tests {
             launch: &Launch,
             started_session: super::launch::Started,
         ) -> Result<Launched, LaunchError> {
+            let refused = |reason: &str| {
+                if self.unavailable {
+                    LaunchError::Unavailable(reason.into())
+                } else {
+                    LaunchError::Failed(reason.into())
+                }
+            };
             let mut launched = self.launched.lock().unwrap();
             launched.push(launch.clone());
             drop(launched);
+            let environment = super::launch::agent_environment(&Default::default());
+            self.credentials.lock().unwrap().push(
+                environment
+                    .get(crate::relay::workspace::LAUNCH_CREDENTIAL_ENV)
+                    .cloned(),
+            );
             if self.panics {
                 started_session(&Target::new(SessionKind::Codex, THREAD), None);
                 panic!("the launch worker panicked");
             }
             if self.fails_started {
                 started_session(&Target::new(SessionKind::Codex, THREAD), None);
-                return Err(LaunchError::Failed("Codex refused the first turn".into()));
+                return Err(refused("Codex refused the first turn"));
             }
+            let started_thread = self.starts_before_pause;
             if let Some((started, proceed)) = self.pause.lock().unwrap().take() {
+                if started_thread {
+                    started_session(&Target::new(SessionKind::Codex, THREAD), None);
+                }
                 started.send(()).unwrap();
                 proceed.recv().unwrap();
             }
             let launched = self.launched.lock().unwrap();
             if self.refuse {
-                return Err(LaunchError::Failed("Codex refused the first turn".into()));
+                return Err(refused("Codex refused the first turn"));
             }
             // A thread of its own for each launch.
-            let thread = format!("{}{:012x}", &THREAD[..24], launched.len());
+            let thread = if started_thread {
+                THREAD.to_string()
+            } else {
+                format!("{}{:012x}", &THREAD[..24], launched.len())
+            };
             Ok(Launched {
                 target: Target::new(SessionKind::Codex, thread),
                 process: None,
@@ -341,8 +437,13 @@ mod tests {
         }
     }
 
+    mod delegate_approvals;
+    mod gate_credential;
+    mod launch_gate;
+    mod leader_approvals;
     mod lifecycle_failures;
     mod native_sender;
+    mod owner_credit;
     mod owner_framing;
     mod owner_turns;
     mod release_inventory;
@@ -350,6 +451,7 @@ mod tests {
     mod requester_approvals;
     mod restart_reasons;
     mod session_end;
+    mod spawned_binding;
     mod unanswered_register;
 
     #[tokio::test]
@@ -400,6 +502,78 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        core.stop_spawn_node().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_sync_cannot_replace_a_newer_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                .unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("app-data"),
+            env: Default::default(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let (calls, called) = std::sync::mpsc::channel();
+        let (proceed, paused) = std::sync::mpsc::channel();
+        let spawner = Arc::new(FakeSpawner {
+            available_calls: Mutex::new(Some(calls)),
+            pause_first_available: Mutex::new(Some(paused)),
+            ..Default::default()
+        });
+        let plugins = crate::relay::daemon::Plugins {
+            spawner,
+            ..crate::relay::daemon::Plugins::default()
+        };
+        let (core, _signals) = Core::with_plugins(config, plugins);
+        core.store
+            .update(|store| store.accept_spawns = Some(true))
+            .unwrap();
+        let workspace = |key: &str| Workspace {
+            key: Secret::new(key),
+            base_url: "http://localhost:9".into(),
+            workspace_id: None,
+            source: Default::default(),
+            control_url: None,
+            gate_url: None,
+        };
+        *core.workspace.lock().unwrap() = Some(workspace("rk_live_before"));
+
+        let stale = tokio::spawn({
+            let core = core.clone();
+            async move { core.sync_spawn_node().await }
+        });
+        called.recv_timeout(Duration::from_secs(1)).unwrap();
+        *core.workspace.lock().unwrap() = Some(workspace("rk_live_after"));
+        let fresh = tokio::spawn({
+            let core = core.clone();
+            async move { core.sync_spawn_node().await }
+        });
+
+        // Before the fix, the fresh pass reaches `available` and starts the
+        // new node while the stale pass is paused. With serialization before
+        // the snapshot, it waits without reading any workspace state.
+        let _ = called.recv_timeout(Duration::from_millis(200));
+        proceed.send(()).unwrap();
+        stale.await.unwrap();
+        fresh.await.unwrap();
+
+        assert_eq!(
+            core.spawn_node
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .config()
+                .workspace_key,
+            Secret::new("rk_live_after")
+        );
         core.stop_spawn_node().await;
     }
 
@@ -525,6 +699,9 @@ mod tests {
             name: name.into(),
             task: "Fix CI".into(),
             directory: None,
+            fork_from: None,
+            approval_profile: None,
+            launch_credential: None,
         }
     }
 
@@ -1057,6 +1234,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spawn_profile_can_keep_prompts_on_but_cannot_elevate_past_the_owner_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let mut interactive = request("interactive");
+        interactive.approval_profile = Some(wire::ApprovalProfile::Interactive);
+        let answer = core.clone().answer_spawn(link, interactive).await;
+        assert_eq!(answer["output"]["ready"], true);
+        let _ = frames.await.unwrap();
+        assert!(!spawner.launched.lock().unwrap()[0].full_access);
+        assert_eq!(
+            core.store.read(|store| store.registrations[0]
+                .spawn
+                .as_ref()
+                .and_then(|spawn| spawn.approval_profile)),
+            Some(wire::ApprovalProfile::Interactive)
+        );
+
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(false))
+            .unwrap();
+        let (link, _sent) = NodeLink::detached(node());
+        let mut elevated = request("elevated");
+        elevated.approval_profile = Some(wire::ApprovalProfile::FullAccess);
+        let refused = core.clone().answer_spawn(link, elevated).await;
+        assert!(refused["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("spawn_full_access_disabled")));
+        assert_eq!(spawner.launched.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_spawn_is_refused_when_turned_off_taken_or_failed_to_launch() {
         let home = tempfile::tempdir().unwrap();
         let spawner = Arc::new(FakeSpawner {
@@ -1070,9 +1282,11 @@ mod tests {
         let frames = relaycast(link.clone(), sent);
         let failed = core.clone().answer_spawn(link, request("w2")).await;
         CoreHost(Arc::downgrade(&core)).sent(&failed);
+        // A harness that is here but did not start may start when asked
+        // again: not reported as one this node does not provide.
         assert_eq!(
             failed["error"],
-            "spawn_harness_unavailable: Codex refused the first turn"
+            "spawn_failed: Codex refused the first turn"
         );
         let frames = frames.await.unwrap();
         assert_eq!(frames[1]["type"], "agent.deregister");
@@ -1096,6 +1310,33 @@ mod tests {
         let (link, _sent) = NodeLink::detached(node());
         let off = core.clone().answer_spawn(link, request("w4")).await;
         assert!(off["error"].as_str().unwrap().starts_with("spawn_disabled"));
+    }
+
+    #[tokio::test]
+    async fn only_a_harness_that_is_not_here_is_reported_unavailable() {
+        for (unavailable, error) in [
+            (false, "spawn_failed: Codex refused the first turn"),
+            (
+                true,
+                "spawn_harness_unavailable: Codex refused the first turn",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let spawner = Arc::new(FakeSpawner {
+                refuse: true,
+                unavailable,
+                ..FakeSpawner::default()
+            });
+            let core = core(home.path(), spawner.clone());
+            let (link, sent) = NodeLink::detached(node());
+            let frames = relaycast(link.clone(), sent);
+            let failed = core.clone().answer_spawn(link, request("w1")).await;
+            CoreHost(Arc::downgrade(&core)).sent(&failed);
+            assert_eq!(failed["error"], error);
+            // Either way the agent is taken back off the node.
+            assert_eq!(frames.await.unwrap()[1]["type"], "agent.deregister");
+            assert!(core.store.read(|store| store.registrations.is_empty()));
+        }
     }
 
     // Windows has no mode bits to make a folder unreadable with.
@@ -1614,8 +1855,10 @@ mod tests {
     fn interrupted(name: &str, registered: bool, target: Option<Target>) -> intents::Intent {
         intents::Intent {
             invocation_id: format!("inv_{name}"),
+            gate_launch: false,
             name: name.into(),
             harness: codex::ID,
+            approval_profile: None,
             node_id: node().node_id,
             node_name: node().node_name,
             title: "Fix CI".into(),
@@ -1634,8 +1877,10 @@ mod tests {
             token: registered
                 .then(|| crate::relay::workspace::Secret::new(format!("at_live_{name}"))),
             requester: None,
+            launcher: None,
             target,
             process: None,
+            control_url: None,
         }
     }
 
@@ -1912,6 +2157,8 @@ mod tests {
             base_url: "http://localhost:9".into(),
             workspace_id: id.map(str::to_string),
             source: Default::default(),
+            control_url: None,
+            gate_url: None,
         };
         let mut intent = interrupted("w1", true, None);
         intent.workspace_id = Some("rw_1".into());
@@ -2059,6 +2306,12 @@ mod tests {
             assert!(change(bad.clone()).is_err(), "{bad}");
         }
         assert_eq!(core.settings()["spawn_allow_teammates"], false);
+        assert_eq!(
+            core.spawn_advertisement(&[codex::ID], &[])
+                .configured
+                .recent_folders,
+            None
+        );
         let settings = core
             .set_settings(
                 json!({"spawn_max_agents": 3, "spawn_billing_codex": "subscription",
@@ -2086,6 +2339,7 @@ mod tests {
         assert_eq!(advertised.configured.max_agents, 3);
         assert!(advertised.configured.teammates);
         assert_eq!(advertised.configured.repositories, ["AgentWorkforce/relay"]);
+        assert_eq!(advertised.configured.recent_folders, Some(Vec::new()));
         assert_eq!(
             advertised.configured.harnesses[0].billing,
             Billing::Subscription
@@ -2118,6 +2372,60 @@ mod tests {
             assert_eq!(store.spawn_billing_codex, None);
             assert_eq!(store.spawn_repositories, None);
         });
+    }
+
+    /// Control's one-time launch credential never reaches the launched
+    /// agent's environment and nothing the node writes keeps it. Without a
+    /// relaygate URL the node has nowhere to present it, so it drops it.
+    #[tokio::test]
+    async fn a_launch_credential_never_reaches_the_agent_and_is_never_written() {
+        const CREDENTIAL: &str = "sh_lt_fixture_one_time_launch";
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+        observed(&core);
+        let frame = json!({"v": 1, "type": "action.invoke", "invocation_id": "inv_lc1",
+            "action": "spawn:codex", "caller_id": "agent_lead",
+            "input": {"name": "lc1", "task": "build it", "launch_credential": CREDENTIAL}});
+        let Some(Ok(Invoke::Spawn(request))) = wire::invoke(&frame) else {
+            panic!("not a spawn")
+        };
+        let (link, sent) = NodeLink::detached(node());
+        let _frames = relaycast(link.clone(), sent);
+        let answer = core.clone().answer_spawn(link, request).await;
+        assert!(!answer.to_string().contains(CREDENTIAL));
+        named(&core, "lc1");
+
+        let frame = json!({"v": 1, "type": "action.invoke", "invocation_id": "inv_lc2",
+            "action": "spawn:codex", "caller_id": "agent_lead",
+            "input": {"name": "lc2", "task": "build it"}});
+        let Some(Ok(Invoke::Spawn(request))) = wire::invoke(&frame) else {
+            panic!("not a spawn")
+        };
+        let (link, sent) = NodeLink::detached(node());
+        let _frames = relaycast(link.clone(), sent);
+        core.clone().answer_spawn(link, request).await;
+        assert_eq!(*spawner.credentials.lock().unwrap(), [None, None]);
+        core.store.flush().unwrap();
+        let mut folders = vec![home.path().to_path_buf()];
+        let mut files = 0;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    files += 1;
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(
+                        !text.contains("sh_lt_") && !text.contains("rg_"),
+                        "{} keeps a launch credential or relaygate token",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(files > 0, "the node wrote nothing to inspect");
     }
 
     #[tokio::test]

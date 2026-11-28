@@ -52,6 +52,10 @@ pub struct LocalSession {
     /// Whether the session can take a message now; a registered session
     /// discovery no longer finds is listed with `false`.
     pub live: bool,
+    /// Registration/transport presence is not proof that the model can
+    /// receive a message. Absent on older cores and when no wait is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_wait: Option<String>,
     /// Whether discovery found the session's process on this computer:
     /// `false` for a registered session that has ended. A session that runs
     /// but is not `live` cannot take a message yet (a Grok TUI without its
@@ -174,11 +178,15 @@ pub struct LocalAgent {
     pub address: String,
     pub target: Target,
     pub title: String,
+    /// The repository (`owner/name`) the agent's session is in, when
+    /// `auto_join_repositories` named it at registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// ISO-8601, seconds precision.
     pub registered_at: String,
     pub added_by_session: bool,
     /// `true` always answers, `false` never, `null` only when the session
-    /// cannot answer itself.
+    /// cannot answer itself; for Pi and Oh My Pi sessions `null` never.
     pub reply_with_final_answer: Option<bool>,
     pub webhook: Option<AgentWebhook>,
     pub integrations: Vec<AgentIntegration>,
@@ -278,7 +286,8 @@ pub struct TestMessageSent {
 pub struct ReplySettingParams {
     pub name: String,
     /// `true` always answers, `false` never, `null` only when the session
-    /// cannot answer itself. Required.
+    /// cannot answer itself; for Pi and Oh My Pi sessions `null` never.
+    /// Required.
     #[serde(deserialize_with = "present")]
     #[schemars(schema_with = "nullable::<bool>", required)]
     pub enabled: Option<bool>,
@@ -328,8 +337,10 @@ pub struct IntegrationChange {
 
 mod settings;
 pub use settings::{
-    history_retention, AgentSettingsChange, ClaudeConfigDir, ClaudeConfigDirChange, SettingsChange,
-    SettingsValues, SpawnHarnessSettings, TrustedWorkspaceMember,
+    history_retention, AgentSettingsChange, ClaudeConfigDir, ClaudeConfigDirChange,
+    OrganizationPolicyState, QuestionCoverage, QuestionCoverageState, SettingsChange,
+    SettingsValues, SpawnHarnessSettings, TrustedWorkspaceMember, WorkspaceLeader,
+    WorkspaceLeaders,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]

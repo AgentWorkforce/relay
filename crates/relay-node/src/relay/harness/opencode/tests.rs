@@ -144,6 +144,7 @@ fn launch(directory: &Path, full_access: bool) -> Launch {
         full_access,
         message_id: "spawn-inv_o1".into(),
         session_id: SPAWN.into(),
+        fork: None,
     }
 }
 
@@ -688,8 +689,10 @@ fn a_session_the_registry_cannot_prove_ends_its_server() {
 fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
         invocation_id: "inv_o1".into(),
+        gate_launch: false,
         name: "o1".into(),
         harness: ID,
+        approval_profile: None,
         node_id: "node_desktop_1".into(),
         node_name: "mac-desktop".into(),
         title: "Fix CI".into(),
@@ -707,8 +710,10 @@ fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
         agent_id: None,
         token: None,
         requester: None,
+        launcher: None,
         target,
         process,
+        control_url: None,
     }
 }
 

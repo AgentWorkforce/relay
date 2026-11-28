@@ -9,7 +9,7 @@ use crate::platform::fs::{create_private_dir, write_atomic};
 use crate::relay::client;
 use crate::relay::cloud_http;
 use crate::relay::codex::processes::needs_probe_reply_client;
-use crate::relay::connect_presence::{read_cloud_roster, RosterEntry};
+use crate::relay::connect_presence::{read_cloud_expiry, read_cloud_roster, RosterEntry};
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::{self, Decision, MessageRef};
 use crate::relay::delivery::{preview, DeliveryActivity, DeliveryOutcome, DeliverySettlement};
@@ -93,11 +93,33 @@ pub trait ConnectJoinClient: Send + Sync + 'static {
 
     /// Reads the public invite after Relaycast rejects this Connect's token,
     /// distinguishing a destroyed workspace from a transient auth failure.
-    fn availability(&self, connect_id: &str) -> Result<ConnectAvailability, OutboundError>;
+    fn availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError>;
 
     /// Reads Cloud's participant-authenticated roster, the one source of
     /// presence a participant token may read.
-    fn roster(&self, connect_id: &str, token: &Secret) -> Result<Vec<RosterEntry>, OutboundError>;
+    fn roster(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+    ) -> Result<Vec<RosterEntry>, OutboundError>;
+
+    /// Cloud's current expiry for this Connect, read with the participant
+    /// token. Asked only once the expiry saved at join has passed, because a
+    /// host may have extended the room since. `Ok(None)` means Cloud gave no
+    /// readable expiry, and the saved one stands.
+    fn expiry(
+        &self,
+        _site: &str,
+        _connect_id: &str,
+        _token: &Secret,
+    ) -> Result<Option<String>, OutboundError> {
+        Ok(None)
+    }
 }
 
 pub struct CloudJoinClient;
@@ -168,14 +190,35 @@ const CONNECT_JOIN_OVERRIDE: &str = "AGENT_RELAY_CONNECT_JOIN_BASE_URL";
 pub(crate) const CONNECT_PRESENCE_HEADER: (&str, &str) =
     ("X-Agent-Relay-Connect-Presence", "session");
 
+/// The public Agent Relay site. Its Connect invitations are open to any
+/// build, including one made for a self-hosted site: a guest needs no
+/// account there, and its participant token is scoped to the one room.
+pub(crate) const PUBLIC_CONNECT_SITE: &str = "https://agentrelay.com";
+
+/// The site whose Cloud issued a Connect link: this build's own site for a
+/// bare id or one of its links, or [`PUBLIC_CONNECT_SITE`] for a public
+/// invitation. Any other origin is refused, so a pasted link cannot point
+/// this desktop at an arbitrary host.
+pub(crate) fn connect_site(link: &str) -> Option<&'static str> {
+    connect_site_for(link, crate::relay::links::built_in_site_url())
+}
+
+/// [`connect_site`] for a build made for `built_in`.
+fn connect_site_for<'a>(link: &str, built_in: &'a str) -> Option<&'a str> {
+    if !link.contains("://") {
+        return Some(built_in);
+    }
+    let origin = url::Url::parse(link).ok()?.origin();
+    [built_in, PUBLIC_CONNECT_SITE]
+        .into_iter()
+        .find(|site| url::Url::parse(site).is_ok_and(|site| site.origin() == origin))
+}
+
 pub(crate) fn connect_id(link: &str) -> Option<String> {
     let id = if link.contains("://") {
-        // An invite link is one this build's site issued.
+        // An invite link is one this build's site, or the public site, issued.
+        connect_site(link)?;
         let url = url::Url::parse(link).ok()?;
-        let site = url::Url::parse(crate::relay::links::built_in_site_url()).ok()?;
-        if url.origin() != site.origin() {
-            return None;
-        }
         let parts: Vec<_> = url
             .path_segments()?
             .filter(|part| !part.is_empty())
@@ -196,7 +239,7 @@ pub(crate) fn connect_id(link: &str) -> Option<String> {
     .then_some(id)
 }
 
-fn cloud_join_url(id: &str, debug_override: Option<&str>) -> String {
+fn cloud_join_url(site: &str, id: &str, debug_override: Option<&str>) -> String {
     if let Some(base) = debug_override.and_then(|base| {
         let url = url::Url::parse(base).ok()?;
         let loopback = match url.host()? {
@@ -214,22 +257,19 @@ fn cloud_join_url(id: &str, debug_override: Option<&str>) -> String {
     }) {
         return format!("{base}/cloud/connect/{id}/join");
     }
-    format!(
-        "{}/cloud/connect/{id}/join",
-        crate::relay::links::built_in_site_url()
-    )
+    format!("{}/cloud/connect/{id}/join", site.trim_end_matches('/'))
 }
 
-fn cloud_roster_url(id: &str, debug_override: Option<&str>) -> String {
-    let join = cloud_join_url(id, debug_override);
+fn cloud_roster_url(site: &str, id: &str, debug_override: Option<&str>) -> String {
+    let join = cloud_join_url(site, id, debug_override);
     format!("{}/participants", join.trim_end_matches("/join"))
 }
 
-fn cloud_invite_url(id: &str, debug_override: Option<&str>) -> String {
-    if let Some(join) = cloud_join_url(id, debug_override).strip_suffix("/join") {
+fn cloud_invite_url(site: &str, id: &str, debug_override: Option<&str>) -> String {
+    if let Some(join) = cloud_join_url(site, id, debug_override).strip_suffix("/join") {
         return join.replace("/cloud/connect/", "/connect/");
     }
-    format!("{}/connect/{id}", crate::relay::links::built_in_site_url())
+    format!("{}/connect/{id}", site.trim_end_matches('/'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,9 +331,9 @@ impl ConnectJoinClient for CloudJoinClient {
         host_claim: Option<&str>,
         idempotency_key: &str,
     ) -> Result<JoinResponse, OutboundError> {
-        let id = connect_id(link).ok_or_else(|| {
-            OutboundError::new(400, "invalid_link", "Use a Relay Connect link or id.")
-        })?;
+        let invalid = || OutboundError::new(400, "invalid_link", "Use a Relay Connect link or id.");
+        let id = connect_id(link).ok_or_else(invalid)?;
+        let site = connect_site(link).ok_or_else(invalid)?;
         // Shipped release builds have exactly one destination. Debug builds
         // may point at a loopback join handler for an accountless end-to-end
         // against real Relaycast without waiting for a Cloud deployment.
@@ -301,7 +341,7 @@ impl ConnectJoinClient for CloudJoinClient {
         let debug_override = std::env::var(CONNECT_JOIN_OVERRIDE).ok();
         #[cfg(not(debug_assertions))]
         let debug_override: Option<String> = None;
-        let url = cloud_join_url(&id, debug_override.as_deref());
+        let url = cloud_join_url(site, &id, debug_override.as_deref());
         let mut body = json!({});
         if let Some(name) = name {
             body["agent_name"] = json!(name);
@@ -312,21 +352,30 @@ impl ConnectJoinClient for CloudJoinClient {
         join_at(&url, &id, &body, idempotency_key)
     }
 
-    fn roster(&self, connect_id: &str, token: &Secret) -> Result<Vec<RosterEntry>, OutboundError> {
+    fn roster(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+    ) -> Result<Vec<RosterEntry>, OutboundError> {
         #[cfg(debug_assertions)]
         let debug_override = std::env::var(CONNECT_JOIN_OVERRIDE).ok();
         #[cfg(not(debug_assertions))]
         let debug_override: Option<String> = None;
-        let url = cloud_roster_url(connect_id, debug_override.as_deref());
+        let url = cloud_roster_url(site, connect_id, debug_override.as_deref());
         read_cloud_roster(&url, connect_id, token)
     }
 
-    fn availability(&self, connect_id: &str) -> Result<ConnectAvailability, OutboundError> {
+    fn availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError> {
         #[cfg(debug_assertions)]
         let debug_override = std::env::var(CONNECT_JOIN_OVERRIDE).ok();
         #[cfg(not(debug_assertions))]
         let debug_override: Option<String> = None;
-        let url = cloud_invite_url(connect_id, debug_override.as_deref());
+        let url = cloud_invite_url(site, connect_id, debug_override.as_deref());
         let answer = cloud_http::send_blocking_with_headers(
             "GET",
             &url,
@@ -392,17 +441,50 @@ impl ConnectJoinClient for CloudJoinClient {
             ),
         ))
     }
+
+    fn expiry(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+    ) -> Result<Option<String>, OutboundError> {
+        #[cfg(debug_assertions)]
+        let debug_override = std::env::var(CONNECT_JOIN_OVERRIDE).ok();
+        #[cfg(not(debug_assertions))]
+        let debug_override: Option<String> = None;
+        let url = cloud_roster_url(site, connect_id, debug_override.as_deref());
+        read_cloud_expiry(&url, connect_id, token)
+    }
 }
 
-/// Stable across a repeat of the same local join, while keeping the session
-/// identity and host claim out of the public request header.
+/// A join on this build's own site.
+#[cfg(test)]
 pub(crate) fn join_request_hash(
     connect_id: &str,
     name: Option<&str>,
     host_claim: Option<&str>,
 ) -> String {
-    let request = serde_json::to_vec(&("relay-connect-join:v1", connect_id, name, host_claim))
-        .unwrap_or_default();
+    join_request_hash_at(None, connect_id, name, host_claim)
+}
+
+/// Stable across a repeat of the same local join, while keeping the session
+/// identity and host claim out of the public request header. `cloud_site` is
+/// the Connect's site when it is not this build's own. A join on this build's
+/// own site (`None`) keeps the original fingerprint, so a pending attempt
+/// saved before sites were recorded is still retried with its idempotency key.
+pub(crate) fn join_request_hash_at(
+    cloud_site: Option<&str>,
+    connect_id: &str,
+    name: Option<&str>,
+    host_claim: Option<&str>,
+) -> String {
+    let request = match cloud_site {
+        None => serde_json::to_vec(&("relay-connect-join:v1", connect_id, name, host_claim)),
+        Some(site) => {
+            serde_json::to_vec(&("relay-connect-join:v2", site, connect_id, name, host_claim))
+        }
+    }
+    .unwrap_or_default();
     let digest = Sha256::digest(request);
     format!("{digest:x}")
 }
@@ -424,6 +506,12 @@ pub struct ConnectSession {
     /// Their role remains unknown until Cloud includes it in a join response.
     #[serde(default)]
     pub observed_participants: Vec<String>,
+    /// The site whose Cloud issued this Connect, when it is not this build's
+    /// own: a public invitation joined from a self-hosted build. Roster,
+    /// availability and expiry reads go back to it. Absent in sessions saved
+    /// before this field, which were all this build's site's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_site: Option<String>,
 }
 
 impl ConnectSession {
@@ -456,7 +544,28 @@ impl ConnectSession {
             base_url: join.participant.relay_base_url,
             participants: join.participants,
             observed_participants: Vec::new(),
+            cloud_site: None,
         })
+    }
+
+    /// Records the site that issued the joined link, when it is not this
+    /// build's own.
+    pub fn issued_by(self, site: &str) -> Self {
+        self.issued_by_for(site, crate::relay::links::built_in_site_url())
+    }
+
+    fn issued_by_for(mut self, site: &str, built_in: &str) -> Self {
+        self.cloud_site = (site != built_in).then(|| site.into());
+        self
+    }
+
+    /// The site to read this Connect's roster, availability and expiry from.
+    pub fn site(&self) -> &str {
+        self.site_for(crate::relay::links::built_in_site_url())
+    }
+
+    fn site_for<'a>(&'a self, built_in: &'a str) -> &'a str {
+        self.cloud_site.as_deref().unwrap_or(built_in)
     }
 
     pub fn expired(&self) -> bool {
@@ -467,6 +576,10 @@ impl ConnectSession {
     fn valid(&self) -> bool {
         self.target.is_valid()
             && connect_id(&self.connect_id).as_deref() == Some(self.connect_id.as_str())
+            && self
+                .cloud_site
+                .as_deref()
+                .is_none_or(|site| site == PUBLIC_CONNECT_SITE)
             && DateTime::parse_from_rfc3339(&self.expires_at).is_ok()
             && cloud_http::sendable(&self.base_url)
             && !self.agent_name.is_empty()
@@ -686,6 +799,32 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// How long past its saved expiry a joined Connect stays open while Cloud
+/// cannot confirm whether the host extended it.
+pub(crate) const CONNECT_EXPIRY_GRACE_MS: i64 = 15 * 60 * 1000;
+
+/// How long a credential whose expiry Cloud could not confirm waits before
+/// it is asked again.
+pub(crate) const CONNECT_EXPIRY_RETRY_MS: i64 = 60 * 1000;
+
+/// Cloud's answer that a Connect is over.
+fn terminal_connect_error(error: &OutboundError) -> bool {
+    matches!(error.status, 404 | 410)
+        && matches!(
+            error.code.as_str(),
+            "connect_not_found" | "connect_ended" | "connect_expired"
+        )
+}
+
+/// What [`Core::confirm_connect_expiry`] found.
+#[derive(Debug)]
+pub(crate) enum ExpiryCheck {
+    /// Still open; the session carries any later expiry Cloud reported.
+    Open(Box<ConnectSession>),
+    /// Over, with the code to close it under.
+    Gone(String),
+}
+
 pub struct ConnectState {
     path: PathBuf,
     pub sessions: HashMap<String, ConnectSession>,
@@ -711,6 +850,10 @@ pub struct ConnectState {
     /// `None` until a pass completes. Only a running session's credential
     /// is used, so Relaycast presence follows the session.
     live_targets: Option<HashSet<String>>,
+    /// Agent id to when Cloud may next be asked for the expiry of a
+    /// credential whose last expiry check could not reach it. In memory only:
+    /// a restart asks again at once.
+    expiry_retry_after_ms: HashMap<String, i64>,
 }
 
 impl ConnectState {
@@ -793,6 +936,7 @@ impl ConnectState {
             last_heartbeat_ms: HashMap::new(),
             inbox_reads: Default::default(),
             live_targets: None,
+            expiry_retry_after_ms: HashMap::new(),
         }
     }
 
@@ -840,6 +984,54 @@ impl ConnectState {
         };
         let bytes = serde_json::to_vec(&snapshot)?;
         write_atomic(&self.path, &bytes)
+    }
+
+    /// Whether an expiry check of `agent_id` that could not reach Cloud is
+    /// still waiting out its pause at `now_ms`.
+    pub(crate) fn expiry_retry_pending(&self, agent_id: &str, now_ms: i64) -> bool {
+        self.expiry_retry_after_ms
+            .get(agent_id)
+            .is_some_and(|after| *after > now_ms)
+    }
+
+    /// Records when Cloud may next be asked for `agent_id`'s expiry, or
+    /// clears the pause once Cloud answered.
+    pub(crate) fn record_expiry_check(&mut self, agent_id: &str, retry_after_ms: Option<i64>) {
+        match retry_after_ms {
+            Some(after) => {
+                self.expiry_retry_after_ms
+                    .insert(agent_id.to_owned(), after);
+            }
+            None => {
+                self.expiry_retry_after_ms.remove(agent_id);
+            }
+        }
+    }
+
+    /// Records a later Cloud expiry for a joined Connect, when the session
+    /// at `target` is still the credential `agent_id`.
+    pub(crate) fn set_expiry(
+        &mut self,
+        target: &Target,
+        agent_id: &str,
+        expires_at: &str,
+    ) -> std::io::Result<Option<ConnectSession>> {
+        let key = target.key();
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        if session.agent_id != agent_id {
+            return Ok(None);
+        }
+        let previous = std::mem::replace(&mut session.expires_at, expires_at.to_owned());
+        let updated = session.clone();
+        if let Err(error) = self.persist() {
+            if let Some(session) = self.sessions.get_mut(&key) {
+                session.expires_at = previous;
+            }
+            return Err(error);
+        }
+        Ok(Some(updated))
     }
 
     pub fn insert(&mut self, session: ConnectSession) -> std::io::Result<()> {
@@ -1290,28 +1482,33 @@ impl ConnectState {
     /// Cancels terminal-queue handoffs before exposing a restarted core.
     /// Expired sessions are deliberately loaded above so their target and
     /// pending message ids remain available for this startup reconciliation.
+    /// Startup reconciliation of joined sessions whose saved expiry passed
+    /// while the core was stopped. A host may have extended the room
+    /// meanwhile, and only Cloud knows, so no session is closed here: the
+    /// first poll confirms each with Cloud (`Core::confirm_connect_expiry`)
+    /// before it reads, injects or settles anything for it, and closes it,
+    /// with the expired-room notice, only when Cloud says it is over, or when
+    /// Cloud cannot answer and the session is past [`CONNECT_EXPIRY_GRACE_MS`].
+    /// A session already past that grace has its unaccepted terminal handoffs
+    /// cancelled now, so none becomes a turn before Cloud answers; their
+    /// ledger entries stay, so a room Cloud says was extended gets them
+    /// handed over again.
     pub(crate) fn reconcile_expired(&mut self, injector: &dyn crate::relay::inject::Injector) {
+        let now = Utc::now().timestamp_millis();
         let expired: Vec<_> = self
             .sessions
             .values()
-            .filter(|session| session.expired())
+            .filter(|session| {
+                DateTime::parse_from_rfc3339(&session.expires_at)
+                    .map(|at| now - at.timestamp_millis() > CONNECT_EXPIRY_GRACE_MS)
+                    .unwrap_or(true)
+            })
             .cloned()
             .collect();
         for session in expired {
-            let pending = self.cancellable_pending_for(&session.agent_id);
-            if self
-                .remove(&session.target, Some(&session.agent_id))
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                continue;
-            }
-            for message_id in pending {
+            for message_id in self.cancellable_pending_for(&session.agent_id) {
                 injector.cancel_connect(&session.target, &message_id);
             }
-            let (message_id, text) = connect_notice(&session, "connect_expired");
-            let _ = injector.inject_connect(&session.target, &message_id, text);
         }
     }
 
@@ -1416,9 +1613,92 @@ impl Core {
         let client = self.plugins.connect_cloud.clone();
         let connect_id = session.connect_id.clone();
         let id = connect_id.clone();
-        tokio::task::spawn_blocking(move || client.availability(&id))
+        let site = session.site().to_owned();
+        tokio::task::spawn_blocking(move || client.availability(&site, &id))
             .await
             .unwrap_or_else(|_| Err(connect_internal_error("availability", &connect_id)))
+    }
+
+    /// Whether a joined Connect whose saved expiry has passed is really over.
+    /// A host can extend a room after its participants joined, and only
+    /// Cloud's clock decides when it ends, so the saved expiry is confirmed
+    /// with Cloud's roster before the credential is closed. A later expiry is
+    /// saved and the session stays open. When Cloud cannot be reached the
+    /// session stays open for [`CONNECT_EXPIRY_GRACE_MS`] past its saved
+    /// expiry and is then closed, as before.
+    pub(crate) async fn confirm_connect_expiry(&self, session: &ConnectSession) -> ExpiryCheck {
+        // Callers hold the credential's `connect:<agent_id>` lock, so checks
+        // of one credential never overlap. Their snapshot may still predate a
+        // check that extended it, so decide on the saved session.
+        let saved = self
+            .connect
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&session.target.key())
+            .filter(|saved| saved.agent_id == session.agent_id)
+            .cloned();
+        let Some(session) = saved else {
+            // Left or replaced meanwhile: nothing of this credential remains.
+            return ExpiryCheck::Gone("connect_ended".into());
+        };
+        if !session.expired() {
+            return ExpiryCheck::Open(Box::new(session));
+        }
+        let now = Utc::now();
+        let past_grace = DateTime::parse_from_rfc3339(&session.expires_at)
+            .map(|at| now.timestamp_millis() - at.timestamp_millis() > CONNECT_EXPIRY_GRACE_MS)
+            .unwrap_or(true);
+        // While Cloud is unreachable, ask again only after a pause, so a
+        // locally expired credential cannot hold up every poll for the whole
+        // grace period with a lookup that times out.
+        if !past_grace
+            && self
+                .connect
+                .lock()
+                .unwrap()
+                .expiry_retry_pending(&session.agent_id, now.timestamp_millis())
+        {
+            return ExpiryCheck::Open(Box::new(session));
+        }
+        let client = self.plugins.connect_cloud.clone();
+        let connect_id = session.connect_id.clone();
+        let token = session.token.clone();
+        let site = session.site().to_owned();
+        let answer = tokio::task::spawn_blocking(move || client.expiry(&site, &connect_id, &token))
+            .await
+            .unwrap_or_else(|_| Err(connect_internal_error("expiry", &session.connect_id)));
+        let now = Utc::now();
+        let unreachable = matches!(&answer, Err(error) if !terminal_connect_error(error));
+        self.connect.lock().unwrap().record_expiry_check(
+            &session.agent_id,
+            unreachable.then(|| now.timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
+        );
+        match answer {
+            Ok(Some(at))
+                if DateTime::parse_from_rfc3339(&at)
+                    .is_ok_and(|at| at.with_timezone(&Utc) > now) =>
+            {
+                let updated = self.connect.lock().unwrap().set_expiry(
+                    &session.target,
+                    &session.agent_id,
+                    &at,
+                );
+                match updated {
+                    Ok(Some(updated)) => ExpiryCheck::Open(Box::new(updated)),
+                    Ok(None) => ExpiryCheck::Gone("connect_ended".into()),
+                    Err(_) => {
+                        let mut extended = session.clone();
+                        extended.expires_at = at;
+                        ExpiryCheck::Open(Box::new(extended))
+                    }
+                }
+            }
+            Ok(_) => ExpiryCheck::Gone("connect_expired".into()),
+            Err(error) if terminal_connect_error(&error) => ExpiryCheck::Gone(error.code),
+            Err(_) if past_grace => ExpiryCheck::Gone("connect_expired".into()),
+            Err(_) => ExpiryCheck::Open(Box::new(session)),
+        }
     }
 
     pub(crate) fn close_connect(&self, session: &ConnectSession, code: &str) -> bool {
@@ -1478,10 +1758,13 @@ impl Core {
             {
                 continue;
             }
-            if session.expired() {
-                self.close_connect(&session, "connect_expired");
-                continue;
-            }
+            let session = match self.confirm_connect_expiry(&session).await {
+                ExpiryCheck::Open(session) => *session,
+                ExpiryCheck::Gone(code) => {
+                    self.close_connect(&session, &code);
+                    continue;
+                }
+            };
             // Every request with this credential refreshes its Relaycast
             // presence, so a session that is gone is neither heartbeated nor
             // read: its participants see it offline and its messages wait on
@@ -1687,18 +1970,34 @@ impl Core {
                         let probe = match needs_probe {
                             Some(known) => known,
                             None => {
-                                let known = session.target.kind == SessionKind::Codex && {
-                                    let thread = session.target.id.clone();
-                                    let processes = self.plugins.processes.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        needs_probe_reply_client(
-                                            processes.as_ref(),
-                                            current_uid(),
-                                            &thread,
-                                        )
-                                    })
-                                    .await
-                                    .unwrap_or(false)
+                                let known = match session.target.kind {
+                                    SessionKind::Codex => {
+                                        let thread = session.target.id.clone();
+                                        let processes = self.plugins.processes.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            needs_probe_reply_client(
+                                                processes.as_ref(),
+                                                current_uid(),
+                                                &thread,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(false)
+                                    }
+                                    // A Cursor editor conversation, as its
+                                    // other reply commands do.
+                                    SessionKind::CursorCli => {
+                                        let target = session.target.clone();
+                                        let injector = self.plugins.injector.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            injector
+                                                .relay_socket(&target)
+                                                .is_some_and(|(_, probe)| probe)
+                                        })
+                                        .await
+                                        .unwrap_or(false)
+                                    }
+                                    _ => false,
                                 };
                                 *needs_probe.insert(known)
                             }
@@ -2121,24 +2420,52 @@ mod tests {
         assert!(direct_cli.contains("[reply: curl -s --unix-socket"));
     }
 
+    // A Cursor editor conversation's tools are named by
+    // `CURSOR_CONVERSATION_ID`, which Apple's curl hides; a Cursor CLI
+    // session's by the `cursor-agent` holding it, which curl reaches too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_cursor_editor_reply_uses_probe() {
+        let editor = connect_reply_line(
+            Path::new("/tmp/run.sock"),
+            "host",
+            SessionKind::CursorCli,
+            true,
+        )
+        .unwrap();
+        assert!(
+            editor.contains(" connect-send --socket /tmp/run.sock --to host "),
+            "{editor}"
+        );
+        assert!(!editor.contains("curl"), "{editor}");
+        let cli = connect_reply_line(
+            Path::new("/tmp/run.sock"),
+            "host",
+            SessionKind::CursorCli,
+            false,
+        )
+        .unwrap();
+        assert!(cli.contains("[reply: curl -s --unix-socket"), "{cli}");
+    }
+
     #[test]
     fn only_debug_loopback_origins_can_override_the_cloud_join_url() {
+        let site = crate::relay::links::built_in_site_url();
         assert_eq!(
-            cloud_join_url("abc", Some("http://127.0.0.1:4312")),
+            cloud_join_url(site, "abc", Some("http://127.0.0.1:4312")),
             "http://127.0.0.1:4312/cloud/connect/abc/join"
         );
         assert_eq!(
-            cloud_join_url("abc", Some("http://localhost:4312/test/")),
+            cloud_join_url(site, "abc", Some("http://localhost:4312/test/")),
             "http://localhost:4312/test/cloud/connect/abc/join"
         );
         assert_eq!(
-            cloud_invite_url("abc", Some("http://localhost:4312/test/")),
+            cloud_invite_url(site, "abc", Some("http://localhost:4312/test/")),
             "http://localhost:4312/test/connect/abc"
         );
         // Cloud's join response advertises this as `participants_url`.
-        let site = crate::relay::links::built_in_site_url();
         assert_eq!(
-            cloud_roster_url("abc", None),
+            cloud_roster_url(site, "abc", None),
             format!("{site}/cloud/connect/abc/participants")
         );
         for refused in [
@@ -2148,16 +2475,19 @@ mod tests {
             "not a url",
         ] {
             assert_eq!(
-                cloud_join_url("abc", Some(refused)),
+                cloud_join_url(site, "abc", Some(refused)),
                 format!("{site}/cloud/connect/abc/join")
             );
         }
     }
 
     #[test]
-    fn invite_links_are_this_build_s_site_s() {
+    fn invite_links_are_this_build_s_site_s_or_the_public_site_s() {
         let site = crate::relay::links::built_in_site_url();
-        assert_eq!(cloud_invite_url("abc", None), format!("{site}/connect/abc"));
+        assert_eq!(
+            cloud_invite_url(site, "abc", None),
+            format!("{site}/connect/abc")
+        );
         assert_eq!(
             connect_id(&format!("{site}/connect/abc")).as_deref(),
             Some("abc")
@@ -2166,14 +2496,42 @@ mod tests {
             connect_id(&format!("{site}/cloud/connect/abc/join")).as_deref(),
             Some("abc")
         );
+        assert_eq!(connect_site(&format!("{site}/connect/abc")), Some(site));
         assert_eq!(connect_id("abc").as_deref(), Some("abc"));
+        assert_eq!(connect_site("abc"), Some(site));
+        // A public invitation is open to every build, self-hosted ones too.
+        for public in [
+            "https://agentrelay.com/connect/abc",
+            "https://AgentRelay.com:443/connect/abc",
+        ] {
+            assert_eq!(connect_id(public).as_deref(), Some("abc"), "{public}");
+            assert_eq!(connect_site(public), Some(PUBLIC_CONNECT_SITE), "{public}");
+        }
         for other in [
             "https://other.example/connect/abc",
             "http://agentrelay.com/connect/abc",
             "https://agentrelay.com:8443/connect/abc",
+            "https://cast.agentrelay.com/connect/abc",
         ] {
             assert_eq!(connect_id(other), None, "{other}");
+            assert_eq!(connect_site(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_public_invitation_is_read_back_from_the_site_that_issued_it() {
+        assert_eq!(
+            cloud_join_url(PUBLIC_CONNECT_SITE, "abc", None),
+            "https://agentrelay.com/cloud/connect/abc/join"
+        );
+        assert_eq!(
+            cloud_roster_url(PUBLIC_CONNECT_SITE, "abc", None),
+            "https://agentrelay.com/cloud/connect/abc/participants"
+        );
+        assert_eq!(
+            cloud_invite_url(PUBLIC_CONNECT_SITE, "abc", None),
+            "https://agentrelay.com/connect/abc"
+        );
     }
 
     #[test]
@@ -2193,6 +2551,25 @@ mod tests {
         );
         assert!(!first.contains("do-not-leak-this-claim"));
         assert_eq!(first.len(), 64);
+        // A join on this build's own site keeps its original fingerprint; the
+        // same room id, name and claim on another site is another attempt.
+        assert_eq!(
+            join_request_hash_at(
+                None,
+                "connect-1",
+                Some("guest"),
+                Some("do-not-leak-this-claim")
+            ),
+            first
+        );
+        let public = join_request_hash_at(
+            Some(PUBLIC_CONNECT_SITE),
+            "connect-1",
+            Some("guest"),
+            Some("do-not-leak-this-claim"),
+        );
+        assert_ne!(public, first);
+        assert!(!public.contains("do-not-leak-this-claim"));
     }
 
     #[test]
@@ -2274,6 +2651,81 @@ mod tests {
         );
     }
 
+    /// A self-hosted build's site, distinct from [`PUBLIC_CONNECT_SITE`]: in
+    /// an ordinary build the two are the same, which would hide whether the
+    /// issuing site is really kept.
+    const SELF_HOSTED: &str = "https://relay.selfhost.example";
+
+    #[test]
+    fn a_self_hosted_build_accepts_its_own_and_public_invitations_only() {
+        assert_eq!(connect_site_for("abc", SELF_HOSTED), Some(SELF_HOSTED));
+        assert_eq!(
+            connect_site_for("https://relay.selfhost.example/connect/abc", SELF_HOSTED),
+            Some(SELF_HOSTED)
+        );
+        assert_eq!(
+            connect_site_for("https://agentrelay.com/connect/abc", SELF_HOSTED),
+            Some(PUBLIC_CONNECT_SITE)
+        );
+        for other in [
+            "https://other.example/connect/abc",
+            "http://relay.selfhost.example/connect/abc",
+            "https://cast.agentrelay.com/connect/abc",
+        ] {
+            assert_eq!(connect_site_for(other, SELF_HOSTED), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_joined_session_remembers_a_public_issuing_site_across_a_save() {
+        let join: JoinResponse = serde_json::from_value(json!({
+            "connect_id": "connect-1",
+            "task": "Support",
+            "expires_at": "2099-10-01T12:00:00Z",
+            "host": {"person": "Alice", "agent_name": "host"},
+            "participant": {
+                "agent_name": "me",
+                "agent_id": "agent-me",
+                "role": "guest",
+                "token": "at_live_connect",
+                "relay_base_url": "https://cast.agentrelay.com",
+            },
+            "participants": [{"agent_name": "me", "role": "guest"}],
+        }))
+        .unwrap();
+        let target = Target::new(SessionKind::Codex, "01a0c221-6806-7210-af25-97e104b15049");
+
+        // Joined on the build's own site: nothing extra is saved.
+        let own = ConnectSession::from_join(target.clone(), join.clone())
+            .unwrap()
+            .issued_by_for(SELF_HOSTED, SELF_HOSTED);
+        assert_eq!(own.cloud_site, None);
+        assert_eq!(own.site_for(SELF_HOSTED), SELF_HOSTED);
+        assert!(own.valid());
+        // Sessions saved before the field existed read as this build's site.
+        assert!(serde_json::to_value(&own)
+            .unwrap()
+            .get("cloud_site")
+            .is_none());
+
+        // Joined from a public invitation: the public site is saved and read
+        // back after a restart, not the build's own.
+        let public = ConnectSession::from_join(target, join)
+            .unwrap()
+            .issued_by_for(PUBLIC_CONNECT_SITE, SELF_HOSTED);
+        assert_eq!(public.cloud_site.as_deref(), Some(PUBLIC_CONNECT_SITE));
+        assert!(public.valid());
+        let saved: ConnectSession =
+            serde_json::from_value(serde_json::to_value(&public).unwrap()).unwrap();
+        assert_eq!(saved.site_for(SELF_HOSTED), PUBLIC_CONNECT_SITE);
+        assert!(saved.valid());
+
+        // A saved session naming any other site is not trusted.
+        let mut tampered = saved;
+        tampered.cloud_site = Some("https://other.example".into());
+        assert!(!tampered.valid());
+    }
+
     #[test]
     fn status_shows_clouds_current_role_over_the_one_saved_at_join() {
         let session = ConnectSession {
@@ -2301,6 +2753,7 @@ mod tests {
                 },
             ],
             observed_participants: Vec::new(),
+            cloud_site: None,
         };
         let entry = |name: &str, role: Option<&str>| RosterEntry {
             agent_name: name.into(),
@@ -2345,6 +2798,7 @@ mod tests {
                     role: "guest".into(),
                 }],
                 observed_participants: Vec::new(),
+                cloud_site: None,
             })
             .unwrap();
         let saved = state.sessions.get(&target.key()).unwrap().clone();
@@ -2595,6 +3049,68 @@ mod tests {
     }
 
     #[test]
+    fn restart_leaves_a_just_expired_connect_for_cloud_to_confirm() {
+        // The host may have extended the room while this core was stopped;
+        // within the grace the first poll asks Cloud instead.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("app/connect-sessions.json");
+        let target = Target::new(SessionKind::Codex, "01a0c221-6806-7210-af25-97e104b15049");
+        let mut state = ConnectState::load(path.clone());
+        state
+            .insert(ConnectSession {
+                target: target.clone(),
+                connect_id: "extended-connect".into(),
+                task: "Review".into(),
+                expires_at: (Utc::now() - chrono::Duration::minutes(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                host: ConnectHost {
+                    person: "Alice".into(),
+                    agent_name: "host".into(),
+                },
+                agent_name: "guest".into(),
+                agent_id: "agent-guest".into(),
+                role: "guest".into(),
+                token: Secret::new("at_live_connect"),
+                base_url: "https://cast.agentrelay.com".into(),
+                participants: vec![Participant {
+                    agent_name: "guest".into(),
+                    role: "guest".into(),
+                }],
+                observed_participants: Vec::new(),
+                cloud_site: None,
+            })
+            .unwrap();
+        state
+            .remember_pending("agent-guest:delivery-1".into(), "message-1".into())
+            .unwrap();
+        let injector = RecordingInjector::default();
+        let mut restarted = ConnectState::load(path);
+        restarted.reconcile_expired(&injector);
+        assert!(restarted.sessions.contains_key(&target.key()));
+        assert!(injector.cancelled.lock().unwrap().is_empty());
+        assert!(injector.connect_injected.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_expiry_check_waits_before_asking_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = ConnectState::load(temp.path().join("connect.json"));
+        assert!(!state.expiry_retry_pending("agent-1", 1_000));
+        state.record_expiry_check("agent-1", Some(1_000 + CONNECT_EXPIRY_RETRY_MS));
+        assert!(state.expiry_retry_pending("agent-1", 1_000));
+        assert!(!state.expiry_retry_pending("agent-1", 1_000 + CONNECT_EXPIRY_RETRY_MS));
+        assert!(!state.expiry_retry_pending("agent-2", 1_000));
+        state.record_expiry_check("agent-1", None);
+        assert!(!state.expiry_retry_pending("agent-1", 1_000));
+    }
+
+    // Past the grace, the host may still have extended the room while this
+    // core was stopped and Cloud may be reachable: the session stays for the
+    // first poll to confirm with Cloud, which closes it, with its notice, only
+    // if Cloud says it is over or cannot answer. Only its unaccepted terminal
+    // handoffs are cancelled now, so none becomes a turn first; their ledger
+    // entries stay to be handed over again if the room is still open.
+    #[test]
     fn restart_cancels_only_unaccepted_handoffs_from_an_expired_connect() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("app/connect-sessions.json");
@@ -2620,6 +3136,7 @@ mod tests {
                     role: "guest".into(),
                 }],
                 observed_participants: Vec::new(),
+                cloud_site: None,
             })
             .unwrap();
         state
@@ -2641,17 +3158,19 @@ mod tests {
         assert!(restarted.sessions.contains_key(&target.key()));
         restarted.reconcile_expired(&injector);
 
-        assert!(restarted.sessions.is_empty());
-        assert!(restarted.pending_for("agent-guest").is_empty());
+        assert!(restarted.sessions.contains_key(&target.key()));
+        assert_eq!(restarted.pending_for("agent-guest").len(), 2);
         assert_eq!(
             *injector.cancelled.lock().unwrap(),
             [(target.clone(), "message-1".into())]
         );
         assert!(injector.injected.lock().unwrap().is_empty());
-        assert_eq!(injector.connect_injected.lock().unwrap().len(), 1);
-        assert!(injector.connect_injected.lock().unwrap()[0]
-            .2
-            .contains("This Connect expired."));
-        assert!(ConnectState::load(path).sessions.is_empty());
+        assert!(
+            injector.connect_injected.lock().unwrap().is_empty(),
+            "no expired notice before Cloud confirms"
+        );
+        assert!(ConnectState::load(path)
+            .sessions
+            .contains_key(&target.key()));
     }
 }

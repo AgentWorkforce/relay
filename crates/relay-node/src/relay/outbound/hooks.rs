@@ -1,10 +1,12 @@
 //! The session-socket routes Agent Relay's own agent hooks ask: the Codex
-//! stop hook, native Copilot lifecycle hooks and Claude Code attestation hook.
+//! stop hook, native Copilot hooks and MCP transport, and Claude attestation.
 use super::{payload, Outbound, OutboundError, Purpose, Request};
 use serde_json::Value;
 
+mod antigravity;
 mod codex_stop;
 mod copilot;
+mod turn_end;
 
 impl Outbound {
     pub(super) async fn hook_route(
@@ -18,6 +20,13 @@ impl Outbound {
                 return answer.await;
             }
         }
+        if request.path == "/copilot/mcp" {
+            return Err(OutboundError::new(
+                409,
+                "copilot_dispatch_unavailable",
+                "This core does not provide the managed Copilot MCP transport.",
+            ));
+        }
         if request.path == "/claude/attestation" {
             return Err(OutboundError::new(
                 409,
@@ -28,6 +37,9 @@ impl Outbound {
         let fields = payload(request, Purpose::Json)?;
         if request.path == "/copilot/hook" {
             return self.copilot_hook(pid, uid, &fields).await;
+        }
+        if request.path == "/antigravity/hook" {
+            return self.antigravity_hook(pid, uid, &fields).await;
         }
         self.codex_stop_hook(pid, uid, &fields).await
     }

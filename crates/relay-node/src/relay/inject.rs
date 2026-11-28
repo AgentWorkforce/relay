@@ -133,9 +133,25 @@ pub trait Injector: Send + Sync + 'static {
 
     /// Observes a Connect handoff the provider already accepted. The
     /// default route is unchanged, while Codex overrides this to prohibit a
-    /// second queue write.
+    /// second queue write. The default submits, so this is not a generic
+    /// read-only observer: local notices use `observe_local_notice`.
     fn observe_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         self.inject_connect(target, message_id, text)
+    }
+
+    /// Reads what became of a local coordination notice this injector was
+    /// handed under `message_id` (`Core::observe_local_notice`), without
+    /// submitting anything. There is no text: an implementation must answer
+    /// from the provider's own queue and transcript, and must never call a
+    /// delivery method (`inject`, `inject_connect`, `observe_connect`,
+    /// `inject_routed`, `inject_spawned`) or a spawner's route. A route with
+    /// no provably read-only receipt keeps this default.
+    fn observe_local_notice(
+        &self,
+        _registration: &Registration,
+        _message_id: &str,
+    ) -> crate::relay::local_notices::NoticeObservation {
+        crate::relay::local_notices::NoticeObservation::Unsupported
     }
 
     /// Registration-aware delivery for routes whose immutable authority is
@@ -238,8 +254,29 @@ pub trait Injector: Send + Sync + 'static {
         address: Option<&str>,
         reply_to: &str,
     ) -> Option<String> {
+        self.reply_hint_with_token(target, to, address, reply_to, None)
+    }
+
+    /// [`Self::reply_hint`] whose send command carries `session_token`, the
+    /// session's own send token (`relay::session_tokens`), when one is given.
+    fn reply_hint_with_token(
+        &self,
+        target: &Target,
+        to: Option<&str>,
+        address: Option<&str>,
+        reply_to: &str,
+        session_token: Option<&str>,
+    ) -> Option<String> {
         let (socket, needs_probe) = self.relay_socket(target)?;
-        outbound::reply_hint(&socket, to, address, reply_to, target.kind, needs_probe)
+        outbound::reply_hint_with_token(
+            &socket,
+            to,
+            address,
+            reply_to,
+            target.kind,
+            needs_probe,
+            session_token,
+        )
     }
 
     /// The command this session can run to fetch attachment `file_id`

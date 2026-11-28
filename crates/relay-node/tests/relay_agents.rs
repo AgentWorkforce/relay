@@ -5,18 +5,22 @@
 //! roster, settings and links. No broker, PTY runtime or agent harness is
 //! ever started.
 
+// The settings round trip names every setting in one `json!`.
+#![recursion_limit = "256"]
+
 mod support {
     pub mod bridge;
     pub mod fake_relaycast;
 }
 
-use agent_relay_node::relay::cloud_session::CloudAccess;
+use agent_relay_node::relay::cloud_session::{CloudAccess, CloudError};
 use agent_relay_node::relay::daemon::{self, BoundSocket, Config, Core, Plugins};
 use agent_relay_node::relay::delivery::DeliveryTiming;
 use agent_relay_node::relay::harness::HarnessId;
 use agent_relay_node::relay::inject::InjectOutcome;
 use agent_relay_node::relay::managed_sessions::ManagedAuthority;
 use agent_relay_node::relay::paths::{self, CorePaths};
+use agent_relay_node::relay::protocol::ErrorKind;
 use agent_relay_node::relay::push::PushTiming;
 use agent_relay_node::relay::spawn::launch::{
     Launch, LaunchError, Launched, SpawnedProcess, Spawner, Started,
@@ -1622,6 +1626,219 @@ async fn a_message_handed_over_after_waiting_is_not_counted() {
     h.stop().await;
 }
 
+/// Timing for the ordering tests: a `Waiting` message is tried again after
+/// 500 ms, while the queue is read every 100 ms, so reads come while it waits.
+fn ordering_timing() -> DeliveryTiming {
+    DeliveryTiming {
+        safety_poll: Duration::from_millis(100),
+        fast_poll: Duration::from_millis(100),
+        heartbeat: Duration::from_secs(30),
+        retry_unit: Duration::from_millis(100),
+        replies: Duration::from_millis(50),
+        ..DeliveryTiming::default()
+    }
+}
+
+/// The message ids the injector was asked to take, in order.
+fn attempts(h: &Harness) -> Vec<String> {
+    h.injector
+        .injected()
+        .into_iter()
+        .map(|i| i.message_id)
+        .collect()
+}
+
+// #2288: a direct message sent after one that is waiting (the session was
+// busy) used to take the session's next turn while the first sat on its
+// retry timer, and land first. It waits behind the first instead.
+#[tokio::test]
+async fn a_message_sent_after_a_waiting_one_does_not_go_in_first() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("both acked", || {
+        delivered(&h.fake, &first).as_deref() == Some("acked")
+            && delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m1, m2]);
+    h.stop().await;
+}
+
+// The hold ends with the earlier message: refused, it no longer keeps the
+// later one out.
+#[tokio::test]
+async fn a_refused_earlier_message_releases_the_later_one() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    h.injector
+        .then(InjectOutcome::Refused("no such session".into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("the later one acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m1, m2]);
+    assert_ne!(delivered(&h.fake, &first).as_deref(), Some("acked"));
+    h.stop().await;
+}
+
+// And expired from the queue, it no longer keeps the later one out either,
+// so one message the session never takes cannot block it for good.
+#[tokio::test]
+async fn an_expired_earlier_message_releases_the_later_one() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    for _ in 0..3 {
+        h.injector
+            .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    }
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("the first waits again", || attempts(&h).len() == 2).await;
+    assert!(!attempts(&h).contains(&m2), "held behind the first");
+    assert!(h.fake.expire_delivery(&first));
+    eventually("the later one acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    let tried = attempts(&h);
+    let last_first = tried.iter().rposition(|id| *id == m1).unwrap();
+    let first_second = tried.iter().position(|id| *id == m2).unwrap();
+    assert!(last_first < first_second, "{tried:?}");
+    h.stop().await;
+}
+
+// #2288 (B): a queue read that was asked for goes before a message pushed
+// meanwhile, so a message only the read has (its push was missed) is not
+// overtaken by a later pushed one, and the pushed copy is not handled again.
+#[tokio::test]
+async fn a_requested_queue_read_goes_before_a_later_push() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    // Keep the agent's delivery line busy with a first message.
+    h.injector.hold.store(true, Ordering::SeqCst);
+    let (_, m0) = h.fake.send_dm("alice", "codex-api", "busy");
+    eventually("the line is busy", || {
+        h.injector.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    // Meanwhile: one message only a queue read finds, then a later one that
+    // is also pushed.
+    let (_, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    h.core.request_drain("codex-api");
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    h.core.wake(
+        "codex-api".into(),
+        Some(json!({"type": "deliver", "delivery_id": second, "msg_id": m2,
+            "payload": {"type": "dm.received", "data": {"message": {"id": m2, "agent_name": "alice", "text": "the follow-up"}}}})),
+    );
+    h.injector.hold.store(false, Ordering::SeqCst);
+    eventually("the follow-up acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    // Settle any duplicate before reading the attempts.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(attempts(&h), [m0, m1, m2]);
+    h.stop().await;
+}
+
+// #2290 review: a message the provider holds behind another one it already
+// has (Codex's hidden history) holds nothing back in the delivery core, so
+// the later message can finish the handoff the provider began instead of
+// both waiting on each other.
+#[tokio::test]
+async fn a_message_the_provider_holds_back_does_not_hold_later_ones() {
+    use agent_relay_node::relay::codex::router::BEHIND_HIDDEN;
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting(BEHIND_HIDDEN.into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("both acked", || {
+        delivered(&h.fake, &first).as_deref() == Some("acked")
+            && delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m2, m1]);
+    h.stop().await;
+}
+
+// #2290 review: after a full page, a pushed message does not go before the
+// messages queued after the page and before it: the next read hands them
+// over in order.
+#[tokio::test]
+async fn a_push_does_not_overtake_messages_beyond_a_full_page() {
+    // No periodic read comes along to cover for it: only the reads asked for.
+    let timing = DeliveryTiming {
+        safety_poll: Duration::from_secs(60),
+        fast_poll: Duration::from_secs(60),
+        ..ordering_timing()
+    };
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, timing).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector.hold.store(true, Ordering::SeqCst);
+    let (_, m0) = h.fake.send_dm("alice", "codex-api", "busy");
+    h.core.request_drain("codex-api");
+    eventually("the line is busy", || {
+        h.injector.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    // One more than a page, read only from the queue, then a pushed one.
+    let page = agent_relay_node::relay::client::QUEUE_PAGE as usize;
+    let texts: Vec<String> = (0..=page).map(|n| format!("backlog {n}")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let backlog = h.fake.send_dms("alice", "codex-api", &texts);
+    h.core.request_drain("codex-api");
+    let (last, m_last) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    h.core.wake(
+        "codex-api".into(),
+        Some(json!({"type": "deliver", "delivery_id": last, "msg_id": m_last,
+            "payload": {"type": "dm.received", "data": {"message": {"id": m_last, "agent_name": "alice", "text": "the follow-up"}}}})),
+    );
+    h.injector.hold.store(false, Ordering::SeqCst);
+    eventually("the follow-up acked", || {
+        delivered(&h.fake, &last).as_deref() == Some("acked")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut expected = vec![m0];
+    expected.extend(backlog.into_iter().map(|(_, message)| message));
+    expected.push(m_last);
+    assert_eq!(attempts(&h), expected);
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn own_and_empty_messages_are_acked_without_injecting() {
     // An ordinary channel post reaches an agent only from a channel it
@@ -2934,11 +3151,14 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
         settings,
         json!({
             "allow_self_registration": true, "auto_activate": false, "show_relay_messages": false,
-            "auto_join_general": false, "mobile_claude_handoff": false, "mobile_claude_handoff_supported": cfg!(unix), "mobile_native_continuation": false, "mobile_native_continuation_supported": cfg!(unix), "teammate_native_input": true, "pi_auto_activate": false, "opencode_auto_activate": false, "agent_changes": [],
+            "auto_join_general": false, "auto_join_repositories": [], "mobile_claude_handoff": false, "mobile_claude_handoff_supported": cfg!(unix), "mobile_native_continuation": false, "mobile_native_continuation_supported": cfg!(unix), "teammate_native_input": true, "pi_auto_activate": false, "opencode_auto_activate": false, "session_send_tokens": false, "agent_changes": [],
             "connect_detected_tools": true, "detected_tools": [],
+            "question_escalation": "on", "question_escalation_inbox": "",
+            "question_escalation_status": agent_relay_node::relay::question::coverage::status_text(),
+            "question_escalation_coverage": agent_relay_node::relay::question::coverage::value(),
             "accept_spawns": true, "spawn_max_agents": 0,
             "spawn_full_access_codex": true, "spawn_full_access_claude": true,
-            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": false,
+            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false, "delegated_approvals_from": "code_owners", "spawn_delegate_approvals": true,
             "spawn_billing_codex": "unspecified", "spawn_billing_claude": "unspecified",
             "spawn_repositories": [],
             "spawn_harnesses": {
@@ -2948,6 +3168,7 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
                 "grok": {"full_access": true, "billing": "unspecified"},
                 "muse": {"full_access": false, "billing": "unspecified"},
                 "devin": {"full_access": false, "billing": "unspecified"},
+                "droid": {"billing": "unspecified"},
             },
         })
     );
@@ -3586,6 +3807,156 @@ async fn messages_go_out_as_you_and_history_reads_in_threads() {
         .filter(|p| p.ends_with("/messaging/identity/credential"))
         .count();
     assert_eq!(fetches, 1);
+    h.stop().await;
+}
+
+/// The relay-send socket's Claude Code setting, which `/send` never reads.
+struct NoDirect;
+
+impl agent_relay_node::relay::setup::DirectDelivery for NoDirect {
+    fn delivers_directly(&self) -> bool {
+        false
+    }
+    fn managed_value(&self) -> Option<String> {
+        None
+    }
+    fn user_choice(&self) -> Option<String> {
+        None
+    }
+    fn set_direct_delivery(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+// A process inside a registered agent session may not write as you over the
+// bridge; it sends as its own agent through the relay-send socket instead.
+// A process outside every session, or inside one that is not on the relay,
+// sends as you as before.
+#[tokio::test]
+async fn a_registered_session_sends_as_itself_never_as_you_over_the_bridge() {
+    use agent_relay_node::relay::outbound::{Outbound, Request};
+    use agent_relay_node::relay::usage::{UsageOperation, UsageOutcome};
+    let usage = Arc::new(UsageRecorder::default());
+    let h = Harness::start_with_usage(
+        |fake| Some(signed_in(fake)),
+        |_, _| {},
+        DeliveryTiming::default(),
+        Some(usage.clone()),
+    )
+    .await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let person = h.fake.agent(PERSON).unwrap();
+    let person_bearer = format!("Bearer {}", person.token);
+    // This test process is the bridge's peer.
+    let me = std::process::id() as i32;
+
+    // Outside every session: as you.
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "outside"}),
+        )
+        .await;
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "outside");
+    assert_eq!(dm.authorization.as_deref(), Some(person_bearer.as_str()));
+
+    // Inside a session that is not on the relay: as you, as before.
+    h.sessions.call_from(
+        me,
+        session(
+            SessionKind::ClaudeTerminal,
+            CLAUDE,
+            "/Users/me/Projects/api",
+        ),
+    );
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "unregistered"}),
+        )
+        .await;
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").pop().unwrap().body["text"],
+        "unregistered"
+    );
+
+    // Inside the registered Codex session: both person sends are refused.
+    h.sessions.call_from(
+        me,
+        session(
+            SessionKind::Codex,
+            CODEX,
+            "/Users/me/Projects/Relay Desktop",
+        ),
+    );
+    let dms = h.fake.calls("POST", "/v1/dm").len();
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "as the person"}),
+        )
+        .await;
+    assert_eq!(kind, "refused");
+    assert!(message.contains("agent-relay-probe send"), "{message}");
+    assert!(!message.contains(CODEX), "{message}");
+    let (kind, message) = client
+        .error("agents.test_message", json!({"name": "codex-api"}))
+        .await;
+    assert_eq!(kind, "refused");
+    assert!(message.contains("agent-relay-probe send"), "{message}");
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        dms,
+        "nothing went out"
+    );
+    for operation in [UsageOperation::MessageSend, UsageOperation::MessageTest] {
+        eventually("the refusal's usage", || {
+            usage
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.operation == operation && e.outcome == UsageOutcome::Failed)
+        })
+        .await;
+    }
+
+    // The session still sends, as its own agent, through `/send`.
+    let outbound = Outbound::new(h.core.clone(), Arc::new(NoDirect));
+    let sent = outbound
+        .handle(
+            me,
+            agent_relay_node::relay::peer::current_uid(),
+            &Request {
+                method: "POST".into(),
+                path: "/send".into(),
+                query: vec![("to".into(), "reviewer".into())],
+                headers: Default::default(),
+                body: b"as itself".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sent["message_id"].as_str().is_some(), "{sent}");
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "as itself");
+    let agent = h.fake.agent("codex-api").unwrap();
+    assert_eq!(
+        dm.authorization.as_deref(),
+        Some(format!("Bearer {}", agent.token).as_str())
+    );
+
+    // Once the process is outside every session again, it sends as you.
+    h.sessions.1.lock().unwrap().remove(&me);
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "back"}))
+        .await;
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "back");
+    assert_eq!(dm.authorization.as_deref(), Some(person_bearer.as_str()));
     h.stop().await;
 }
 
@@ -4602,6 +4973,113 @@ async fn an_integration_subscribes_and_cleans_up_through_relayfile() {
 }
 
 #[tokio::test]
+async fn an_archived_agent_removes_its_relayfile_subscriptions_before_it_leaves() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.clone().unwrap();
+    cloud.answer(
+        "GET",
+        "/workspaces/rw_fake/integrations",
+        Ok(json!({"integrations": [{"provider": "github", "status": "connected"}]})),
+    );
+    cloud.answer(
+        "POST",
+        "/workspaces/rw_fake/relayfile/delegated-token",
+        Ok(json!({"relayfileToken": "rf_token", "relayfileUrl": h.fake.base_url, "relayfileWorkspaceId": "rw_fake"})),
+    );
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    client
+        .ok(
+            "agents.integrations.subscribe",
+            json!({"name": "codex-api", "provider": "github", "resource": "acme/api#1"}),
+        )
+        .await;
+    assert_eq!(h.fake.relayfile_subscriptions().len(), 1);
+    assert_eq!(h.fake.subscription_ids().len(), 1);
+
+    // The session is archived while its pull request is still open: no
+    // close event will ever clean this subscription up, so leaving must.
+    h.sessions.archive(Target::new(SessionKind::Codex, CODEX));
+    eventually("archived agent removed with its subscriptions", || {
+        h.fake.agent("codex-api").is_none()
+            && h.store()["registrations"].as_array().unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        h.fake.relayfile_subscriptions().is_empty(),
+        "relayfile webhook subscription leaked"
+    );
+    assert!(
+        h.fake.subscription_ids().is_empty(),
+        "reply subscription leaked"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_removal_whose_cleanup_cannot_be_saved_keeps_the_agent_and_its_subscriptions() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.clone().unwrap();
+    cloud.answer(
+        "GET",
+        "/workspaces/rw_fake/integrations",
+        Ok(json!({"integrations": [{"provider": "github", "status": "connected"}]})),
+    );
+    cloud.answer(
+        "POST",
+        "/workspaces/rw_fake/relayfile/delegated-token",
+        Ok(json!({"relayfileToken": "rf_token", "relayfileUrl": h.fake.base_url, "relayfileWorkspaceId": "rw_fake"})),
+    );
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    client
+        .ok(
+            "agents.integrations.subscribe",
+            json!({"name": "codex-api", "provider": "github", "resource": "acme/api#1"}),
+        )
+        .await;
+    assert_eq!(h.fake.relayfile_subscriptions().len(), 1);
+    assert_eq!(h.fake.subscription_ids().len(), 1);
+
+    // The store cannot be saved when the cleanup starts. Nothing may be
+    // deleted remotely and the registration, the subscriptions' only
+    // record, must stay.
+    let saved = std::fs::read(h.store_path()).unwrap();
+    std::fs::remove_file(h.store_path()).unwrap();
+    std::fs::create_dir(h.store_path()).unwrap();
+    let error = h
+        .core
+        .unregister_upload_excluded("codex-api")
+        .await
+        .unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::StoreFailed, "{error:?}");
+    assert!(h.fake.agent("codex-api").is_some(), "agent removed anyway");
+    assert_eq!(h.fake.relayfile_subscriptions().len(), 1);
+    assert_eq!(h.fake.subscription_ids().len(), 1);
+
+    // Once the store saves again, removing again finishes the cleanup.
+    std::fs::remove_dir(h.store_path()).unwrap();
+    std::fs::write(h.store_path(), saved).unwrap();
+    h.core
+        .unregister_upload_excluded("codex-api")
+        .await
+        .unwrap();
+    assert!(h.fake.agent("codex-api").is_none());
+    assert!(h.store()["registrations"].as_array().unwrap().is_empty());
+    assert!(
+        h.fake.relayfile_subscriptions().is_empty(),
+        "relayfile webhook subscription leaked"
+    );
+    assert!(
+        h.fake.subscription_ids().is_empty(),
+        "reply subscription leaked"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_terminal_integration_cleans_up_when_injection_cannot_complete() {
     for outcome in [
         InjectOutcome::InDoubt("session answer was lost".into()),
@@ -5547,5 +6025,1830 @@ async fn an_agent_can_keep_messaging_a_session_with_no_person_in_between() {
             .is_empty()
     })
     .await;
+    h.stop().await;
+}
+
+// MARK: Gate-only installs (relaygate)
+
+const DEVICE_TOKEN: &str = "sh_at_test_device_session";
+
+/// A Cloud whose sign-in session hands out a device token, or none when
+/// signed out.
+fn gate_cloud(signed_in: bool) -> Arc<FakeCloud> {
+    let cloud = Arc::new(FakeCloud::new("user-1"));
+    *cloud.device_token.lock().unwrap() = signed_in
+        .then(|| agent_relay_node::relay::workspace::Secret::new(DEVICE_TOKEN.to_string()));
+    cloud
+}
+
+/// The account's workspace is gate-only: no key, the gate's origin.
+fn gate_only_store(home: &Path, fake: &FakeRelaycast, rest: Value) {
+    let mut store = rest;
+    store["cloud"] = json!({"key": "", "baseURL": fake.base_url,
+        "relaygateURL": fake.base_url, "workspaceID": "rw_fake"});
+    std::fs::create_dir_all(home.join("app-data")).unwrap();
+    std::fs::write(
+        home.join("app-data/injectable-agents.json"),
+        store.to_string(),
+    )
+    .unwrap();
+}
+
+async fn gate_harness(signed_in: bool) -> Harness {
+    Harness::start_with_fake(
+        |_| Some(gate_cloud(signed_in)),
+        |home, fake| gate_only_store(home, fake, json!({})),
+    )
+    .await
+}
+
+fn gate_registers(fake: &FakeRelaycast) -> Vec<support::fake_relaycast::Recorded> {
+    fake.calls("POST", "/v1/register")
+}
+
+#[tokio::test]
+async fn a_gate_only_install_registers_its_agents_through_the_gate() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+
+    let registered = h
+        .register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    assert_eq!(registered["name"], "codex-api");
+    let registers = gate_registers(&h.fake);
+    assert_eq!(registers.len(), 1);
+    assert_eq!(
+        registers[0].authorization.as_deref(),
+        Some(format!("Bearer {DEVICE_TOKEN}").as_str())
+    );
+    assert_eq!(registers[0].body["name"], "codex-api");
+    // The workspace key path is never taken.
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+
+    let agent = h.fake.agent("codex-api").unwrap();
+    assert!(agent.token.starts_with("rg_"));
+    let store = h.store();
+    let saved = &store["registrations"][0];
+    assert_eq!(saved["agentID"], agent.id);
+    assert_eq!(saved["baseURL"], h.fake.base_url);
+    assert_eq!(saved["workspaceKey"], Value::Null);
+    // The recovery proof is kept with the registration, and is what the
+    // gate holds.
+    let recovery = saved["gate"]["recovery"].as_str().unwrap();
+    assert_eq!(recovery.len(), 43);
+    assert_eq!(h.fake.gate_recovery("codex-api").as_deref(), Some(recovery));
+    assert!(saved["gate"]["expiresAt"].is_string());
+    assert!(saved["gate"]["renewAt"].is_string());
+    assert_eq!(store["tokens"]["codex-api"], agent.token);
+    // Neither the token nor the recovery proof is ever returned.
+    let listed = client.ok("agents.list", json!({})).await;
+    assert!(!listed.to_string().contains("rg_"), "{listed}");
+    assert!(!listed.to_string().contains(recovery), "{listed}");
+
+    // Its push channel goes live with the rg_ token.
+    eventually("push live", || {
+        h.core
+            .status()
+            .push
+            .get("codex-api")
+            .map(|s| format!("{s:?}"))
+            == Some("Live".into())
+    })
+    .await;
+    let minted = h.fake.calls("POST", "/v1/agent/node-token");
+    assert!(minted
+        .iter()
+        .any(|r| r.authorization.as_deref() == Some(format!("Bearer {}", agent.token).as_str())));
+
+    // Its queue is read with the rg_ token, and a DM arrives once.
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h
+        .fake
+        .send_dm("alice", "codex-api", "hello through the gate");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(h.injector.injected().len(), 1);
+    assert!(h
+        .fake
+        .calls("GET", "/v1/deliveries")
+        .iter()
+        .all(|r| r.authorization.as_deref() == Some(format!("Bearer {}", agent.token).as_str())));
+
+    // Removal deletes it at the gate with its own token.
+    client
+        .ok("agents.unregister", json!({"name": "codex-api"}))
+        .await;
+    let deleted = h.fake.calls("DELETE", "/v1/agent");
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(
+        deleted[0].authorization.as_deref(),
+        Some(format!("Bearer {}", agent.token).as_str())
+    );
+    assert!(h.fake.agent("codex-api").is_none());
+    assert!(h.store()["registrations"].as_array().unwrap().is_empty());
+    h.stop().await;
+}
+
+/// The opt-in is the Control API's `urls.relaygateUrl`: without it (every
+/// default and hosted install), nothing here touches relaygate, even when
+/// the sign-in has a device token at hand. Registration (named and
+/// automatic), metadata, the roster, verification, delivery, renewal
+/// passes and removal all stay on the workspace key.
+#[tokio::test]
+async fn a_key_mode_install_never_calls_the_gate() {
+    let h = Harness::start_with_fake(|_| Some(gate_cloud(true)), |_, _| {}).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    let verified = client.ok("workspace.verify", json!({})).await;
+    assert_eq!(verified["verification"], "verified");
+    assert!(!h.fake.calls("GET", "/v1/workspace").is_empty());
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    // An automatic name, too.
+    h.register(&mut client, "claude-terminal", CLAUDE, None)
+        .await;
+    let created = h.fake.calls("POST", "/v1/agents");
+    assert_eq!(created.len(), 2);
+    assert!(created
+        .iter()
+        .all(|r| r.authorization.as_deref() == Some(format!("Bearer {WORKSPACE_KEY}").as_str())));
+    // Its metadata goes with the register, as before.
+    assert_eq!(created[0].body["metadata"]["session_id"], CODEX);
+    let store = h.store();
+    for saved in store["registrations"].as_array().unwrap() {
+        assert_eq!(saved["gate"], Value::Null);
+        assert_eq!(saved["workspaceKey"], WORKSPACE_KEY);
+    }
+    assert!(!store.to_string().contains("gateRecoveries"));
+    assert!(!store.to_string().contains("rg_"));
+
+    // Deliveries are read with the agent's own Relaycast token.
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h.fake.send_dm("alice", "codex-api", "hello by key");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+
+    client
+        .ok("agents.unregister", json!({"name": "codex-api"}))
+        .await;
+    assert!(h.fake.agent("codex-api").is_none());
+    // Several delivery passes run renewals and cleanups: none go to a gate.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(gate_registers(&h.fake).is_empty());
+    assert!(h.fake.calls("DELETE", "/v1/agent").is_empty());
+    assert!(h.fake.calls("PATCH", "/v1/agent").is_empty());
+    assert!(h.fake.requests().iter().all(|r| !r
+        .authorization
+        .as_deref()
+        .unwrap_or_default()
+        .contains("sh_at_")));
+    assert!(!h.store().to_string().contains("gateRecoveries"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_signed_out_gate_install_says_so_and_sends_no_bearer() {
+    let h = gate_harness(false).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    let (kind, message) = client
+        .error(
+            "agents.register",
+            json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+        )
+        .await;
+    assert_eq!(kind, "not_signed_in");
+    assert!(message.contains("sign in"), "{message}");
+    assert!(gate_registers(&h.fake).is_empty());
+    assert!(h
+        .fake
+        .requests()
+        .iter()
+        .all(|r| r.authorization.as_deref() != Some("Bearer ")));
+    assert!(h.store()["registrations"]
+        .as_array()
+        .is_none_or(|r| r.is_empty()));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_taken_gate_name_is_reported_and_never_retried() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+
+    // Another person holds the name.
+    h.fake.seed_agent("codex-api", "agent", json!({}));
+    let (kind, message) = client
+        .error(
+            "agents.register",
+            json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+        )
+        .await;
+    assert_eq!(kind, "conflict");
+    assert!(message.contains("codex-api"), "{message}");
+    assert_eq!(gate_registers(&h.fake).len(), 1);
+
+    // A renewal the gate answers with a taken name stops renewing, and the
+    // reason is on the agent.
+    h.register(&mut client, "claude-terminal", CLAUDE, Some("claude-api"))
+        .await;
+    assert_eq!(gate_registers(&h.fake).len(), 2);
+    h.fake
+        .set_api_error("POST /v1/register", Some((409, "relaygate_name_taken")));
+    h.fake.expire_gate_token("claude-api");
+    eventually("renewal tried", || gate_registers(&h.fake).len() == 3).await;
+    // The 409 is recorded after the fake counts the request: wait for it.
+    let mut agent = Value::Null;
+    for _ in 0..50 {
+        let listed = client.ok("agents.list", json!({})).await;
+        agent = listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "claude-api")
+            .unwrap()
+            .clone();
+        if agent["delivery_error"].as_str().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        agent["delivery_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("taken")),
+        "{agent}"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(gate_registers(&h.fake).len(), 3, "not retried");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_token_is_renewed_before_it_expires_and_keeps_the_agent() {
+    let h = gate_harness(true).await;
+    h.fake.set_gate_ttl(Duration::from_secs(2));
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let first = h.fake.agent("codex-api").unwrap();
+    let recovery = h.store()["registrations"][0]["gate"]["recovery"].clone();
+
+    // At 80% of its two-second lifetime it registers again.
+    eventually_for("renewed", Duration::from_secs(10), || {
+        gate_registers(&h.fake).len() >= 2
+    })
+    .await;
+    let renewal = &gate_registers(&h.fake)[1];
+    assert_eq!(renewal.body["name"], "codex-api");
+    eventually("saved", || {
+        h.store()["tokens"]["codex-api"] != json!(first.token)
+    })
+    .await;
+    let store = h.store();
+    let renewed = h.fake.agent("codex-api").unwrap();
+    assert_eq!(renewed.id, first.id);
+    assert_eq!(store["registrations"][0]["agentID"], first.id);
+    assert_eq!(store["registrations"][0]["gate"]["recovery"], recovery);
+    assert_eq!(
+        h.fake.gate_recovery("codex-api"),
+        recovery.as_str().map(String::from)
+    );
+
+    // The new token is used from then on.
+    h.fake.set_gate_ttl(Duration::from_secs(3600));
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h.fake.send_dm("alice", "codex-api", "after renewal");
+    eventually_for("acked", Duration::from_secs(10), || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_gate_token_on_a_queue_read_registers_once_and_reads_on() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let first = h.fake.agent("codex-api").unwrap();
+
+    h.fake.expire_gate_token("codex-api");
+    eventually("re-registered", || gate_registers(&h.fake).len() == 2).await;
+    let renewed = h.fake.agent("codex-api").unwrap();
+    assert_eq!(renewed.id, first.id);
+    assert_ne!(renewed.token, first.token);
+    let refused = h
+        .fake
+        .calls("GET", "/v1/deliveries")
+        .iter()
+        .filter(|r| r.authorization.as_deref() == Some(format!("Bearer {}", first.token).as_str()))
+        .count();
+    assert!(refused >= 1);
+    // The push channel restarts with the new token.
+    eventually("push restarted", || {
+        h.fake
+            .calls("POST", "/v1/agent/node-token")
+            .iter()
+            .any(|r| {
+                r.authorization.as_deref() == Some(format!("Bearer {}", renewed.token).as_str())
+            })
+    })
+    .await;
+
+    // Polling goes on with the new token.
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h.fake.send_dm("alice", "codex-api", "after the 401");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    assert!(h
+        .fake
+        .calls("GET", "/v1/deliveries")
+        .iter()
+        .any(|r| r.authorization.as_deref() == Some(format!("Bearer {}", renewed.token).as_str())));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(gate_registers(&h.fake).len(), 2, "registered once");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_restarted_core_renews_a_saved_gate_agent_with_its_recovery() {
+    const RECOVERY: &str = "saved-recovery-proof-0123456789abcdef";
+    let seeded = std::sync::Mutex::new(None);
+    let h = Harness::start_with_fake(
+        |_| Some(gate_cloud(true)),
+        |home, fake| {
+            let (id, token) = fake.seed_gate_agent("codex-api", RECOVERY);
+            // Saved by an earlier run; its token ran out while it was off.
+            fake.expire_gate_token("codex-api");
+            gate_only_store(
+                home,
+                fake,
+                json!({
+                    "registrations": [{"name": "codex-api", "agentID": id,
+                        "target": {"kind": "codex", "id": CODEX}, "title": "api",
+                        "baseURL": fake.base_url, "registeredAt": "2026-11-15T08:00:00Z",
+                        "machinePrefix": "test-desk",
+                        "gate": {"recovery": RECOVERY,
+                            "expiresAt": "2026-11-15T09:00:00.000Z",
+                            "renewAt": "2026-11-15T08:48:00.000Z"}}],
+                    "tokens": {"codex-api": token},
+                }),
+            );
+            *seeded.lock().unwrap() = Some(id);
+        },
+    )
+    .await;
+    let id = seeded.lock().unwrap().clone().unwrap();
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+
+    eventually("renewed", || gate_registers(&h.fake).len() == 1).await;
+    let renewal = &gate_registers(&h.fake)[0];
+    assert_eq!(renewal.body["name"], "codex-api");
+    assert_eq!(
+        renewal.authorization.as_deref(),
+        Some(format!("Bearer {DEVICE_TOKEN}").as_str())
+    );
+    let renewed = h.fake.agent("codex-api").unwrap();
+    assert_eq!(renewed.id, id);
+    eventually("saved", || {
+        h.store()["tokens"]["codex-api"] == json!(renewed.token)
+    })
+    .await;
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["agentID"], id);
+    assert_eq!(store["registrations"][0]["gate"]["recovery"], RECOVERY);
+    assert_ne!(
+        store["registrations"][0]["gate"]["renewAt"],
+        "2026-11-15T08:48:00.000Z"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_agent_publishes_its_session_metadata_with_its_own_token() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let agent = h.fake.agent("codex-api").unwrap();
+    eventually("metadata published", || {
+        h.fake.agent("codex-api").unwrap().metadata["session_id"] == CODEX
+    })
+    .await;
+    let metadata = h.fake.agent("codex-api").unwrap().metadata;
+    assert_eq!(metadata["session_kind"], "codex");
+    assert_eq!(metadata["source"], "relay-desktop");
+    assert!(metadata["host"].is_string(), "{metadata}");
+    let patches = h.fake.calls("PATCH", "/v1/agent");
+    assert!(!patches.is_empty());
+    assert!(patches
+        .iter()
+        .all(|r| r.authorization.as_deref() == Some(format!("Bearer {}", agent.token).as_str())));
+    // Never with a workspace key, which a gate-only install does not have.
+    assert!(h.fake.calls("PATCH", "/v1/agents/codex-api").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_only_workspace_verifies_without_a_key() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    let verified = client.ok("workspace.verify", json!({})).await;
+    assert_eq!(verified["verification"], "verified", "{verified}");
+    assert_eq!(verified["workspace_id"], "rw_fake");
+    // relaygate serves no workspace read, and there is no key to send.
+    assert!(h.fake.calls("GET", "/v1/workspace").is_empty());
+    h.stop().await;
+
+    let h = gate_harness(false).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    let (kind, _) = client.error("workspace.verify", json!({})).await;
+    assert_eq!(kind, "not_signed_in");
+    assert!(h.fake.calls("GET", "/v1/workspace").is_empty());
+    h.stop().await;
+}
+
+// relaygate keeps a deleted name for its owner with the same recovery
+// proof: registering it again here recovers the same agent.
+#[tokio::test]
+async fn a_removed_gate_agent_registers_again_as_the_same_agent() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let first = h.fake.agent("codex-api").unwrap();
+    client
+        .ok("agents.unregister", json!({"name": "codex-api"}))
+        .await;
+    assert!(h.fake.agent("codex-api").is_none());
+
+    let again = h
+        .register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    assert_eq!(again["name"], "codex-api");
+    let renewed = h.fake.agent("codex-api").unwrap();
+    assert_eq!(renewed.id, first.id);
+    let registers = gate_registers(&h.fake);
+    assert_eq!(registers.len(), 2);
+    assert_eq!(registers[0].body["recovery"], registers[1].body["recovery"]);
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["agentID"], first.id);
+    assert_eq!(
+        store["registrations"][0]["gate"]["recovery"],
+        registers[0].body["recovery"]
+    );
+    h.stop().await;
+}
+
+// The recovery proof is saved before the register goes out: when relaygate
+// enrolled the name but its answer was lost, the next attempt sends the
+// same proof and gets the agent, not a taken name.
+#[tokio::test]
+async fn a_lost_register_answer_is_recovered_by_the_next_attempt() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.fake.lose_gate_register_replies(true);
+    let (kind, _) = client
+        .error(
+            "agents.register",
+            json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+        )
+        .await;
+    assert_eq!(kind, "relaycast_unreachable");
+    let enrolled = h.fake.agent("codex-api").expect("the gate enrolled it");
+    let kept = h.store()["gateRecoveries"].clone();
+    assert_eq!(kept[0]["name"], "codex-api");
+    assert_eq!(kept[0]["gateURL"], h.fake.base_url);
+
+    h.fake.lose_gate_register_replies(false);
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let registers = gate_registers(&h.fake);
+    assert_eq!(registers.len(), 2);
+    assert_eq!(registers[0].body["recovery"], registers[1].body["recovery"]);
+    assert_eq!(registers[0].body["recovery"], kept[0]["recovery"]);
+    assert_eq!(h.fake.agent("codex-api").unwrap().id, enrolled.id);
+    h.stop().await;
+}
+
+// A refused token whose renewal fails for now (an outage) does not drop
+// the registration: the agent may still be at the gate, and this computer
+// keeps what reaches it, so removal can be retried.
+#[tokio::test]
+async fn removal_keeps_a_gate_agent_whose_token_cannot_be_renewed_yet() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake
+        .set_api_error("POST /v1/register", Some((503, "relaygate_unavailable")));
+    h.fake.expire_gate_token("codex-api");
+    let (kind, message) = client
+        .error("agents.unregister", json!({"name": "codex-api"}))
+        .await;
+    assert_eq!(kind, "relaycast_unreachable", "{message}");
+    assert!(message.contains("kept"), "{message}");
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "codex-api");
+    assert!(store["tokens"]["codex-api"].is_string());
+    assert!(store["registrations"][0]["gate"]["recovery"].is_string());
+    assert!(h.fake.agent("codex-api").is_some());
+    h.stop().await;
+}
+
+// A renewal in flight when removal starts finishes first; removal then
+// deletes the agent with the renewed token, and nothing registers it again.
+#[tokio::test]
+async fn a_renewal_in_flight_cannot_bring_back_a_removed_gate_agent() {
+    let h = gate_harness(true).await;
+    h.fake.set_gate_ttl(Duration::from_secs(2));
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let first = h.fake.agent("codex-api").unwrap();
+    h.fake.set_gate_ttl(Duration::from_secs(3600));
+    let release = h.fake.hold("POST /v1/register");
+    eventually_for("renewal parked", Duration::from_secs(10), || {
+        h.fake.held("POST /v1/register") >= 1
+    })
+    .await;
+
+    let (removed, ()) = tokio::join!(
+        client.ok("agents.unregister", json!({"name": "codex-api"})),
+        async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(
+                h.fake.calls("DELETE", "/v1/agent").is_empty(),
+                "removal waits for the renewal"
+            );
+            release.send(true).unwrap();
+        }
+    );
+    let _ = removed;
+    let deleted = h.fake.calls("DELETE", "/v1/agent");
+    assert_eq!(deleted.len(), 1);
+    assert_ne!(
+        deleted[0].authorization.as_deref(),
+        Some(format!("Bearer {}", first.token).as_str()),
+        "deleted with the renewed token"
+    );
+    assert!(h.fake.agent("codex-api").is_none());
+    assert!(h.store()["registrations"]
+        .as_array()
+        .is_none_or(|r| r.is_empty()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.fake.agent("codex-api").is_none(), "not registered again");
+    h.stop().await;
+}
+
+// A gate that answers an agent PATCH with 429 is not patched again before
+// its wait is over: the metadata and presence stay pending meanwhile.
+#[tokio::test]
+async fn a_rate_limited_gate_update_waits_before_it_is_sent_again() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.fake
+        .set_api_error("PATCH /v1/agent", Some((429, "rate_limited")));
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    eventually("first patch", || {
+        !h.fake.calls("PATCH", "/v1/agent").is_empty()
+    })
+    .await;
+    // Many delivery passes later, still only the one.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h.fake.calls("PATCH", "/v1/agent").len(), 1);
+    assert!(h.store()["pendingNameMarkers"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|n| n == "codex-api")));
+    h.stop().await;
+}
+
+// MARK: Messaging as yourself on a gate-only install
+
+/// Your gate name: `person-` and 16 hex digits of sha256("user-1").
+const GATE_PERSON: &str = "person-c6c289e49e9c05b2";
+
+/// No request a gate saw carried a workspace key or an `at_live_` token.
+fn assert_gate_saw_only_gate_credentials(gate: &FakeRelaycast) {
+    for request in gate.requests() {
+        let bearer = request.authorization.unwrap_or_default();
+        assert!(
+            !bearer.contains("rk_") && !bearer.contains("at_live_"),
+            "{} {} carried a non-gate credential",
+            request.method,
+            request.path
+        );
+    }
+}
+
+/// `peer` (enrolled at `gate`) answers you with `text` through the gate.
+async fn gate_peer_says(gate: &FakeRelaycast, token: &str, text: &str) {
+    let token = agent_relay_node::relay::workspace::Secret::new(token.to_string());
+    agent_relay_node::relay::client::send_dm(
+        &gate.base_url,
+        &token,
+        &agent_relay_node::relay::links::Endpoint::Name(GATE_PERSON.into()),
+        text,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+fn texts(history: &Value) -> Vec<String> {
+    history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn the_gate_name_of_a_person_is_documented_and_stable() {
+    assert_eq!(
+        agent_relay_node::relay::messaging::gate_person_name("user-1"),
+        GATE_PERSON
+    );
+}
+
+#[tokio::test]
+async fn a_gate_only_refusal_of_the_identity_route_enrols_you_at_the_gate() {
+    // Control refuses the identity route (403 gate_only) and names the
+    // gate; the workspace itself still resolved with its key.
+    let gate = FakeRelaycast::start(Behaviour::default()).await;
+    let gate_url = gate.base_url.clone();
+    let h = Harness::start_with(
+        |_| {
+            let cloud = gate_cloud(true);
+            cloud.answer(
+                "POST",
+                "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/identity/credential",
+                Err(CloudError::GateOnly {
+                    relaygate_url: Some(gate_url),
+                }),
+            );
+            Some(cloud)
+        },
+        |_, _| {},
+    )
+    .await;
+    let mut client = h.client().await;
+    let (_, reviewer_token) = gate.seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+
+    let sent = client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "through the gate"}),
+        )
+        .await;
+    assert_eq!(sent["to"], "reviewer");
+    // You enrolled as one more agent, with the device token.
+    let registers: Vec<_> = gate
+        .calls("POST", "/v1/register")
+        .into_iter()
+        .filter(|r| r.body["name"] == GATE_PERSON)
+        .collect();
+    assert_eq!(registers.len(), 1);
+    assert_eq!(
+        registers[0].authorization.as_deref(),
+        Some(format!("Bearer {DEVICE_TOKEN}").as_str())
+    );
+    let person = gate.agent(GATE_PERSON).unwrap();
+    assert!(person.token.starts_with("rg_"));
+    let dm = gate.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "through the gate");
+    assert_eq!(
+        dm.authorization.as_deref(),
+        Some(format!("Bearer {}", person.token).as_str())
+    );
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    // The gate is kept like the one a gate-only resolve names.
+    assert_eq!(h.store()["cloud"]["relaygateURL"], json!(gate.base_url));
+
+    // The reply comes back through the gate too.
+    gate_peer_says(&gate, &reviewer_token, "reply from the gate").await;
+    let history = client
+        .ok("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(history["identity"], GATE_PERSON);
+    assert_eq!(texts(&history), ["through the gate", "reply from the gate"]);
+    // One refusal from the identity route; the gate is used from then on.
+    let cloud = h.cloud.clone().unwrap();
+    let fetches = cloud
+        .paths()
+        .iter()
+        .filter(|p| p.ends_with("/messaging/identity/credential"))
+        .count();
+    assert_eq!(fetches, 1);
+    assert_gate_saw_only_gate_credentials(&gate);
+    h.stop().await;
+}
+
+// Switching to a key-based workspace while the identity route is asked: a
+// late gate_only refusal neither saves the old gate into the new workspace
+// nor enrols you there.
+#[tokio::test]
+async fn a_gate_only_refusal_after_a_workspace_switch_is_neither_kept_nor_used() {
+    let gate = FakeRelaycast::start(Behaviour::default()).await;
+    let gate_url = gate.base_url.clone();
+    let home_cell: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
+    let home_seen = home_cell.clone();
+    let h = Harness::start_with(
+        |_| {
+            let cloud = gate_cloud(true);
+            let path =
+                "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/identity/credential";
+            cloud.answer(
+                "POST",
+                path,
+                Err(CloudError::GateOnly {
+                    relaygate_url: Some(gate_url),
+                }),
+            );
+            cloud.during.lock().unwrap().insert(
+                format!("POST {path}"),
+                Box::new(move || {
+                    let home = home_cell.lock().unwrap().clone().unwrap();
+                    let store = home.join("app-data/injectable-agents.json");
+                    let mut switched: Value =
+                        serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+                    switched["cloud"]["key"] = json!("rk_live_another000");
+                    std::fs::write(&store, switched.to_string()).unwrap();
+                }),
+            );
+            Some(cloud)
+        },
+        move |home, _| *home_seen.lock().unwrap() = Some(home.to_path_buf()),
+    )
+    .await;
+    let mut client = h.client().await;
+    gate.seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+
+    let (kind, _) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "not through the old gate"}),
+        )
+        .await;
+    assert_eq!(kind, "cloud_failed");
+    assert!(gate.calls("POST", "/v1/register").is_empty());
+    assert!(gate.calls("POST", "/v1/dm").is_empty());
+    let store: Value = serde_json::from_slice(
+        &std::fs::read(h.home.join("app-data/injectable-agents.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store["cloud"]["key"], "rk_live_another000");
+    assert!(store["cloud"].get("relaygateURL").is_none());
+    h.stop().await;
+}
+
+// A token the gate refused (401) whose renewal then failed is not handed
+// out again: the next send waits for the gate's Retry-After instead of
+// trying the refused token once more.
+#[tokio::test]
+async fn a_refused_person_token_is_not_used_again_while_its_renewal_waits() {
+    let h = gate_harness(true).await;
+    h.fake.set_gate_ttl(Duration::from_secs(3600));
+    let mut client = h.client().await;
+    h.fake
+        .seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "first"}))
+        .await;
+    let refused = h.fake.agent(GATE_PERSON).unwrap().token;
+
+    h.fake.expire_gate_token(GATE_PERSON);
+    h.fake
+        .set_api_error("POST /v1/register", Some((503, "unavailable")));
+    client
+        .error("messages.send", json!({"to": "reviewer", "text": "second"}))
+        .await;
+    let dms = |fake: &FakeRelaycast| {
+        fake.calls("POST", "/v1/dm")
+            .into_iter()
+            .filter(|dm| dm.authorization.as_deref() == Some(format!("Bearer {refused}").as_str()))
+            .count()
+    };
+    let refused_dms = dms(&h.fake);
+    let registers = gate_registers(&h.fake).len();
+
+    client
+        .error("messages.send", json!({"to": "reviewer", "text": "third"}))
+        .await;
+    client
+        .error("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(
+        dms(&h.fake),
+        refused_dms,
+        "the refused token was tried again"
+    );
+    assert_eq!(
+        gate_registers(&h.fake).len(),
+        registers,
+        "enrolled before Retry-After"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn on_a_gate_only_install_you_message_through_the_gate_and_your_token_is_renewed() {
+    let h = gate_harness(true).await;
+    h.fake.set_gate_ttl(Duration::from_secs(2));
+    let mut client = h.client().await;
+    let (_, reviewer_token) = h
+        .fake
+        .seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "first"}))
+        .await;
+    let first = h.fake.agent(GATE_PERSON).unwrap();
+    let recovery = h.fake.gate_recovery(GATE_PERSON).unwrap();
+    let person_registers = |fake: &FakeRelaycast| {
+        gate_registers(fake)
+            .into_iter()
+            .filter(|r| r.body["name"] == GATE_PERSON)
+            .count()
+    };
+    assert_eq!(person_registers(&h.fake), 1);
+
+    // At 80% of its two-second lifetime it registers again: same name,
+    // same recovery proof, so the same agent with a new token.
+    h.fake.set_gate_ttl(Duration::from_secs(3600));
+    eventually_for("renewed", Duration::from_secs(10), || {
+        person_registers(&h.fake) >= 2
+    })
+    .await;
+    let renewed = h.fake.agent(GATE_PERSON).unwrap();
+    assert_eq!(renewed.id, first.id);
+    assert_ne!(renewed.token, first.token);
+    assert_eq!(h.fake.gate_recovery(GATE_PERSON), Some(recovery));
+
+    // The new token is used from then on, and the reply reads through it.
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "second"}))
+        .await;
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    let current = h.fake.agent(GATE_PERSON).unwrap();
+    assert_eq!(
+        dm.authorization.as_deref(),
+        Some(format!("Bearer {}", current.token).as_str())
+    );
+    gate_peer_says(&h.fake, &reviewer_token, "answer").await;
+    let history = client
+        .ok("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(texts(&history), ["first", "second", "answer"]);
+    // A token the gate refuses (401) is renewed once, and the send goes on.
+    let before = person_registers(&h.fake);
+    h.fake.expire_gate_token(GATE_PERSON);
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "third"}))
+        .await;
+    assert_eq!(person_registers(&h.fake), before + 1);
+    assert_eq!(h.fake.agent(GATE_PERSON).unwrap().id, first.id);
+    // Never the identity route, and never a non-gate credential.
+    let cloud = h.cloud.clone().unwrap();
+    assert!(!cloud
+        .paths()
+        .iter()
+        .any(|p| p.ends_with("/messaging/identity/credential")));
+    assert_gate_saw_only_gate_credentials(&h.fake);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn signed_out_on_a_gate_only_install_messaging_says_so_and_sends_nothing() {
+    let h = gate_harness(false).await;
+    let mut client = h.client().await;
+    let (kind, message) = client
+        .error("messages.send", json!({"to": "reviewer", "text": "hello"}))
+        .await;
+    assert_eq!(kind, "not_signed_in");
+    assert!(message.contains("unavailable"), "{message}");
+    assert!(message.contains("signed out"), "{message}");
+    let (kind, _) = client
+        .error("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(kind, "not_signed_in");
+    assert!(gate_registers(&h.fake).is_empty());
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    let cloud = h.cloud.clone().unwrap();
+    assert!(!cloud
+        .paths()
+        .iter()
+        .any(|p| p.ends_with("/messaging/identity/credential")));
+    assert_gate_saw_only_gate_credentials(&h.fake);
+    // The core is still up and answering.
+    client.ok("status.get", json!({})).await;
+    h.stop().await;
+}
+
+fn person_registers(fake: &FakeRelaycast) -> usize {
+    gate_registers(fake)
+        .into_iter()
+        .filter(|r| r.body["name"] == GATE_PERSON)
+        .count()
+}
+
+// A due token keeps working while relaygate refuses to renew it: sends
+// and reads go on with it until it expires, and the gate's Retry-After
+// holds back both the background renewal and your own messages.
+#[tokio::test]
+async fn a_due_person_token_keeps_working_while_the_gate_will_not_renew_it() {
+    let h = gate_harness(true).await;
+    h.fake.set_gate_ttl(Duration::from_secs(15));
+    let mut client = h.client().await;
+    let (_, reviewer_token) = h
+        .fake
+        .seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "first"}))
+        .await;
+    let first = h.fake.agent(GATE_PERSON).unwrap();
+    assert_eq!(person_registers(&h.fake), 1);
+
+    // The gate is overloaded when the token comes due, and asks for two
+    // minutes.
+    h.fake
+        .set_api_error("POST /v1/register", Some((503, "relaygate_unavailable")));
+    h.fake.set_api_retry_after(Some("120"));
+    eventually_for("renewal tried", Duration::from_secs(20), || {
+        person_registers(&h.fake) >= 2
+    })
+    .await;
+
+    // The token it holds has not expired: messaging goes on with it.
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "second"}))
+        .await;
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(
+        dm.authorization.as_deref(),
+        Some(format!("Bearer {}", first.token).as_str())
+    );
+    gate_peer_says(&h.fake, &reviewer_token, "answer").await;
+    let history = client
+        .ok("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(texts(&history), ["first", "second", "answer"]);
+    // Many delivery passes and another send later, nothing asked the gate
+    // again inside its wait.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "third"}))
+        .await;
+    assert_eq!(person_registers(&h.fake), 2);
+    h.stop().await;
+}
+
+// With no token to fall back on, an enrolment the gate rate limited is not
+// sent again before its Retry-After: messaging says when to try again.
+#[tokio::test]
+async fn a_rate_limited_person_enrolment_waits_for_the_gate() {
+    let h = gate_harness(true).await;
+    h.fake
+        .set_api_error("POST /v1/register", Some((429, "rate_limited")));
+    h.fake.set_api_retry_after(Some("120"));
+    let mut client = h.client().await;
+    let (kind, _) = client
+        .error("messages.send", json!({"to": "reviewer", "text": "hello"}))
+        .await;
+    assert_eq!(kind, "relaycast_unreachable");
+    assert_eq!(person_registers(&h.fake), 1);
+
+    let (kind, message) = client
+        .error("messages.send", json!({"to": "reviewer", "text": "again"}))
+        .await;
+    assert_eq!(kind, "relaycast_unreachable");
+    assert!(message.contains("waiting for relaygate"), "{message}");
+    assert!(message.contains("Try again in"), "{message}");
+    let (kind, _) = client
+        .error("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(kind, "relaycast_unreachable");
+    assert_eq!(person_registers(&h.fake), 1);
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+// Signing out while your identity enrols at the gate: the token it got is
+// neither kept nor used.
+#[tokio::test]
+async fn signing_out_during_a_person_enrolment_keeps_nothing_and_sends_nothing() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    h.fake
+        .seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+    let cloud = h.cloud.clone().unwrap();
+    let release = h.fake.hold("POST /v1/register");
+    let ((kind, _), ()) = tokio::join!(
+        client.error("messages.send", json!({"to": "reviewer", "text": "hello"})),
+        async {
+            eventually_for("enrolment parked", Duration::from_secs(10), || {
+                h.fake.held("POST /v1/register") >= 1
+            })
+            .await;
+            *cloud.account.lock().unwrap() = None;
+            release.send(true).unwrap();
+        }
+    );
+    assert_eq!(kind, "not_signed_in");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    let (kind, _) = client
+        .error("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(kind, "not_signed_in");
+    assert_eq!(person_registers(&h.fake), 1);
+    h.stop().await;
+}
+
+// Key mode is untouched: with no relaygate URL, messaging as you uses the
+// Cloud identity and its Relaycast token, even with a device token at hand;
+// nothing is registered at a gate and no gate is kept.
+#[tokio::test]
+async fn without_a_gate_url_messaging_as_you_stays_on_the_cloud_identity() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.clone().unwrap();
+    *cloud.device_token.lock().unwrap() = Some(agent_relay_node::relay::workspace::Secret::new(
+        DEVICE_TOKEN.to_string(),
+    ));
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "hello"}))
+        .await;
+    let person = h.fake.agent(PERSON).unwrap();
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(
+        dm.authorization.as_deref(),
+        Some(format!("Bearer {}", person.token).as_str())
+    );
+    let history = client
+        .ok("messages.history", json!({"endpoint": "reviewer"}))
+        .await;
+    assert_eq!(history["identity"], PERSON);
+    let fetches = cloud
+        .paths()
+        .iter()
+        .filter(|p| p.ends_with("/messaging/identity/credential"))
+        .count();
+    assert_eq!(fetches, 1);
+    assert!(gate_registers(&h.fake).is_empty());
+    assert!(h.fake.agent(GATE_PERSON).is_none());
+    assert!(h.store()["cloud"]["relaygateURL"].is_null());
+    h.stop().await;
+}
+
+// An enrolment that fails after you signed out reports the sign-out, not
+// the gate's failure, and hands out nothing.
+#[tokio::test]
+async fn signing_out_during_a_failing_person_enrolment_says_you_are_signed_out() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    h.fake
+        .seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+    h.fake
+        .set_api_error("POST /v1/register", Some((503, "relaygate_unavailable")));
+    let cloud = h.cloud.clone().unwrap();
+    let release = h.fake.hold("POST /v1/register");
+    let ((kind, _), ()) = tokio::join!(
+        client.error("messages.send", json!({"to": "reviewer", "text": "hello"})),
+        async {
+            eventually_for("enrolment parked", Duration::from_secs(10), || {
+                h.fake.held("POST /v1/register") >= 1
+            })
+            .await;
+            *cloud.account.lock().unwrap() = None;
+            release.send(true).unwrap();
+        }
+    );
+    assert_eq!(kind, "not_signed_in");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+// A send whose token was replaced by a renewal while it was on the way:
+// the gate refuses the old token, and the send goes on with the renewed one
+// without enrolling a third time.
+#[tokio::test]
+async fn a_send_refused_after_a_renewal_uses_the_renewed_token() {
+    let h = gate_harness(true).await;
+    h.fake.set_gate_ttl(Duration::from_secs(2));
+    let mut client = h.client().await;
+    h.fake
+        .seed_gate_agent("reviewer", "reviewer-recovery-0123456789");
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "first"}))
+        .await;
+    let first = h.fake.agent(GATE_PERSON).unwrap();
+    h.fake.set_gate_ttl(Duration::from_secs(3600));
+    let release = h.fake.hold("POST /v1/dm");
+    let (sent, ()) = tokio::join!(
+        client.ok("messages.send", json!({"to": "reviewer", "text": "second"})),
+        async {
+            eventually_for("send parked", Duration::from_secs(10), || {
+                h.fake.held("POST /v1/dm") >= 1
+            })
+            .await;
+            // Renewed in the background while the send waited.
+            eventually_for("renewed", Duration::from_secs(10), || {
+                person_registers(&h.fake) >= 2
+            })
+            .await;
+            release.send(true).unwrap();
+        }
+    );
+    assert_eq!(sent["to"], "reviewer");
+    let renewed = h.fake.agent(GATE_PERSON).unwrap();
+    assert_ne!(renewed.token, first.token);
+    let dms = h.fake.calls("POST", "/v1/dm");
+    assert_eq!(
+        dms.last().unwrap().authorization.as_deref(),
+        Some(format!("Bearer {}", renewed.token).as_str())
+    );
+    assert_eq!(person_registers(&h.fake), 2);
+    h.stop().await;
+}
+
+/// No request in `fake`'s log carried a workspace key: a gate-only install
+/// has none to send.
+fn assert_no_workspace_key(fake: &FakeRelaycast) {
+    let keyed: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.authorization
+                .as_deref()
+                .is_some_and(|a| a.contains("rk_"))
+        })
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert!(keyed.is_empty(), "sent with a workspace key: {keyed:?}");
+}
+
+fn bearer(token: &str) -> Option<String> {
+    Some(format!("Bearer {token}"))
+}
+
+// A gate agent's rename enrols the alias at relaygate with the device token
+// and a recovery proof of its own; the alias is then an agent of its own:
+// it patches its metadata and reads its queue with its own rg_ token, and
+// removal deletes every name with that name's token.
+#[tokio::test]
+async fn a_gate_agent_rename_enrols_the_alias_at_the_gate() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+
+    let renamed = client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "nickname"}),
+        )
+        .await;
+    assert_eq!(renamed["name"], "nickname");
+    let registers = gate_registers(&h.fake);
+    assert_eq!(registers.len(), 2);
+    assert_eq!(registers[1].body["name"], "nickname");
+    assert_eq!(registers[1].authorization, bearer(DEVICE_TOKEN));
+    let owner_recovery = h.fake.gate_recovery("codex-api").unwrap();
+    let alias_recovery = h.fake.gate_recovery("nickname").unwrap();
+    assert_ne!(owner_recovery, alias_recovery);
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "codex-api");
+    assert_eq!(store["registrations"][0]["alias"]["name"], "nickname");
+    assert_eq!(
+        store["registrations"][0]["alias"]["gate"]["recovery"],
+        alias_recovery
+    );
+    let alias = h.fake.agent("nickname").unwrap();
+    assert!(alias.token.starts_with("rg_"));
+    assert_eq!(store["registrations"][0]["alias"]["agentID"], alias.id);
+    // Never a workspace-key write.
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+
+    // Its marker is patched with its own token and names the agent it is.
+    eventually("the alias is published", || {
+        h.fake.agent("nickname").unwrap().metadata["alias_of"] == "codex-api"
+    })
+    .await;
+    eventually("the original forwards", || {
+        h.fake.agent("codex-api").unwrap().metadata["renamed_to"] == "nickname"
+    })
+    .await;
+    assert!(h
+        .fake
+        .calls("PATCH", "/v1/agent")
+        .iter()
+        .any(|r| r.authorization == bearer(&alias.token)));
+
+    // A DM to the new name is read with the alias's token and arrives.
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h.fake.send_dm("alice", "nickname", "to the alias");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    assert!(h
+        .injector
+        .injected()
+        .iter()
+        .any(|i| i.text.contains("to the alias")));
+
+    // Renamed again, the first alias forwards; removal releases all three
+    // names, each with its own token.
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "third"}),
+        )
+        .await;
+    let owner = h.fake.agent("codex-api").unwrap().token;
+    let first = h.fake.agent("nickname").unwrap().token;
+    let third = h.fake.agent("third").unwrap().token;
+    client
+        .ok("agents.unregister", json!({"name": "codex-api"}))
+        .await;
+    for name in ["codex-api", "nickname", "third"] {
+        assert!(h.fake.agent(name).is_none(), "{name} released");
+    }
+    let mut deleted: Vec<Option<String>> = h
+        .fake
+        .calls("DELETE", "/v1/agent")
+        .into_iter()
+        .map(|r| r.authorization)
+        .collect();
+    deleted.sort();
+    let mut expected = vec![bearer(&owner), bearer(&first), bearer(&third)];
+    expected.sort();
+    assert_eq!(deleted, expected);
+    assert_no_workspace_key(&h.fake);
+    h.stop().await;
+}
+
+// A replaced gate alias is released after its day with its own token; one
+// whose token has expired meanwhile registers again with its recovery
+// proof first, then deletes itself.
+#[tokio::test]
+async fn a_replaced_gate_alias_is_released_with_its_own_token() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    for new_name in ["mid-name", "late-name", "new-name"] {
+        client
+            .ok(
+                "agents.rename",
+                json!({"name": "codex-api", "new_name": new_name}),
+            )
+            .await;
+    }
+    let mid = h.fake.agent("mid-name").unwrap();
+    // late-name's token runs out; mid-name's is still current.
+    h.fake.expire_gate_token("late-name");
+    let registers = gate_registers(&h.fake).len();
+    a_day_passes(&h, &mut client).await;
+    eventually("both released", || {
+        h.fake.agent("mid-name").is_none() && h.fake.agent("late-name").is_none()
+    })
+    .await;
+    let deletes = h.fake.calls("DELETE", "/v1/agent");
+    assert!(deletes
+        .iter()
+        .any(|r| r.authorization == bearer(&mid.token)));
+    // The expired token was refused, then a new one deleted it.
+    let again: Vec<_> = gate_registers(&h.fake)
+        .into_iter()
+        .skip(registers)
+        .filter(|r| r.body["name"] == "late-name")
+        .collect();
+    assert!(!again.is_empty());
+    assert_eq!(again[0].authorization, bearer(DEVICE_TOKEN));
+    assert_eq!(
+        again[0].body["recovery"].as_str(),
+        Some(h.fake.gate_recovery("late-name").unwrap().as_str())
+    );
+    assert!(h.store()["registrations"][0]
+        .get("retiredAliases")
+        .is_none());
+    assert!(h.fake.agent("codex-api").is_some() && h.fake.agent("new-name").is_some());
+    assert_no_workspace_key(&h.fake);
+    h.stop().await;
+}
+
+// An alias's rg_ token is renewed before it expires, with the alias's own
+// recovery proof, like any gate agent's.
+#[tokio::test]
+async fn a_gate_alias_token_is_renewed_with_its_own_recovery() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.set_gate_ttl(Duration::from_secs(2));
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "nickname"}),
+        )
+        .await;
+    h.fake.set_gate_ttl(Duration::from_secs(3600));
+    let first = h.fake.agent("nickname").unwrap();
+    eventually("renewed", || {
+        h.fake.agent("nickname").unwrap().token != first.token
+    })
+    .await;
+    let renewed = h.fake.agent("nickname").unwrap();
+    assert_eq!(renewed.id, first.id);
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["alias"]["agentID"], first.id);
+    let renewals: Vec<_> = gate_registers(&h.fake)
+        .into_iter()
+        .filter(|r| r.body["name"] == "nickname")
+        .collect();
+    assert!(renewals.len() >= 2);
+    assert!(renewals
+        .iter()
+        .all(|r| r.body["recovery"] == renewals[0].body["recovery"]));
+    // The owner was never registered again for it.
+    assert_eq!(
+        gate_registers(&h.fake)
+            .iter()
+            .filter(|r| r.body["name"] == "codex-api")
+            .count(),
+        1
+    );
+    // And it still reads its queue.
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h.fake.send_dm("alice", "nickname", "after renewal");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    assert_no_workspace_key(&h.fake);
+    h.stop().await;
+}
+
+// A PATCH refused with 401 registers the agent again once and is sent
+// again with the new token.
+#[tokio::test]
+async fn a_refused_gate_patch_registers_once_and_patches_again() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    eventually("first patch", || {
+        h.fake.agent("codex-api").unwrap().metadata["session_id"] == CODEX
+    })
+    .await;
+    // Hold the queue reads so only the PATCH can find the token refused.
+    h.fake
+        .set_api_error("GET /v1/deliveries", Some((503, "unavailable")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stale = h.fake.agent("codex-api").unwrap().token;
+    h.fake.expire_gate_token("codex-api");
+    let patches = h.fake.calls("PATCH", "/v1/agent").len();
+    let registers = gate_registers(&h.fake).len();
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "nickname"}),
+        )
+        .await;
+    eventually("the marker lands", || {
+        h.fake.agent("codex-api").unwrap().metadata["renamed_to"] == "nickname"
+    })
+    .await;
+    let renewed = h.fake.agent("codex-api").unwrap().token;
+    assert_ne!(renewed, stale);
+    let owner_registers = gate_registers(&h.fake)
+        .into_iter()
+        .skip(registers)
+        .filter(|r| r.body["name"] == "codex-api")
+        .count();
+    assert_eq!(owner_registers, 1);
+    let later: Vec<_> = h
+        .fake
+        .calls("PATCH", "/v1/agent")
+        .into_iter()
+        .skip(patches)
+        .collect();
+    assert!(later.iter().any(|r| r.authorization == bearer(&stale)));
+    assert!(later.iter().any(|r| r.authorization == bearer(&renewed)));
+    h.fake.set_api_error("GET /v1/deliveries", None);
+    assert_no_workspace_key(&h.fake);
+    h.stop().await;
+}
+
+// Every gate agent of this computer shares one Relaycast backoff: a plan
+// limit one agent's queue read meets holds every gate agent's reads.
+#[tokio::test]
+async fn gate_agents_share_one_relaycast_backoff() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.register(&mut client, "claude-terminal", CLAUDE, Some("claude-api"))
+        .await;
+    let codex = h.fake.agent("codex-api").unwrap().token;
+    let claude = h.fake.agent("claude-api").unwrap().token;
+    let reads_by = |token: &str| {
+        h.fake
+            .calls("GET", "/v1/deliveries")
+            .into_iter()
+            .filter(|r| r.authorization == bearer(token))
+            .count()
+    };
+    eventually("both read", || {
+        reads_by(&codex) > 0 && reads_by(&claude) > 0
+    })
+    .await;
+    h.fake
+        .set_api_error("GET /v1/deliveries", Some((429, "plan_limit_exceeded")));
+    let before = h.fake.calls("GET", "/v1/deliveries").len();
+    eventually("refused", || {
+        h.fake.calls("GET", "/v1/deliveries").len() > before
+    })
+    .await;
+    h.fake.set_api_error("GET /v1/deliveries", None);
+    // Reads already in flight may land; then nobody reads.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = h.fake.calls("GET", "/v1/deliveries").len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h.fake.calls("GET", "/v1/deliveries").len(), held);
+    h.stop().await;
+}
+
+// A replaced gate alias's cleanup holds its name until its delete is done:
+// another session asking for the name meanwhile is told it is busy, and
+// once it has the name the old cleanup never registers it again nor
+// deletes the agent now serving it.
+#[tokio::test]
+async fn a_gate_alias_cleanup_never_deletes_a_name_taken_up_again() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    for new_name in ["mid-name", "new-name"] {
+        client
+            .ok(
+                "agents.rename",
+                json!({"name": "codex-api", "new_name": new_name}),
+            )
+            .await;
+    }
+    let release = h.fake.hold("DELETE /v1/agent");
+    a_day_passes(&h, &mut client).await;
+    eventually("the old alias's delete is in flight", || {
+        h.fake.held("DELETE /v1/agent") >= 1
+    })
+    .await;
+    // Another session asks for the name while that delete is parked.
+    // The cleanup claims the name before its delete is sent, so this is
+    // refused while the delete is parked.
+    let (kind, _) = client
+        .error(
+            "agents.register",
+            json!({"target": {"kind": "claude-terminal", "id": CLAUDE}, "name": "mid-name"}),
+        )
+        .await;
+    assert_eq!(kind, "conflict");
+    release.send(true).unwrap();
+    eventually("the old alias deleted", || {
+        h.fake.agent("mid-name").is_none()
+    })
+    .await;
+    // The cleanup lets go of the name once its delete has returned: until
+    // then a registration is still refused as busy.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let taken = client
+            .call(
+                "agents.register",
+                json!({"target": {"kind": "claude-terminal", "id": CLAUDE}, "name": "mid-name"}),
+            )
+            .await;
+        if taken.get("error").is_none() {
+            break;
+        }
+        assert_eq!(taken["error"]["data"]["kind"], "conflict", "{taken}");
+        assert!(tokio::time::Instant::now() < deadline, "{taken}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    eventually("the old alias's cleanup is done", || {
+        h.store()["registrations"][0]
+            .get("retiredAliases")
+            .is_none()
+    })
+    .await;
+    // Any delete or registration of the old cleanup has landed by now.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Only the parked delete was sent: the cleanup never registered the
+    // name again to delete the agent now serving the new holder.
+    assert_eq!(h.fake.calls("DELETE", "/v1/agent").len(), 1);
+    let holder = h
+        .fake
+        .agent("mid-name")
+        .expect("the new holder's agent is kept");
+    let store = h.store();
+    assert_eq!(store["tokens"]["mid-name"], json!(holder.token));
+    // And it still reads its queue.
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h.fake.send_dm("alice", "mid-name", "to the new holder");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    h.stop().await;
+}
+
+// A replaced gate alias whose token expired, and whose registration again
+// meets an outage, is registered again and deleted once the gate is back:
+// the queued cleanup keeps what it needs to renew, not just the refused
+// token.
+#[tokio::test]
+async fn an_expired_gate_alias_cleanup_registers_again_after_an_outage() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    for new_name in ["mid-name", "new-name"] {
+        client
+            .ok(
+                "agents.rename",
+                json!({"name": "codex-api", "new_name": new_name}),
+            )
+            .await;
+    }
+    let stale = h.fake.agent("mid-name").unwrap().token;
+    h.fake.expire_gate_token("mid-name");
+    h.fake.set_api_retry_after(Some("1"));
+    h.fake
+        .set_api_error("POST /v1/register", Some((503, "relaygate_unavailable")));
+    let registers = gate_registers(&h.fake).len();
+    a_day_passes(&h, &mut client).await;
+    // The cleanup's delete is refused, and its registration again meets
+    // the outage (the alias's own renewal may meet it first).
+    eventually("the cleanup met the outage", || {
+        h.fake
+            .calls("DELETE", "/v1/agent")
+            .iter()
+            .any(|r| r.authorization == bearer(&stale))
+            && gate_registers(&h.fake)
+                .iter()
+                .skip(registers)
+                .any(|r| r.body["name"] == "mid-name")
+    })
+    .await;
+    assert!(h.fake.agent("mid-name").is_some());
+    h.fake.set_api_error("POST /v1/register", None);
+    eventually("released once the gate is back", || {
+        h.fake.agent("mid-name").is_none()
+    })
+    .await;
+    // Registered again with its recovery proof, then deleted with the new
+    // token, never the refused one again.
+    let again: Vec<_> = gate_registers(&h.fake)
+        .into_iter()
+        .skip(registers)
+        .filter(|r| r.body["name"] == "mid-name")
+        .collect();
+    assert!(again.len() >= 2);
+    assert!(again
+        .iter()
+        .all(|r| r.body["recovery"].as_str() == h.fake.gate_recovery("mid-name").as_deref()));
+    assert_eq!(
+        h.fake
+            .calls("DELETE", "/v1/agent")
+            .iter()
+            .filter(|r| r.authorization == bearer(&stale))
+            .count(),
+        1
+    );
+    assert!(h.fake.agent("codex-api").is_some() && h.fake.agent("new-name").is_some());
+    h.stop().await;
+}
+
+// The gate agents' shared backoff does not depend on whether the device
+// token has been read yet: a plan limit a restarted node's first queue read
+// meets (its saved agents read with their own tokens before the desktop's
+// sign-in is at hand) still holds every gate agent once an enrolment has
+// read the device token.
+#[tokio::test]
+async fn the_gate_backoff_holds_across_the_first_device_token_read() {
+    const RECOVERY: &str = "saved-recovery-proof-0123456789abcdef";
+    let seeded = std::sync::Mutex::new(None);
+    let cloud = gate_cloud(false);
+    let h = Harness::start_with_fake(
+        {
+            let cloud = cloud.clone();
+            move |_| Some(cloud)
+        },
+        |home, fake| {
+            let (id, token) = fake.seed_gate_agent("codex-api", RECOVERY);
+            fake.set_api_error("GET /v1/deliveries", Some((429, "plan_limit_exceeded")));
+            gate_only_store(
+                home,
+                fake,
+                json!({
+                    "registrations": [{"name": "codex-api", "agentID": id,
+                        "target": {"kind": "codex", "id": CODEX}, "title": "api",
+                        "baseURL": fake.base_url, "registeredAt": "2026-11-15T08:00:00Z",
+                        "machinePrefix": "test-desk",
+                        "gate": {"recovery": RECOVERY,
+                            "expiresAt": "2099-01-01T00:00:00.000Z",
+                            "renewAt": "2098-12-31T00:00:00.000Z"}}],
+                    "tokens": {"codex-api": token.clone()},
+                }),
+            );
+            *seeded.lock().unwrap() = Some(token);
+        },
+    )
+    .await;
+    let codex = seeded.lock().unwrap().clone().unwrap();
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    eventually("the first read is refused", || {
+        h.fake
+            .calls("GET", "/v1/deliveries")
+            .iter()
+            .any(|r| r.authorization == bearer(&codex))
+    })
+    .await;
+    assert!(
+        gate_registers(&h.fake).is_empty(),
+        "no device token read yet"
+    );
+    // Signed in now: an enrolment reads the device token. The limit is then
+    // lifted at the fake, but this computer still waits it out.
+    *cloud.device_token.lock().unwrap() = Some(agent_relay_node::relay::workspace::Secret::new(
+        DEVICE_TOKEN.to_string(),
+    ));
+    h.register(&mut client, "claude-terminal", CLAUDE, Some("claude-api"))
+        .await;
+    h.fake.set_api_error("GET /v1/deliveries", None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = h.fake.calls("GET", "/v1/deliveries").len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h.fake.calls("GET", "/v1/deliveries").len(), held);
+    h.stop().await;
+}
+
+const OMP_A: &str = "c3d4e5f6-0000-4000-8000-0000000000c1";
+const OMP_B: &str = "c3d4e5f6-0000-4000-8000-0000000000c2";
+
+/// Two registered Oh My Pi sessions, as the app adds them: each listed with
+/// a live extension binding.
+async fn two_omp_sessions(h: &Harness, client: &mut Client) {
+    for (id, name) in [(OMP_A, "omp-a"), (OMP_B, "omp-b")] {
+        let target = Target::new(SessionKind::Omp, id);
+        h.sessions
+            .0
+            .lock()
+            .unwrap()
+            .push(session(SessionKind::Omp, id, "/work/invented"));
+        h.sessions.bind_route(
+            target,
+            &format!("omp:{}:1:0123456789abcdef0123456789abcdef", 4800),
+        );
+        h.register(client, "omp", id, Some(name)).await;
+    }
+}
+
+/// omp-a's message to omp-b, delivered, and omp-b's turn finished with an
+/// answer. The reply route a forwarded answer would use.
+async fn omp_b_answers(h: &Harness) -> String {
+    let (delivery, message) = h.fake.send_dm("omp-a", "omp-b", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    let reference = agent_relay_node::relay::delivery::policy::MessageRef::of(&message);
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference, "an invented answer".into());
+    format!("/v1/messages/{message}/replies")
+}
+
+#[tokio::test]
+async fn two_registered_omp_sessions_do_not_answer_each_other_automatically() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    let replies = omp_b_answers(&h).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h.fake.calls("POST", &replies).is_empty(), "no answer back");
+    assert!(h.fake.calls("POST", "/v1/dm").len() <= 1, "no exchange");
+    // Other kinds keep their default.
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    h.injector.answers.lock().unwrap().insert(
+        agent_relay_node::relay::delivery::policy::MessageRef::of(&message),
+        "an invented answer".into(),
+    );
+    let codex = format!("/v1/messages/{message}/replies");
+    eventually("answered", || !h.fake.calls("POST", &codex).is_empty()).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_omp_session_with_automatic_answers_turned_on_still_answers() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    let replies = omp_b_answers(&h).await;
+    eventually("answered", || !h.fake.calls("POST", &replies).is_empty()).await;
+    assert_eq!(
+        h.fake.calls("POST", &replies)[0].body["text"],
+        "an invented answer"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_omp_answer_queued_under_the_old_default_is_not_sent() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    // Queued while answers were on, as every one was before this default,
+    // then left at the default.
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    let (delivery, message) = h.fake.send_dm("omp-a", "omp-b", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    eventually("queued", || {
+        h.store()["replies"]
+            .as_array()
+            .is_some_and(|replies| !replies.is_empty())
+    })
+    .await;
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": null}),
+        )
+        .await;
+    h.injector.answers.lock().unwrap().insert(
+        agent_relay_node::relay::delivery::policy::MessageRef::of(&message),
+        "an invented answer".into(),
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
     h.stop().await;
 }

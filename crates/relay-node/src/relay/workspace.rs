@@ -85,6 +85,203 @@ pub struct Workspace {
     /// Which source named this workspace. Only a `Cloud` key is ever
     /// recovered through the Cloud account.
     pub source: WorkspaceSource,
+    /// The Control origin brokering a node-scoped key's workspace calls
+    /// ([`KeyKind::NodeScoped`]); `None` for a workspace key.
+    pub control_url: Option<String>,
+    /// The relaygate origin of a gate-only install (validated, a bare
+    /// origin like `base_url`, which is the same origin then). Agents enrol
+    /// there with the desktop's device token and use the `rg_` token it
+    /// returns; `key` is empty. `None` for every other workspace.
+    pub gate_url: Option<String>,
+}
+
+impl Workspace {
+    /// What kind of credential `key` is. A key that is neither kind never
+    /// reaches a `Workspace` (every source refuses it), so it counts as a
+    /// workspace key here.
+    pub fn kind(&self) -> KeyKind {
+        key_kind(self.key.expose()).unwrap_or(KeyKind::Workspace)
+    }
+
+    /// Whether this workspace is reached through a node-scoped credential,
+    /// so only the brokered calls are available.
+    pub fn node_scoped(&self) -> bool {
+        self.kind() == KeyKind::NodeScoped
+    }
+
+    /// Whether this is a gate-only workspace: agents enrol through relaygate
+    /// ([`Workspace::gate_url`]) and there is no workspace key.
+    pub fn is_gate_only(&self) -> bool {
+        self.gate_url.is_some()
+    }
+
+    /// Where this workspace's workspace-key calls go, and with what.
+    pub fn route(&self) -> WorkspaceRoute {
+        workspace_route(&self.base_url, &self.key, self.control_url.as_deref())
+    }
+}
+
+/// What a workspace credential is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    /// A Relaycast workspace key (`rk_…`, `ar_ws_…`), sent to Relaycast.
+    Workspace,
+    /// A node-scoped workspace credential (`sh_wk_…`) Control minted for one
+    /// node. It never goes to Relaycast: Control brokers the few
+    /// workspace-key calls a node needs at `<control_url>/relay-node/v1/…`,
+    /// and every other workspace-key call is unavailable.
+    NodeScoped,
+}
+
+/// The prefix of a node-scoped workspace credential.
+pub const NODE_KEY_PREFIX: &str = "sh_wk_";
+/// The path Control brokers node-scoped workspace calls under.
+pub const NODE_BROKER_PREFIX: &str = "/relay-node";
+
+/// What `value` is as a workspace credential, or `None` when it is neither
+/// kind. Both need at least 12 characters and no whitespace.
+pub fn key_kind(value: &str) -> Option<KeyKind> {
+    if value.len() < 12 || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if value.starts_with("rk_") || value.starts_with("ar_ws_") {
+        Some(KeyKind::Workspace)
+    } else if value.starts_with(NODE_KEY_PREFIX) {
+        Some(KeyKind::NodeScoped)
+    } else {
+        None
+    }
+}
+
+/// Whether `value` is a node-scoped credential (`sh_wk_…`).
+pub fn is_node_key(value: &str) -> bool {
+    key_kind(value) == Some(KeyKind::NodeScoped)
+}
+
+/// The environment variables a workspace credential is read from, highest
+/// precedence first. None of them reaches a child process the core starts:
+/// an agent never inherits the node's workspace credential.
+pub const WORKSPACE_KEY_ENV: [&str; 3] = [
+    "RELAY_WORKSPACE_KEY",
+    "AGENT_RELAY_WORKSPACE_KEY",
+    "RELAY_API_KEY",
+];
+
+/// Whether `name` is one of [`WORKSPACE_KEY_ENV`], in any ASCII case:
+/// Windows reads environment names case-insensitively, so `Relay_Api_Key`
+/// is `RELAY_API_KEY` there. Matched the same everywhere, so a child never
+/// gets a credential under another spelling on any platform.
+pub fn is_workspace_key_env(name: &str) -> bool {
+    WORKSPACE_KEY_ENV
+        .iter()
+        .any(|key| key.eq_ignore_ascii_case(name))
+}
+
+/// The variable an earlier design handed a spawned agent its one-time
+/// launch credential (`sh_lt_…`) in. Never set now: the node redeems the
+/// credential at relaygate itself. Still stripped from every child's
+/// environment ([`AGENT_SECRET_ENV`]), so a stale one is never inherited.
+pub const LAUNCH_CREDENTIAL_ENV: &str = "RELAY_LAUNCH_CREDENTIAL";
+
+/// Other credential variables no child process the core starts inherits,
+/// in production builds too: the Cloud access and refresh tokens the core
+/// may run with (the refresh token alone gets a new access token), and a
+/// launch credential left in the node's environment.
+pub const AGENT_SECRET_ENV: [&str; 3] = [
+    "CLOUD_API_ACCESS_TOKEN",
+    "CLOUD_API_REFRESH_TOKEN",
+    LAUNCH_CREDENTIAL_ENV,
+];
+
+/// Removes [`AGENT_SECRET_ENV`] from a child `command` that inherits the
+/// core's environment, in every spelling `inherited` (the core's variable
+/// names) has: names are case-sensitive outside Windows.
+pub fn remove_agent_secret_env(
+    command: &mut std::process::Command,
+    inherited: impl Iterator<Item = std::ffi::OsString>,
+) {
+    for name in AGENT_SECRET_ENV {
+        command.env_remove(name);
+    }
+    for name in inherited {
+        if name.to_str().is_some_and(|name| {
+            AGENT_SECRET_ENV
+                .iter()
+                .any(|secret| secret.eq_ignore_ascii_case(name))
+        }) {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Whether `name` is a variable no child process inherits: one of
+/// [`WORKSPACE_KEY_ENV`] or [`AGENT_SECRET_ENV`], in any ASCII case
+/// ([`is_workspace_key_env`]).
+pub fn is_child_secret_env(name: &str) -> bool {
+    is_workspace_key_env(name)
+        || AGENT_SECRET_ENV
+            .iter()
+            .any(|secret| secret.eq_ignore_ascii_case(name))
+}
+
+/// `environment` for a child process: without [`WORKSPACE_KEY_ENV`] and
+/// [`AGENT_SECRET_ENV`].
+pub fn without_workspace_key_env(
+    mut environment: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    environment.retain(|name, _| !is_child_secret_env(name));
+    environment
+}
+
+/// Removes [`WORKSPACE_KEY_ENV`] and [`AGENT_SECRET_ENV`] from a child
+/// `command`'s environment, for a command that inherits the core's own.
+/// Every spelling of them the core's environment has is removed
+/// ([`is_child_secret_env`]).
+pub fn remove_workspace_key_env(command: &mut std::process::Command) {
+    for name in WORKSPACE_KEY_ENV.iter().chain(AGENT_SECRET_ENV.iter()) {
+        command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_child_secret_env) {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Where a workspace credential's workspace-key calls go: `origin` plus
+/// `prefix` plus the Relaycast `/v1/…` path, with `credential` as the bearer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceRoute {
+    pub origin: String,
+    pub prefix: &'static str,
+    pub credential: Secret,
+}
+
+impl WorkspaceRoute {
+    /// The base URL an SDK client for this route is built with.
+    pub fn base(&self) -> String {
+        format!("{}{}", self.origin.trim_end_matches('/'), self.prefix)
+    }
+}
+
+/// The route for `key` at Relaycast origin `base_url`: a workspace key goes
+/// to `base_url` itself; a node-scoped key to `control_url` under
+/// [`NODE_BROKER_PREFIX`]. A node-scoped key with no Control origin keeps
+/// `base_url` with no prefix, which the SDK transport refuses to send it to
+/// ([`crate::relay::sdk_http::client`]), so it fails closed.
+pub fn workspace_route(base_url: &str, key: &Secret, control_url: Option<&str>) -> WorkspaceRoute {
+    match (is_node_key(key.expose()), control_url) {
+        (true, Some(control_url)) => WorkspaceRoute {
+            origin: control_url.trim_end_matches('/').to_string(),
+            prefix: NODE_BROKER_PREFIX,
+            credential: key.clone(),
+        },
+        _ => WorkspaceRoute {
+            origin: base_url.trim_end_matches('/').to_string(),
+            prefix: "",
+            credential: key.clone(),
+        },
+    }
 }
 
 /// Where the daemon's workspace key came from. Printable: it names a
@@ -198,11 +395,16 @@ pub fn resolve_for_site(
 }
 
 /// The account's workspace, at its own origin; `Ok(None)` when signed out
-/// or its key is not a workspace key.
+/// or its key is not a workspace key. A node-scoped key (`sh_wk_…`) never
+/// comes from the sign-in: it counts as no key here. A stored relaygate URL
+/// makes it a gate-only workspace whatever the key ([`resolve_gate`]); an
+/// invalid one is an `Err`.
 ///
 /// In the default build `RELAYCAST_URL` overrides that origin when it is a
 /// bare https origin, and a missing or invalid one falls back to
-/// [`DEFAULT_BASE_URL`]. A site build ([`links::is_site_build`]) uses only
+/// [`DEFAULT_BASE_URL`] ([`cloud_origin`]: a release build refuses a
+/// loopback origin for this key, and an origin that is not Agent Relay's is
+/// logged). A site build ([`links::is_site_build`]) uses only
 /// what its site's workspace resolve recorded: `RELAYCAST_URL` is ignored,
 /// and a missing or invalid origin is an `Err` naming the site, never the
 /// public gateway.
@@ -219,11 +421,14 @@ pub fn resolve_cloud_for_site(
     env: &dyn Fn(&str) -> Option<String>,
     site: &str,
 ) -> Result<Option<Workspace>, String> {
+    if let Some(cloud) = cloud.filter(|cloud| cloud.gate_url.is_some()) {
+        return resolve_gate(cloud, site).map(Some);
+    }
     let Some(cloud) = cloud.filter(|cloud| is_workspace_key(cloud.key.expose())) else {
         return Ok(None);
     };
     let base_url = if links::is_site_build_for(site) {
-        validated_base_url(&cloud.base_url).ok_or_else(|| {
+        let origin = validated_base_url(&cloud.base_url).ok_or_else(|| {
             let what = if cloud.base_url.trim().is_empty() {
                 "no relaycastUrl"
             } else {
@@ -235,19 +440,182 @@ pub fn resolve_cloud_for_site(
                  is ignored in this build; sign in again once {site} answers with its own \
                  Relaycast URL."
             )
-        })?
+        })?;
+        if !LOOPBACK_ALLOWED && is_loopback_origin(&origin) {
+            return Err(loopback_refusal(&origin));
+        }
+        origin
     } else {
-        env("RELAYCAST_URL")
-            .and_then(|value| validated_base_url(&value))
-            .or_else(|| validated_base_url(&cloud.base_url))
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        cloud_origin(
+            env("RELAYCAST_URL").as_deref(),
+            &cloud.base_url,
+            LOOPBACK_ALLOWED,
+        )?
     };
     Ok(Some(Workspace {
         key: cloud.key.clone(),
         base_url,
         workspace_id: cloud.workspace_id.clone(),
         source: WorkspaceSource::Cloud,
+        control_url: None,
+        gate_url: None,
     }))
+}
+
+/// Whether a Cloud sign-in's key may go to a loopback origin: only in debug
+/// and test builds. A release build's account key belongs to a hosted
+/// Relaycast, and a loopback listener is any local process of this user's.
+const LOOPBACK_ALLOWED: bool = cfg!(any(debug_assertions, test));
+
+/// Why the account's key is not used at `origin`, a loopback one.
+fn loopback_refusal(origin: &str) -> String {
+    let message = format!(
+        "The account's Relaycast URL is the loopback origin {origin}. This build sends the \
+         account's workspace key only to a hosted Relaycast, and never to a different origin \
+         than the one it was issued for; sign in again against a hosted Relaycast."
+    );
+    warn_once(&format!("relay: {message}"));
+    message
+}
+
+/// The origin the account's key goes to in the default build: `RELAYCAST_URL`
+/// when it is a valid origin, else the one the sign-in recorded, else
+/// [`DEFAULT_BASE_URL`] when the sign-in recorded none. Unless
+/// `loopback_allowed`, a loopback `RELAYCAST_URL` is ignored (and logged),
+/// and a loopback recorded origin is an `Err`: the key is bound to that
+/// origin, so it is never sent to another one instead. An origin other than
+/// Agent Relay's own is logged once, so a key going elsewhere is never
+/// silent.
+fn cloud_origin(
+    relaycast_url: Option<&str>,
+    recorded: &str,
+    loopback_allowed: bool,
+) -> Result<String, String> {
+    // The key is bound to its recorded origin: a loopback one is refused
+    // before any override is looked at, so the key never goes elsewhere.
+    if let Some(origin) = validated_base_url(recorded)
+        .filter(|origin| !loopback_allowed && is_loopback_origin(origin))
+    {
+        return Err(loopback_refusal(&origin));
+    }
+    let overridden = relaycast_url.and_then(validated_base_url).filter(|origin| {
+        let refused = !loopback_allowed && is_loopback_origin(origin);
+        if refused {
+            warn_once(&format!(
+                "relay: RELAYCAST_URL names the loopback origin {origin}; this build sends \
+                     the account's workspace key only to a hosted Relaycast, so it is ignored"
+            ));
+        }
+        !refused
+    });
+    let origin = match overridden.clone() {
+        Some(origin) => origin,
+        None => match validated_base_url(recorded) {
+            Some(origin) if !loopback_allowed && is_loopback_origin(&origin) => {
+                return Err(loopback_refusal(&origin));
+            }
+            Some(origin) => origin,
+            None => DEFAULT_BASE_URL.to_string(),
+        },
+    };
+    if !is_agent_relay_origin(&origin) {
+        warn_once(&format!(
+            "relay: the account's workspace key goes to {origin}, which is not Agent Relay's \
+             own Relaycast ({DEFAULT_BASE_URL}); set by {}",
+            if overridden.as_deref() == Some(origin.as_str()) {
+                "RELAYCAST_URL"
+            } else {
+                "the account's sign-in"
+            }
+        ));
+    }
+    Ok(origin)
+}
+
+/// Whether `origin` is one of Agent Relay's hosted Relaycast origins, or the
+/// site this build is for.
+fn is_agent_relay_origin(origin: &str) -> bool {
+    const HOSTED: [&str; 2] = [DEFAULT_BASE_URL, "https://armadillo.agentrelay.com"];
+    HOSTED.contains(&origin)
+        || validated_base_url(links::built_in_site_url()).as_deref() == Some(origin)
+}
+
+/// Whether a validated origin's host reaches this computer: `localhost`
+/// (with or without a trailing dot, in any case) or a name under
+/// `.localhost`, any address in `127.0.0.0/8`, `::1`, an IPv4-mapped or
+/// IPv4-compatible form of a loopback address, or an unspecified address
+/// (`0.0.0.0`, `::`), which connects to this computer too.
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            domain == "localhost" || domain.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(address)) => address.is_loopback() || address.is_unspecified(),
+        Some(url::Host::Ipv6(address)) => {
+            address.is_loopback()
+                || address.is_unspecified()
+                || address
+                    .to_ipv4_mapped()
+                    .or_else(|| address.to_ipv4())
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+        None => false,
+    }
+}
+
+/// `base_url` as the origin requests for a registration may go to: a valid
+/// bare origin (`validated_base_url`) that is exactly what was recorded, and,
+/// in a release build, not a loopback one. `None` otherwise.
+pub(crate) fn pinned_origin(base_url: &str) -> Option<String> {
+    let origin = validated_base_url(base_url)?;
+    let recorded = base_url.trim().trim_end_matches('/');
+    (origin == recorded && (LOOPBACK_ALLOWED || !is_loopback_origin(&origin))).then_some(origin)
+}
+
+/// Logs `message` once per process (resolution runs on every refresh).
+fn warn_once(message: &str) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !seen.iter().any(|line| line == message) {
+        seen.push(message.to_string());
+        crate::relay::diagnostics::write(format_args!("{message}"));
+    }
+}
+
+/// The account's workspace in gate-only mode: agent traffic goes to the gate
+/// (which serves the Relaycast paths), so the gate is the base URL too, and
+/// there is no workspace key. A gate URL means gate-only, as agreed with
+/// relaygate: a workspace key stored beside it is ignored and never sent
+/// anywhere. `RELAYCAST_URL` does not re-origin a gate. A gate URL that is
+/// not a valid origin fails closed instead of falling back to the key.
+fn resolve_gate(cloud: &CloudWorkspace, site: &str) -> Result<Workspace, String> {
+    let stored = cloud.gate_url.as_deref().unwrap_or_default();
+    let gate = validated_base_url(stored).ok_or_else(|| {
+        let whose = if links::is_site_build_for(site) {
+            format!("This build is for {site}, and {site}'s workspace resolve")
+        } else {
+            "The account's workspace resolve".to_string()
+        };
+        format!(
+            "{whose} named no valid relaygateUrl (it must be a bare https origin), so this \
+             computer's agents cannot enrol through the gate. It will not fall back to a \
+             workspace key; sign in again once it names a valid one."
+        )
+    })?;
+    Ok(Workspace {
+        key: Secret::default(),
+        base_url: gate.clone(),
+        workspace_id: cloud.workspace_id.clone(),
+        source: WorkspaceSource::Cloud,
+        control_url: None,
+        gate_url: Some(gate),
+    })
 }
 
 /// `$AGENT_RELAY_HOME`, else `~/.agentworkforce/relay`: the `agent-relay`
@@ -266,11 +634,10 @@ pub fn relay_home(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf 
 /// Workspace keys are `rk_live_…` (or `rk_test_…`), or armadillo's
 /// `ar_ws_…`, which a self-hosted Relaycast on durable actors issues and
 /// which Cloud's workspace resolve hands every client, the Desktop core
-/// included; so every build accepts both.
+/// included; so every build accepts both. A node-scoped `sh_wk_…` key is
+/// not one ([`key_kind`]).
 pub fn is_workspace_key(value: &str) -> bool {
-    (value.starts_with("rk_") || value.starts_with("ar_ws_"))
-        && value.len() >= 12
-        && !value.chars().any(char::is_whitespace)
+    key_kind(value) == Some(KeyKind::Workspace)
 }
 
 /// `value` as a bare origin credentials may be sent to, or `None`: https
@@ -350,6 +717,7 @@ mod tests {
             base_url: base_url.into(),
             workspace_id: Some("rw_acct".into()),
             name: Some("Acme".into()),
+            gate_url: None,
         }
     }
 
@@ -368,6 +736,163 @@ mod tests {
         assert_eq!(found.workspace_id.as_deref(), Some("rw_acct"));
         // An agent token is not a workspace key.
         assert!(resolve_with(&[], Some(account("at_live_agenttoken", DEFAULT_BASE_URL))).is_none());
+    }
+
+    fn gate(key: &str, gate_url: &str) -> CloudWorkspace {
+        CloudWorkspace {
+            gate_url: Some(gate_url.into()),
+            ..account(key, "https://cast.corp.test")
+        }
+    }
+
+    #[test]
+    fn a_key_only_account_is_not_gate_only() {
+        let found =
+            resolve_with(&[], Some(account("rk_live_account00", DEFAULT_BASE_URL))).unwrap();
+        assert_eq!(found.gate_url, None);
+        assert!(!found.is_gate_only());
+    }
+
+    #[test]
+    fn a_gate_record_resolves_to_a_keyless_gate_workspace() {
+        for site in [DEFAULT_SITE_URL, SITE] {
+            for key in ["", "at_live_agenttoken"] {
+                let found = resolve_cloud_at(site, &[], Some(gate(key, "https://gate.corp.test/")))
+                    .unwrap()
+                    .unwrap();
+                assert!(found.is_gate_only());
+                assert_eq!(found.gate_url.as_deref(), Some("https://gate.corp.test"));
+                // The gate serves the Relaycast paths, so agent traffic goes there.
+                assert_eq!(found.base_url, "https://gate.corp.test");
+                assert_eq!(found.key.expose(), "");
+                assert_eq!(found.workspace_id.as_deref(), Some("rw_acct"));
+                assert!(found.source.is_cloud());
+                assert_eq!(found.control_url, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_build_never_sends_the_account_key_to_loopback() {
+        let local = "http://127.0.0.1:8787";
+        // Debug and test builds keep a local Relaycast for development.
+        assert_eq!(
+            cloud_origin(Some(local), DEFAULT_BASE_URL, true).unwrap(),
+            local
+        );
+        assert_eq!(cloud_origin(None, local, true).unwrap(), local);
+        // A release build ignores a loopback override: the key goes to the
+        // origin it was issued for.
+        assert_eq!(
+            cloud_origin(Some(local), DEFAULT_BASE_URL, false).unwrap(),
+            DEFAULT_BASE_URL
+        );
+        assert_eq!(
+            cloud_origin(
+                Some("http://localhost:9000"),
+                "https://relay.corp.test",
+                false
+            )
+            .unwrap(),
+            "https://relay.corp.test"
+        );
+        // A key issued for a loopback origin is refused, never sent to the
+        // public Relaycast instead.
+        for recorded in [
+            local,
+            "http://[::1]:8787",
+            "https://[::ffff:127.0.0.1]",
+            "http://127.9.9.9:1",
+            "https://localhost.",
+            "https://api.localhost",
+        ] {
+            let refused = cloud_origin(None, recorded, false).unwrap_err();
+            assert!(refused.contains("loopback"), "{recorded}: {refused}");
+            assert!(
+                cloud_origin(Some("https://[::ffff:7f00:1]"), recorded, false).is_err(),
+                "{recorded}"
+            );
+            // Nor does a hosted override lend it another origin.
+            assert!(
+                cloud_origin(Some("https://override.corp.test"), recorded, false).is_err(),
+                "{recorded}"
+            );
+        }
+        // A hosted override is still honoured (and logged).
+        assert_eq!(
+            cloud_origin(Some("https://override.corp.test"), DEFAULT_BASE_URL, false).unwrap(),
+            "https://override.corp.test"
+        );
+        for loopback in [
+            local,
+            "http://localhost:1",
+            "https://LOCALHOST.",
+            "https://a.localhost",
+            "http://127.0.0.2:1",
+            "http://[::1]:1",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:7f00:2]",
+            "https://0.0.0.0",
+            "https://[::]",
+        ] {
+            assert!(is_loopback_origin(loopback), "{loopback}");
+        }
+        for remote in [
+            "https://cast.agentrelay.com",
+            "https://localhost.example.com",
+            "https://128.0.0.1",
+            "https://[::ffff:8.8.8.8]",
+            "https://[2001:db8::1]",
+        ] {
+            assert!(!is_loopback_origin(remote), "{remote}");
+        }
+        assert!(is_agent_relay_origin(DEFAULT_BASE_URL));
+        assert!(!is_agent_relay_origin("https://override.corp.test"));
+    }
+
+    #[test]
+    fn a_site_build_refuses_a_loopback_account_origin_in_release() {
+        // `LOOPBACK_ALLOWED` is on in tests; the release rule is the same
+        // check, refused with the message below.
+        let refused = loopback_refusal("http://127.0.0.1:8787");
+        assert!(refused.contains("never to a different origin"), "{refused}");
+    }
+
+    #[test]
+    fn a_gate_wins_over_a_workspace_key_and_relaycast_url() {
+        let found = resolve_with(
+            &[("RELAYCAST_URL", "https://override.corp.test")],
+            Some(gate("rk_live_account00", "https://gate.corp.test")),
+        )
+        .unwrap();
+        assert!(found.is_gate_only());
+        assert_eq!(found.base_url, "https://gate.corp.test");
+        assert_eq!(found.key.expose(), "", "the workspace key is never used");
+    }
+
+    #[test]
+    fn an_invalid_gate_url_is_an_error_not_a_fallback_to_the_key() {
+        for bad in [
+            "",
+            "  ",
+            "ftp://gate.corp.test",
+            "http://gate.corp.test",
+            "https://gate.corp.test/v1",
+            "https://user@gate.corp.test",
+            "not a url",
+        ] {
+            for site in [DEFAULT_SITE_URL, SITE] {
+                let error = resolve_cloud_at(site, &[], Some(gate("rk_live_account00", bad)))
+                    .expect_err(bad);
+                assert!(error.contains("relaygateUrl"), "{error}");
+                if site == SITE {
+                    assert!(error.contains(SITE), "{error}");
+                }
+            }
+        }
+        // http stays allowed for a loopback gate, as for any base URL.
+        let local = resolve_with(&[], Some(gate("", "http://127.0.0.1:8790"))).unwrap();
+        assert_eq!(local.gate_url.as_deref(), Some("http://127.0.0.1:8790"));
     }
 
     /// `resolve` in the default build over a fresh home whose CLI state
@@ -788,6 +1313,146 @@ mod tests {
         assert!(!is_workspace_key("rk_live"));
         assert!(!is_workspace_key("at_live_abcdefgh"));
         assert!(!is_workspace_key("rk_live_abc def"));
+    }
+
+    #[test]
+    fn keys_are_classified_by_kind() {
+        assert_eq!(key_kind("rk_live_abcdef"), Some(KeyKind::Workspace));
+        assert_eq!(key_kind("ar_ws_0123456789abcdef"), Some(KeyKind::Workspace));
+        assert_eq!(key_kind("sh_wk_abcdef"), Some(KeyKind::NodeScoped));
+        // Surrounding whitespace is trimmed by every source before this.
+        assert_eq!(key_kind(" sh_wk_abcdef "), None);
+        // Twelve characters at least, and no whitespace.
+        assert_eq!(key_kind("sh_wk_abcde"), None);
+        assert_eq!(key_kind("sh_wk_abc def"), None);
+        assert_eq!(key_kind("at_live_abcdefgh"), None);
+        assert!(is_node_key("sh_wk_abcdef"));
+        // A node credential is neither a workspace key nor armadillo's.
+        assert!(!is_workspace_key("sh_wk_abcdef"));
+    }
+
+    #[test]
+    fn a_node_credential_is_refused_from_the_cloud_sign_in() {
+        assert!(resolve_with(&[], Some(account("sh_wk_fixture0123", DEFAULT_BASE_URL))).is_none());
+    }
+
+    #[test]
+    fn a_route_goes_to_the_broker_only_for_a_node_credential() {
+        let workspace_key = Secret::new("rk_live_abcdef");
+        let node_key = Secret::new("sh_wk_abcdef");
+        let route = workspace_route(
+            "https://cast.example",
+            &workspace_key,
+            Some("https://control.example"),
+        );
+        assert_eq!(route.base(), "https://cast.example");
+        let route = workspace_route(
+            "https://cast.example",
+            &node_key,
+            Some("https://control.example/"),
+        );
+        assert_eq!(route.base(), "https://control.example/relay-node");
+        assert_eq!(route.credential, node_key);
+        // Without a Control origin a node credential has no broker: its
+        // route is Relaycast's, which the transport refuses for it.
+        let route = workspace_route("https://cast.example", &node_key, None);
+        assert_eq!(route.base(), "https://cast.example");
+        let options = relaycast::ClientOptions::new(node_key.expose()).with_base_url(route.base());
+        assert!(crate::relay::node_credential::check_destination(&options).is_err());
+    }
+
+    #[test]
+    fn a_child_environment_loses_every_workspace_credential_variable() {
+        let environment: std::collections::BTreeMap<String, String> = [
+            ("RELAY_WORKSPACE_KEY", "sh_wk_fixture0123"),
+            ("AGENT_RELAY_WORKSPACE_KEY", "rk_live_fixture"),
+            ("RELAY_API_KEY", "ar_ws_fixture"),
+            ("RELAY_BASE_URL", "https://cast.example"),
+            ("CLOUD_API_ACCESS_TOKEN", "fixture-cloud-access"),
+            ("Cloud_Api_Access_Token", "fixture-cloud-access"),
+            ("CLOUD_API_REFRESH_TOKEN", "fixture-cloud-refresh"),
+            (
+                "RELAY_LAUNCH_CREDENTIAL",
+                "sh_lt_fixture_from_an_earlier_spawn",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let stripped = without_workspace_key_env(environment);
+        assert_eq!(
+            stripped.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["RELAY_BASE_URL"]
+        );
+    }
+
+    /// A command that inherits the core's environment loses every spelling
+    /// of the Cloud tokens and a launch credential, and keeps the rest.
+    #[test]
+    fn an_inheriting_command_loses_the_agent_secrets_in_any_case() {
+        let mut command = std::process::Command::new("true");
+        let inherited = [
+            "Cloud_Api_Access_Token",
+            "cloud_api_refresh_token",
+            "Relay_Launch_Credential",
+            "KEPT",
+        ]
+        .map(std::ffi::OsString::from);
+        remove_agent_secret_env(&mut command, inherited.into_iter());
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        // Windows keeps one entry per name whatever its case.
+        let same = |a: &str, b: &str| {
+            if cfg!(windows) {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        for name in [
+            "CLOUD_API_ACCESS_TOKEN",
+            "CLOUD_API_REFRESH_TOKEN",
+            "RELAY_LAUNCH_CREDENTIAL",
+            "Cloud_Api_Access_Token",
+            "cloud_api_refresh_token",
+            "Relay_Launch_Credential",
+        ] {
+            assert!(removed.iter().any(|r| same(r, name)), "{name}: {removed:?}");
+        }
+        assert!(!removed.iter().any(|r| same(r, "KEPT")));
+    }
+
+    /// Windows reads environment names in any case, so every spelling of a
+    /// credential variable is one, and none reaches a child.
+    #[test]
+    fn a_credential_variable_in_any_case_is_one() {
+        for name in [
+            "Relay_Api_Key",
+            "relay_workspace_key",
+            "Agent_Relay_Workspace_Key",
+        ] {
+            assert!(is_workspace_key_env(name), "{name}");
+        }
+        assert!(!is_workspace_key_env("RELAY_API_KEYS"));
+        assert!(!is_workspace_key_env("RELAY_BASE_URL"));
+        let environment: std::collections::BTreeMap<String, String> = [
+            ("Relay_Api_Key", "fixture"),
+            ("relay_workspace_key", "fixture"),
+            ("KEPT", "kept"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        assert_eq!(
+            without_workspace_key_env(environment)
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["KEPT"]
+        );
     }
 
     #[test]

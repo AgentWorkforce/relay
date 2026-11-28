@@ -36,7 +36,7 @@ impl Core {
         if candidates.is_empty() || !self.config.app_data_dir.join("spawn-completions").is_dir() {
             return;
         }
-        let Ok(http) = sdk_gaps::http(&workspace.base_url, &workspace.key) else {
+        let Ok(http) = sdk_gaps::workspace_http(&workspace) else {
             return;
         };
         let Ok(Ok(roster)) =
@@ -88,12 +88,15 @@ pub(super) fn restorable(
         node_name: node.node_name.clone(),
         invocation_id: invocation.to_owned(),
         harness: codex::ID.name().into(),
+        approval_profile: None,
         requester: None,
+        launcher: None,
         process: None,
         worker_cwd: receipt.worker_cwd(),
         owner: None,
         taken_over_at: None,
         task_unconfirmed: receipt.verification(),
+        gate_launch: false,
     })
 }
 

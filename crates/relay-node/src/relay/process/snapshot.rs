@@ -113,6 +113,10 @@ impl ProcessSnapshot {
 }
 
 impl ProcessTable for ProcessSnapshot {
+    fn uncached(&self) -> Option<&dyn ProcessTable> {
+        Some(self.inner.uncached().unwrap_or(self.inner.as_ref()))
+    }
+
     fn process(&self, pid: i32) -> Option<ProcessInfo> {
         self.facts(pid)
             .process
@@ -150,11 +154,34 @@ impl ProcessTable for ProcessSnapshot {
         self.inner.is_trusted_codex(executable)
     }
 
+    fn is_trusted_grok(&self, executable: &Path) -> bool {
+        self.inner.is_trusted_grok(executable)
+    }
+
+    fn is_trusted_claude(&self, pid: i32) -> bool {
+        self.inner.is_trusted_claude(pid)
+    }
+
     fn is_trusted_vscode(&self, pid: i32, executable: &Path) -> bool {
         self.inner.is_trusted_vscode(pid, executable)
     }
     fn is_trusted_vscode_bundle(&self, bundle: &Path) -> bool {
         self.inner.is_trusted_vscode_bundle(bundle)
+    }
+    fn is_trusted_copilot(&self, pid: i32, executable: &Path) -> bool {
+        self.inner.is_trusted_copilot(pid, executable)
+    }
+    fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
+        self.inner.is_trusted_copilot_bundle(bundle)
+    }
+    fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
+        self.inner.is_trusted_antigravity(pid, executable)
+    }
+    fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        self.inner.is_trusted_antigravity_bundle(bundle)
+    }
+    fn is_trusted_copilot_host(&self, pid: i32, executable: &Path, bundle: &Path) -> bool {
+        self.inner.is_trusted_copilot_host(pid, executable, bundle)
     }
     fn is_trusted_relay_helper(&self, pid: i32, executable: &Path) -> bool {
         self.inner.is_trusted_relay_helper(pid, executable)

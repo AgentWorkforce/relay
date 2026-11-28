@@ -74,14 +74,18 @@ impl SpawnSettings {
 }
 
 /// Every spawn setting the store keeps, as `settings.get` and
-/// `settings.set` name them.
-pub const KEYS: [&str; 11] = [
+/// `settings.set` name them, with `delegated_approvals_from` and
+/// `spawn_delegate_approvals` (`relay::delegation`), saved in the same write.
+pub const KEYS: [&str; 14] = [
     "accept_spawns",
     "spawn_full_access_codex",
     "spawn_full_access_claude",
     "spawn_allow_teammates",
     "spawn_native_input",
     "spawn_requester_approvals",
+    "spawn_leader_approvals",
+    crate::relay::delegation::SETTING,
+    crate::relay::delegation::SPAWN_SETTING,
     "spawn_max_agents",
     "spawn_billing_codex",
     "spawn_billing_claude",
@@ -224,14 +228,11 @@ impl ConfiguredChange {
     }
 }
 
-/// Whether **Approvals from the spawning agent** is on as set: on in Agent
-/// Relay Dev (`development`) and off in the release build, unless the person
-/// set it.
-pub fn requester_approvals_setting(store: &Store, development: bool) -> bool {
-    store
-        .extras
-        .spawn_requester_approvals
-        .unwrap_or(development)
+/// Whether **Approvals from the spawning agent** is on as set. It is on by
+/// default so a headless spawn always has a reachable approver; the machine
+/// owner can turn it off explicitly.
+pub fn requester_approvals_setting(store: &Store, _development: bool) -> bool {
+    store.extras.spawn_requester_approvals.unwrap_or(true)
 }
 
 /// Whether the agent that spawned a session may answer its permission and
@@ -240,6 +241,21 @@ pub fn requester_approvals_setting(store: &Store, development: bool) -> bool {
 pub fn requester_approvals(store: &Store, development: bool) -> bool {
     store.extras.spawn_native_input != Some(false)
         && requester_approvals_setting(store, development)
+}
+
+/// Whether **Approvals from workspace leaders** is on as set: off unless the
+/// machine owner turns it on.
+pub fn leader_approvals_setting(store: &Store) -> bool {
+    store.extras.spawn_leader_approvals.unwrap_or(false)
+}
+
+/// Whether workspace leaders may approve or deny permission requests of
+/// agents spawned on this computer: approvals from workspace leaders on, and
+/// native input from spawning agents too, which they never outlive. Unlike
+/// the spawning agent's, a leader's answer is not limited by
+/// `spawn_requester_approvals` or the spawn's approval profile.
+pub fn leader_approvals(store: &Store) -> bool {
+    store.extras.spawn_native_input != Some(false) && leader_approvals_setting(store)
 }
 
 /// `settings.get`'s spawn values: whether spawns are accepted, each
@@ -268,6 +284,18 @@ pub fn values(store: &Store, development: bool) -> Map<String, Value> {
         "spawn_requester_approvals".into(),
         json!(requester_approvals_setting(store, development)),
     );
+    values.insert(
+        "spawn_leader_approvals".into(),
+        json!(leader_approvals_setting(store)),
+    );
+    values.insert(
+        crate::relay::delegation::SETTING.into(),
+        json!(crate::relay::delegation::accept(store).name()),
+    );
+    values.insert(
+        crate::relay::delegation::SPAWN_SETTING.into(),
+        json!(crate::relay::delegation::spawn_delegate_approvals(store)),
+    );
     values.extend(configured_values(store));
     values.insert(harnesses::KEY.into(), harnesses::value(&settings.harnesses));
     values
@@ -281,7 +309,14 @@ pub struct Change {
     allow_teammates: Option<bool>,
     native_input: Option<bool>,
     requester_approvals: Option<bool>,
+    leader_approvals: Option<bool>,
+    /// `delegated_approvals_from` (`relay::delegation`).
+    delegated_approvals_from: Option<crate::relay::delegation::Accept>,
+    /// `spawn_delegate_approvals` (`relay::delegation`).
+    delegate_approvals: Option<bool>,
     configured: ConfiguredChange,
+    /// Question escalation's settings, saved in the same write.
+    question: crate::relay::question::settings::Change,
 }
 
 impl Change {
@@ -289,6 +324,7 @@ impl Change {
     /// with the reason, before anything is changed.
     pub fn read(changes: &Map<String, Value>) -> Result<Change, String> {
         let configured = ConfiguredChange::read(changes)?;
+        let question = crate::relay::question::settings::Change::read(changes)?;
         let full_access = harnesses::changes(changes)?
             .into_iter()
             .filter_map(|(id, change)| Some((id, change.full_access?)))
@@ -310,7 +346,26 @@ impl Change {
                         .ok_or("spawn_requester_approvals must be a boolean.")
                 })
                 .transpose()?,
+            leader_approvals: changes
+                .get("spawn_leader_approvals")
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or("spawn_leader_approvals must be a boolean.")
+                })
+                .transpose()?,
+            delegated_approvals_from: changes
+                .get(crate::relay::delegation::SETTING)
+                .map(crate::relay::delegation::Accept::read)
+                .transpose()?,
+            delegate_approvals: changes
+                .get(crate::relay::delegation::SPAWN_SETTING)
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or("spawn_delegate_approvals must be a boolean.")
+                })
+                .transpose()?,
             configured,
+            question,
         })
     }
 
@@ -335,15 +390,31 @@ impl Change {
         if self.requester_approvals.is_some() {
             store.extras.spawn_requester_approvals = self.requester_approvals;
         }
+        if self.leader_approvals.is_some() {
+            store.extras.spawn_leader_approvals = self.leader_approvals;
+        }
+        if let Some(accept) = self.delegated_approvals_from {
+            store.extras.delegated_approvals_from = Some(accept.name().to_string());
+        }
+        if self.delegate_approvals.is_some() {
+            store.extras.spawn_delegate_approvals = self.delegate_approvals;
+        }
         if self.allow_teammates.is_some() {
             store.spawn_allow_teammates = self.allow_teammates;
         }
         self.configured.apply(store);
+        self.question.apply(store);
     }
 
     /// Puts back each field [`Self::apply`] wrote (see `put_back!`).
     fn restore(&self, store: &mut Store, write: &StoreWrite) -> bool {
         let mut restored = false;
+        if self.question.escalation.is_some() {
+            restored |= put_back!(store, write, extras.question_escalation);
+        }
+        if self.question.inbox.is_some() {
+            restored |= put_back!(store, write, extras.question_escalation_inbox);
+        }
         if self.accept.is_some() {
             restored |= put_back!(store, write, accept_spawns);
         }
@@ -355,6 +426,15 @@ impl Change {
         }
         if self.requester_approvals.is_some() {
             restored |= put_back!(store, write, extras.spawn_requester_approvals);
+        }
+        if self.leader_approvals.is_some() {
+            restored |= put_back!(store, write, extras.spawn_leader_approvals);
+        }
+        if self.delegated_approvals_from.is_some() {
+            restored |= put_back!(store, write, extras.delegated_approvals_from);
+        }
+        if self.delegate_approvals.is_some() {
+            restored |= put_back!(store, write, extras.spawn_delegate_approvals);
         }
         if self.allow_teammates.is_some() {
             restored |= put_back!(store, write, spawn_allow_teammates);
@@ -420,7 +500,7 @@ impl Core {
         let spawn = Change::read(changes).map_err(RpcError::invalid_params)?;
         let change = |key: &str| changes.get(key).and_then(Value::as_bool);
         let flags = crate::relay::store_settings::STORE_SETTINGS.map(change);
-        let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto] =
+        let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto, send_tokens] =
             flags;
         if native_continuation == Some(true) {
             self.require_native_continuation_claim()
@@ -465,6 +545,8 @@ impl Core {
                     store.extras.pi_auto_activate = pi_auto.or(store.extras.pi_auto_activate);
                     store.extras.opencode_auto_activate =
                         opencode_auto.or(store.extras.opencode_auto_activate);
+                    store.extras.session_send_tokens =
+                        send_tokens.or(store.extras.session_send_tokens);
                     spawn.apply(store);
                     Some(StoreWrite {
                         previous,
@@ -518,7 +600,7 @@ impl Core {
             return Ok(());
         };
         let changed = |key: &str| changes.get(key).and_then(Value::as_bool).is_some();
-        let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto] =
+        let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto, send_tokens] =
             crate::relay::store_settings::STORE_SETTINGS.map(changed);
         let (handoff, continuation, spawning) = self
             .store
@@ -546,6 +628,9 @@ impl Core {
                 }
                 if opencode_auto {
                     put_back!(store, write, extras.opencode_auto_activate);
+                }
+                if send_tokens {
+                    put_back!(store, write, extras.session_send_tokens);
                 }
                 (
                     mobile_handoff && put_back!(store, write, mobile_claude_handoff),
@@ -603,12 +688,12 @@ mod requester_approvals_tests {
     }
 
     #[test]
-    fn approvals_from_the_spawning_agent_are_on_in_dev_and_off_in_release_until_set() {
+    fn approvals_from_the_spawning_agent_are_on_by_default_until_the_owner_turns_them_off() {
         let mut store = Store::default();
         assert_eq!(values(&store, true)["spawn_requester_approvals"], true);
-        assert_eq!(values(&store, false)["spawn_requester_approvals"], false);
+        assert_eq!(values(&store, false)["spawn_requester_approvals"], true);
         assert!(requester_approvals(&store, true));
-        assert!(!requester_approvals(&store, false));
+        assert!(requester_approvals(&store, false));
 
         set(&mut store, json!({"spawn_requester_approvals": true}));
         assert!(
@@ -647,8 +732,8 @@ mod requester_approvals_tests {
         assert!(requester_approvals(&store, false));
     }
 
-    // A `settings.set` batch whose other write fails is put back: approvals
-    // from the spawning agent must not stay on after the failed change.
+    // A `settings.set` batch whose other write fails is put back to the
+    // default: approvals from the spawning agent remain on.
     #[test]
     fn a_failed_change_puts_approvals_from_the_spawning_agent_back() {
         let previous = Store::default();
@@ -666,7 +751,165 @@ mod requester_approvals_tests {
         };
         let mut store = written;
         assert!(change.restore(&mut store, &write));
-        assert!(!requester_approvals(&store, false));
+        assert!(requester_approvals(&store, false));
         assert_eq!(store.extras.spawn_requester_approvals, None);
+    }
+}
+
+#[cfg(test)]
+mod leader_approvals_tests {
+    use super::*;
+
+    fn set(store: &mut Store, change: Value) {
+        Change::read(change.as_object().unwrap())
+            .unwrap()
+            .apply(store);
+        *store = serde_json::from_value(serde_json::to_value(&*store).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn approvals_from_workspace_leaders_are_off_until_the_owner_turns_them_on() {
+        let mut store = Store::default();
+        assert_eq!(values(&store, true)["spawn_leader_approvals"], false);
+        assert_eq!(values(&store, false)["spawn_leader_approvals"], false);
+        assert!(!leader_approvals(&store));
+
+        set(&mut store, json!({"spawn_leader_approvals": true}));
+        assert!(leader_approvals(&store), "the person turned it on");
+        assert_eq!(values(&store, false)["spawn_leader_approvals"], true);
+        assert_eq!(store.extras.spawn_leader_approvals, Some(true));
+        // Approvals from the spawning agent are another setting.
+        set(&mut store, json!({"spawn_requester_approvals": false}));
+        assert!(leader_approvals(&store));
+        set(&mut store, json!({"spawn_leader_approvals": false}));
+        assert!(!leader_approvals(&store), "the person turned it off");
+        assert_eq!(values(&store, false)["spawn_leader_approvals"], false);
+
+        for invalid in [json!("true"), json!(null), json!(1)] {
+            assert_eq!(
+                Change::read(
+                    json!({"spawn_leader_approvals": invalid})
+                        .as_object()
+                        .unwrap()
+                ),
+                Err("spawn_leader_approvals must be a boolean.".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn leader_approvals_never_outlive_native_input_from_spawning_agents() {
+        let mut store = Store::default();
+        set(
+            &mut store,
+            json!({"spawn_leader_approvals": true, "spawn_native_input": false}),
+        );
+        assert!(!leader_approvals(&store));
+        assert_eq!(values(&store, false)["spawn_leader_approvals"], true);
+        set(&mut store, json!({"spawn_native_input": true}));
+        assert!(leader_approvals(&store));
+    }
+
+    // A `settings.set` batch whose other write fails is put back to the
+    // default: approvals from workspace leaders stay off.
+    #[test]
+    fn a_failed_change_puts_approvals_from_workspace_leaders_back() {
+        let previous = Store::default();
+        let change =
+            Change::read(json!({"spawn_leader_approvals": true}).as_object().unwrap()).unwrap();
+        let mut written = previous.clone();
+        change.apply(&mut written);
+        assert!(leader_approvals(&written));
+        let write = StoreWrite {
+            previous: previous.clone(),
+            written: written.clone(),
+        };
+        let mut store = written;
+        assert!(change.restore(&mut store, &write));
+        assert!(!leader_approvals(&store));
+        assert_eq!(store.extras.spawn_leader_approvals, None);
+    }
+}
+
+#[cfg(test)]
+mod delegated_approvals_tests {
+    use super::*;
+    use crate::relay::delegation::{accept, Accept, SETTING};
+
+    fn set(store: &mut Store, change: Value) {
+        Change::read(change.as_object().unwrap())
+            .unwrap()
+            .apply(store);
+        *store = serde_json::from_value(serde_json::to_value(&*store).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn delegated_approvals_come_from_code_owners_until_the_person_changes_it() {
+        let mut store = Store::default();
+        assert_eq!(accept(&store), Accept::CodeOwners);
+        assert_eq!(values(&store, false)[SETTING], "code_owners");
+        for (value, expected) in [
+            ("off", Accept::Off),
+            ("own_owner", Accept::OwnOwner),
+            ("code_owners", Accept::CodeOwners),
+        ] {
+            set(&mut store, json!({SETTING: value}));
+            assert_eq!(accept(&store), expected);
+            assert_eq!(values(&store, false)[SETTING], value);
+        }
+        for invalid in [
+            json!("on"),
+            json!(true),
+            json!(null),
+            json!("OFF"),
+            json!("org_admins"),
+        ] {
+            assert_eq!(
+                Change::read(json!({SETTING: invalid}).as_object().unwrap()),
+                Err(format!(
+                    "{SETTING} must be \"off\", \"own_owner\" or \"code_owners\"."
+                ))
+            );
+        }
+        // An unknown stored value reads as the default.
+        store.extras.delegated_approvals_from = Some("everyone".into());
+        assert_eq!(accept(&store), Accept::CodeOwners);
+    }
+
+    #[test]
+    fn delegates_answer_spawned_sessions_requests_until_the_person_turns_it_off() {
+        use crate::relay::delegation::{spawn_delegate_approvals, SPAWN_SETTING};
+        let mut store = Store::default();
+        assert!(spawn_delegate_approvals(&store));
+        assert_eq!(values(&store, false)[SPAWN_SETTING], true);
+        set(&mut store, json!({SPAWN_SETTING: false}));
+        assert!(!spawn_delegate_approvals(&store));
+        // Independent of leader approvals and native input.
+        set(
+            &mut store,
+            json!({SPAWN_SETTING: true, "spawn_native_input": false}),
+        );
+        assert!(spawn_delegate_approvals(&store));
+        assert!(!leader_approvals(&store));
+        assert_eq!(
+            Change::read(json!({SPAWN_SETTING: "on"}).as_object().unwrap()),
+            Err("spawn_delegate_approvals must be a boolean.".to_string())
+        );
+    }
+
+    #[test]
+    fn a_failed_change_puts_delegated_approvals_back() {
+        let previous = Store::default();
+        let change = Change::read(json!({SETTING: "off"}).as_object().unwrap()).unwrap();
+        let mut written = previous.clone();
+        change.apply(&mut written);
+        assert_eq!(accept(&written), Accept::Off);
+        let write = StoreWrite {
+            previous: previous.clone(),
+            written: written.clone(),
+        };
+        let mut store = written;
+        assert!(change.restore(&mut store, &write));
+        assert_eq!(store.extras.delegated_approvals_from, None);
     }
 }

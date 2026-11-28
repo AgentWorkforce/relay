@@ -14,6 +14,7 @@ use super::{first_text, lifecycle, session_ref, SpawnSettings};
 use crate::relay::daemon::Core;
 use crate::relay::push::PushState;
 use crate::relay::state::{Level, Listing, SpawnState};
+use crate::relay::store::{CleanupKind, PendingCleanup};
 use crate::relay::workspace::Secret;
 use chrono::Utc;
 use launching::LaunchFailure;
@@ -47,8 +48,11 @@ impl Core {
     pub(super) async fn answer_spawn(
         self: Arc<Core>,
         link: NodeLink,
-        request: SpawnRequest,
+        mut request: SpawnRequest,
     ) -> Value {
+        // Taken out of the request at once: it is presented to relaygate
+        // once, by the launch, and kept nowhere else.
+        let mut launch_credential = request.launch_credential.take();
         self.hub.activity(
             Level::Info,
             format!(
@@ -56,7 +60,11 @@ impl Core {
                 request.invocation_id, request.name, request.harness, link.node.node_name
             ),
         );
-        match self.spawn_agent(&link, &request).await {
+        let result = self
+            .spawn_agent(&link, &request, &mut launch_credential)
+            .await;
+        drop(launch_credential);
+        match result {
             Ok(output) => wire::action_output(&request.invocation_id, output),
             Err(error) => {
                 if let Some(cleanup) = self.ledger().lock().failed.get_mut(&request.invocation_id) {
@@ -98,6 +106,7 @@ impl Core {
         &self,
         link: &NodeLink,
         request: &SpawnRequest,
+        launch_credential: &mut Option<Secret>,
     ) -> Result<Value, SpawnError> {
         let workspace = self
             .workspace()
@@ -171,7 +180,10 @@ impl Core {
             let _ = self.preserve_spawn_completion(&saved);
             return Ok(completions::spawned_output(&saved));
         }
-        let result = match self.spawn_agent_once(link, request).await {
+        let result = match self
+            .spawn_agent_once(link, request, launch_credential)
+            .await
+        {
             Ok(output) => match scope.save(&self.config.app_data_dir, request, output.clone()) {
                 Ok(completion) => completion.replay(request),
                 // The agent runs and its registration is saved, carrying the
@@ -219,10 +231,19 @@ impl Core {
         &self,
         link: &NodeLink,
         request: &SpawnRequest,
+        launch_credential: &mut Option<Secret>,
     ) -> Result<Value, SpawnError> {
         let settings = self.spawn_settings();
         if !settings.accept {
             return Err("spawn_disabled: spawning is turned off on this computer".into());
+        }
+        if request.approval_profile == Some(wire::ApprovalProfile::FullAccess)
+            && !settings.full_access(request.harness)
+        {
+            return Err(
+                "spawn_full_access_disabled: the machine owner has not enabled full access for this harness"
+                    .into(),
+            );
         }
         if self.spawns_blocked() {
             let message = super::claim::OWNED_BY_OTHER.to_string();
@@ -262,7 +283,7 @@ impl Core {
         let result = match self.claim_name(&request.name) {
             Ok(()) => {
                 let result = self
-                    .spawn_claimed(link, request, &settings, &mut left)
+                    .spawn_claimed(link, request, launch_credential, &settings, &mut left)
                     .await;
                 self.release_name(&request.name);
                 result
@@ -287,20 +308,33 @@ impl Core {
         &self,
         link: &NodeLink,
         request: &SpawnRequest,
+        launch_credential: &mut Option<Secret>,
         settings: &SpawnSettings,
         left: &mut Option<(Intent, Unanswered)>,
     ) -> Result<Value, SpawnError> {
+        let full_access = match request.approval_profile {
+            Some(wire::ApprovalProfile::Interactive | wire::ApprovalProfile::Requester) => false,
+            Some(wire::ApprovalProfile::FullAccess) => true,
+            None => settings.full_access(request.harness),
+        };
         let workspace = self
             .workspace()
             .ok_or("spawn_failed: this computer has no Agent Relay workspace")?;
-        let directory = request
-            .directory
-            .clone()
-            .unwrap_or_else(|| self.config.home.clone());
+        let fork = match &request.fork_from {
+            Some(source) => Some(self.fork_source(request, source).await?),
+            None => None,
+        };
+        let directory = match &fork {
+            Some(fork) => fork.directory.clone(),
+            None => request
+                .directory
+                .clone()
+                .unwrap_or_else(|| self.config.home.clone()),
+        };
         // TCC approval and unavailable volumes can stall filesystem calls.
         // Check before registering an agent, without blocking node heartbeats
         // or the desktop socket. A timed-out check has no launch side effects.
-        let checked_directory = directory.clone();
+        let (checked_directory, forking) = (directory.clone(), fork.is_some());
         tokio::time::timeout(
             Duration::from_secs(10),
             async move {
@@ -312,7 +346,7 @@ impl Core {
                 })
                 .await
                 .map_err(|_| "spawn_failed: could not check access to the working folder".to_string())?
-                .map_err(|reason| format!("spawn_invalid_input: {reason}"))
+                .map_err(|error| super::fork::directory_refusal(&error, forking))
             },
         )
         .await
@@ -321,15 +355,22 @@ impl Core {
         let requester = tokio::spawn({
             let workspace = workspace.clone();
             let invocation_id = request.invocation_id.clone();
-            async move { report_back::requester(&workspace, &invocation_id).await }
+            let app_data_dir = self.config.app_data_dir.clone();
+            async move { report_back::requester(&workspace, &app_data_dir, &invocation_id).await }
         });
+        // The workspace's leaders, read again for the agent about to start.
+        self.reread_workspace_leaders(&workspace);
         // On disk before anything starts, so a restart finds what it left.
         let mut in_flight = InFlight {
             app_data_dir: self.config.app_data_dir.clone(),
             intent: Intent {
                 invocation_id: request.invocation_id.clone(),
+                // Decided before anything is sent, so a restart mid-launch
+                // finds the agent's relaygate registration was in memory.
+                gate_launch: launch_credential.is_some() && workspace.gate_url.is_some(),
                 name: request.name.clone(),
                 harness: request.harness,
+                approval_profile: request.approval_profile,
                 node_id: link.node.node_id.clone(),
                 node_name: link.node.node_name.clone(),
                 title: intents::title(&request.task, &request.name),
@@ -349,8 +390,10 @@ impl Core {
                 agent_id: None,
                 token: None,
                 requester: None,
+                launcher: None,
                 target: None,
                 process: None,
+                control_url: workspace.control_url.clone(),
             },
         };
         in_flight
@@ -406,16 +449,20 @@ impl Core {
             invocation_id: request.invocation_id.clone(),
         };
         let address = format!("{}@{}", request.name, link.node.node_name);
-        let requester = requester
+        let asked = requester
             .await
             .ok()
             .flatten()
-            .filter(|requester| requester.name != request.name);
+            .filter(|asked| asked.requester.name != request.name);
         // Kept with the intent, so an agent saved after a restart is still
         // owed its final answer. Without it only that answer is lost.
-        if requester.is_some() {
-            let _ = in_flight.update(|intent| intent.requester = requester.clone());
+        if let Some(asked) = &asked {
+            let _ = in_flight.update(|intent| {
+                intent.requester = Some(asked.requester.clone());
+                intent.launcher = asked.launcher.clone();
+            });
         }
+        let requester = asked.map(|asked| asked.requester);
         let report = ReportBack::new(
             request.harness,
             &in_flight.intent.message_id,
@@ -424,22 +471,62 @@ impl Core {
                 .relay_send
                 .as_ref()
                 .and_then(|relay_send| relay_send.serving.get()),
-            settings.full_access(request.harness),
+            full_access,
         );
+        let task = match &request.fork_from {
+            Some(source) => super::fork::first_task(source, &request.task),
+            None => request.task.clone(),
+        };
         let launch = Launch {
             harness: request.harness,
             name: request.name.clone(),
-            text: first_text(&request.name, &address, &request.task, &report),
+            text: first_text(&request.name, &address, &task, &report),
             directory: directory.clone(),
-            full_access: settings.full_access(request.harness),
+            full_access,
             message_id: in_flight.intent.message_id.clone(),
             session_id: in_flight.intent.session_id.clone(),
+            fork: fork.map(|fork| fork.session_id),
+        };
+        // On a gate-only install the launch's one-time credential registers
+        // the agent at relaygate, here and before the harness starts; the
+        // agent's process never sees it. Elsewhere it is dropped unused.
+        let gate_url = workspace.gate_url.clone();
+        let at_gate = match (launch_credential.take(), &gate_url) {
+            (Some(credential), Some(gate_url)) => {
+                if let Err(reason) = self
+                    .register_launch_at_gate(
+                        gate_url,
+                        &request.name,
+                        &request.invocation_id,
+                        credential,
+                    )
+                    .await
+                {
+                    deregister(&in_flight.intent);
+                    return Err(reason.into());
+                }
+                true
+            }
+            _ => false,
+        };
+        // A launch that does not start leaves no relaygate registration.
+        let released = |name: &str| {
+            let name = name.to_owned();
+            let invocation = request.invocation_id.clone();
+            async move {
+                if at_gate {
+                    self.release_launch_gate(&name, &invocation).await;
+                }
+            }
         };
         let launched = match self.launch_registered(launch, &mut in_flight).await {
             Ok(launched) => launched,
-            Err(LaunchFailure::Launch(
-                LaunchError::Unavailable(reason) | LaunchError::Failed(reason),
-            )) => {
+            // Only a harness this computer cannot run is refused as
+            // unavailable; one that is here but did not start (no session
+            // record before its readiness deadline, say) is `spawn_failed`,
+            // with its reason: a new spawn may succeed.
+            Err(LaunchFailure::Launch(LaunchError::Unavailable(reason))) => {
+                released(&request.name).await;
                 deregister(&in_flight.intent);
                 return Err(self.harness_unavailable(
                     link,
@@ -447,10 +534,19 @@ impl Core {
                     crate::relay::harness::diagnostics::redact(&reason),
                 ));
             }
+            Err(LaunchFailure::Launch(error @ LaunchError::Failed(_))) => {
+                released(&request.name).await;
+                deregister(&in_flight.intent);
+                return Err(SpawnError::from(error.code()).redacted());
+            }
             // What it started may still run: it stays registered, its intent
             // left for recovery to stop it and take it off the node.
-            Err(LaunchFailure::Running(code)) => return Err(code.into()),
+            Err(LaunchFailure::Running(code)) => {
+                released(&request.name).await;
+                return Err(code.into());
+            }
             Err(failure) => {
+                released(&request.name).await;
                 deregister(&in_flight.intent);
                 return Err(failure.code().into());
             }
@@ -466,14 +562,43 @@ impl Core {
         );
         // The requester gets the first turn's final answer unless the agent
         // sends them something itself (`report_back::owed`).
+        // An identity the session was given of its own before this save
+        // (one registered in the moment before its spawn recorded it) is
+        // replaced here, and taken off Relaycast below: the session is the
+        // spawned agent alone. Its removal is recorded in the same update
+        // that lets go of its token, so a stop before the deletion below
+        // leaves it to the cleanup retries rather than unreachable.
+        let mut displaced = None;
         let saved = self.store.update(|store| {
-            report_back::add_spawned(
+            let earlier = store
+                .registration_for(&registration.target)
+                .filter(|earlier| {
+                    earlier.spawn.is_none()
+                        && earlier.agent_id != registration.agent_id
+                        && earlier.name != registration.name
+                })
+                .cloned();
+            let added = report_back::add_spawned(
                 store,
                 registration.clone(),
                 Secret::new(agent.token.clone()),
-            )
+            );
+            if added {
+                displaced = earlier.and_then(|earlier| {
+                    let cleanup = PendingCleanup {
+                        kind: CleanupKind::Agent,
+                        name: earlier.name,
+                        base_url: earlier.base_url,
+                        workspace_key: earlier.workspace_key?,
+                    };
+                    store.add_pending_cleanup(cleanup.clone());
+                    Some(cleanup)
+                });
+            }
+            added
         });
         if saved != Ok(true) {
+            released(&request.name).await;
             if self.abandon(&launched, &mut in_flight).await {
                 deregister(&in_flight.intent);
             }
@@ -486,7 +611,12 @@ impl Core {
             }
             .into());
         }
+        if let Some(cleanup) = displaced {
+            self.delete_recorded_cleanup(cleanup).await;
+        }
         self.watch_spawned(&registration);
+        // Named as the node owner's on the roster, as sessions are.
+        self.credit_spawned_soon(&registration);
         in_flight.settled();
         self.hub.update(|status| {
             if status.spawn.as_ref().map(|spawn| spawn.state) == Some(SpawnState::Live) {

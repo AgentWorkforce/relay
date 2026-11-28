@@ -31,10 +31,34 @@ pub mod stall;
 pub mod stop_hook;
 pub mod threads;
 pub mod turn_hook;
+// Exact-binding check for Cloud's post-send voice attestation. The network
+// lookup is intentionally not connected until Cloud publishes its route.
+#[allow(dead_code)]
+mod voice;
 
 pub use processes::CodexProcessSession;
 pub use router::{CodexRouter, CodexRoutes, QueueError, SystemCodexRoutes};
 pub use threads::CodexThread;
+
+/// A host-confirmed Codex turn for one delivered Relay message. A missing
+/// turn ID never produces a receipt, even when the ordinary delivery path
+/// considers a turn started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnReceipt {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub client_message_id: String,
+}
+
+impl TurnReceipt {
+    pub(crate) fn new(thread: &str, turn: &str, message: &str) -> Option<Self> {
+        (!thread.is_empty() && !turn.is_empty() && !message.is_empty()).then(|| Self {
+            thread_id: thread.into(),
+            turn_id: turn.into(),
+            client_message_id: message.into(),
+        })
+    }
+}
 
 use crate::relay::delivery::final_answer::capped;
 use crate::relay::process::ProcessTable;
@@ -65,9 +89,17 @@ fn expand(value: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// A file this user can run: an execute bit on Unix, a `PATHEXT`
-/// extension (`codex.exe`, npm's `codex.cmd`) on Windows.
+/// A file this user can run: an execute bit on Unix, an explicit native exe
+/// or a `PATHEXT` extension (npm's `codex.cmd`) on Windows.
 fn is_executable_file(path: &Path) -> bool {
+    // An explicit native executable does not need extensionless PATH lookup.
+    #[cfg(windows)]
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return path.is_file();
+    }
     crate::platform::exe::is_executable(path)
 }
 
@@ -107,18 +139,22 @@ fn newest_first(
 /// `<root>/<version>/bin/codex` for every version directory under `root`.
 #[cfg(not(windows))]
 fn versions(root: &Path) -> Vec<PathBuf> {
+    versions_with(root, &["bin/codex"])
+}
+
+/// Each of `files` in every version directory under `root`: newest version
+/// first, and within a version in the order given.
+#[cfg(not(windows))]
+fn versions_with(root: &Path, files: &[&str]) -> Vec<PathBuf> {
     let found = std::fs::read_dir(root)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path().join("bin/codex"))
-                .collect::<Vec<_>>()
-        })
+        .map(|entries| entries.flatten().map(|e| e.path()).collect::<Vec<_>>())
         .unwrap_or_default();
-    newest_first(found, |path| {
-        let version = path.parent()?.parent()?.file_name()?;
-        Some(version.to_string_lossy().into_owned())
+    newest_first(found, |dir| {
+        Some(dir.file_name()?.to_string_lossy().into_owned())
     })
+    .into_iter()
+    .flat_map(|dir| files.iter().map(move |file| dir.join(file)))
+    .collect()
 }
 
 /// Resolve npm's launcher to its bundled native executable so desktop apps
@@ -153,9 +189,12 @@ fn npm_native_executable(launcher: &Path) -> Option<PathBuf> {
 
 /// Where a `codex` command line may be installed, in order of preference:
 /// the binary inside the Codex desktop app (the very build that reads the
-/// queue for app threads), version-managed installs, the usual command-line
-/// locations, then `PATH`. An app launched from the desktop has no shell
-/// `PATH`, so the fixed locations come first.
+/// queue for app threads), version-managed installs (mise's `codex` and
+/// npm-backend installs, then npm global installs under nvm's node
+/// versions, each newest first), the usual command-line locations, npm
+/// global installs under mise's node versions, then `PATH`. A mise shim is
+/// never a candidate. An app launched from the desktop has no shell `PATH`,
+/// so the fixed locations come first.
 pub fn executable_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -170,7 +209,10 @@ pub fn executable_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path) 
 /// `executable_candidates` on Windows: npm's global folder (where
 /// `npm install -g @openai/codex` puts `codex.cmd`; an app started from the
 /// Start menu still has it on `PATH`, but a logon task may not), the
-/// person's `.local\bin`, then `PATH`. Each folder is tried with every
+/// person's `.local\bin`, then `PATH`, then the native executable bundled
+/// with the Codex desktop app. Keep an existing CLI ahead of the app fallback:
+/// an older app bundle may not support the CLI's terminal-delivery commands.
+/// Each command folder is tried with every
 /// `PATHEXT` name (`codex.exe` before `codex.cmd`), never the bare `codex`,
 /// which is npm's POSIX-shell script.
 #[cfg(windows)]
@@ -191,12 +233,87 @@ fn windows_executable_candidates(
     if let Some(path) = set("PATH") {
         folders.extend(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
     }
-    let mut candidates: Vec<PathBuf> = folders
+    let mut candidates: Vec<_> = folders
         .iter()
         .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
         .collect();
+    candidates.extend(windows_desktop_executables(env, home));
     candidates.retain(|path| !is_shim(path));
     candidates
+}
+
+#[cfg(windows)]
+fn windows_desktop_executables(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<PathBuf> {
+    let local = env("LOCALAPPDATA")
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(r"AppData\Local"));
+    let mut found: Vec<_> = windows_desktop_bin_roots(&local)
+        .into_iter()
+        .flat_map(|root| std::fs::read_dir(root).into_iter().flatten().flatten())
+        .map(|entry| entry.path().join("codex.exe"))
+        .filter(|path| is_executable_file(path))
+        .collect();
+    // Build folder names are opaque hashes. Rank complete installations by
+    // directory creation time, not a copied binary's preserved last-write time.
+    // If the filesystem cannot distinguish install times, order deterministically.
+    found.sort_by_cached_key(|path| {
+        (
+            std::cmp::Reverse(
+                path.parent()
+                    .and_then(|dir| std::fs::metadata(dir).ok())
+                    .and_then(|m| m.created().ok()),
+            ),
+            std::cmp::Reverse(path.clone()),
+        )
+    });
+    found
+}
+
+/// The folders the Codex desktop app unpacks its builds into: the plain
+/// `LOCALAPPDATA\OpenAI\Codex\bin`, and the same folder as Windows
+/// redirects it for a Microsoft Store (MSIX) install, which writes new
+/// AppData files to its package's private
+/// `LOCALAPPDATA\Packages\<OpenAI package>\LocalCache\Local`.
+#[cfg(windows)]
+fn windows_desktop_bin_roots(local: &Path) -> Vec<PathBuf> {
+    const BIN: &str = r"OpenAI\Codex\bin";
+    let mut roots = vec![local.join(BIN)];
+    let mut packaged: Vec<PathBuf> = std::fs::read_dir(local.join("Packages"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with("openai."))
+        })
+        .map(|entry| entry.path().join(r"LocalCache\Local").join(BIN))
+        .collect();
+    packaged.sort();
+    roots.extend(packaged);
+    roots
+}
+
+/// The folders mise's npm backend installs `@openai/codex` into, under
+/// `<mise data>/installs`.
+#[cfg(not(windows))]
+const MISE_NPM_CODEX: [&str; 2] = ["npm-openai-codex", "npm-@openai-codex"];
+
+/// mise's data folder: `MISE_DATA_DIR`, else `$XDG_DATA_HOME/mise`, else
+/// `~/.local/share/mise`. Only absolute settings count.
+#[cfg(not(windows))]
+pub(crate) fn mise_data_dir(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
+    let set = |key: &str| {
+        env(key)
+            .map(|value| PathBuf::from(value.trim()))
+            .filter(|path| path.is_absolute())
+    };
+    set("MISE_DATA_DIR")
+        .or_else(|| set("XDG_DATA_HOME").map(|data| data.join("mise")))
+        .unwrap_or_else(|| home.join(".local/share/mise"))
 }
 
 #[cfg(not(windows))]
@@ -217,13 +334,34 @@ fn unix_executable_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path)
             )));
         }
     }
-    let mise = home.join(".local/share/mise/installs/codex");
+    let installs = mise_data_dir(env, home).join("installs");
+    let mise = installs.join("codex");
     candidates.push(mise.join("latest/bin/codex"));
     candidates.push(home.join(".local/bin/codex"));
     candidates.extend(versions(&mise));
+    // mise's npm backend (`mise use -g npm:@openai/codex`): npm's
+    // `--prefix` layout puts the launcher in `bin`, a pnpm-style installer
+    // in `node_modules/.bin` (possibly as a wrapper script that needs Node),
+    // so the package's own launcher is tried before it and
+    // `npm_native_executable` finds the bundled binary from there. Older mise kept the `@` in the folder name.
+    for folder in MISE_NPM_CODEX {
+        candidates.extend(versions_with(
+            &installs.join(folder),
+            &[
+                "bin/codex",
+                "node_modules/@openai/codex/bin/codex.js",
+                "node_modules/.bin/codex",
+            ],
+        ));
+    }
     candidates.extend(versions(&home.join(".nvm/versions/node")));
     candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
     candidates.push(PathBuf::from("/usr/local/bin/codex"));
+    // `npm install -g @openai/codex` under a node mise provides: the global
+    // bin of each mise node version, newest first. After the system
+    // locations, so a Codex left behind in an old node never displaces a
+    // Homebrew install that was reachable before.
+    candidates.extend(versions(&installs.join("node")));
     if let Some(path) = env("PATH") {
         candidates.extend(
             path.split(':')
@@ -296,32 +434,149 @@ pub struct LoadedThreads(std::sync::Mutex<LoadedAnswer>);
 struct LoadedAnswer {
     locks: Option<ListedLocks>,
     loaded: BTreeSet<String>,
+    /// Why the kept answer's ask failed, so a pass that reuses it still
+    /// says the app-server could not be checked.
+    failure: Option<String>,
 }
 
 impl LoadedThreads {
     /// The loaded listed threads under `locks`, where the proxied
-    /// app-server holds `served`: the kept answer, or `ask`'s.
+    /// app-server holds `served`: the kept answer, or `ask`'s (none when it
+    /// fails), and how it was had.
     fn under(
         &self,
         locks: ListedLocks,
         served: &BTreeSet<String>,
-        ask: impl FnOnce() -> BTreeSet<String>,
-    ) -> BTreeSet<String> {
+        ask: impl FnOnce() -> Result<BTreeSet<String>, String>,
+    ) -> (BTreeSet<String>, AppServerProbe) {
         {
             let kept = self.answer();
             if kept.locks.as_ref() == Some(&locks) {
-                return kept.loaded.clone();
+                let probe = match &kept.failure {
+                    Some(reason) => AppServerProbe::Failed(reason.clone()),
+                    None => AppServerProbe::Kept(kept.loaded.len()),
+                };
+                return (kept.loaded.clone(), probe);
             }
         }
-        let loaded = ask();
+        let (loaded, probe) = match ask() {
+            Ok(loaded) => {
+                let count = loaded.len();
+                (loaded, AppServerProbe::Answered(count))
+            }
+            Err(reason) => (BTreeSet::new(), AppServerProbe::Failed(reason)),
+        };
         let mut kept = self.answer();
         kept.locks = (&loaded == served).then_some(locks);
         kept.loaded = loaded.clone();
-        loaded
+        kept.failure = match &probe {
+            AppServerProbe::Failed(reason) => Some(reason.clone()),
+            _ => None,
+        };
+        (loaded, probe)
     }
 
     fn answer(&self) -> std::sync::MutexGuard<'_, LoadedAnswer> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// Whether the Codex app's router was asked, and its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// Every listed thread was already known to be running.
+    NotAsked,
+    /// How many of the asked threads a Codex app window owns, and how many
+    /// the router left unanswered by its deadline.
+    Answered { owned: usize, unanswered: usize },
+    /// Why it could not be asked (`NotRunning`: no app is listening).
+    Failed(ipc::IpcError),
+}
+
+/// Whether the shared app-server was asked which threads it has loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppServerProbe {
+    /// Every listed thread was already known to be running.
+    NotAsked,
+    /// It answered this pass: how many listed threads it has loaded.
+    Answered(usize),
+    /// An earlier complete answer still holds (the writer locks are
+    /// unchanged): how many listed threads it named.
+    Kept(usize),
+    /// Why it could not say.
+    Failed(String),
+}
+
+/// What discovery's three "running" signals said in one pass, as counts
+/// (never thread ids or paths), so a chat that is not seen as running can
+/// be explained from the core log:
+/// 1. a trusted Codex of this user holds the thread's writer lock or
+///    resumed it (`process_held`; `process_live` of those run its turns);
+/// 2. the shared app-server reports the thread loaded;
+/// 3. a Codex app window owns it over the app's router
+///    (`<Codex home>/ipc/ipc.sock`, or `\\.\pipe\codex-ipc` on Windows).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningSignals {
+    pub threads: usize,
+    pub process_held: usize,
+    pub process_live: usize,
+    pub app_server: AppServerProbe,
+    pub app_router: Probe,
+    pub live: usize,
+}
+
+/// A router failure as a fixed category: the router's own refusal text and
+/// I/O messages can carry paths or thread ids, which the log never holds.
+fn router_failure(error: &ipc::IpcError) -> &'static str {
+    match error {
+        ipc::IpcError::NotRunning => "the Codex app is not running",
+        ipc::IpcError::TimedOut => "the Codex app did not answer in time",
+        ipc::IpcError::Rejected(_) => "the Codex app refused the connection",
+        ipc::IpcError::Io(_) => "the connection failed",
+        ipc::IpcError::InvalidFrameLength(_) => "the Codex app sent an invalid message",
+    }
+}
+
+impl RunningSignals {
+    pub fn line(&self) -> String {
+        let app_server = match &self.app_server {
+            AppServerProbe::NotAsked => "not asked".to_string(),
+            AppServerProbe::Answered(count) => format!("{count} loaded"),
+            AppServerProbe::Kept(count) => format!("{count} loaded (earlier answer)"),
+            AppServerProbe::Failed(reason) => format!("could not check ({reason})"),
+        };
+        let router = match &self.app_router {
+            Probe::NotAsked => "not asked".to_string(),
+            Probe::Answered {
+                owned,
+                unanswered: 0,
+            } => format!("{owned} owned by an app window"),
+            Probe::Answered { owned, unanswered } => {
+                format!("{owned} owned by an app window, {unanswered} unanswered in time")
+            }
+            Probe::Failed(error) => format!("could not check ({})", router_failure(error)),
+        };
+        format!(
+            "codex discovery: {live} of {threads} recent chats running; \
+             (1) trusted Codex process holds the chat: {held} ({drains} running its turns); \
+             (2) app-server: {app_server}; (3) Codex app router: {router}",
+            live = self.live,
+            threads = self.threads,
+            held = self.process_held,
+            drains = self.process_live,
+        )
+    }
+
+    /// Writes `line` to the core log when it differs from the last pass's,
+    /// so a steady state is logged once, not every refresh.
+    fn log_if_changed(&self) {
+        static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let line = self.line();
+        let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+        if last.as_deref() != Some(line.as_str()) {
+            crate::relay::diagnostics::write(format_args!("{line}"));
+            *last = Some(line);
+        }
     }
 }
 
@@ -345,6 +600,19 @@ fn try_discover_with(
     loaded: &LoadedThreads,
     runner: &dyn CodexRunner,
 ) -> Option<Vec<DiscoveredSession>> {
+    let (found, signals) = discover_with_signals(config, table, uid, loaded, runner)?;
+    signals.log_if_changed();
+    Some(found)
+}
+
+/// `try_discover_with`, and what each running signal said.
+fn discover_with_signals(
+    config: &CodexConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    loaded: &LoadedThreads,
+    runner: &dyn CodexRunner,
+) -> Option<(Vec<DiscoveredSession>, RunningSignals)> {
     let threads = threads::read_recent(config, DISCOVERY_LIMIT)?;
     let ids: BTreeSet<String> = threads.iter().map(|t| t.id.to_lowercase()).collect();
     let process_sessions = processes::process_sessions(table, uid, &ids);
@@ -354,6 +622,18 @@ fn try_discover_with(
         .filter(|session| processes::drains_queue(table, uid, session.pid))
         .map(|session| session.thread.clone())
         .collect();
+    let mut signals = RunningSignals {
+        threads: ids.len(),
+        process_held: process_sessions
+            .iter()
+            .map(|session| &session.thread)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        process_live: live.len(),
+        app_server: AppServerProbe::NotAsked,
+        app_router: Probe::NotAsked,
+        live: 0,
+    };
     if live.len() < ids.len() {
         let held: Vec<_> = process_sessions
             .iter()
@@ -363,40 +643,62 @@ fn try_discover_with(
             .iter()
             .map(|session| (session.pid, session.start, session.thread.clone()))
             .collect();
-        let served = held
+        let proxied: Vec<_> = held
             .iter()
             .filter(|session| processes::is_proxied_app_server(table, session.pid))
+            .collect();
+        let served: BTreeSet<String> = proxied
+            .iter()
             .map(|session| session.thread.clone())
             .collect();
-        live.extend(loaded.under(locks, &served, || {
-            loaded_threads(config, table, uid, runner)
-                .intersection(&ids)
-                .cloned()
-                .collect()
-        }));
+        // Chats sharing the app-server can be told apart on the relay-send
+        // socket only by the commands the app-server reports them running:
+        // watch them before their commands start, through that app-server's
+        // own executable (never another Codex's, which may not reach it).
+        if served.len() > 1 {
+            if let Some(executable) = proxied
+                .first()
+                .and_then(|session| table.executable(session.pid))
+            {
+                app_server::watch::ensure(&executable, &config.home, &config.sqlite_home);
+            }
+        }
+        let (from_app_server, probe) = loaded.under(locks, &served, || {
+            try_loaded_threads(config, table, uid, runner)
+                .map(|loaded| loaded.intersection(&ids).cloned().collect())
+        });
+        signals.app_server = probe;
+        live.extend(from_app_server);
     }
     let unknown: Vec<String> = threads
         .iter()
         .filter(|t| !live.contains(&t.id.to_lowercase()))
         .map(|t| t.id.clone())
         .collect();
-    live.extend(
-        ipc::open_threads(&config.ipc_socket, &unknown)
-            .into_keys()
-            .map(|id| id.to_lowercase()),
-    );
-    Some(
-        threads
-            .into_iter()
-            .map(|thread| {
-                let is_live = live.contains(&thread.id.to_lowercase());
-                let host = paseo_threads
-                    .contains(&thread.id.to_lowercase())
-                    .then(|| crate::relay::paseo::HOST.to_string());
-                session(thread, is_live, host)
-            })
-            .collect(),
-    )
+    if !unknown.is_empty() {
+        match ipc::try_open_threads(&config.ipc_socket, &unknown) {
+            Ok((owned, unanswered)) => {
+                signals.app_router = Probe::Answered {
+                    owned: owned.len(),
+                    unanswered,
+                };
+                live.extend(owned.into_keys().map(|id| id.to_lowercase()));
+            }
+            Err(error) => signals.app_router = Probe::Failed(error),
+        }
+    }
+    signals.live = live.len();
+    let found = threads
+        .into_iter()
+        .map(|thread| {
+            let is_live = live.contains(&thread.id.to_lowercase());
+            let host = paseo_threads
+                .contains(&thread.id.to_lowercase())
+                .then(|| crate::relay::paseo::HOST.to_string());
+            session(thread, is_live, host)
+        })
+        .collect();
+    Some((found, signals))
 }
 
 fn session(thread: CodexThread, live: bool, host: Option<String>) -> DiscoveredSession {
@@ -439,17 +741,24 @@ fn loaded_threads(
     uid: u32,
     runner: &dyn CodexRunner,
 ) -> BTreeSet<String> {
-    let Some(executable) = processes::running_executable(table, uid) else {
-        return BTreeSet::new();
-    };
-    let Ok(mut stream) = runner.proxy_in_home(&executable, &config.home, &config.sqlite_home)
-    else {
-        return BTreeSet::new();
-    };
-    app_server::loaded_threads(stream.as_mut(), app_server::LOADED_TIMEOUT)
-        .into_iter()
-        .map(|id| id.to_lowercase())
-        .collect()
+    try_loaded_threads(config, table, uid, runner).unwrap_or_default()
+}
+
+/// `loaded_threads`, or why the app-server could not be asked.
+fn try_loaded_threads(
+    config: &CodexConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    runner: &dyn CodexRunner,
+) -> Result<BTreeSet<String>, String> {
+    let executable = processes::running_executable(table, uid)
+        .ok_or_else(|| "no trusted Codex is running".to_string())?;
+    let mut stream = runner
+        .proxy_in_home(&executable, &config.home, &config.sqlite_home)
+        .map_err(|error| format!("its proxy did not start: {:?}", error.kind()))?;
+    app_server::try_loaded_threads(stream.as_mut(), app_server::LOADED_TIMEOUT)
+        .map(|loaded| loaded.into_iter().map(|id| id.to_lowercase()).collect())
+        .map_err(|error| format!("it did not answer: {:?}", error.kind()))
 }
 
 /// Whether a reply command could work for this thread now: a command it
@@ -464,6 +773,17 @@ pub fn thread_is_live(
     thread: &str,
 ) -> bool {
     processes::reply_capable(table, uid, thread)
+}
+
+/// The `threads` (lowercased) for which `thread_is_live` holds, from one
+/// pass over the process table.
+pub fn live_threads<'a>(
+    _config: &CodexConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    threads: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    processes::reply_capable_threads(table, uid, threads)
 }
 
 /// The person's most recently updated Codex threads, newest first (see
@@ -483,7 +803,8 @@ pub fn open_thread_ids(
     uid: u32,
 ) -> BTreeSet<String> {
     let mut open = processes::open_threads(table, uid);
-    if config.ipc_socket.exists() {
+    // Windows has no socket file: its router is a named pipe, always asked.
+    if ipc::router_may_listen(&config.ipc_socket) {
         let recent: Vec<String> = recent_threads(config, WINDOW_CATALOG)
             .into_iter()
             .map(|t| t.id)
@@ -782,6 +1103,139 @@ mod tests {
         std::fs::write(npm.join("codex.cmd"), "@echo off\r\n").unwrap();
         let config = CodexConfig::from_env(&env(&values), home);
         assert_eq!(config.executable, Some(npm.join("codex.cmd")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desktop_codex_is_found_without_path_or_npm() {
+        let home = tempfile::tempdir().unwrap();
+        for local in [
+            home.path().join("custom-local"),
+            home.path().join(r"AppData\Local"),
+        ] {
+            let root = local.join(r"OpenAI\Codex\bin");
+            let binary = root.join("complete-build/codex.exe");
+            executable(&binary);
+            std::fs::create_dir_all(root.join("incomplete-build")).unwrap();
+            std::fs::write(root.join("incomplete-build/codex"), b"shell script").unwrap();
+            std::fs::create_dir_all(root.join("not-a-file/codex.exe")).unwrap();
+            let value = local.to_str().unwrap();
+            let values = if local.ends_with("custom-local") {
+                vec![("LOCALAPPDATA", value)]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                CodexConfig::from_env(&env(&values), home.path()).executable,
+                Some(binary)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desktop_codex_uses_install_time_and_preserves_existing_cli() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(r"AppData\Local\OpenAI\Codex\bin");
+        let older = root.join("older/codex.exe");
+        let newer = root.join("newer/codex.exe");
+        let npm = home.path().join(r"AppData\Roaming\npm\codex.cmd");
+        for (path, seconds) in [(&older, 3), (&newer, 1)] {
+            executable(path);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new().set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+                    ),
+                )
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            CodexConfig::from_env(&env(&[]), home.path()).executable,
+            Some(newer.clone())
+        );
+        // Equal copied executable timestamps must not change install ordering.
+        for path in [&older, &newer] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10)),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            CodexConfig::from_env(&env(&[]), home.path()).executable,
+            Some(newer)
+        );
+        executable(&npm);
+        assert_eq!(
+            CodexConfig::from_env(&env(&[]), home.path()).executable,
+            Some(npm.clone())
+        );
+        assert_eq!(
+            CodexConfig::from_env(
+                &env(&[("RELAY_DESKTOP_CODEX", older.to_str().unwrap())]),
+                home.path()
+            )
+            .executable,
+            Some(older)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desktop_codex_does_not_require_exe_in_pathext() {
+        const CHILD: &str = "RELAY_TEST_CODEX_RESTRICTED_PATHEXT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relay::codex::tests::windows_desktop_codex_does_not_require_exe_in_pathext",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATHEXT", ".COM;.CMD")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let binary = home
+            .path()
+            .join(r"AppData\Local\OpenAI\Codex\bin\build\codex.exe");
+        executable(&binary);
+        assert_eq!(
+            CodexConfig::from_env(&env(&[]), home.path()).executable,
+            Some(binary)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desktop_codex_ignores_relative_local_app_data() {
+        let home = tempfile::tempdir().unwrap();
+        let binary = home
+            .path()
+            .join(r"AppData\Local\OpenAI\Codex\bin\build\codex.exe");
+        executable(&binary);
+        assert_eq!(
+            CodexConfig::from_env(&env(&[("LOCALAPPDATA", "relative")]), home.path()).executable,
+            Some(binary)
+        );
     }
 
     fn runner_hosting(loaded: &[&str]) -> FakeRunner {
@@ -1124,6 +1578,10 @@ mod tests {
             crate::relay::process::codex_caller_thread(&table, 601, UID),
             Some(THREAD.to_string())
         );
+        // It holds two chats, so the relay-send socket names neither.
+        assert!(crate::relay::process::codex_selection_is_ambiguous(
+            &table, 601, UID
+        ));
         assert!(thread_is_live(&config, &table, UID, SECOND));
         table.remove(600);
         // A plain Codex holding the thread's writer lock alone.
@@ -1137,6 +1595,17 @@ mod tests {
         assert!(thread_is_live(&config, &table, UID, &THREAD.to_uppercase()));
         assert!(!thread_is_live(&config, &table, UID, SECOND));
         assert!(!thread_is_live(&config, &table, UID, "not-a-thread"));
+        // One pass answers the same for several threads.
+        let upper = THREAD.to_uppercase();
+        assert_eq!(
+            live_threads(
+                &config,
+                &table,
+                UID,
+                [upper.as_str(), SECOND, "not-a-thread"]
+            ),
+            BTreeSet::from([THREAD.to_string()])
+        );
     }
 
     // CodexBridge.recentThreads / openThreadIDs (DesktopCloudSession.catalog).
@@ -1225,6 +1694,270 @@ mod tests {
         );
     }
 
+    // relay#2239: each running signal is reported, as counts only.
+    #[test]
+    fn discovery_reports_each_running_signal() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = config(home.path());
+        config.ipc_socket = home.path().join("no-router.sock");
+        let db = seed(home.path(), "wal");
+        add_thread(&db, SECOND, 1_790_659_487);
+        let table = trusted_table();
+        // A terminal Codex holds THREAD: signal 1 alone answers it.
+        table.insert(
+            600,
+            FakeProcess {
+                open_files: vec![lock(THREAD)],
+                ..codex_process(10, &["codex"])
+            },
+        );
+        #[cfg(windows)]
+        ipc::TEST_ROUTER_PIPE.with(|name| {
+            *name.borrow_mut() = Some(crate::relay::transport::pipe_name(
+                &home.path().join("no-router"),
+            ))
+        });
+        let (found, signals) = discover_with_signals(
+            &config,
+            &table,
+            UID,
+            &LoadedThreads::default(),
+            &runner_hosting(&[]),
+        )
+        .unwrap();
+        assert_eq!(live_ids(&found), [THREAD]);
+        assert_eq!(
+            signals,
+            RunningSignals {
+                threads: 2,
+                process_held: 1,
+                process_live: 1,
+                app_server: AppServerProbe::Answered(0),
+                app_router: Probe::Failed(ipc::IpcError::NotRunning),
+                live: 1,
+            }
+        );
+        let line = signals.line();
+        assert!(line.contains("1 of 2 recent chats running"), "{line}");
+        assert!(line.contains("(1) trusted Codex process holds the chat: 1 (1 running its turns)"));
+        assert!(line.contains("(2) app-server: 0 loaded"));
+        assert!(
+            line.contains("(3) Codex app router: could not check (the Codex app is not running)")
+        );
+        let refused = RunningSignals {
+            app_router: Probe::Failed(ipc::IpcError::Rejected(format!("no {THREAD} at C:\\x"))),
+            ..signals.clone()
+        };
+        let line = refused.line();
+        assert!(line.contains("could not check (the Codex app refused the connection)"));
+        assert!(!line.contains(THREAD) && !line.contains("C:"), "{line}");
+        assert!(!line.contains(THREAD) && !line.contains(SECOND));
+        // Every chat answered by a process: the others are not asked.
+        let all = RunningSignals {
+            app_server: AppServerProbe::NotAsked,
+            app_router: Probe::NotAsked,
+            ..signals.clone()
+        };
+        assert!(all
+            .line()
+            .contains("(2) app-server: not asked; (3) Codex app router: not asked"));
+        // A check that could not be made is never reported as an empty answer.
+        let failed = RunningSignals {
+            app_server: AppServerProbe::Failed("no trusted Codex is running".into()),
+            app_router: Probe::Answered {
+                owned: 1,
+                unanswered: 2,
+            },
+            ..signals.clone()
+        };
+        let line = failed.line();
+        assert!(line.contains("(2) app-server: could not check (no trusted Codex is running)"));
+        assert!(
+            line.contains("(3) Codex app router: 1 owned by an app window, 2 unanswered in time")
+        );
+        // Nothing runs: the app-server is not reachable, which is said so.
+        let (_, idle) = discover_with_signals(
+            &config,
+            &trusted_table(),
+            UID,
+            &LoadedThreads::default(),
+            &runner_hosting(&[]),
+        )
+        .unwrap();
+        assert_eq!(
+            idle.app_server,
+            AppServerProbe::Failed("no trusted Codex is running".into())
+        );
+        // A later pass that reuses that answer still says it failed.
+        let cache = LoadedThreads::default();
+        for _ in 0..2 {
+            let (_, again) =
+                discover_with_signals(&config, &trusted_table(), UID, &cache, &runner_hosting(&[]))
+                    .unwrap();
+            assert_eq!(
+                again.app_server,
+                AppServerProbe::Failed("no trusted Codex is running".into())
+            );
+        }
+    }
+
+    /// A Codex app router on a Windows named pipe of the test's own, owning
+    /// `owned`; serves one connection. Returns the pipe's name.
+    #[cfg(windows)]
+    async fn serve_windows_router(
+        dir: &Path,
+        owned: &'static [&'static str],
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use crate::relay::transport::{pipe_name, CoreListener};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = dir.join("codex-router");
+        let mut listener = CoreListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            loop {
+                let Ok(size) = stream.read_u32_le().await else {
+                    return;
+                };
+                let mut payload = vec![0; size as usize];
+                if stream.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                let id = request["requestId"].clone();
+                let response = match request["method"].as_str() {
+                    Some("initialize") => serde_json::json!({
+                        "type": "response", "requestId": id, "resultType": "success",
+                        "result": {"clientId": "relay-1"}
+                    }),
+                    Some("thread-owner-discovery") => {
+                        let thread = request["params"]["conversationId"].as_str().unwrap();
+                        if owned.iter().any(|known| *known == thread) {
+                            serde_json::json!({
+                                "type": "response", "requestId": id, "resultType": "success",
+                                "handledByClientId": "window-1", "result": {}
+                            })
+                        } else {
+                            serde_json::json!({
+                                "type": "response", "requestId": id, "resultType": "error",
+                                "error": "no-client-found"
+                            })
+                        }
+                    }
+                    _ => continue,
+                };
+                let frame = ipc::encode_frame(&serde_json::to_vec(&response).unwrap()).unwrap();
+                if stream.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (pipe_name(&path), server)
+    }
+
+    // relay#2239: Windows has no `ipc.sock`; the app's named pipe is asked
+    // anyway, and a chat an app window owns is open.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_open_thread_ids_asks_the_named_pipe_without_a_socket_file() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        assert!(!config.ipc_socket.exists());
+        let db = seed(home.path(), "wal");
+        add_thread(&db, SECOND, 1_790_659_487);
+        drop(db);
+        let (pipe, server) = serve_windows_router(home.path(), &[SECOND]).await;
+        let open = tokio::task::spawn_blocking(move || {
+            ipc::TEST_ROUTER_PIPE.with(|name| *name.borrow_mut() = Some(pipe));
+            open_thread_ids(&config, &trusted_table(), UID)
+        })
+        .await
+        .unwrap();
+        assert_eq!(open, BTreeSet::from([SECOND.to_string()]));
+        server.await.unwrap();
+    }
+
+    // relay#2239: discovery marks a chat the app's window owns as running
+    // over the named pipe, and says so.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_discovery_reads_app_windows_over_the_named_pipe() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let db = seed(home.path(), "wal");
+        add_thread(&db, SECOND, 1_790_659_487);
+        drop(db);
+        let (pipe, server) = serve_windows_router(home.path(), &[THREAD]).await;
+        let (found, signals) = tokio::task::spawn_blocking(move || {
+            ipc::TEST_ROUTER_PIPE.with(|name| *name.borrow_mut() = Some(pipe));
+            discover_with_signals(
+                &config,
+                &trusted_table(),
+                UID,
+                &LoadedThreads::default(),
+                &runner_hosting(&[]),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(live_ids(&found), [THREAD]);
+        assert_eq!(
+            signals.app_router,
+            Probe::Answered {
+                owned: 1,
+                unanswered: 0
+            }
+        );
+        assert_eq!(signals.process_held, 0);
+        server.await.unwrap();
+    }
+
+    // relay#2239: with no app running, the pipe's absence is reported at
+    // once, not waited for.
+    #[cfg(windows)]
+    #[test]
+    fn windows_an_absent_app_router_is_not_running_quickly() {
+        let home = tempfile::tempdir().unwrap();
+        ipc::TEST_ROUTER_PIPE.with(|name| {
+            *name.borrow_mut() = Some(crate::relay::transport::pipe_name(
+                &home.path().join("absent"),
+            ))
+        });
+        assert!(ipc::router_may_listen(&home.path().join("ipc/ipc.sock")));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            ipc::try_open_threads(&home.path().join("ipc/ipc.sock"), &[THREAD.into()])
+                .map(|(owned, _)| owned),
+            Err(ipc::IpcError::NotRunning)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_installs_of_the_codex_app_are_found() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(r"AppData\Local");
+        let binary = local
+            .join(r"Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\OpenAI\Codex\bin\b1")
+            .join("codex.exe");
+        executable(&binary);
+        // Another publisher's package is not looked into.
+        executable(
+            &local
+                .join(r"Packages\Other.App_1\LocalCache\Local\OpenAI\Codex\bin\b2")
+                .join("codex.exe"),
+        );
+        assert_eq!(
+            windows_desktop_executables(&env(&[]), home.path()),
+            vec![binary.clone()]
+        );
+        assert_eq!(
+            CodexConfig::from_env(&env(&[]), home.path()).executable,
+            Some(binary)
+        );
+    }
+
     // Review: the override is never a shim either.
     #[test]
     fn the_override_is_never_a_shim() {
@@ -1236,5 +1969,190 @@ mod tests {
             home.path(),
         );
         assert_eq!(config.executable, None);
+    }
+
+    /// The installed candidates under `home`, in order: what `from_env`
+    /// would pick from there, ignoring installs on the machine running the
+    /// test.
+    #[cfg(unix)]
+    fn installed_under(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<PathBuf> {
+        executable_candidates(env, home)
+            .into_iter()
+            .filter(|path| path.starts_with(home) && is_executable_file(path))
+            .collect()
+    }
+
+    /// npm's global layout under `prefix`: the launcher in
+    /// `lib/node_modules/@openai/codex/bin/codex.js`, linked from `bin/codex`.
+    #[cfg(unix)]
+    fn npm_global_codex(prefix: &Path) -> PathBuf {
+        let launcher = prefix.join("lib/node_modules/@openai/codex/bin/codex.js");
+        executable(&launcher);
+        let link = prefix.join("bin/codex");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../lib/node_modules/@openai/codex/bin/codex.js", &link)
+            .unwrap();
+        link
+    }
+
+    // #2247: `npm install -g @openai/codex` under a node mise provides is
+    // found without the shell's PATH (the core started by the desktop app
+    // has only /usr/bin:/bin), newest node first.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_in_a_mise_node_global_bin_is_found_without_path() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let node = home.join(".local/share/mise/installs/node");
+        let older = npm_global_codex(&node.join("20.20.0"));
+        let newer = npm_global_codex(&node.join("22.23.2"));
+        // A newer node without Codex is skipped.
+        std::fs::create_dir_all(node.join("24.20.0/bin")).unwrap();
+        let env = env(&[("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]);
+        assert_eq!(installed_under(&env, home), vec![newer.clone(), older]);
+        assert!(!is_shim(&newer));
+    }
+
+    // #2247: mise's npm backend (`mise use -g npm:@openai/codex`) puts each
+    // version under `installs/npm-openai-codex/<version>`, newest first, and
+    // ahead of npm installs under a node version.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_from_mises_npm_backend_is_found_newest_first() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let installs = home.join(".local/share/mise/installs");
+        let backend = installs.join("npm-openai-codex");
+        let old = npm_global_codex(&backend.join("0.99.0"));
+        let new = npm_global_codex(&backend.join("0.154.0"));
+        let legacy = npm_global_codex(&installs.join("npm-@openai-codex/0.98.0"));
+        let node = npm_global_codex(&installs.join("node/22.23.2"));
+        assert_eq!(
+            installed_under(&env(&[]), home),
+            vec![new, old, legacy, node]
+        );
+    }
+
+    // Review on #2258: a pnpm-style installer puts mise's npm-backend
+    // launcher in `node_modules/.bin`, possibly as a wrapper script rather
+    // than a link; the package's own launcher still resolves to the bundled
+    // native binary, so Node is not needed on PATH.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_from_mises_npm_backend_in_node_modules_bin_is_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let home = home.as_path();
+        let version = home.join(".local/share/mise/installs/npm-openai-codex/0.154.0");
+        let wrapper = version.join("node_modules/.bin/codex");
+        executable(&wrapper);
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nexec node \"$0/../../@openai/codex/bin/codex.js\" \"$@\"\n",
+        )
+        .unwrap();
+        let launcher = version.join("node_modules/@openai/codex/bin/codex.js");
+        executable(&launcher);
+        let env = env(&[("PATH", "/usr/bin:/bin")]);
+        assert_eq!(
+            installed_under(&env, home),
+            vec![launcher.clone(), wrapper.clone()]
+        );
+        let (triple, package) = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => ("aarch64-apple-darwin", "codex-darwin-arm64"),
+            ("macos", "x86_64") => ("x86_64-apple-darwin", "codex-darwin-x64"),
+            ("linux", "aarch64") => ("aarch64-unknown-linux-musl", "codex-linux-arm64"),
+            ("linux", "x86_64") => ("x86_64-unknown-linux-musl", "codex-linux-x64"),
+            _ => return,
+        };
+        let native = version
+            .join("node_modules/@openai")
+            .join(package)
+            .join("vendor")
+            .join(triple)
+            .join("bin/codex");
+        executable(&native);
+        assert_eq!(installed_under(&env, home), vec![native, launcher, wrapper]);
+    }
+
+    // Review on #2258: a Codex left in a mise node version never displaces
+    // a system install that was found before; it still beats PATH.
+    #[cfg(unix)]
+    #[test]
+    fn mise_node_installs_come_after_the_system_locations() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let in_node = npm_global_codex(&home.join(".local/share/mise/installs/node/22.23.2"));
+        let candidates = executable_candidates(&env(&[("PATH", "/usr/bin")]), home);
+        let position = |p: &Path| candidates.iter().position(|c| c == p).unwrap();
+        assert!(position(Path::new("/usr/local/bin/codex")) < position(&in_node));
+        assert!(position(&in_node) < position(Path::new("/usr/bin/codex")));
+    }
+
+    // mise's data folder follows MISE_DATA_DIR, then XDG_DATA_HOME.
+    #[cfg(unix)]
+    #[test]
+    fn mise_installs_follow_mises_data_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let data = home.join("data");
+        let xdg = npm_global_codex(&data.join("mise/installs/npm-openai-codex/0.154.0"));
+        let custom = npm_global_codex(&home.join("custom/installs/node/22.23.2"));
+        let custom_dir = home.join("custom");
+        assert_eq!(
+            installed_under(&env(&[("XDG_DATA_HOME", data.to_str().unwrap())]), home),
+            vec![xdg.clone()]
+        );
+        assert_eq!(
+            installed_under(
+                &env(&[
+                    ("XDG_DATA_HOME", data.to_str().unwrap()),
+                    ("MISE_DATA_DIR", custom_dir.to_str().unwrap()),
+                ]),
+                home
+            ),
+            vec![custom]
+        );
+        assert_eq!(
+            installed_under(&env(&[("MISE_DATA_DIR", "relative/mise")]), home),
+            Vec::<PathBuf>::new(),
+            "a relative MISE_DATA_DIR falls back to ~/.local/share/mise"
+        );
+    }
+
+    // #2247: the shim stays skipped even when it is the only `codex` on
+    // PATH; the real mise install behind it is used instead.
+    #[cfg(unix)]
+    #[test]
+    fn the_mise_shim_stays_skipped_beside_mise_installs() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let mise = home.join(".local/share/mise");
+        let shim = mise.join("shims/codex");
+        executable(&shim);
+        let real = npm_global_codex(&mise.join("installs/npm-openai-codex/0.154.0"));
+        let path = mise.join("shims");
+        let env = env(&[("PATH", path.to_str().unwrap())]);
+        let found = installed_under(&env, home);
+        assert_eq!(found, vec![real]);
+        assert!(!executable_candidates(&env, home).contains(&shim));
+    }
+
+    // #2247: RELAY_DESKTOP_CODEX still wins over every mise install.
+    #[cfg(unix)]
+    #[test]
+    fn the_override_wins_over_mise_installs() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let installs = home.join(".local/share/mise/installs");
+        npm_global_codex(&installs.join("npm-openai-codex/0.154.0"));
+        npm_global_codex(&installs.join("node/22.23.2"));
+        let pinned = home.join("pinned/codex");
+        executable(&pinned);
+        let config = CodexConfig::from_env(
+            &env(&[("RELAY_DESKTOP_CODEX", pinned.to_str().unwrap())]),
+            home,
+        );
+        assert_eq!(config.executable, Some(pinned));
     }
 }

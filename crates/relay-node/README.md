@@ -4,9 +4,9 @@
 discovers the coding-agent sessions running on a computer (Claude Code, Codex,
 Devin, OpenCode, Grok, Pi, Cursor CLI, OpenClaw, Hermes, Muse, …), puts them
 on the relay, and injects Relay messages into them through each harness's own
-native route (hooks, app servers, plugins and sockets, not a PTY). It is
-messaging only. It builds one binary, `agent-relay-node`, which runs as one
-long-lived process per user:
+native route (hooks, app servers, plugins and sockets, not a PTY). It provides
+messaging and native agent spawning. It builds one binary, `agent-relay-node`,
+which runs as one long-lived process per user:
 
 ```sh
 agent-relay-node serve [--socket PATH] [--app-data-dir PATH] [--headless]
@@ -19,6 +19,11 @@ with what they add through its plugins.
 
 - [`docs/relay-core.md`](docs/relay-core.md): the daemon, its bridge
   contract, delivery and the relay-send socket.
+
+For a headless server joining the same Cloud workspace as Desktop, use the
+[account-aware Linux service setup](../../docs/headless-server.md). The
+standalone core has no account sign-in plugin: `serve --headless` alone does
+not turn a CLI Cloud enrollment into a live Desktop spawn target.
 
 ## Layout
 
@@ -55,6 +60,22 @@ setup and hooks, Relaycast and the workspace, spawning, the bridge and its
 contract), `call`, the harness hooks and `connect`. The account methods
 answer `method_not_found`, and the core uses the workspace the `agent-relay`
 CLI selects (`src/relay/workspace/cli.rs`), with no sign-in needed.
+
+## Register the calling session
+
+After the person authorizes joining, a native chat can use the exact probe and
+session socket provided by its core:
+
+```sh
+agent-relay-node register --socket /path/to/relay.sock --name review-bot --description 'Reviews releases'
+```
+
+The core identifies the native chat from the connecting process, not a supplied
+session ID. Its self-registration setting and ownership checks still apply.
+`--mcp agent-relay-sessions` or `--mcp none` optionally declares whether that
+chat has the hosted session tools. Registration takes no raw JSON or stdin.
+Codex's generated allow rule permits this typed command only on the core's own
+socket; generic `socket-request` remains outside those rules.
 
 ## Claude mobile continuation
 
@@ -148,3 +169,34 @@ crates/relay-node/scripts/generate-contract.sh --out /tmp/CoreContract.swift
 
 One core runs per machine: whichever installed it (the relay CLI or a desktop
 app), the apps attach to the running daemon's socket.
+
+## Factory Droid workers
+
+Factory managed messaging currently reports unavailable on macOS and Linux
+and refuses before launching either the helper or Droid. The installed CLI
+inherits user, project and organization MCP configuration; adding a private
+`initialize.mcpServers` entry does not establish that other servers will not
+start. Tool permission checks happen too late to prevent startup registration
+or credential rotation by an inherited server. There is no opt-out or bypass. Existing detached workers are also withheld from
+discovery, caller attribution, reply availability and prompt delivery while
+the hold is active; their records remain usable for ownership checks and cleanup.
+
+The persistent JSON-RPC protocol, delivery journal and identity checks remain
+covered by unit tests for a future verified startup-isolation contract. The
+production proof currently verifies that a disposable sentinel provider is
+never started; it does not claim live messaging works. Windows managed
+messaging is also unavailable. Existing terminal sessions are not adopted.
+
+Factory history acquisition and parsing still belong to RelayHistory's
+`droid` source and are independent of this startup hold. No HOME, global MCP
+configuration, credentials, model preferences or transcript directories are
+changed. A future isolated profile must expose its exact transcript root to
+RelayHistory before it can be enabled; redirecting HOME alone is not a
+supported setup flow.
+
+The native wire contract and an owned read-only inference turn were verified
+with the official, checksum- and signature-verified Droid 1.6.0 runtime.
+Droid 0.148.1 accepted initialization but rejected inference with the same
+valid API key, so that older CLI error does not establish a bad credential.
+This is provider compatibility evidence, not a live Relay MCP roundtrip.
+Relay does not upgrade Droid or change its global settings.

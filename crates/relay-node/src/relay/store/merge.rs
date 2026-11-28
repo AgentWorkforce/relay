@@ -24,6 +24,7 @@ impl Store {
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
+            result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
@@ -32,6 +33,7 @@ impl Store {
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
+            result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
@@ -42,6 +44,21 @@ impl Store {
             registrations,
             tokens,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
+            agent_repositories: merge_maps(
+                &base.agent_repositories,
+                &ours.agent_repositories,
+                &theirs.agent_repositories,
+            ),
+            auto_join_repositories: pick(
+                &base.auto_join_repositories,
+                &ours.auto_join_repositories,
+                &theirs.auto_join_repositories,
+            ),
+            organization_policy: pick(
+                &base.organization_policy,
+                &ours.organization_policy,
+                &theirs.organization_policy,
+            ),
             allow_self_registration: pick(
                 &base.allow_self_registration,
                 &ours.allow_self_registration,
@@ -107,6 +124,7 @@ impl Store {
                 &ours.spawn_repositories,
                 &theirs.spawn_repositories,
             ),
+            spawn_recent_folders: spawn::merge_recent_folders(base, ours, theirs),
             spawn_harnesses: merge_maps(
                 &base.spawn_harnesses,
                 &ours.spawn_harnesses,
@@ -167,6 +185,12 @@ impl Store {
                 ours.pending_cleanups.as_deref().unwrap_or_default(),
                 theirs.pending_cleanups.as_deref().unwrap_or_default(),
                 |c| c.clone(),
+            )),
+            gate_recoveries: non_empty(merge_keyed(
+                base.gate_recoveries.as_deref().unwrap_or_default(),
+                ours.gate_recoveries.as_deref().unwrap_or_default(),
+                theirs.gate_recoveries.as_deref().unwrap_or_default(),
+                |kept| (kept.gate_url.clone(), kept.name.clone()),
             )),
             pending_key_migrations: non_empty(merge_keyed(
                 base.pending_key_migrations.as_deref().unwrap_or_default(),
@@ -262,6 +286,8 @@ impl Store {
                 &theirs.in_doubt_delivery_ids,
                 |id| id.clone(),
             ),
+            // Never saved: the holder keeps its own (`HandleState::saved`).
+            launch_gates: Default::default(),
         };
         for list in [
             &mut result.in_doubt_delivery_ids,
@@ -281,6 +307,9 @@ impl Store {
         result
             .agent_owners
             .retain(|id, _| live_ids.contains(id.as_str()));
+        result
+            .agent_repositories
+            .retain(|id, _| live_ids.contains(id.as_str()));
         result.retire_unregistered_refusals(&[base, ours, theirs]);
         result.drop_cleanups_of_kept_agents();
         // A session registered on either side is not blocked; merge bounds
@@ -288,6 +317,9 @@ impl Store {
         result.tidy_activation_failures();
         preserve_spawn_origins(&mut result, &[ours, theirs, base]);
         super::integration::preserve_filters(&mut result, &[ours, theirs, base]);
+        // A save made before the organization's lock arrived must not leave
+        // a locked setting at another value beside the lock.
+        crate::relay::settings_policy::relock(&mut result);
         result
     }
 

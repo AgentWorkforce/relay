@@ -22,10 +22,13 @@ use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
 pub mod drive;
+pub mod transcript;
+pub mod watch;
 
 /// The JSON-RPC ids of the requests this client sends.
 const LOADED_ID: i64 = 2;
 const TURN_ID: i64 = 3;
+const TURN_FALLBACK_ID: i64 = 9;
 const INJECT_ID: i64 = 4;
 const THREAD_ID: i64 = 5;
 const ARCHIVE_ID: i64 = 7;
@@ -191,10 +194,16 @@ impl<'a> Client<'a> {
 /// The threads the app-server has loaded; none when it cannot say by
 /// `timeout` (no daemon, an older one, a slow one).
 pub fn loaded_threads(stream: &mut dyn ProxyStream, timeout: Duration) -> BTreeSet<String> {
+    try_loaded_threads(stream, timeout).unwrap_or_default()
+}
+
+/// `loaded_threads`, or why the app-server could not say.
+pub fn try_loaded_threads(
+    stream: &mut dyn ProxyStream,
+    timeout: Duration,
+) -> io::Result<BTreeSet<String>> {
     let deadline = Instant::now() + timeout;
-    Client::open(stream, deadline)
-        .and_then(|mut client| client.loaded(deadline))
-        .unwrap_or_default()
+    Client::open(stream, deadline).and_then(|mut client| client.loaded(deadline))
 }
 
 /// Change provider metadata for a stored or loaded thread without resuming it
@@ -307,6 +316,16 @@ pub enum Hide {
     Only,
 }
 
+/// An app-server turn's speed. `Fast` must only be selected after Cloud's
+/// voice assertion has been verified against the exact relay delivery. It
+/// does not change the thread's sticky service tier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TurnSpeed {
+    #[default]
+    Inherit,
+    Fast,
+}
+
 /// Sends `turn/start` with `input` and waits for the host's answer:
 /// `Ok(false)` when the request could not be written whole (a frame whose
 /// write failed or ran out of time is incomplete, and the host acts on whole
@@ -320,10 +339,18 @@ fn start_turn(
     injected: bool,
     message_id: &str,
     timeout: Duration,
+    speed: TurnSpeed,
+    accepted: Option<&dyn Fn(super::TurnReceipt)>,
 ) -> Result<bool, TurnError> {
-    let turn = json!({"method": "turn/start", "id": TURN_ID, "params": {
+    let mut turn = json!({"method": "turn/start", "id": TURN_ID, "params": {
         "threadId": thread, "clientUserMessageId": message_id, "input": input,
     }});
+    if speed == TurnSpeed::Fast {
+        // The installed Codex app-server schema documents this field as
+        // applying only when this request starts a new turn. `serviceTier`
+        // and `effort` are sticky and would change later ordinary turns.
+        turn["params"]["serviceTierForTurn"] = json!("fast");
+    }
     let turn_deadline = Instant::now() + timeout;
     if client.send(&turn, turn_deadline).is_err() {
         // Once the history holds the message, no other route may send it
@@ -335,12 +362,35 @@ fn start_turn(
             false => Ok(false),
         };
     }
-    let response = client
-        .response(TURN_ID, turn_deadline)
-        .map_err(|error| match error.kind() {
-            ErrorKind::TimedOut => TurnError::InDoubt("Codex did not confirm the turn".into()),
-            _ => TurnError::InDoubt(error.to_string()),
-        })?;
+    let mut response =
+        client
+            .response(TURN_ID, turn_deadline)
+            .map_err(|error| match error.kind() {
+                ErrorKind::TimedOut => TurnError::InDoubt("Codex did not confirm the turn".into()),
+                _ => TurnError::InDoubt(error.to_string()),
+            })?;
+    // Older app-servers may reject the per-turn field before starting a
+    // turn. Only an explicit invalid-params error naming that field proves
+    // it is safe to retry the same message without Fast mode. A timeout or
+    // ambiguous error is never retried: the first turn may already exist.
+    if speed == TurnSpeed::Fast
+        && response["error"]["code"].as_i64() == Some(-32602)
+        && response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("serviceTierForTurn"))
+    {
+        turn["id"] = json!(TURN_FALLBACK_ID);
+        turn["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("serviceTierForTurn");
+        client
+            .send(&turn, turn_deadline)
+            .map_err(|_| TurnError::InDoubt("Codex did not confirm the fallback turn".into()))?;
+        response = client
+            .response(TURN_FALLBACK_ID, turn_deadline)
+            .map_err(|_| TurnError::InDoubt("Codex did not confirm the fallback turn".into()))?;
+    }
     // Only an error the host spelled out is a refusal; anything else
     // (`"error": null`, an unknown shape) does not say the turn did not start.
     if let Some(error) = response
@@ -353,6 +403,16 @@ fn start_turn(
         return Err(TurnError::InDoubt(
             "Codex returned an unreadable turn response".into(),
         ));
+    }
+    if let (Some(observer), Some(turn_id)) = (
+        accepted,
+        response["result"]["turn"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty()),
+    ) {
+        if let Some(receipt) = super::TurnReceipt::new(thread, turn_id, message_id) {
+            observer(receipt);
+        }
     }
     Ok(true)
 }
@@ -389,6 +449,9 @@ pub struct StartOptions<'a> {
     /// For a spawned thread: whether its first turn ended, given the
     /// thread's id (`drive::Ended`).
     pub ended: Option<&'a dyn Fn(&str) -> drive::Ended>,
+    /// A thread to copy (`thread/fork`) rather than starting an empty one:
+    /// the new thread has its history, and the first turn continues it.
+    pub fork: Option<&'a str>,
 }
 
 /// Starts a new thread in `directory` on the app-server and its first turn
@@ -425,19 +488,24 @@ fn start_thread_state(
         Access::Workspace => "workspace-write",
         Access::Full => "danger-full-access",
     };
-    client.send(
-        &json!({"method": "thread/start", "id": THREAD_ID, "params": {
+    let request = match options.fork {
+        Some(source) => json!({"method": "thread/fork", "id": THREAD_ID, "params": {
+            "threadId": source, "cwd": directory, "approvalPolicy": "on-request",
+            "sandbox": sandbox, "excludeTurns": true,
+        }}),
+        None => json!({"method": "thread/start", "id": THREAD_ID, "params": {
             "cwd": directory, "approvalPolicy": "on-request", "sandbox": sandbox,
             "serviceName": "agent-relay-desktop",
         }}),
-        deadline,
-    )?;
+    };
+    client.send(&request, deadline)?;
     let response = client.response(THREAD_ID, deadline)?;
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
-        return Err(io::Error::other(refusal(
-            error,
-            "Codex refused to start a thread",
-        )));
+        let fallback = match options.fork {
+            Some(_) => "Codex refused to fork the thread",
+            None => "Codex refused to start a thread",
+        };
+        return Err(io::Error::other(refusal(error, fallback)));
     }
     let thread_id = response["result"]["thread"]["id"]
         .as_str()
@@ -448,7 +516,16 @@ fn start_thread_state(
         created(&thread_id);
     }
     let input = json!([{"type": "text", "text": text}]);
-    let turn = match start_turn(&mut client, &thread_id, input, false, message_id, timeout) {
+    let turn = match start_turn(
+        &mut client,
+        &thread_id,
+        input,
+        false,
+        message_id,
+        timeout,
+        TurnSpeed::Inherit,
+        None,
+    ) {
         Ok(true) => Ok(()),
         Ok(false) => Err(TurnError::Refused("Codex's app-server stopped".into())),
         Err(error) => Err(error),
@@ -511,6 +588,7 @@ pub fn archive_thread(
 #[cfg(test)]
 pub(crate) mod tests {
     mod spawned;
+    use super::delivery::{send_if_loaded_fast, send_if_loaded_fast_with_receipt};
     use super::*;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -856,9 +934,181 @@ pub(crate) mod tests {
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["threadId"], THREAD);
         assert_eq!(turn["params"]["clientUserMessageId"], "m1");
+        assert!(turn["params"].get("serviceTierForTurn").is_none());
+        assert!(turn["params"].get("effort").is_none());
         assert_eq!(
             turn["params"]["input"],
             json!([{"type": "text", "text": "hello"}])
+        );
+    }
+
+    #[test]
+    fn verified_voice_turn_uses_fast_tier_only_for_that_turn() {
+        let mut server = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "result": {"turn": {"id": "t"}}})),
+        );
+        let seen = server.seen.clone();
+        assert_eq!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "spoken question",
+                "voice-message-1",
+                Hide::Never,
+                SEND_TIMEOUT,
+            ),
+            Ok(true)
+        );
+        let turn = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(turn["params"]["clientUserMessageId"], "voice-message-1");
+        assert_eq!(turn["params"]["serviceTierForTurn"], "fast");
+        // Codex's `effort` and `serviceTier` fields are sticky. A voice
+        // request may never change the next ordinary turn's defaults.
+        assert!(turn["params"].get("effort").is_none());
+        assert!(turn["params"].get("serviceTier").is_none());
+    }
+
+    #[test]
+    fn only_a_confirmed_turn_id_emits_the_exact_proxy_receipt() {
+        let mut confirmed = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "result": {"turn": {"id": "turn-1"}}})),
+        );
+        let receipts = Mutex::new(Vec::new());
+        assert_eq!(
+            send_if_loaded_fast_with_receipt(
+                &mut confirmed,
+                THREAD,
+                "question",
+                "relay-message-1",
+                Hide::Never,
+                SEND_TIMEOUT,
+                &|receipt| receipts.lock().unwrap().push(receipt),
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            *receipts.lock().unwrap(),
+            [super::super::TurnReceipt::new(THREAD, "turn-1", "relay-message-1").unwrap()]
+        );
+
+        let mut missing_id =
+            FakeAppServer::hosting(&[THREAD], Some(json!({"id": 3, "result": {}})));
+        assert_eq!(
+            send_if_loaded_fast_with_receipt(
+                &mut missing_id,
+                THREAD,
+                "question",
+                "relay-message-2",
+                Hide::Never,
+                SEND_TIMEOUT,
+                &|receipt| receipts.lock().unwrap().push(receipt),
+            ),
+            Ok(true)
+        );
+        assert_eq!(receipts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn older_host_rejects_fast_field_then_gets_one_standard_turn() {
+        let mut server = FakeAppServer::new(|request| match request["method"].as_str() {
+            Some("thread/loaded/list") => Some(server_frame(
+                &json!({"id": 2, "result": {"data": [THREAD]}}),
+            )),
+            Some("turn/start") if request["params"].get("serviceTierForTurn").is_some() => {
+                Some(server_frame(&json!({"id": 3, "error": {
+                    "code": -32602, "message": "unknown field serviceTierForTurn"
+                }})))
+            }
+            Some("turn/start") => Some(server_frame(
+                &json!({"id": 9, "result": {"turn": {"id": "t"}}}),
+            )),
+            _ => None,
+        });
+        let seen = server.seen.clone();
+        assert_eq!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "question",
+                "voice-2",
+                Hide::Never,
+                SEND_TIMEOUT
+            ),
+            Ok(true)
+        );
+        let turns: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "turn/start")
+            .cloned()
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["params"]["serviceTierForTurn"], "fast");
+        assert!(turns[1]["params"].get("serviceTierForTurn").is_none());
+        assert_eq!(
+            turns[0]["params"]["clientUserMessageId"],
+            turns[1]["params"]["clientUserMessageId"]
+        );
+    }
+
+    #[test]
+    fn ambiguous_fast_error_never_retries_the_turn() {
+        let mut server = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "error": {"code": -32603, "message": "upstream failed"}})),
+        );
+        let seen = server.seen.clone();
+        assert!(matches!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "question",
+                "voice-3",
+                Hide::Never,
+                SEND_TIMEOUT
+            ),
+            Err(TurnError::Refused(_))
+        ));
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "turn/start")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn unrelated_invalid_params_error_never_retries_the_turn() {
+        let mut server = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "error": {
+                "code": -32602, "message": "invalid threadId"
+            }})),
+        );
+        let seen = server.seen.clone();
+        assert!(matches!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "question",
+                "voice-4",
+                Hide::Never,
+                SEND_TIMEOUT
+            ),
+            Err(TurnError::Refused(_))
+        ));
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "turn/start")
+                .count(),
+            1
         );
     }
 
@@ -1021,6 +1271,7 @@ pub(crate) mod tests {
             let answer = |result: Value| Some(server_frame(&json!({"id": id, "result": result})));
             match request["method"].as_str() {
                 Some("thread/start") => answer(json!({"thread": {"id": THREAD}})),
+                Some("thread/fork") => answer(json!({"thread": {"id": "forked"}})),
                 Some("thread/archive") => answer(json!({})),
                 Some("turn/start") => answer(json!({"turn": {"id": "t"}})),
                 _ => None,
@@ -1051,7 +1302,7 @@ pub(crate) mod tests {
             SEND_TIMEOUT,
             StartOptions {
                 created: Some(&report),
-                ended: None,
+                ..StartOptions::default()
             },
         )
         .unwrap();
@@ -1060,6 +1311,34 @@ pub(crate) mod tests {
         assert_eq!(thread, THREAD);
         assert!(!before.iter().any(|m| m == "turn/start"));
         assert!(started.turn.is_ok());
+    }
+
+    #[test]
+    fn a_fork_copies_the_source_thread_and_continues_it_in_the_copy() {
+        let mut server = spawning_server();
+        let seen = server.seen.clone();
+        let started = start_thread(
+            &mut server,
+            "/tmp/repo",
+            Access::Full,
+            "carry on",
+            "m1",
+            SEND_TIMEOUT,
+            StartOptions {
+                fork: Some(THREAD),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(started.thread_id, "forked");
+        let seen = seen.lock().unwrap();
+        assert!(!seen.iter().any(|r| r["method"] == "thread/start"));
+        let fork = seen.iter().find(|r| r["method"] == "thread/fork").unwrap();
+        assert_eq!(fork["params"]["threadId"], THREAD);
+        assert_eq!(fork["params"]["cwd"], "/tmp/repo");
+        assert_eq!(fork["params"]["sandbox"], "danger-full-access");
+        let turn = seen.iter().find(|r| r["method"] == "turn/start").unwrap();
+        assert_eq!(turn["params"]["threadId"], "forked");
     }
 
     #[test]
@@ -1154,6 +1433,74 @@ pub(crate) mod tests {
         assert!(hidden.ends_with("Please check CI."));
         let turn = seen.lock().unwrap().last().unwrap().clone();
         assert_eq!(turn["params"]["clientUserMessageId"], "compact-1");
+    }
+
+    // Native input is the spawned agent's own turn: a leader's (native
+    // attribution with the leader line) and a requester's (native
+    // attribution alone) start the turn whole, with nothing injected, even
+    // with relay messages hidden. The same body under the peer attribution
+    // is still hidden, so the gate, not the fake, keeps them visible.
+    #[test]
+    fn native_input_to_a_spawned_codex_stays_the_turns_visible_input_when_hiding() {
+        use crate::relay::delivery::policy::{
+            leader_framed, owner_framed, with_leader_line, NATIVE_HEADER, PEER_HEADER,
+        };
+        let native = RELAYED.replacen(PEER_HEADER, NATIVE_HEADER, 1);
+        let leader = with_leader_line(&native, "gtmgrok");
+        assert!(leader_framed(&leader), "{leader}");
+        assert!(
+            !leader_framed(&native) && !owner_framed(&native),
+            "{native}"
+        );
+        let send = |thread: &'static str, text: &str, message_id: &str| {
+            let server = FakeAppServer::new(move |request| match request["method"].as_str() {
+                Some("thread/loaded/list") => Some(server_frame(
+                    &json!({"id": 2, "result": {"data": [thread], "nextCursor": null}}),
+                )),
+                Some("thread/inject_items") => Some(server_frame(&json!({"id": 4, "result": {}}))),
+                Some("turn/start") => Some(server_frame(
+                    &json!({"id": 3, "result": {"turn": {"id": "t"}}}),
+                )),
+                _ => None,
+            });
+            let seen = server.seen.clone();
+            assert_eq!(
+                send_spawned(
+                    Box::new(server),
+                    (drive::claim(thread).unwrap(), drive::never()),
+                    (text, message_id),
+                    Hide::IfAble,
+                    SEND_TIMEOUT
+                ),
+                Ok(true)
+            );
+            seen
+        };
+        for (thread, text, message_id) in [
+            (
+                "01a1235e-70e1-7cb1-8619-e2c8bf3bdb8a",
+                leader.as_str(),
+                "native-leader-1",
+            ),
+            (
+                "01a1235e-70e1-7cb1-8619-e2c8bf3bdb8b",
+                native.as_str(),
+                "native-requester-1",
+            ),
+        ] {
+            let seen = send(thread, text, message_id);
+            let (methods, _) = methods_and_turn_text(&seen);
+            assert_eq!(methods, ["turn/start"], "nothing injected: {text}");
+            assert_eq!(turn_input(&seen), json!([{"type": "text", "text": text}]));
+        }
+        let seen = send(
+            "01a1235e-70e1-7cb1-8619-e2c8bf3bdb8c",
+            RELAYED,
+            "native-peer-1",
+        );
+        let (methods, _) = methods_and_turn_text(&seen);
+        assert_eq!(methods, ["thread/inject_items", "turn/start"]);
+        assert_eq!(turn_input(&seen), json!([]));
     }
 
     // Codex refusing the injection (an older Codex) answered on a whole

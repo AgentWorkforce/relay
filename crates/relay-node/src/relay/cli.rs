@@ -5,15 +5,17 @@ use crate::relay::daemon::SafeError;
 use crate::relay::delivery::policy::relayfile_glob;
 use crate::relay::files::FETCH_TIMEOUT;
 use crate::relay::integrations::CONNECT_WAIT;
+use crate::relay::outbound::Build;
 use crate::relay::paths::{self, CorePaths};
 use crate::relay::peer::current_uid;
 use crate::relay::protocol::{Response, BRIDGE_VERSION, MAX_REPLY_BYTES};
+use crate::relay::store::SessionKind;
 use crate::relay::transport::BlockingCoreStream;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod socket_request;
 
@@ -89,19 +91,19 @@ pub fn call(
 /// pointer, then its note (`message_pointer::read_note`). Like the other
 /// session commands (`session_cli`), the session is told from this process,
 /// so it reads only its own messages.
-pub fn read_message(socket: Option<&Path>, development: bool, message_ref: &str) -> Result<()> {
-    let socket = match socket {
-        Some(socket) => socket.to_path_buf(),
-        None => pointed_socket(&paths::home()?, development)?,
-    };
-    let text = read_text(&socket, message_ref)?;
-    let note = crate::relay::message_pointer::read_note(&text);
+pub fn read_message(socket: &Path, message_ref: &str) -> Result<()> {
+    let (text, framing) = read_text(socket, message_ref)?;
+    let note = crate::relay::message_pointer::read_note(framing);
     std::io::stdout().write_all(format!("{text}\n\n{note}\n").as_bytes())?;
     Ok(())
 }
 
-/// The text of message `message_ref` kept for the calling session.
-fn read_text(socket: &Path, message_ref: &str) -> Result<String> {
+/// The text of message `message_ref` kept for the calling session, and the
+/// framing the core proved for it (a peer's when the core names none).
+fn read_text(
+    socket: &Path,
+    message_ref: &str,
+) -> Result<(String, crate::relay::message_pointer::Framing)> {
     let request = crate::relay::session_cli::SessionCommand::Read {
         message_ref: message_ref.to_string(),
     }
@@ -110,7 +112,10 @@ fn read_text(socket: &Path, message_ref: &str) -> Result<String> {
         socket_response(socket, request.method, &request.path, b"", SOCKET_TIMEOUT)?;
     let answer: Value = serde_json::from_slice(&body).unwrap_or_default();
     match answer["data"]["text"].as_str() {
-        Some(text) if (200..300).contains(&status) => Ok(text.to_string()),
+        Some(text) if (200..300).contains(&status) => Ok((
+            text.to_string(),
+            crate::relay::message_pointer::Framing::parse(answer["data"]["framing"].as_str()),
+        )),
         _ => Err(SafeError(match answer["error"]["message"].as_str() {
             Some(message) => format!("Agent Relay could not read message {message_ref}: {message}"),
             None => format!("Agent Relay could not read message {message_ref} ({status})."),
@@ -190,29 +195,65 @@ fn pull_subscription(pull: &str) -> Result<Vec<u8>> {
     )?)
 }
 
-/// The session socket named by the app's pointer file: Agent Relay's, or
-/// with `development` Agent Relay Dev's (`outbound::pointer_path`). Which
-/// build a session belongs to cannot be told from here, so the other
-/// build's pointer is never tried in its place.
-pub fn pointed_socket(home: &Path, development: bool) -> Result<std::path::PathBuf> {
-    let directory = home.join(".agentworkforce/desktop");
-    let (name, other, hint) = if development {
-        ("relay-socket.dev", "relay-socket", "Omit --dev")
-    } else {
-        ("relay-socket", "relay-socket.dev", "Pass --dev")
-    };
-    let path = std::fs::read_to_string(directory.join(name)).map_err(|_| {
-        SafeError(if directory.join(other).exists() {
-            format!("This build of Agent Relay is not running, but the other one is. {hint} to subscribe through it.")
-        } else {
-            "Agent Relay is not running: its session socket pointer is missing. Start the app or service.".to_string()
-        })
-    })?;
+/// The session socket named by `build`'s pointer file
+/// (`outbound::pointer_path`): Agent Relay's `relay-socket`, Agent Relay
+/// Dev's `relay-socket.dev` or a profile build's `relay-socket.<id>`. Which
+/// build a session belongs to cannot be told from here, so another build's
+/// pointer is never tried in its place; when this build's is missing, the
+/// error names the build asked for and the builds that are running.
+pub fn pointed_socket(home: &Path, build: &Build) -> Result<std::path::PathBuf> {
+    let directory = crate::relay::outbound::pointer_directory(home);
+    let path = std::fs::read_to_string(directory.join(build.pointer_name()))
+        .map_err(|_| SafeError(missing_pointer(&directory, build)))?;
     let path = Path::new(path.trim());
     if !path.is_absolute() {
-        return Err(SafeError("Agent Relay's session socket pointer is unreadable.".into()).into());
+        return Err(SafeError(format!(
+            "{}'s session socket pointer is unreadable.",
+            build.describe()
+        ))
+        .into());
     }
     Ok(path.to_path_buf())
+}
+
+fn missing_pointer(directory: &Path, build: &Build) -> String {
+    let mut message = format!(
+        "{} is not running: its session socket pointer {} is missing.",
+        build.describe(),
+        build.pointer_name()
+    );
+    match other_builds_hint(directory, build) {
+        Some(others) => {
+            message.push(' ');
+            message.push_str(&others);
+        }
+        None => message.push_str(" Start the app or service."),
+    }
+    message
+}
+
+/// The other builds with a pointer in `directory`, and the flag that names
+/// each; `None` when `build` is the only one, or none has one.
+pub(crate) fn other_builds_hint(directory: &Path, build: &Build) -> Option<String> {
+    let mut others: Vec<Build> = std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Build::of_pointer(entry.file_name().to_str()?))
+        .filter(|other| other != build)
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    others.sort_by_key(|other| other.pointer_name());
+    let running = others
+        .iter()
+        .map(|other| format!("{} ({})", other.describe(), other.flag()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Another build has a pointer: {running}. Pass that build's flag to go through it."
+    ))
 }
 
 /// `agent-relay-node subscribe <pull>`: subscribes (or, with
@@ -228,46 +269,94 @@ const STOP_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Agent Relay's Codex hook (`codex::stop_hook`), run after each tool call
-/// (PostToolUse), as a turn ends (Stop) and as a session starts
-/// (SessionStart): reads Codex's hook input, asks the core what this
-/// thread's running turn should be given (at SessionStart, its Agent Relay
-/// preamble), and prints Codex's hook output. Only the thread, turn, event,
-/// working folder and whether the turn already continued are sent, so a
-/// long tool output or last message cannot exceed the socket's body limit.
-/// Any failure prints `{}`, so Codex goes on as it would without the hook.
-pub fn codex_stop_hook(socket: Option<&Path>, development: bool) -> Result<()> {
+/// (PostToolUse), as a turn ends (Stop), as a session starts (SessionStart)
+/// and before `request_user_input` (PreToolUse): reads Codex's hook input,
+/// asks the core what this thread's running turn should be given (at
+/// SessionStart, its Agent Relay preamble; at PreToolUse, whether its
+/// question went to the question inbox), and prints Codex's hook output.
+/// Only the thread, turn, event, working folder and whether the turn
+/// already continued are sent, and at PreToolUse the tool's name and its
+/// input too, so a long tool output or last message cannot exceed the
+/// socket's body limit; a question too large for it is refused, and Codex
+/// shows it. Any failure prints `{}`, so Codex goes on as it would without
+/// the hook.
+pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
-    let answer = (|| -> Result<Value> {
+    let (answer, receipt) = (|| -> Result<(Value, Option<(std::path::PathBuf, Vec<u8>)>)> {
         let hook: Value = serde_json::from_slice(&input)?;
-        let body = serde_json::to_vec(&json!({
+        let question = hook["hook_event_name"] == crate::relay::codex::stop_hook::QUESTION_EVENT;
+        let mut body = json!({
             "session_id": hook["session_id"],
             "turn_id": hook["turn_id"],
             "hook_event_name": hook["hook_event_name"],
             "stop_hook_active": hook["stop_hook_active"],
             "cwd": hook["cwd"],
-        }))?;
-        let timeout = if hook["hook_event_name"] == "SessionStart" {
+        });
+        // The question hook: the tool and the question, which the core
+        // hands to question escalation.
+        if question {
+            body["tool_name"] = hook["tool_name"].clone();
+            body["tool_input"] = hook["tool_input"].clone();
+        }
+        let body = serde_json::to_vec(&body)?;
+        let timeout = if question {
+            QUESTION_HOOK_WAIT
+        } else if hook["hook_event_name"] == "SessionStart" {
             SESSION_START_TIMEOUT
         } else {
             STOP_HOOK_TIMEOUT
         };
         let socket = match socket {
             Some(socket) => socket.to_path_buf(),
-            None => pointed_socket(&paths::home()?, development)?,
+            None => pointed_socket(&paths::home()?, build)?,
         };
         let (status, response) =
             socket_response(&socket, "POST", "/codex/stop-hook", &body, timeout)?;
         anyhow::ensure!((200..300).contains(&status), "refused");
         let response: Value = serde_json::from_slice(&response)?;
-        Ok(response["data"].clone())
+        let mut answer = response["data"].clone();
+        let receipt = answer
+            .as_object_mut()
+            .and_then(|object| object.remove("relayIdentityReceipt"))
+            .and_then(|value| value.as_str().map(str::to_string))
+            .map(|receipt| {
+                let body = serde_json::to_vec(&json!({"session_id":hook["session_id"],
+                    "hook_event_name":"RelayIdentityReceipt", "receipt":receipt}))?;
+                Ok::<_, anyhow::Error>((socket, body))
+            })
+            .transpose()?;
+        Ok((answer, receipt))
     })()
     .ok()
-    .filter(Value::is_object)
-    .unwrap_or_else(|| json!({}));
+    .filter(|(answer, _)| answer.is_object())
+    .unwrap_or_else(|| (json!({}), None));
     let mut stdout = std::io::stdout();
-    stdout.write_all(&serde_json::to_vec(&answer)?)?;
+    write_codex_hook_answer(&mut stdout, &answer, || {
+        if let Some((socket, body)) = receipt {
+            // Output is already flushed; acknowledgement cannot replace it
+            // with {} or extend the normal hook budget substantially.
+            let _ = socket_response(
+                &socket,
+                "POST",
+                "/codex/stop-hook",
+                &body,
+                Duration::from_millis(250),
+            );
+        }
+    })
+}
+
+/// Flush context to the host before acknowledging the startup response.
+fn write_codex_hook_answer(
+    stdout: &mut impl Write,
+    answer: &Value,
+    acknowledge: impl FnOnce(),
+) -> Result<()> {
+    stdout.write_all(&serde_json::to_vec(answer)?)?;
     stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    acknowledge();
     Ok(())
 }
 
@@ -285,27 +374,18 @@ const SESSION_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
 /// a structured pipe) is not told that. A session already on the relay gets
 /// the preamble (`hosted_mcp::preamble`). This command never registers it.
 /// Any failure prints `{}`, so the session still starts.
-pub fn claude_session_hook(socket: Option<&Path>, development: bool) -> Result<()> {
+pub fn claude_session_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
     drop(input);
     let table = crate::relay::process::SystemProcesses::default();
-    #[cfg(unix)]
-    let parent = std::os::unix::process::parent_id() as i32;
-    // std has no parent id on Windows; the process table records it.
-    #[cfg(not(unix))]
-    let parent = {
-        use crate::relay::process::ProcessTable;
-        table
-            .process(std::process::id() as i32)
-            .map_or(0, |process| process.parent)
-    };
+    let parent = hook_parent(&table);
     // Cursor CLI also runs the hooks in Claude's settings.json: a hook that
     // no Claude Code process owns says nothing, even when a Claude session
     // further up started that agent.
     let claude = crate::relay::claude::session_hook::claude_ancestor(&table, parent);
     let interactive = crate::relay::claude::session_hook::has_person(&table, parent);
-    let output = match session_hook_socket(socket, development).filter(|_| claude.is_some()) {
+    let output = match session_hook_socket(socket, build).filter(|_| claude.is_some()) {
         Some(socket) => {
             let (registered, probe) = session_registered(&socket);
             // The core names its rules' probe; an older one does not, and
@@ -317,6 +397,108 @@ pub fn claude_session_hook(socket: Option<&Path>, development: bool) -> Result<(
                 interactive,
                 probe.as_deref(),
             )
+        }
+        None => json!({}),
+    };
+    let mut stdout = std::io::stdout();
+    stdout.write_all(&serde_json::to_vec(&output)?)?;
+    stdout.write_all(b"\n")?;
+    Ok(())
+}
+
+/// This hook process's parent.
+fn hook_parent(_table: &crate::relay::process::SystemProcesses) -> i32 {
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id() as i32;
+    // std has no parent id on Windows; the process table records it.
+    #[cfg(not(unix))]
+    let parent = {
+        use crate::relay::process::ProcessTable;
+        _table
+            .process(std::process::id() as i32)
+            .map_or(0, |process| process.parent)
+    };
+    parent
+}
+
+/// Agent Relay's Claude Code Stop hook (`claude::session_hook` installs it
+/// beside the SessionStart hook). Reads Claude's Stop input and, when the
+/// stop is not already continuing from a stop hook's block
+/// (`stop_hook_active`) and an interactive Claude Code process owns this hook, asks the
+/// core for the session's turn-end advisory (`POST /turn-end/take`, which
+/// the core answers only for the Claude Code session this process runs
+/// in). With one it prints `{"decision":"block","reason":<advisory>}`, so
+/// Claude goes on with it, and acknowledges it (`POST /turn-end/shown`)
+/// only once that is written; otherwise `{}`. Any failure prints `{}` and
+/// exits 0, so the turn still ends.
+pub fn claude_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
+    let mut input = Vec::new();
+    let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
+    let hook = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
+    let active = hook["stop_hook_active"].as_bool().unwrap_or(false);
+    let session = hook["session_id"].as_str().unwrap_or("").to_string();
+    let table = crate::relay::process::SystemProcesses::default();
+    let found = (!active)
+        .then(|| {
+            // Cursor CLI also runs the hooks in Claude's settings.json.
+            if !crate::relay::claude::session_hook::has_person(&table, hook_parent(&table)) {
+                return None;
+            }
+            let socket = session_hook_socket(socket, build)?;
+            let advisory = turn_end_take(&socket, SessionKind::ClaudeTerminal, &session)?;
+            Some((socket, advisory))
+        })
+        .flatten();
+    let output = match &found {
+        Some((_, advisory)) => {
+            crate::relay::turn_end_advisories::merge_stop(json!({}), &advisory.text)
+        }
+        None => json!({}),
+    };
+    let mut stdout = std::io::stdout();
+    let written = serde_json::to_vec(&output)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            stdout.write_all(&bytes)?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()
+        });
+    if let (Ok(()), Some((socket, advisory))) = (written, &found) {
+        turn_end_shown(socket, SessionKind::ClaudeTerminal, &session, &advisory.ids);
+    }
+    Ok(())
+}
+
+/// How long the question hooks wait for the core (`POST /claude/question`,
+/// and Codex's PreToolUse on `POST /codex/stop-hook`): past the route's own
+/// limit (`question::ROUTE_LIMIT`), inside the time Claude Code and Codex
+/// wait for the hook (`QUESTION_HOOK_TIMEOUT`,
+/// `codex::stop_hook::QUESTION_TIMEOUT_SECS`).
+pub(crate) const QUESTION_HOOK_WAIT: Duration = Duration::from_secs(25);
+
+/// Agent Relay's Claude Code PreToolUse hook for `AskUserQuestion`
+/// (`claude::session_hook` installs it beside the SessionStart hook). Hands
+/// Claude's hook input to `POST /claude/question`; when the question went
+/// to the question inbox, prints the decision that refuses the dialog with
+/// the reason, so the session keeps working. Otherwise, and on any failure,
+/// prints `{}`, and Claude shows the dialog as usual.
+pub fn claude_question_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
+    let mut input = Vec::new();
+    let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
+    let output = match session_hook_socket(socket, build) {
+        Some(socket) => {
+            match socket_response(
+                &socket,
+                "POST",
+                "/claude/question",
+                &input,
+                QUESTION_HOOK_WAIT,
+            ) {
+                Ok((status, body)) => {
+                    crate::relay::claude::session_hook::question_hook_output(status, &body)
+                }
+                Err(_) => json!({}),
+            }
         }
         None => json!({}),
     };
@@ -343,9 +525,53 @@ pub fn devin_hook(development: bool) -> Result<()> {
         Ok(home) => home,
         Err(_) => return Ok(()),
     };
+    // The question hook: Devin's ask_user_question goes to question
+    // escalation, and is blocked with the reason once it was sent. Any
+    // failure prints nothing, and Devin shows the question.
+    if payload["hook_event_name"] == crate::relay::devin::QUESTION_EVENT {
+        if payload["tool_name"] != crate::relay::devin::QUESTION_TOOL {
+            return Ok(());
+        }
+        let output = session_hook_socket(None, &hook_build(development)).and_then(|socket| {
+            let (status, body) = socket_response(
+                &socket,
+                "POST",
+                "/claude/question",
+                &input,
+                QUESTION_HOOK_WAIT,
+            )
+            .ok()?;
+            crate::relay::devin::question_hook_output(status, &body)
+        });
+        if let Some(output) = output {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(&serde_json::to_vec(&output)?)?;
+            stdout.write_all(b"\n")?;
+        }
+        return Ok(());
+    }
     let config = crate::relay::devin::DevinConfig::from_env(&|key| std::env::var(key).ok(), &home)
         .development(development);
-    if let Some((output, consumed)) = crate::relay::devin::hook_answer(&config, &payload) {
+    let mut answer = crate::relay::devin::hook_answer(&config, &payload);
+    // At a Stop not already continuing from a block, the build's turn-end
+    // advisory from the core, after any pending messages or alone.
+    let session = payload["session_id"].as_str().unwrap_or("");
+    let turn_end = (payload["hook_event_name"] == "Stop"
+        && !payload["stop_hook_active"].as_bool().unwrap_or(false))
+    .then(|| {
+        let socket = session_hook_socket(None, &hook_build(development))?;
+        let advisory = turn_end_take(&socket, SessionKind::Devin, session)?;
+        Some((socket, advisory))
+    })
+    .flatten();
+    if let Some((_, advisory)) = &turn_end {
+        let (output, consumed) = answer.unwrap_or_else(|| (json!({}), Vec::new()));
+        answer = Some((
+            crate::relay::turn_end_advisories::merge_stop(output, &advisory.text),
+            consumed,
+        ));
+    }
+    if let Some((output, consumed)) = answer {
         let mut stdout = std::io::stdout();
         let written = serde_json::to_vec(&output)
             .map_err(std::io::Error::other)
@@ -356,9 +582,64 @@ pub fn devin_hook(development: bool) -> Result<()> {
             });
         if written.is_ok() {
             crate::relay::devin::settle(&consumed);
+            if let Some((socket, advisory)) = &turn_end {
+                turn_end_shown(socket, SessionKind::Devin, session, &advisory.ids);
+            }
         }
     }
     Ok(())
+}
+
+fn hook_build(development: bool) -> Build {
+    if development {
+        Build::Development
+    } else {
+        Build::Production
+    }
+}
+
+/// The core's turn-end advisory for `kind`'s session `session`
+/// (`POST /turn-end/take`), or `None` when there is none or the core cannot
+/// be reached within the hook's budget.
+fn turn_end_take(
+    socket: &Path,
+    kind: SessionKind,
+    session: &str,
+) -> Option<crate::relay::daemon::TurnEndAdvisory> {
+    if session.is_empty() {
+        return None;
+    }
+    let body = serde_json::to_vec(&json!({"kind": kind, "session_id": session})).ok()?;
+    let (status, body) = socket_response(
+        socket,
+        "POST",
+        "/turn-end/take",
+        &body,
+        SESSION_HOOK_TIMEOUT,
+    )
+    .ok()?;
+    if status != 200 {
+        return None;
+    }
+    crate::relay::turn_end_advisories::read_take(&body)
+}
+
+/// Tells the core the answer carrying `ids` was written
+/// (`POST /turn-end/shown`). Best effort: the answer is already out.
+fn turn_end_shown(socket: &Path, kind: SessionKind, session: &str, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(&json!({"kind": kind, "session_id": session, "ids": ids}))
+    {
+        let _ = socket_response(
+            socket,
+            "POST",
+            "/turn-end/shown",
+            &body,
+            SESSION_HOOK_TIMEOUT,
+        );
+    }
 }
 
 /// Agent Relay's Cursor CLI hook (`cursor_cli::CursorSettings` installs it
@@ -368,8 +649,9 @@ pub fn devin_hook(development: bool) -> Result<()> {
 /// window's extension host (which it records as running that
 /// conversation), claims that session's staged messages and prints them:
 /// `additional_context` after a tool call, `followup_message` when the turn
-/// completes. With `--wait` (the `stop` entry) an editor conversation's
-/// completed turn with nothing pending waits for its next message instead
+/// completes. With `--wait` (the `stop` entry) a completed turn with
+/// nothing pending, in the editor or a CLI session, waits for its next
+/// message instead
 /// (`cursor_cli::wait`). A claim is tombstoned once the answer is written
 /// and put back if it is not (`cursor_cli::run_hook`). Anything else exits 0
 /// with `cursor_cli::no_answer`'s output (`{}`, or `{"continue":true}` for
@@ -423,12 +705,32 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
                 })
                 .is_ok()
         };
-        crate::relay::cursor_cli::run_hook(
+        // The build's turn-end advisory, asked of the core only once
+        // `run_hook_with` has proved this hook runs under the conversation's
+        // holder and its turn completed.
+        let socket = std::cell::OnceCell::new();
+        let socket = || {
+            socket
+                .get_or_init(|| session_hook_socket(None, &hook_build(development)))
+                .clone()
+        };
+        let take = |session: &str| turn_end_take(&socket()?, SessionKind::CursorCli, session);
+        let shown = |session: &str, ids: &[String]| {
+            if let Some(socket) = socket() {
+                turn_end_shown(&socket, SessionKind::CursorCli, session, ids);
+            }
+        };
+        let turn_end = crate::relay::cursor_cli::TurnEnd {
+            take: &take,
+            shown: &shown,
+        };
+        crate::relay::cursor_cli::run_hook_with(
             &config,
             &table,
             pid,
             &payload,
             watch.as_ref(),
+            Some(&turn_end),
             &mut write,
         );
     }
@@ -440,10 +742,10 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn session_hook_socket(socket: Option<&Path>, development: bool) -> Option<std::path::PathBuf> {
+pub fn session_hook_socket(socket: Option<&Path>, build: &Build) -> Option<std::path::PathBuf> {
     match socket {
         Some(socket) => Some(socket.to_path_buf()),
-        None => pointed_socket(&paths::home().ok()?, development).ok(),
+        None => pointed_socket(&paths::home().ok()?, build).ok(),
     }
 }
 
@@ -497,15 +799,11 @@ fn session_status(
     }
 }
 
-pub fn subscribe(socket: Option<&Path>, development: bool, pull: &str, remove: bool) -> Result<()> {
+pub fn subscribe(socket: &Path, pull: &str, remove: bool) -> Result<()> {
     let body = pull_subscription(pull)?;
-    let socket = match socket {
-        Some(socket) => socket.to_path_buf(),
-        None => pointed_socket(&paths::home()?, development)?,
-    };
     let method = if remove { "DELETE" } else { "POST" };
     socket_exchange(
-        &socket,
+        socket,
         method,
         "/integrations/subscribe",
         &body,
@@ -563,34 +861,42 @@ fn socket_response_with(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>)> {
-    let mut stream = BlockingCoreStream::connect(socket)
-        .map_err(|_| SafeError("Agent Relay's session socket is unavailable.".into()))?;
-    if stream.peer_credentials().map(|peer| peer.uid).ok() != Some(current_uid()) {
-        return Err(SafeError(
-            "The session socket is not served by your own Agent Relay core.".into(),
-        )
-        .into());
-    }
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let content_type = if matches!(
-        path,
-        "/register"
-            | "/integrations/subscribe"
-            | "/connect/join"
-            | "/codex/stop-hook"
-            | "/settings"
-    ) {
-        "application/json"
-    } else {
-        "text/plain; charset=utf-8"
-    };
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| timeout_error(method, path, timeout))?;
     let on_timeout = |error: std::io::Error| -> anyhow::Error {
         if timed_out(&error) {
             timeout_error(method, path, timeout).into()
         } else {
             error.into()
         }
+    };
+    let mut stream = BlockingCoreStream::connect_until(socket, deadline).map_err(|error| {
+        if timed_out(&error) {
+            timeout_error(method, path, timeout)
+        } else {
+            SafeError("Agent Relay's session socket is unavailable.".into())
+        }
+    })?;
+    if stream.peer_credentials().map(|peer| peer.uid).ok() != Some(current_uid()) {
+        return Err(SafeError(
+            "The session socket is not served by your own Agent Relay core.".into(),
+        )
+        .into());
+    }
+    let content_type = if matches!(
+        path,
+        "/register"
+            | "/integrations/subscribe"
+            | "/connect/join"
+            | "/codex/stop-hook"
+            | "/copilot/mcp"
+            | "/antigravity/hook"
+            | "/settings"
+    ) {
+        "application/json"
+    } else {
+        "text/plain; charset=utf-8"
     };
     write!(
         stream,
@@ -608,6 +914,9 @@ fn socket_response_with(
         .take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut response)
         .map_err(on_timeout)?;
+    if Instant::now() >= deadline {
+        return Err(timeout_error(method, path, timeout).into());
+    }
     if response.len() > 4 * 1024 * 1024 {
         return Err(SafeError("The session socket response was too large.".into()).into());
     }
@@ -627,6 +936,46 @@ fn socket_response_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Failed writes/flushes must leave startup fallback available.
+    #[test]
+    fn codex_startup_ack_follows_successful_output_flush() {
+        struct Output {
+            bytes: Vec<u8>,
+            fail_write: bool,
+            fail_flush: bool,
+        }
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for (fail_write, fail_flush) in [(false, false), (true, false), (false, true)] {
+            let mut output = Output {
+                bytes: Vec::new(),
+                fail_write,
+                fail_flush,
+            };
+            let mut acknowledged = false;
+            let result =
+                write_codex_hook_answer(&mut output, &json!({"hookSpecificOutput":{}}), || {
+                    acknowledged = true
+                });
+            assert_eq!(result.is_ok(), !fail_write && !fail_flush);
+            assert_eq!(acknowledged, result.is_ok());
+        }
+    }
 
     use crate::relay::transport::{CoreListener, CoreStream};
     use std::future::Future;
@@ -663,6 +1012,81 @@ mod tests {
             })
         });
         (directory, socket, served)
+    }
+
+    #[test]
+    fn native_copilot_transport_posts_json() {
+        let (_directory, socket, served) = serve_once(|mut stream| async move {
+            use tokio::io::AsyncReadExt;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 4096);
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let mut body = [0; 2];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"{}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let (status, _) = socket_response(
+            &socket,
+            "POST",
+            "/copilot/mcp",
+            b"{}",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        let head = served.join().unwrap();
+        assert!(head.starts_with("POST /copilot/mcp HTTP/1.1\r\n"));
+        assert!(head.contains("\r\nContent-Type: application/json\r\n"));
+    }
+
+    #[test]
+    fn a_trickling_response_cannot_renew_the_whole_request_deadline() {
+        let (_directory, socket, served) = serve_once(|stream| async move {
+            let (read, mut write) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if write.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let error = socket_response(
+            &socket,
+            "POST",
+            "/copilot/hook",
+            b"",
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(error
+            .downcast_ref::<SafeError>()
+            .unwrap()
+            .0
+            .contains("POST /copilot/hook"));
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn an_expired_session_deadline_never_attempts_connection_setup() {
+        let error = match BlockingCoreStream::connect_until(Path::new("/unused"), Instant::now()) {
+            Ok(_) => panic!("an expired deadline connected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -733,11 +1157,26 @@ mod tests {
         let ok =
             json!({"ok": true, "data": {"message_id": "m1", "ref": "0123456789ab", "text": text}});
         let (_dir, socket, served) = answer_once(200, &ok.to_string());
-        assert_eq!(read_text(&socket, "0123456789ab").unwrap(), text);
+        // A core that names no framing gives a peer's.
+        assert_eq!(
+            read_text(&socket, "0123456789ab").unwrap(),
+            (
+                text.to_string(),
+                crate::relay::message_pointer::Framing::Peer
+            )
+        );
         assert!(served
             .join()
             .unwrap()
             .starts_with("GET /messages?ref=0123456789ab "));
+        let owner = json!({"ok": true, "data": {"message_id": "m1", "ref": "0123456789ab",
+            "text": text, "framing": "owner"}});
+        let (_dir, socket, served) = answer_once(200, &owner.to_string());
+        assert_eq!(
+            read_text(&socket, "0123456789ab").unwrap().1,
+            crate::relay::message_pointer::Framing::Owner
+        );
+        served.join().unwrap();
 
         let missing = json!({"ok": false, "error": {"code": "message_not_found",
             "message": "No message 0123456789ab was kept for this session, or it expired."}});
@@ -788,6 +1227,9 @@ mod tests {
             ("PATCH", "/settings"),
             ("POST", "/channels/subscribe?channel=swarm"),
             ("DELETE", "/channels/subscribe?channel=swarm"),
+            ("POST", "/channels"),
+            ("POST", "/channels?channel=swarm"),
+            ("POST", "/channels?channel=swarm&topic=Release%20work"),
         ] {
             assert!(socket_request_allowed(method, path), "{method} {path}");
         }
@@ -813,6 +1255,12 @@ mod tests {
             ("PUT", "/settings"),
             ("POST", "/channels/subscribe"),
             ("GET", "/channels/subscribe?channel=swarm"),
+            ("GET", "/channels"),
+            ("DELETE", "/channels"),
+            ("DELETE", "/channels?channel=swarm"),
+            ("POST", "/channels?extra=1"),
+            ("POST", "/channels/swarm"),
+            ("POST", "/channels?channel=a b"),
         ] {
             assert!(!socket_request_allowed(method, path), "{method} {path}");
         }
@@ -863,7 +1311,7 @@ mod tests {
         ] {
             let error = pull_subscription(bad).unwrap_err().to_string();
             assert!(error.contains("owner/repo#123"), "{bad}: {error}");
-            let error = subscribe(Path::new("/unused").into(), false, bad, false).unwrap_err();
+            let error = subscribe(Path::new("/unused"), bad, false).unwrap_err();
             assert!(error.to_string().contains("owner/repo#123"), "{bad}");
         }
     }
@@ -887,12 +1335,26 @@ mod tests {
     #[test]
     fn subscribe_finds_the_socket_through_its_own_builds_pointer() {
         let home = tempfile::tempdir().unwrap();
-        let missing = pointed_socket(home.path(), false).unwrap_err().to_string();
-        assert!(missing.contains("is not running: its"), "{missing}");
+        let production = Build::Production;
+        let development = Build::Development;
+        let devaws = Build::Profile("devaws".into());
+        let missing = pointed_socket(home.path(), &production)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            missing,
+            "Agent Relay is not running: its session socket pointer relay-socket is missing. Start the app or service."
+        );
         let directory = home.path().join(".agentworkforce/desktop");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("relay-socket"), "relative.sock\n").unwrap();
-        assert!(pointed_socket(home.path(), false).is_err());
+        let relative = pointed_socket(home.path(), &production)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            relative,
+            "Agent Relay's session socket pointer is unreadable."
+        );
         // Absolute on this platform.
         let absolute = |path: &str| {
             if cfg!(windows) {
@@ -904,20 +1366,51 @@ mod tests {
         let live = absolute("/run/user/1/relay.sock");
         std::fs::write(directory.join("relay-socket"), format!("{live}\n")).unwrap();
         assert_eq!(
-            pointed_socket(home.path(), false).unwrap(),
+            pointed_socket(home.path(), &production).unwrap(),
             Path::new(&live)
         );
-        // The other build's pointer is named, never used in its place.
-        let other = pointed_socket(home.path(), true).unwrap_err().to_string();
-        assert!(other.contains("Omit --dev"), "{other}");
+        // Another build's pointer is named, never used in its place.
+        let other = pointed_socket(home.path(), &development)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            other,
+            "Agent Relay Dev is not running: its session socket pointer relay-socket.dev is missing. Another build has a pointer: Agent Relay (neither --dev nor --profile). Pass that build's flag to go through it."
+        );
         let dev = absolute("/tmp/dev/relay.sock");
         std::fs::write(directory.join("relay-socket.dev"), format!("{dev}\n")).unwrap();
-        assert_eq!(pointed_socket(home.path(), true).unwrap(), Path::new(&dev));
+        assert_eq!(
+            pointed_socket(home.path(), &development).unwrap(),
+            Path::new(&dev)
+        );
+        let profile = pointed_socket(home.path(), &devaws)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            profile.starts_with("the devaws profile build of Agent Relay is not running: its session socket pointer relay-socket.devaws is missing."),
+            "{profile}"
+        );
+        let aws = absolute("/tmp/aws/relay.sock");
+        std::fs::write(directory.join("relay-socket.devaws"), format!("{aws}\n")).unwrap();
+        assert_eq!(
+            pointed_socket(home.path(), &devaws).unwrap(),
+            Path::new(&aws)
+        );
+        // A profile build's pointer never answers for Agent Relay, and the
+        // temporary files a write leaves are not builds.
         std::fs::remove_file(directory.join("relay-socket")).unwrap();
-        let other = pointed_socket(home.path(), false).unwrap_err().to_string();
-        assert!(other.contains("Pass --dev"), "{other}");
+        std::fs::write(directory.join(".relay-socket.abc123"), "x").unwrap();
+        let other = pointed_socket(home.path(), &production)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            other,
+            "Agent Relay is not running: its session socket pointer relay-socket is missing. Another build has a pointer: Agent Relay Dev (--dev), the devaws profile build of Agent Relay (--profile=devaws). Pass that build's flag to go through it."
+        );
     }
 }
 
+mod antigravity_hook;
+pub use antigravity_hook::antigravity_hook;
 mod copilot_hook;
 pub use copilot_hook::copilot_hook;

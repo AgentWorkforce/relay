@@ -2,6 +2,7 @@ use super::*;
 use crate::relay::codex::app_server::tests::{server_frame, FakeAppServer};
 use crate::relay::codex::runner::tests::FakeRunner;
 use crate::relay::process::{FakeProcess, FakeProcesses};
+use serde_json::json;
 
 const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7b";
 
@@ -20,6 +21,49 @@ fn config(home: &Path) -> CodexConfig {
     CodexConfig::from_env(&env, home)
 }
 
+/// An app-server thread is not an interactive session, so the session list
+/// skips it. A fork still copies it, and never an archived one.
+#[test]
+fn a_fork_reads_an_unarchived_thread_of_any_source() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = if cfg!(windows) {
+        r"C:\work\repo"
+    } else {
+        "/work/repo"
+    };
+    let codex_home = home.path().join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let db = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "create table threads (id text, name text, title text, cwd text, updated_at integer, archived integer, source text, rollout_path text)",
+    )
+    .unwrap();
+    let insert = |id: &str, archived: i64| {
+        db.execute(
+            "insert into threads values (?1, '', 'Work', ?2, 1, ?3, 'appServer', null)",
+            (id, directory, archived),
+        )
+        .unwrap();
+    };
+    let live = "10000000-0000-0000-0000-000000000010";
+    let archived = "10000000-0000-0000-0000-000000000011";
+    insert(live, 0);
+    insert(archived, 1);
+    drop(db);
+    let codex = config(home.path());
+    let adapter = adapter(codex.clone(), Arc::new(FakeRunner::default()));
+    assert_eq!(
+        adapter
+            .fork_directory(&Target::new(SessionKind::Codex, live))
+            .as_deref(),
+        Some(Path::new(directory))
+    );
+    assert!(adapter
+        .fork_directory(&Target::new(SessionKind::Codex, archived))
+        .is_none());
+    assert!(threads::read_one(&codex, live).is_none());
+}
+
 fn launch(home: &Path) -> Launch {
     Launch {
         harness: ID,
@@ -29,6 +73,7 @@ fn launch(home: &Path) -> Launch {
         full_access: true,
         message_id: "m1".into(),
         session_id: "s1".into(),
+        fork: None,
     }
 }
 
@@ -103,7 +148,7 @@ fn install_codex(home: &Path, relative: &str) -> PathBuf {
 
 /// codex-cli 0.154, installed through a version manager, exits `daemon start`
 /// when the home has `packages/app-server-daemon` and no `packages/standalone`.
-/// The proxy then closes and the spawn reports `spawn_harness_unavailable`.
+/// The proxy then closes and the spawn fails (`spawn_failed`).
 #[test]
 fn spawn_starts_the_managed_package_not_the_older_cli() {
     let root = tempfile::tempdir().unwrap();
@@ -340,8 +385,10 @@ fn it_owns_codex_threads_only() {
     // A thread recorded on the intent is found as it is.
     let intent = Intent {
         invocation_id: "inv_w1".into(),
+        gate_launch: false,
         name: "w1".into(),
         harness: ID,
+        approval_profile: None,
         node_id: "node_desktop_1".into(),
         node_name: "mac-desktop".into(),
         title: "Fix CI".into(),
@@ -359,8 +406,10 @@ fn it_owns_codex_threads_only() {
         agent_id: None,
         token: None,
         requester: None,
+        launcher: None,
         target: Some(Target::new(SessionKind::Codex, THREAD)),
         process: None,
+        control_url: None,
     };
     assert_eq!(
         codex.find(&intent),
@@ -441,6 +490,27 @@ fn codex_liveness_follows_the_app_server_and_work_the_rollout() {
         (WorkState::Working, true),
         "while hosted, the same rollout reads as working"
     );
+    let approval = crate::relay::codex::app_server::drive::open_request(
+        THREAD,
+        json!({"id": 901, "method": "item/fileChange/requestApproval",
+            "params": {"threadId": THREAD}}),
+    );
+    assert_eq!(
+        observer.work(THREAD),
+        (WorkState::Waiting, true),
+        "an open approval is a visible waiting state"
+    );
+    assert_eq!(
+        crate::relay::codex::app_server::drive::answer(
+            THREAD,
+            &approval.reference,
+            Some("owner"),
+            Some("owner"),
+            false,
+        ),
+        crate::relay::codex::app_server::drive::ReplyResult::Answered
+    );
+    assert_eq!(observer.work(THREAD), (WorkState::Working, true));
     // Archived: completed.
     assert_eq!(
         observer.observe(&[watched(false)])[0],

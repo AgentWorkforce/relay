@@ -47,6 +47,9 @@ pub struct Launch {
     /// An id for the session, decided before it starts (Claude's
     /// `--session-id`).
     pub session_id: String,
+    /// The harness's own id of the session this agent starts as a copy of:
+    /// its whole conversation so far, then `text` as the next turn.
+    pub fork: Option<String>,
 }
 
 /// Told the agent's session and process as soon as the launch started them,
@@ -96,21 +99,21 @@ pub enum LaunchError {
     /// The harness is not installed here.
     Unavailable(String),
     Failed(String),
+    /// The harness did not copy the session a fork starts from: the whole
+    /// `spawn_fork_*` error, as Cloud shows it.
+    Fork(String),
 }
 
 impl LaunchError {
     pub(crate) fn diagnose(self, executable: &Path, arguments: &[String], log: &Path) -> Self {
+        let diagnosed = |reason: String| {
+            crate::relay::harness::diagnostics::launch_failure(&reason, executable, arguments, log)
+        };
         match self {
-            Self::Unavailable(reason) => {
-                Self::Unavailable(crate::relay::harness::diagnostics::launch_failure(
-                    &reason, executable, arguments, log,
-                ))
-            }
-            Self::Failed(reason) => {
-                Self::Failed(crate::relay::harness::diagnostics::launch_failure(
-                    &reason, executable, arguments, log,
-                ))
-            }
+            Self::Unavailable(reason) => Self::Unavailable(diagnosed(reason)),
+            Self::Failed(reason) => Self::Failed(diagnosed(reason)),
+            // Its code says what the person can do; a log path adds nothing.
+            Self::Fork(code) => Self::Fork(code),
         }
     }
     /// The `action.result` error Cloud shows.
@@ -118,6 +121,7 @@ impl LaunchError {
         match self {
             LaunchError::Unavailable(reason) => format!("spawn_harness_unavailable: {reason}"),
             LaunchError::Failed(reason) => format!("spawn_failed: {reason}"),
+            LaunchError::Fork(code) => code.clone(),
         }
     }
 }
@@ -132,8 +136,13 @@ pub trait Spawner: Send + Sync {
     fn unavailable_reason(&self, _harness: HarnessId) -> Option<String> {
         None
     }
-    /// Starts one agent. Blocking, for up to about half a minute.
+    /// Starts one agent. Blocking, for up to about a minute (Muse waits 60 s).
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError>;
+    /// The folder of `target`'s session when `harness` can start an agent
+    /// as a copy of it (`Launch::fork`); `None` when it cannot. Blocking.
+    fn fork_directory(&self, _harness: HarnessId, _target: &Target) -> Option<PathBuf> {
+        None
+    }
     /// The session and process of a spawn a restart interrupted, when they
     /// can be found; whether it still runs is `alive`'s to say.
     fn find(&self, intent: &super::intents::Intent) -> Option<(Target, Option<SpawnedProcess>)> {
@@ -249,45 +258,10 @@ pub use scope::{scope_arguments, scope_unit, systemd_run};
 /// Spawns on this computer, through each harness's adapter.
 pub struct RegistrySpawner(pub Registry);
 
-/// Check actual directory access, not just its existence. In particular,
-/// macOS can allow `stat` while denying a launchd job access to a removable
-/// volume. Bun reports that denial as `Unexpected` and, at launchd's usual
-/// soft limit of 256, misleadingly suggests raising the descriptor limit.
-/// This does filesystem I/O and must run off the async runtime.
-pub(super) fn check_directory(directory: &Path) -> Result<(), String> {
-    let metadata =
-        std::fs::metadata(directory).map_err(|error| directory_error(directory, error))?;
-    if !metadata.is_dir() {
-        return Err(format!(
-            "{} is not a folder on this computer",
-            directory.display()
-        ));
-    }
-    let mut entries =
-        std::fs::read_dir(directory).map_err(|error| directory_error(directory, error))?;
-    // Some platforms defer reading the directory until the first entry.
-    if let Some(entry) = entries.next() {
-        entry.map_err(|error| directory_error(directory, error))?;
-    }
-    Ok(())
-}
-
-fn directory_error(directory: &Path, error: std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return format!("{} is not a folder on this computer", directory.display());
-    }
-    let reason = format!(
-        "Agent Relay could not read the working folder {}: {error}.",
-        directory.display()
-    );
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        #[cfg(target_os = "macos")]
-        return format!("{reason} Allow Agent Relay to access this folder in System Settings → Privacy & Security → Files and Folders, then retry.");
-        #[cfg(not(target_os = "macos"))]
-        return format!("{reason} Give the account running Agent Relay permission to read and search this folder, then retry.");
-    }
-    reason
-}
+mod directory;
+#[cfg(test)]
+use directory::directory_error;
+pub(super) use directory::{check_directory, DirectoryError};
 
 impl Spawner for RegistrySpawner {
     fn available(&self) -> Vec<HarnessId> {
@@ -309,10 +283,15 @@ impl Spawner for RegistrySpawner {
 
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
         if !launch.directory.is_dir() {
-            return Err(LaunchError::Failed(format!(
-                "{} is not a folder on this computer",
-                launch.directory.display()
-            )));
+            // A fork's folder came from its source session, so one that is
+            // gone is answered without its path.
+            return Err(match launch.fork {
+                Some(_) => LaunchError::Fork(super::fork::FOLDER_GONE.into()),
+                None => LaunchError::Failed(format!(
+                    "{} is not a folder on this computer",
+                    launch.directory.display()
+                )),
+            });
         }
         let result = match self
             .0
@@ -333,6 +312,10 @@ impl Spawner for RegistrySpawner {
             }
         }
         result
+    }
+
+    fn fork_directory(&self, harness: HarnessId, target: &Target) -> Option<PathBuf> {
+        self.0.get(harness)?.spawn()?.fork_directory(target)
     }
 
     fn find(&self, intent: &super::intents::Intent) -> Option<(Target, Option<SpawnedProcess>)> {
@@ -572,7 +555,7 @@ pub(crate) fn start_with_input(
         .args(&arguments)
         .current_dir(directory)
         .env_clear()
-        .envs(environment)
+        .envs(child_environment(environment))
         .stdin(Stdio::piped())
         .stdout(output)
         .stderr(errors)
@@ -657,7 +640,7 @@ printf '%s\n' "$?" >"$exit_file.tmp" && command -p mv -f "$exit_file.tmp" "$exit
         .args(arguments.iter().map(OsString::from))
         .current_dir(directory)
         .env_clear()
-        .envs(environment)
+        .envs(child_environment(environment))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -690,10 +673,77 @@ pub(crate) fn stop_process(table: &dyn ProcessTable, pid: i32, start: Option<u64
     }
 }
 
+/// A spawned agent's environment: `environment` without the credential
+/// variables (`agent_environment`), so no agent inherits the node's
+/// credential.
+fn child_environment(environment: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    agent_environment(environment)
+}
+
+/// The environment an agent process starts with: `environment` without
+/// the workspace credential variables or the other secrets no child
+/// inherits (`workspace::without_workspace_key_env`: `CLOUD_API_ACCESS_TOKEN`,
+/// a `RELAY_LAUNCH_CREDENTIAL` left in the node's environment). A launch's
+/// one-time credential never reaches the agent: the node redeems it at
+/// relaygate itself before the harness starts (`spawn::launch_gate`).
+pub(crate) fn agent_environment(
+    environment: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    crate::relay::workspace::without_workspace_key_env(environment.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::relay::harness::claude::first_message;
+
+    /// No spawned agent inherits a workspace credential variable, whatever
+    /// the harness put in its environment.
+    #[cfg(unix)]
+    #[test]
+    fn spawned_agents_never_inherit_a_workspace_credential_variable() {
+        let environment: BTreeMap<String, String> = [
+            ("RELAY_WORKSPACE_KEY", "sh_wk_fixture_value"),
+            ("AGENT_RELAY_WORKSPACE_KEY", "rk_live_fixture"),
+            ("RELAY_API_KEY", "ar_ws_fixture"),
+            ("KEPT_VARIABLE", "kept"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let output = Command::new("/usr/bin/env")
+            .env_clear()
+            .envs(child_environment(&environment))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains("KEPT_VARIABLE=kept"));
+        for name in crate::relay::workspace::WORKSPACE_KEY_ENV {
+            assert!(
+                !printed.contains(&format!("{name}=")),
+                "{name} reached the child"
+            );
+        }
+    }
+    /// A child never gets a `RELAY_LAUNCH_CREDENTIAL` (the node redeems a
+    /// launch's credential itself), not even a stale one from the node's
+    /// environment, and never `CLOUD_API_ACCESS_TOKEN`.
+    #[test]
+    fn a_child_gets_no_launch_credential_and_no_cloud_token() {
+        let environment: BTreeMap<String, String> = [
+            ("CLOUD_API_ACCESS_TOKEN", "at_fixture_cloud"),
+            ("RELAY_LAUNCH_CREDENTIAL", "sh_lt_fixture_stale"),
+            ("KEPT_VARIABLE", "kept"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let child = child_environment(&environment);
+        assert_eq!(child.get("KEPT_VARIABLE").map(String::as_str), Some("kept"));
+        assert!(!child.contains_key("RELAY_LAUNCH_CREDENTIAL"));
+        assert!(!child.contains_key("CLOUD_API_ACCESS_TOKEN"));
+    }
+
     use std::time::{Duration, Instant};
 
     #[test]
@@ -778,12 +828,19 @@ mod tests {
         assert_eq!(check_directory(folder.path()), Ok(()));
         let file = folder.path().join("file");
         std::fs::write(&file, "").unwrap();
-        assert!(check_directory(&file)
-            .unwrap_err()
-            .contains("is not a folder"));
-        assert!(check_directory(&folder.path().join("missing"))
-            .unwrap_err()
-            .contains("is not a folder"));
+        assert_eq!(
+            check_directory(&file).unwrap_err().to_string(),
+            format!("{} is not a folder on this computer", file.display())
+        );
+        let missing = folder.path().join("missing");
+        assert_eq!(
+            check_directory(&missing),
+            Err(DirectoryError::Missing(missing.clone()))
+        );
+        assert_eq!(
+            check_directory(&missing).unwrap_err().to_string(),
+            format!("{} is not a folder on this computer", missing.display())
+        );
 
         // Root bypasses mode bits. The error mapping is also checked below,
         // including EPERM (the macOS privacy denial) and EACCES. Windows has
@@ -800,9 +857,11 @@ mod tests {
             let denied = check_directory(folder.path());
             std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))
                 .unwrap();
-            assert!(denied
-                .unwrap_err()
-                .contains("could not read the working folder"));
+            assert!(matches!(
+                denied,
+                Err(DirectoryError::Unreadable(reason))
+                    if reason.contains("could not read the working folder")
+            ));
         }
     }
 
@@ -813,10 +872,12 @@ mod tests {
         let error = directory_error(
             Path::new(r"C:\work\project"),
             std::io::Error::from_raw_os_error(5),
-        );
+        )
+        .to_string();
         assert!(error.contains(r"C:\work\project"));
         assert!(error.contains("permission to read and search this folder"));
-        let error = directory_error(Path::new(r"C:\work\project"), std::io::Error::other("disk"));
+        let error = directory_error(Path::new(r"C:\work\project"), std::io::Error::other("disk"))
+            .to_string();
         assert!(error.contains("could not read the working folder"));
         assert!(!error.contains("permission"));
     }
@@ -878,7 +939,8 @@ mod tests {
             let error = directory_error(
                 Path::new("/work/project"),
                 std::io::Error::from_raw_os_error(errno),
-            );
+            )
+            .to_string();
             assert!(error.contains("/work/project"));
             assert!(!error.contains("not a folder"));
             assert!(!error.contains("ulimit"));
@@ -890,7 +952,8 @@ mod tests {
         let error = directory_error(
             Path::new("/work/project"),
             std::io::Error::from_raw_os_error(libc::EIO),
-        );
+        )
+        .to_string();
         assert!(error.contains("could not read the working folder"));
         assert!(!error.contains("permission"));
     }
@@ -1104,6 +1167,7 @@ mod tests {
                 full_access: true,
                 message_id: "m1".into(),
                 session_id: "s1".into(),
+                fork: None,
             }
         }
 
@@ -1142,6 +1206,15 @@ mod tests {
                 spawner.launch(&launch(codex::ID, &missing), &|_, _| {}),
                 Err(LaunchError::Failed(reason)) if reason.contains("is not a folder")
             ));
+            // A fork's folder is its source's, so its path is not repeated.
+            let fork = Launch {
+                fork: Some("0b6f2d0e-8a51-4a5c-9c3e-5d1f0a2b3c4d".into()),
+                ..launch(codex::ID, &missing)
+            };
+            assert_eq!(
+                spawner.launch(&fork, &|_, _| {}).unwrap_err(),
+                LaunchError::Fork(crate::relay::spawn::fork::FOLDER_GONE.into())
+            );
             assert!(matches!(
                 spawner.launch(&launch(claude::ID, folder.path()), &|_, _| {}),
                 Err(LaunchError::Unavailable(reason)) if reason == "this computer cannot spawn Claude yet"

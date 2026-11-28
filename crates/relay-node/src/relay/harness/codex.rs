@@ -229,6 +229,9 @@ impl CodexAdapter {
     }
 
     fn work(&self, thread: &str) -> (WorkState, bool) {
+        if app_server::drive::awaiting_input(thread) {
+            return (WorkState::Waiting, true);
+        }
         match rollout_path(&self.codex, thread).map(|path| RolloutSummary::load(&path)) {
             Some(Ok(summary)) if summary.active_turn.is_some() => (WorkState::Working, true),
             Some(Ok(_)) => (WorkState::Idle, false),
@@ -292,6 +295,16 @@ impl SpawnFacet for CodexAdapter {
         self.owns(target)
     }
 
+    /// An unarchived thread in this Codex home, by its recorded folder.
+    fn fork_directory(&self, target: &Target) -> Option<PathBuf> {
+        if !self.owns(target) {
+            return None;
+        }
+        let directory =
+            PathBuf::from(threads::read_unarchived(&self.codex, &target.id)?.directory?);
+        directory.is_absolute().then_some(directory)
+    }
+
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
         if !self.owns(target) {
             return None;
@@ -339,8 +352,9 @@ impl SpawnFacet for CodexAdapter {
                 (claim, self.turn_ended(&target.id, message.message_id)),
                 (message.text, message.message_id),
                 // As every Codex delivery: a peer-framed message is hidden
-                // when relay messages are (`show_relay_messages` off); the
-                // owner's plain text has no attribution and stays visible.
+                // when relay messages are (`show_relay_messages` off); native
+                // input (the owner's plain text, or a requester's or leader's
+                // text under the native-input header) stays visible.
                 match crate::relay::codex::compact::enabled() {
                     true => app_server::Hide::IfAble,
                     false => app_server::Hide::Never,
@@ -396,6 +410,7 @@ impl SpawnFacet for CodexAdapter {
                         )
                     }),
                     ended: Some(&|thread| self.turn_ended(thread, &launch.message_id)),
+                    fork: launch.fork.as_deref(),
                 },
             )
             .map_err(|error| {

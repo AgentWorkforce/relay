@@ -91,12 +91,19 @@ impl LocalSessions {
             scans: table.clone(),
             table,
             fleet_owned: Default::default(),
+            forced_repositories: Default::default(),
             codex_threads: Default::default(),
             codex_loaded: Default::default(),
+            codex_hook: None,
             managed: None,
             openclaw: Default::default(),
             hermes: Default::default(),
         }
+    }
+
+    pub fn with_codex_hook(mut self, hook: Arc<codex::stop_hook::StopHookInbox>) -> Self {
+        self.codex_hook = Some(hook);
+        self
     }
 
     /// Discovery scans read `scans` instead of the direct table.
@@ -278,6 +285,10 @@ impl LocalSessions {
         partition: SessionPartition,
     ) -> Option<Vec<DiscoveredSession>> {
         let found = match partition {
+            SessionPartition::Droid => crate::relay::droid::discover(
+                &crate::relay::droid::DroidConfig::from_local(&self.config),
+                &*self.scans,
+            ),
             SessionPartition::All => self.all(),
             SessionPartition::Codex => self.codex_sessions()?,
             SessionPartition::Claude => {
@@ -293,6 +304,11 @@ impl LocalSessions {
             SessionPartition::Devin => self.devin_sessions(),
             SessionPartition::Copilot => crate::relay::copilot::discover(
                 &self.config.copilot,
+                &*self.scans,
+                self.config.uid,
+            )?,
+            SessionPartition::Antigravity => crate::relay::antigravity::discover(
+                &self.config.antigravity,
                 &*self.scans,
                 self.config.uid,
             )?,
@@ -328,7 +344,24 @@ impl LocalSessions {
             &*self.scans,
             self.config.uid,
             &self.codex_loaded,
-        );
+        )
+        .map(|mut rows| {
+            let hook_ready = self.codex_hook.as_ref().is_some_and(|hook| hook.is_ready());
+            for (mut session, proof) in self.codex_runtime_sessions() {
+                // Runtime presence alone does not promise delivery. The
+                // trusted hook is a route into the next running turn, and
+                // the current proof still binds the root user chat, its
+                // owner, process incarnation, writer lock and rollout.
+                session.live = hook_ready
+                    && proof.current(&*self.table, self.config.uid, &self.config.codex.home);
+                if let Some(row) = rows.iter_mut().find(|row| row.target == session.target) {
+                    row.live |= session.live;
+                } else {
+                    rows.push(session);
+                }
+            }
+            rows
+        });
         self.codex_threads
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -570,3 +603,7 @@ mod tests {
         assert!(cache.retained()[0].live);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/codex_hook_runtime.rs"]
+mod codex_hook_runtime;

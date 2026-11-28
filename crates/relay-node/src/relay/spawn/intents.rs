@@ -31,6 +31,13 @@ pub struct Intent {
     pub invocation_id: String,
     pub name: String,
     pub harness: HarnessId,
+    /// The per-spawn approval policy, kept across a core restart.
+    #[serde(
+        rename = "approvalProfile",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_profile: Option<super::wire::ApprovalProfile>,
     #[serde(rename = "nodeID")]
     pub node_id: String,
     #[serde(rename = "nodeName")]
@@ -40,6 +47,14 @@ pub struct Intent {
     pub base_url: String,
     #[serde(rename = "workspaceKey")]
     pub workspace_key: Secret,
+    /// The Control origin brokering `workspace_key` when it is node-scoped
+    /// (`sh_wk_…`); absent for a workspace key.
+    #[serde(
+        rename = "controlURL",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub control_url: Option<String>,
     /// The Relaycast workspace id, when the workspace's source records it:
     /// it still names the workspace after its key is rotated.
     #[serde(
@@ -76,6 +91,17 @@ pub struct Intent {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub launch_failed: bool,
+    /// Its launch registers the agent at relaygate with Control's one-time
+    /// launch credential (a gate-only install). The registration lives in
+    /// memory alone, so a registration recovered from this intent after a
+    /// restart has none: it is marked (`SpawnOrigin::gate_launch`) and
+    /// never acts with another token.
+    #[serde(
+        rename = "gateLaunch",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub gate_launch: bool,
     /// Set once `agent.register` is sent and until Relaycast refuses it:
     /// an agent may be registered whose id never arrived (the answer late,
     /// or the spawn cancelled), and recovery has to find it (`unanswered`).
@@ -94,6 +120,10 @@ pub struct Intent {
     /// registration saved after a restart is still owed its final answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<SpawnRequester>,
+    /// The participant that invoked the spawn for `requester`, when another
+    /// (`SpawnOrigin::launcher`). Absent on intents from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<SpawnRequester>,
     /// Set once the launch started the agent's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Target>,
@@ -139,12 +169,15 @@ impl Intent {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            gate: None,
             spawn: Some(SpawnOrigin {
                 node_id: node_id.to_string(),
                 node_name: node_name.to_string(),
                 invocation_id: self.invocation_id.clone(),
                 harness: self.harness.name().to_string(),
+                approval_profile: self.approval_profile,
                 requester: self.requester.clone(),
+                launcher: self.launcher.clone(),
                 process,
                 worker_cwd: self.worker_cwd.clone(),
                 // Relaycast's spawn invoke carries no owner it vouches for
@@ -157,7 +190,9 @@ impl Intent {
                 // task (`with_task`): a spawn kept after a restart never
                 // saw its launch finish.
                 task_unconfirmed: Some(INTERRUPTED.to_string()),
+                gate_launch: self.gate_launch,
             }),
+            control_url: self.control_url.clone(),
         }
     }
 }
@@ -461,8 +496,10 @@ pub(super) mod tests {
     pub(crate) fn intent(name: &str) -> Intent {
         Intent {
             invocation_id: format!("inv_{name}"),
+            gate_launch: false,
             name: name.into(),
             harness: claude::ID,
+            approval_profile: None,
             node_id: "node_desktop_1".into(),
             node_name: "test-desk-desktop".into(),
             title: "Fix CI".into(),
@@ -480,8 +517,10 @@ pub(super) mod tests {
             agent_id: None,
             token: None,
             requester: None,
+            launcher: None,
             target: None,
             process: None,
+            control_url: None,
         }
     }
 

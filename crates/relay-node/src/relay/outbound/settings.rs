@@ -12,8 +12,10 @@
 //! widens who can reach or act as the person, which is the person's to make
 //! in Settings (`settings_registry::person_only`): turning on one of
 //! `PERSON_TURNS_ON` (or a part of `PERSON_TURNS_ON_PART`), or adding to one
-//! of `PERSON_ADDS`, such as the senders trusted like the person. Narrowing
-//! one (turning it off, removing entries) is an agent's too. Each change is
+//! of `PERSON_ADDS`, such as the senders trusted like the person, or setting
+//! one of `PERSON_SETS`, such as the inbox whose replies answer the person's
+//! questions. Narrowing one (turning it off, removing entries, clearing it)
+//! is an agent's too. Each change is
 //! recorded: the agent's name, the time, the setting and its value before
 //! and after. Settings lists the latest (`agent_changes`), the activity log
 //! has a line for each, and the apps re-read their settings at once
@@ -30,7 +32,8 @@ use crate::relay::daemon::Core;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::settings_registry::{
-    describe, person_only, writing, PERSON_ADDS, PERSON_TURNS_ON, RECORDS,
+    describe, person_only, writing, PERSON_ADDS, PERSON_SETS, PERSON_TURNS_ON, PERSON_WIDENS,
+    RECORDS,
 };
 use crate::relay::state::{Level, Listing};
 use serde_json::{json, Map, Value};
@@ -188,11 +191,12 @@ fn keep_choices(core: &Core, chosen: Option<Vec<String>>, changed: &[AgentSettin
     }
 }
 
-/// Whether the store keeps `key` (spawning's among them); the rest are
-/// tools' settings.
+/// Whether the store keeps `key` (spawning's and question escalation's
+/// among them); the rest are tools' settings.
 fn store_key(key: &str) -> bool {
     crate::relay::store_settings::STORE_SETTINGS.contains(&key)
         || crate::relay::spawn::settings::KEYS.contains(&key)
+        || crate::relay::question::settings::KEYS.contains(&key)
 }
 
 /// Whether a Claude Code folder is added in Settings already, as saved:
@@ -230,13 +234,32 @@ fn widens(
     key: &str,
     asked: &Value,
 ) -> bool {
-    let on = |value: Option<&Value>| value == Some(&Value::Bool(true));
+    // `true`, or `"on"` for a setting read and written as `"on"`/`"off"`.
+    let on = |value: Option<&Value>| {
+        matches!(value, Some(Value::Bool(true))) || value.and_then(Value::as_str) == Some("on")
+    };
     let now = observed(values, key, asked);
     if PERSON_TURNS_ON.contains(&key) {
         return on(Some(asked)) && !on(now.as_ref());
     }
+    if PERSON_SETS.contains(&key) {
+        // A value other than the one set now; clearing it widens nothing.
+        fn text(value: Option<&Value>) -> &str {
+            value
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+        }
+        let wanted = text(Some(asked));
+        return !wanted.is_empty() && !wanted.eq_ignore_ascii_case(text(now.as_ref()));
+    }
     if PERSON_ADDS.contains(&key) {
         return added(values, saved_folder, key, asked);
+    }
+    if PERSON_WIDENS.contains(&key) {
+        return asked
+            .as_str()
+            .is_some_and(|asked| crate::relay::delegation::Accept::widens(asked, now.as_ref()));
     }
     match key {
         // One folder, shared when it was not (or is not watched yet).
@@ -507,18 +530,15 @@ mod tests {
     #[test]
     fn an_agent_may_turn_off_but_not_on_what_widens_trust() {
         for key in PERSON_TURNS_ON {
+            let (yes, no) = (json!(true), json!(false));
             let (status, code, message) =
-                refusal(json!({key: false}), json!({key: true})).expect(key);
+                refusal(json!({key: no.clone()}), json!({key: yes.clone()})).expect(key);
             assert_eq!((status, code.as_str()), (403, "person_only_setting"));
             assert_eq!(
                 message,
                 format!("Only the person can turn {key} on, in Agent Relay's Settings. An agent may turn it off.")
             );
-            assert_eq!(
-                refusal(json!({key: true}), json!({key: false})),
-                None,
-                "{key}"
-            );
+            assert_eq!(refusal(json!({key: yes}), json!({key: no})), None, "{key}");
         }
         // Already on: nothing widens. The first-run default reads as direct
         // delivery itself.
@@ -557,6 +577,37 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// Whose delegates' approvals count is the person's to widen; an agent
+    /// may narrow it.
+    #[test]
+    fn an_agent_may_narrow_but_not_widen_whose_delegates_count() {
+        let key = crate::relay::delegation::SETTING;
+        for (now, asked) in [
+            ("off", "own_owner"),
+            ("own_owner", "code_owners"),
+            ("off", "code_owners"),
+        ] {
+            let (status, code, message) =
+                refusal(json!({key: now}), json!({key: asked})).expect(asked);
+            assert_eq!((status, code.as_str()), (403, "person_only_setting"));
+            assert_eq!(
+                message,
+                format!("Only the person can widen {key}, in Agent Relay's Settings. An agent may narrow it.")
+            );
+        }
+        for (now, asked) in [
+            ("code_owners", "own_owner"),
+            ("own_owner", "off"),
+            ("code_owners", "code_owners"),
+        ] {
+            assert_eq!(
+                refusal(json!({key: now}), json!({key: asked})),
+                None,
+                "{asked}"
+            );
+        }
     }
 
     /// An agent may remove a trusted sender, but adding one, by a new name
@@ -689,6 +740,502 @@ mod tests {
         assert!(outcome.is_ok());
         assert_eq!(changed[0].key, "direct_delivery");
         assert_eq!(core.settings()["direct_delivery"], false);
+    }
+
+    /// Question escalation's inbox answers as the person: an agent may turn
+    /// escalation on and off, but only the person sets the inbox; an agent
+    /// may clear it.
+    #[tokio::test]
+    async fn an_agent_turns_question_escalation_on_but_only_the_person_sets_its_inbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let error = apply(
+            &core,
+            &map(json!({"question_escalation_inbox": "mallory"})),
+            "api",
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str(), error.message.as_str()),
+            (
+                403,
+                "person_only_setting",
+                "Only the person can set question_escalation_inbox, in Agent Relay's Settings. An agent may clear it."
+            )
+        );
+        let values = core.settings();
+        // On unless turned off.
+        assert_eq!(values["question_escalation"], "on");
+        assert_eq!(values["question_escalation_inbox"], "");
+        assert_eq!(values["agent_changes"], json!([]));
+        // An agent may turn escalation off (and on again).
+        let off = map(json!({"question_escalation": "off"}));
+        assert!(apply(&core, &off, "api").unwrap().1.is_ok());
+        assert_eq!(core.settings()["question_escalation"], "off");
+        let on = map(json!({"question_escalation": "on"}));
+        assert!(apply(&core, &on, "api").unwrap().1.is_ok());
+        assert_eq!(core.settings()["question_escalation"], "on");
+        assert!(apply(&core, &off, "api").unwrap().1.is_ok());
+        assert_eq!(core.settings()["question_escalation"], "off");
+        // The person may.
+        core.set_settings(&map(json!({
+            "question_escalation": "on",
+            "question_escalation_inbox": "triage",
+        })))
+        .unwrap();
+        let values = core.settings();
+        assert_eq!(values["question_escalation"], "on");
+        assert_eq!(values["question_escalation_inbox"], "triage");
+        // The same inbox again widens nothing; another one does.
+        let same = map(json!({"question_escalation_inbox": " Triage "}));
+        assert!(apply(&core, &same, "api").unwrap().1.is_ok());
+        let other = map(json!({"question_escalation_inbox": "mallory"}));
+        assert_eq!(apply(&core, &other, "api").unwrap_err().status, 403);
+        // An agent may clear the inbox and turn escalation off.
+        let narrower = map(json!({
+            "question_escalation": "off",
+            "question_escalation_inbox": "",
+        }));
+        assert!(apply(&core, &narrower, "api").unwrap().1.is_ok());
+        let values = core.settings();
+        assert_eq!(values["question_escalation"], "off");
+        assert_eq!(values["question_escalation_inbox"], "");
+    }
+
+    /// Question escalation is on unless turned off: an explicit off, from
+    /// the person or an agent, stays off through writes of other settings
+    /// and a restart (the store read again from its file); an explicit on
+    /// stays on.
+    #[tokio::test]
+    async fn an_explicit_question_escalation_off_survives_a_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        {
+            let first = core(temp.path());
+            assert_eq!(first.settings()["question_escalation"], "on");
+            first
+                .set_settings(&map(json!({"question_escalation": "off"})))
+                .unwrap();
+            first
+                .set_settings(&map(json!({"auto_join_general": true})))
+                .unwrap();
+            first
+                .set_settings(&map(json!({"question_escalation_inbox": "triage"})))
+                .unwrap();
+            let other = map(json!({"show_relay_messages": true}));
+            assert!(apply(&first, &other, "api").unwrap().1.is_ok());
+            assert_eq!(first.settings()["question_escalation"], "off");
+        }
+        let second = core(temp.path());
+        let values = second.settings();
+        assert_eq!(values["question_escalation"], "off");
+        assert_eq!(values["auto_join_general"], true);
+        assert_eq!(values["question_escalation_inbox"], "triage");
+        // Turned on by an agent, it stays on across a restart too.
+        let on = map(json!({"question_escalation": "on"}));
+        assert!(apply(&second, &on, "api").unwrap().1.is_ok());
+        drop(second);
+        assert_eq!(core(temp.path()).settings()["question_escalation"], "on");
+    }
+
+    /// The organization's policy decides question escalation both ways: a
+    /// lock holds `off` against the default, and `on` against the person's
+    /// own off, and either is refused to the app and to agents; a default
+    /// `off` is written once over the unset default and stays the person's
+    /// to change.
+    #[tokio::test]
+    async fn the_organization_policy_decides_question_escalation_both_ways() {
+        use crate::relay::settings_policy::{SettingsPolicy, LOCKED};
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let given =
+            |value: serde_json::Value| -> SettingsPolicy { serde_json::from_value(value).unwrap() };
+        let (on, off) = (
+            map(json!({"question_escalation": "on"})),
+            map(json!({"question_escalation": "off"})),
+        );
+        // Locked off, over the unset (on) default.
+        core.apply_settings_policy(Some(given(
+            json!({"locked": {"question_escalation": "off"}}),
+        )))
+        .unwrap();
+        assert_eq!(core.settings()["question_escalation"], "off");
+        assert_eq!(
+            core.store.read(|store| store.extras.question_escalation),
+            Some(false)
+        );
+        assert_eq!(core.set_settings(&on).unwrap_err().message, LOCKED);
+        let (_, outcome, _) = apply(&core, &on, "api").unwrap();
+        assert_eq!(outcome.unwrap_err().message, LOCKED);
+        assert_eq!(core.settings()["question_escalation"], "off");
+        assert!(core
+            .store
+            .read(|store| !crate::relay::question::settings::on(store)));
+        // Locked on, over an explicit off.
+        core.apply_settings_policy(Some(given(
+            json!({"locked": {"question_escalation": "on"}}),
+        )))
+        .unwrap();
+        assert_eq!(core.settings()["question_escalation"], "on");
+        assert_eq!(core.set_settings(&off).unwrap_err().message, LOCKED);
+        let (_, outcome, _) = apply(&core, &off, "api").unwrap();
+        assert_eq!(outcome.unwrap_err().message, LOCKED);
+        assert_eq!(core.settings()["question_escalation"], "on");
+        assert_eq!(
+            core.settings()["organization_policy"]["locked"],
+            json!(["question_escalation"])
+        );
+        // Lifted: the value stays, and is the person's again.
+        core.apply_settings_policy(None).unwrap();
+        core.set_settings(&off).unwrap();
+        assert_eq!(core.settings()["question_escalation"], "off");
+
+        // Defaulted off on a computer that never set it.
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh = self::core(fresh.path());
+        fresh
+            .apply_settings_policy(Some(given(
+                json!({"defaults": {"question_escalation": "off"}}),
+            )))
+            .unwrap();
+        assert_eq!(fresh.settings()["question_escalation"], "off");
+        fresh.set_settings(&on).unwrap();
+        fresh
+            .apply_settings_policy(fresh.settings_policy())
+            .unwrap();
+        assert_eq!(
+            fresh.settings()["question_escalation"],
+            "on",
+            "the person's choice is not reversed"
+        );
+    }
+
+    /// A core whose store file, before it starts, is `store` as an older
+    /// build saved it.
+    fn core_from_old_store(temp: &std::path::Path, store: Value) -> std::sync::Arc<Core> {
+        let data = temp.join("app-data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join(crate::relay::app_store::STORE_FILE),
+            serde_json::to_vec(&store).unwrap(),
+        )
+        .unwrap();
+        core(temp)
+    }
+
+    /// Before question escalation was on by default, an unset flag read off,
+    /// so an organization's default of off was recorded as already in place
+    /// and never written. Such a store keeps reading off after the upgrade,
+    /// and applying the same policy again keeps it off.
+    #[tokio::test]
+    async fn an_organization_default_of_off_survives_the_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = core_from_old_store(
+            temp.path(),
+            json!({"organizationPolicy": {
+                "policy": {"defaults": {"question_escalation": "off"}},
+                "appliedDefaults": {"question_escalation": {"given": "off", "applied": "off"}},
+            }}),
+        );
+        assert_eq!(core.settings()["question_escalation"], "off");
+        core.apply_settings_policy(core.settings_policy()).unwrap();
+        assert_eq!(core.settings()["question_escalation"], "off");
+        drop(core);
+        assert_eq!(
+            self::core(temp.path()).settings()["question_escalation"],
+            "off"
+        );
+    }
+
+    /// A stored lock of off holds from the start, before the policy is
+    /// applied again.
+    #[tokio::test]
+    async fn a_stored_lock_of_off_holds_from_the_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = core_from_old_store(
+            temp.path(),
+            json!({"organizationPolicy": {"policy": {"locked": {"question_escalation": "off"}}}}),
+        );
+        assert_eq!(core.settings()["question_escalation"], "off");
+    }
+
+    /// Only those two stores change: the person's own on stays on under a
+    /// default of off; with no policy, a removed one, or a default of on,
+    /// an unset flag reads on and stays unset.
+    #[tokio::test]
+    async fn the_upgrade_keeps_every_other_question_escalation_as_it_reads() {
+        let default_off = json!({
+            "policy": {"defaults": {"question_escalation": "off"}},
+            "appliedDefaults": {"question_escalation": {"given": "off", "applied": "off"}},
+        });
+        for (store, reads, stored) in [
+            (
+                json!({"questionEscalation": true, "organizationPolicy": default_off}),
+                "on",
+                Some(true),
+            ),
+            (json!({}), "on", None),
+            (
+                json!({"organizationPolicy": {"policy": null, "appliedDefaults":
+                    {"question_escalation": {"given": "off", "applied": "off"}}}}),
+                "on",
+                None,
+            ),
+            (
+                json!({"organizationPolicy": {
+                    "policy": {"defaults": {"question_escalation": "on"}},
+                    "appliedDefaults": {"question_escalation": {"given": "on", "applied": "on"}},
+                }}),
+                "on",
+                None,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let core = core_from_old_store(temp.path(), store.clone());
+            assert_eq!(core.settings()["question_escalation"], reads, "{store}");
+            assert_eq!(
+                core.store.read(|store| store.extras.question_escalation),
+                stored,
+                "{store}"
+            );
+        }
+    }
+
+    /// The organization's locks are written once and refused to the app
+    /// and to agents alike; its defaults stay the person's to change.
+    #[tokio::test]
+    async fn an_organization_lock_is_applied_and_refused_to_everyone() {
+        use crate::relay::settings_policy::{SettingsPolicy, LOCKED};
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let policy: SettingsPolicy = serde_json::from_value(json!({
+            "locked": {"spawn_max_agents": 2, "accept_spawns": true},
+            "defaults": {"auto_join_general": true},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(policy)).unwrap();
+        let values = core.settings();
+        assert_eq!(values["spawn_max_agents"], 2);
+        assert_eq!(values["auto_join_general"], true);
+        assert_eq!(
+            values["organization_policy"],
+            json!({
+                "locked": ["spawn_max_agents"],
+                "defaults": ["auto_join_general"],
+                "mismatched": ["accept_spawns"],
+                "managed": false,
+            })
+        );
+        let refused = core
+            .set_settings(&map(json!({"spawn_max_agents": 6})))
+            .unwrap_err();
+        assert_eq!(refused.message, LOCKED);
+        let (_, outcome, _) = apply(&core, &map(json!({"spawn_max_agents": 6})), "api").unwrap();
+        assert_eq!(outcome.unwrap_err().message, LOCKED);
+        assert_eq!(core.settings()["spawn_max_agents"], 2);
+        // A default is the person's to change, and stays changed.
+        core.set_settings(&map(json!({"auto_join_general": false})))
+            .unwrap();
+        core.apply_settings_policy(core.settings_policy()).unwrap();
+        assert_eq!(core.settings()["auto_join_general"], false);
+        // Agents see the lock in GET /settings.
+        let listed = crate::relay::settings_registry::describe(&core.settings());
+        let max = listed
+            .iter()
+            .find(|entry| entry["key"] == "spawn_max_agents")
+            .unwrap();
+        assert_eq!(
+            (max["writable"].clone(), max["organization"].clone()),
+            (json!(false), json!(LOCKED))
+        );
+        // No policy any more: the values stay, and are the person's again.
+        core.apply_settings_policy(None).unwrap();
+        assert!(core.settings().get("organization_policy").is_none());
+        core.set_settings(&map(json!({"spawn_max_agents": 6})))
+            .unwrap();
+    }
+
+    /// A lock that becomes a default, or another lock, takes its new value:
+    /// the saves made while applying re-apply the new policy's locks, not
+    /// the old one's, and the new default is recorded as written.
+    #[tokio::test]
+    async fn a_policy_change_writes_its_own_values() {
+        use crate::relay::settings_policy::SettingsPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let given =
+            |value: serde_json::Value| -> SettingsPolicy { serde_json::from_value(value).unwrap() };
+        core.apply_settings_policy(Some(given(json!({"locked": {"spawn_max_agents": 4}}))))
+            .unwrap();
+        assert_eq!(core.settings()["spawn_max_agents"], 4);
+        core.apply_settings_policy(Some(given(json!({"locked": {"spawn_max_agents": 2}}))))
+            .unwrap();
+        assert_eq!(core.settings()["spawn_max_agents"], 2);
+        core.apply_settings_policy(Some(given(json!({"defaults": {"spawn_max_agents": 3}}))))
+            .unwrap();
+        assert_eq!(core.settings()["spawn_max_agents"], 3);
+        let recorded = core.store.read(|store| {
+            store.organization_policy.as_ref().unwrap().applied_defaults["spawn_max_agents"].clone()
+        });
+        assert_eq!((recorded.given, recorded.applied), (json!(3), json!(3)));
+        // The repositories list follows a lock that becomes a default too.
+        core.apply_settings_policy(Some(given(
+            json!({"locked": {"auto_join_repositories": ["acme/*"]}}),
+        )))
+        .unwrap();
+        assert_eq!(core.settings()["auto_join_repositories"], json!(["acme/*"]));
+        core.apply_settings_policy(Some(given(
+            json!({"defaults": {"auto_join_repositories": ["Tools/Web"]}}),
+        )))
+        .unwrap();
+        assert_eq!(
+            core.settings()["auto_join_repositories"],
+            json!(["tools/web"])
+        );
+        assert!(core.forced_repositories().is_empty());
+    }
+
+    /// The repositories list is saved normalized; only the organization's
+    /// lock makes its sessions join whatever automatic activation says, and
+    /// a matching directory is labelled with its owner/name.
+    #[tokio::test]
+    async fn auto_join_repositories_is_saved_and_forced_only_when_locked() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        assert_eq!(core.settings()["auto_join_repositories"], json!([]));
+        core.set_settings(&map(
+            json!({"auto_join_repositories": ["Acme/Web", "acme/web", "tools/*"]}),
+        ))
+        .unwrap();
+        assert_eq!(
+            core.settings()["auto_join_repositories"],
+            json!(["acme/web", "tools/*"])
+        );
+        let bad = core
+            .set_settings(&map(json!({"auto_join_repositories": ["/home/me/web"]})))
+            .unwrap_err();
+        assert!(bad.message.contains("owner/name"), "{}", bad.message);
+        assert_eq!(core.auto_join_repositories(), vec!["acme/web", "tools/*"]);
+        // The person's own list forces nothing.
+        assert!(core.forced_repositories().is_empty());
+
+        let repo = temp.path().join("web");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/web.git\n",
+        )
+        .unwrap();
+        assert_eq!(
+            core.repository_label(repo.to_str()).as_deref(),
+            Some("acme/web")
+        );
+
+        let policy: crate::relay::settings_policy::SettingsPolicy =
+            serde_json::from_value(json!({"locked": {"auto_join_repositories": ["acme/*"]}}))
+                .unwrap();
+        core.apply_settings_policy(Some(policy)).unwrap();
+        assert_eq!(core.forced_repositories(), vec!["acme/*"]);
+        assert_eq!(
+            core.settings()["organization_policy"]["locked"],
+            json!(["auto_join_repositories"])
+        );
+        assert!(core
+            .set_settings(&map(json!({"auto_join_repositories": []})))
+            .is_err());
+        // The lock forces its own list, whatever the saved one says.
+        core.write_settings(&map(json!({"auto_join_repositories": ["me/fork"]})))
+            .unwrap();
+        assert_eq!(core.forced_repositories(), vec!["acme/*"]);
+        // A lock that is not a valid list forces nothing.
+        let malformed: crate::relay::settings_policy::SettingsPolicy =
+            serde_json::from_value(json!({"locked": {"auto_join_repositories": ["/home/me/web"]}}))
+                .unwrap();
+        core.apply_settings_policy(Some(malformed)).unwrap();
+        assert!(core.forced_repositories().is_empty());
+        core.apply_settings_policy(None).unwrap();
+        assert!(core.forced_repositories().is_empty());
+    }
+
+    /// A locked hold reaches the delivery policy and is lifted with the
+    /// policy; a defaulted one seeds the person's restriction once.
+    #[tokio::test]
+    async fn the_delivery_section_holds_or_seeds_the_restriction() {
+        use crate::relay::settings_policy::SettingsPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let locked: SettingsPolicy = serde_json::from_value(json!({
+            "locked": {"inbound_default": "hold", "admin_senders": ["lead"]},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(locked)).unwrap();
+        assert!(core.claude_delivery_status().organization_hold);
+        assert!(core
+            .set_claude_sender_delivery("sam@desk", "Sam", true)
+            .is_err());
+        core.apply_settings_policy(None).unwrap();
+        assert!(!core.claude_delivery_status().organization_hold);
+
+        let defaulted: SettingsPolicy =
+            serde_json::from_value(json!({"defaults": {"inbound_default": "hold"}})).unwrap();
+        core.apply_settings_policy(Some(defaulted.clone())).unwrap();
+        assert!(!core.claude_delivery_status().organization_hold);
+        assert!(core.claude_delivery_status().restricted);
+        // The person turns it off: the default is not written again.
+        core.set_claude_delivery_restricted(false).unwrap();
+        core.apply_settings_policy(Some(defaulted)).unwrap();
+        assert!(!core.claude_delivery_status().restricted);
+    }
+
+    /// Moving between a locked hold and a defaulted one never leaves a
+    /// moment when neither the organization nor the person holds unknown
+    /// senders.
+    #[tokio::test]
+    async fn a_hold_handed_between_organization_and_person_never_opens() {
+        use crate::relay::settings_policy::SettingsPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let locked: SettingsPolicy = serde_json::from_value(json!({
+            "locked": {"inbound_default": "hold", "admin_senders": ["lead"]},
+        }))
+        .unwrap();
+        let defaulted: SettingsPolicy =
+            serde_json::from_value(json!({"defaults": {"inbound_default": "hold"}})).unwrap();
+        core.apply_settings_policy(Some(locked.clone())).unwrap();
+        core.claude_delivery.states.lock().unwrap().clear();
+        core.apply_settings_policy(Some(defaulted)).unwrap();
+        let states = core.claude_delivery.states.lock().unwrap().clone();
+        assert!(!states.contains(&(false, false)), "{states:?}");
+        assert_eq!(states.last(), Some(&(false, true)));
+        // And back: the organization's hold is in place before anything else.
+        core.claude_delivery.states.lock().unwrap().clear();
+        core.apply_settings_policy(Some(locked)).unwrap();
+        let states = core.claude_delivery.states.lock().unwrap().clone();
+        assert!(!states.contains(&(false, false)), "{states:?}");
+        assert_eq!(states.last(), Some(&(true, true)));
+    }
+
+    /// Lifting the policy keeps the organization's hold when the removal
+    /// cannot be saved: the stored policy and the hold never disagree.
+    #[tokio::test]
+    async fn a_failed_lift_keeps_the_hold() {
+        use crate::relay::settings_policy::SettingsPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let locked: SettingsPolicy = serde_json::from_value(json!({
+            "locked": {"inbound_default": "hold", "admin_senders": ["lead"]},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(locked)).unwrap();
+        assert!(core.claude_delivery.organization_holds());
+        // The store file changed into something this core cannot read, so
+        // the next save fails.
+        std::fs::write(
+            temp.path().join("app-data/injectable-agents.json"),
+            "not json",
+        )
+        .unwrap();
+        assert!(core.apply_settings_policy(None).is_err());
+        assert!(core.claude_delivery.organization_holds());
     }
 
     #[test]

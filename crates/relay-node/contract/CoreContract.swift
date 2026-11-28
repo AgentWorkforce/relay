@@ -64,6 +64,8 @@ public enum CoreMethod {
     public static let messagesConversations = "messages.conversations"
     public static let messagesHistory = "messages.history"
     public static let messagesSend = "messages.send"
+    public static let messagesInbox = "messages.inbox"
+    public static let messagesMarkRead = "messages.mark_read"
     public static let peopleList = "people.list"
     public static let linksParse = "links.parse"
 }
@@ -577,7 +579,7 @@ public struct Agents: Codable, Equatable, Hashable, Sendable {
     /// newest first.
     public let archived: [ArchivedAgent]
 
-    public init(agents: [LocalAgent], archived: [ArchivedAgent]) {
+    public init(agents: [LocalAgent], archived: [ArchivedAgent] = []) {
         self.agents = agents
         self.archived = archived
     }
@@ -590,7 +592,7 @@ public struct Agents: Codable, Equatable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.agents = try c.decode([LocalAgent].self, forKey: .agents)
-        self.archived = try c.decode([ArchivedAgent].self, forKey: .archived)
+        self.archived = try c.decodeIfPresent([ArchivedAgent].self, forKey: .archived) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -907,12 +909,18 @@ public struct ClaudeDeliverySession: Codable, Equatable, Hashable, Sendable {
 public struct ClaudeDeliveryStatus: Codable, Equatable, Hashable, Sendable {
     public let allowedSenders: [ClaudeSender]
     public let held: [ClaudeHeldDelivery]
+    /// The organization holds every message from a sender who is not one of
+    /// its admins, in every harness (`claude_delivery_policy`): while true,
+    /// held messages may be approved one by one, but no sender can be
+    /// allowed for good. Absent when no such rule applies.
+    public let organizationHold: Bool?
     public let restricted: Bool
     public let sessions: [ClaudeDeliverySession]
 
-    public init(allowedSenders: [ClaudeSender], held: [ClaudeHeldDelivery], restricted: Bool, sessions: [ClaudeDeliverySession]) {
+    public init(allowedSenders: [ClaudeSender], held: [ClaudeHeldDelivery], organizationHold: Bool? = nil, restricted: Bool, sessions: [ClaudeDeliverySession]) {
         self.allowedSenders = allowedSenders
         self.held = held
+        self.organizationHold = organizationHold
         self.restricted = restricted
         self.sessions = sessions
     }
@@ -920,6 +928,7 @@ public struct ClaudeDeliveryStatus: Codable, Equatable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case allowedSenders = "allowed_senders"
         case held
+        case organizationHold = "organization_hold"
         case restricted
         case sessions
     }
@@ -928,6 +937,7 @@ public struct ClaudeDeliveryStatus: Codable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.allowedSenders = try c.decode([ClaudeSender].self, forKey: .allowedSenders)
         self.held = try c.decode([ClaudeHeldDelivery].self, forKey: .held)
+        self.organizationHold = try c.decodeIfPresent(Bool.self, forKey: .organizationHold)
         self.restricted = try c.decode(Bool.self, forKey: .restricted)
         self.sessions = try c.decode([ClaudeDeliverySession].self, forKey: .sessions)
     }
@@ -936,6 +946,7 @@ public struct ClaudeDeliveryStatus: Codable, Equatable, Hashable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.allowedSenders, forKey: .allowedSenders)
         try c.encode(self.held, forKey: .held)
+        try c.encodeIfPresent(self.organizationHold, forKey: .organizationHold)
         try c.encode(self.restricted, forKey: .restricted)
         try c.encode(self.sessions, forKey: .sessions)
     }
@@ -1575,18 +1586,24 @@ public struct ErrorData: Codable, Equatable, Hashable, Sendable {
     /// With `plan_limit_exceeded`: which cap was reached and how full it
     /// is, when Relaycast's refusal said. Absent on every other kind.
     public let planLimit: PlanLimitExceeded?
+    /// With `refused`: why, when the refusal has a typed reason. Absent on
+    /// every other kind and on refusals without one, so a client that does
+    /// not know the field reads the error as before.
+    public let reason: RefusalReason?
     /// Whether repeating the same request later can succeed.
     public let retryable: Bool
 
-    public init(kind: ErrorKind, planLimit: PlanLimitExceeded? = nil, retryable: Bool) {
+    public init(kind: ErrorKind, planLimit: PlanLimitExceeded? = nil, reason: RefusalReason? = nil, retryable: Bool) {
         self.kind = kind
         self.planLimit = planLimit
+        self.reason = reason
         self.retryable = retryable
     }
 
     enum CodingKeys: String, CodingKey {
         case kind
         case planLimit = "plan_limit"
+        case reason
         case retryable
     }
 
@@ -1594,6 +1611,7 @@ public struct ErrorData: Codable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.kind = try c.decode(ErrorKind.self, forKey: .kind)
         self.planLimit = try c.decodeIfPresent(PlanLimitExceeded.self, forKey: .planLimit)
+        self.reason = try c.decodeIfPresent(RefusalReason.self, forKey: .reason)
         self.retryable = try c.decode(Bool.self, forKey: .retryable)
     }
 
@@ -1601,6 +1619,7 @@ public struct ErrorData: Codable, Equatable, Hashable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.kind, forKey: .kind)
         try c.encodeIfPresent(self.planLimit, forKey: .planLimit)
+        try c.encodeIfPresent(self.reason, forKey: .reason)
         try c.encode(self.retryable, forKey: .retryable)
     }
 }
@@ -1908,6 +1927,38 @@ public struct HistoryParams: Codable, Equatable, Hashable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(self.before, forKey: .before)
         try c.encode(self.endpoint, forKey: .endpoint)
+    }
+}
+
+public struct InboxMessage: Codable, Equatable, Hashable, Sendable {
+    public let createdAt: String?
+    public let id: String
+    public let text: String
+
+    public init(createdAt: String? = nil, id: String, text: String) {
+        self.createdAt = createdAt
+        self.id = id
+        self.text = text
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case createdAt = "created_at"
+        case id
+        case text
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.text = try c.decode(String.self, forKey: .text)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.createdAt, forKey: .createdAt)
+        try c.encode(self.id, forKey: .id)
+        try c.encode(self.text, forKey: .text)
     }
 }
 
@@ -2222,8 +2273,11 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
     /// ISO-8601, seconds precision.
     public let registeredAt: String
     /// `true` always answers, `false` never, `null` only when the session
-    /// cannot answer itself.
+    /// cannot answer itself; for Pi and Oh My Pi sessions `null` never.
     public let replyWithFinalAnswer: Bool?
+    /// The repository (`owner/name`) the agent's session is in, when
+    /// `auto_join_repositories` named it at registration.
+    public let repository: String?
     /// For an agent Agent Relay spawned here: its place and lifecycle.
     /// Absent for every other agent and in older cores.
     public let spawn: SpawnedAgentState?
@@ -2231,7 +2285,7 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
     public let title: String
     public let webhook: AgentWebhook?
 
-    public init(addedBySession: Bool, address: String, alias: String? = nil, deliveryError: String? = nil, inboxStall: InboxStall? = nil, integrations: [AgentIntegration], name: String, push: PushState? = nil, registeredAt: String, replyWithFinalAnswer: Bool? = nil, spawn: SpawnedAgentState? = nil, target: Target, title: String, webhook: AgentWebhook? = nil) {
+    public init(addedBySession: Bool, address: String, alias: String? = nil, deliveryError: String? = nil, inboxStall: InboxStall? = nil, integrations: [AgentIntegration], name: String, push: PushState? = nil, registeredAt: String, replyWithFinalAnswer: Bool? = nil, repository: String? = nil, spawn: SpawnedAgentState? = nil, target: Target, title: String, webhook: AgentWebhook? = nil) {
         self.addedBySession = addedBySession
         self.address = address
         self.alias = alias
@@ -2242,6 +2296,7 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
         self.push = push
         self.registeredAt = registeredAt
         self.replyWithFinalAnswer = replyWithFinalAnswer
+        self.repository = repository
         self.spawn = spawn
         self.target = target
         self.title = title
@@ -2259,6 +2314,7 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
         case push
         case registeredAt = "registered_at"
         case replyWithFinalAnswer = "reply_with_final_answer"
+        case repository
         case spawn
         case target
         case title
@@ -2277,6 +2333,7 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
         self.push = try c.decodeIfPresent(PushState.self, forKey: .push)
         self.registeredAt = try c.decode(String.self, forKey: .registeredAt)
         self.replyWithFinalAnswer = try c.decodeIfPresent(Bool.self, forKey: .replyWithFinalAnswer)
+        self.repository = try c.decodeIfPresent(String.self, forKey: .repository)
         self.spawn = try c.decodeIfPresent(SpawnedAgentState.self, forKey: .spawn)
         self.target = try c.decode(Target.self, forKey: .target)
         self.title = try c.decode(String.self, forKey: .title)
@@ -2295,6 +2352,7 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.push, forKey: .push)
         try c.encode(self.registeredAt, forKey: .registeredAt)
         try c.encode(self.replyWithFinalAnswer, forKey: .replyWithFinalAnswer)
+        try c.encodeIfPresent(self.repository, forKey: .repository)
         try c.encodeIfPresent(self.spawn, forKey: .spawn)
         try c.encode(self.target, forKey: .target)
         try c.encode(self.title, forKey: .title)
@@ -2304,6 +2362,9 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
 
 /// A session on this computer, with its registration when it has one.
 public struct LocalSession: Codable, Equatable, Hashable, Sendable {
+    /// Registration/transport presence is not proof that the model can
+    /// receive a message. Absent on older cores and when no wait is known.
+    public let deliveryWait: String?
     public let directory: String?
     /// What holds this session's transcript, for a session that can be
     /// held at all (see [`SessionHolder`]).
@@ -2330,7 +2391,8 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     public let title: String
     public let updatedAtMs: Int64?
 
-    public init(directory: String? = nil, holder: SessionHolder? = nil, host: String? = nil, live: Bool, project: String? = nil, registration: SessionRegistration? = nil, running: Bool? = nil, suggestedName: String, target: Target, title: String, updatedAtMs: Int64? = nil) {
+    public init(deliveryWait: String? = nil, directory: String? = nil, holder: SessionHolder? = nil, host: String? = nil, live: Bool, project: String? = nil, registration: SessionRegistration? = nil, running: Bool? = nil, suggestedName: String, target: Target, title: String, updatedAtMs: Int64? = nil) {
+        self.deliveryWait = deliveryWait
         self.directory = directory
         self.holder = holder
         self.host = host
@@ -2345,6 +2407,7 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case deliveryWait = "delivery_wait"
         case directory
         case holder
         case host
@@ -2360,6 +2423,7 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.deliveryWait = try c.decodeIfPresent(String.self, forKey: .deliveryWait)
         self.directory = try c.decodeIfPresent(String.self, forKey: .directory)
         self.holder = try c.decodeIfPresent(SessionHolder.self, forKey: .holder)
         self.host = try c.decodeIfPresent(String.self, forKey: .host)
@@ -2375,6 +2439,7 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.deliveryWait, forKey: .deliveryWait)
         try c.encode(self.directory, forKey: .directory)
         try c.encodeIfPresent(self.holder, forKey: .holder)
         try c.encodeIfPresent(self.host, forKey: .host)
@@ -2627,6 +2692,70 @@ public struct ManagedSessionStarted: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct MarkReadParams: Codable, Equatable, Hashable, Sendable {
+    /// A message in one of your conversations: it and everything before it
+    /// there are read.
+    public let messageId: String
+
+    public init(messageId: String) {
+        self.messageId = messageId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "message_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.messageId = try c.decode(String.self, forKey: .messageId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.messageId, forKey: .messageId)
+    }
+}
+
+/// `messages.inbox`'s result: what Relaycast counts as unread for you.
+/// The count is Relaycast's own read state, shared by every device you
+/// read on (the desktop, the iOS app and the dashboard).
+public struct MessageInbox: Codable, Equatable, Hashable, Sendable {
+    /// Your relay identity's name.
+    public let identity: String
+    /// Direct conversations with messages from the other side you have not
+    /// read; none when everything is read.
+    public let unread: [UnreadConversation]
+    /// Channels you are a member of with top-level messages you have not
+    /// read.
+    public let unreadChannels: [UnreadChannel]
+
+    public init(identity: String, unread: [UnreadConversation], unreadChannels: [UnreadChannel]) {
+        self.identity = identity
+        self.unread = unread
+        self.unreadChannels = unreadChannels
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case unread
+        case unreadChannels = "unread_channels"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.identity = try c.decode(String.self, forKey: .identity)
+        self.unread = try c.decode([UnreadConversation].self, forKey: .unread)
+        self.unreadChannels = try c.decode([UnreadChannel].self, forKey: .unreadChannels)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.identity, forKey: .identity)
+        try c.encode(self.unread, forKey: .unread)
+        try c.encode(self.unreadChannels, forKey: .unreadChannels)
+    }
+}
+
 /// What Relaycast holds for one message to an agent: its delivery row in
 /// the agent's `pending_deliveries`, or that it has none.
 public enum MessageState: String, Codable, CaseIterable, Hashable, Sendable {
@@ -2828,6 +2957,55 @@ public struct OpenClawToolsStatus: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// What the organization's workspace policy does to this computer's
+/// settings, by key, for Settings to label each row.
+public struct OrganizationPolicyState: Codable, Equatable, Hashable, Sendable {
+    /// Settings whose value came from the organization as a starting point
+    /// the person may change. Settings labels each "Managed by your
+    /// organization."
+    public let defaults: [String]
+    /// Settings the organization set: the person cannot change them. Settings
+    /// labels each "This setting is set by your organization."
+    public let locked: [String]
+    /// Whether this computer was enrolled with the organization's consent.
+    public let managed: Bool
+    /// Settings the organization would turn on or widen but that only the
+    /// person turns on: they apply only on a computer enrolled with the
+    /// organization's consent for that setting, so here the person's own
+    /// value stays and the organization sees the difference.
+    public let mismatched: [String]
+
+    public init(defaults: [String], locked: [String], managed: Bool, mismatched: [String]) {
+        self.defaults = defaults
+        self.locked = locked
+        self.managed = managed
+        self.mismatched = mismatched
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case defaults
+        case locked
+        case managed
+        case mismatched
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.defaults = try c.decode([String].self, forKey: .defaults)
+        self.locked = try c.decode([String].self, forKey: .locked)
+        self.managed = try c.decode(Bool.self, forKey: .managed)
+        self.mismatched = try c.decode([String].self, forKey: .mismatched)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.defaults, forKey: .defaults)
+        try c.encode(self.locked, forKey: .locked)
+        try c.encode(self.managed, forKey: .managed)
+        try c.encode(self.mismatched, forKey: .mismatched)
+    }
+}
+
 /// `people.list`'s result, sorted by name.
 public struct People: Codable, Equatable, Hashable, Sendable {
     public let people: [WorkspacePerson]
@@ -3019,6 +3197,81 @@ public enum PushState: Codable, Hashable, Sendable {
     }
 }
 
+/// Question escalation's reach for one kind of session.
+public struct QuestionCoverage: Codable, Equatable, Hashable, Sendable {
+    /// Why, in words the apps may show as they are.
+    public let reason: String
+    public let state: QuestionCoverageState
+
+    public init(reason: String, state: QuestionCoverageState) {
+        self.reason = reason
+        self.state = state
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case reason
+        case state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.reason = try c.decode(String.self, forKey: .reason)
+        self.state = try c.decode(QuestionCoverageState.self, forKey: .state)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.reason, forKey: .reason)
+        try c.encode(self.state, forKey: .state)
+    }
+}
+
+/// Whether question escalation reaches one kind of session.
+public enum QuestionCoverageState: RawRepresentable, Codable, CaseIterable, Hashable, Sendable {
+    /// Its questions go to the question inbox.
+    case covered
+    /// Some of its sessions or questions do; `reason` says which.
+    case partial
+    /// It can ask its person, but Agent Relay cannot take the question
+    /// over yet; `reason` says why. Its questions are asked as usual.
+    case notCovered
+    /// It has no question for its person to take over.
+    case notApplicable
+    /// A value this build does not know, as the core sent it.
+    case unknown(String)
+
+    public static let allCases: [QuestionCoverageState] = [.covered, .partial, .notCovered, .notApplicable]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "covered": self = .covered
+        case "partial": self = .partial
+        case "not_covered": self = .notCovered
+        case "not_applicable": self = .notApplicable
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .covered: return "covered"
+        case .partial: return "partial"
+        case .notCovered: return "not_covered"
+        case .notApplicable: return "not_applicable"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// `roster.get`'s result, also `messages.send`'s `recipient`.
 public struct Recipient: Codable, Equatable, Hashable, Sendable {
     /// The roster's record; `null` when known and no agent has the name or
@@ -3093,6 +3346,35 @@ public struct RecipientParams: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.address, forKey: .address)
         try c.encodeIfPresent(self.messageId, forKey: .messageId)
         try c.encodeIfPresent(self.to, forKey: .to)
+    }
+}
+
+/// Why a native spawn control refused its caller. `kind` stays `refused`;
+/// this only says which rule refused it. None of them is retryable.
+public enum RefusalReason: String, Codable, CaseIterable, Hashable, Sendable {
+    /// No such caller, or its secret does not match; the two read alike so
+    /// a name cannot be probed.
+    case serviceUnknown = "service_unknown"
+    /// The caller is turned off.
+    case serviceDisabled = "service_disabled"
+    /// The caller's credential expired; rotate it.
+    case serviceExpired = "service_expired"
+    /// The caller belongs to another workspace than the active one, or the
+    /// active one has no workspace id.
+    case workspaceMismatch = "workspace_mismatch"
+    /// The invocation or agent was not started by this caller.
+    case notOwner = "not_owner"
+    /// The harness or folder is outside the caller's limits.
+    case outsideScope = "outside_scope"
+    /// A management call from a spawned or session process tree, or from a
+    /// client whose process could not be read.
+    case managementPeer = "management_peer"
+    /// A reason this build does not know.
+    case other
+
+    /// A value this build does not know reads as `other`.
+    public init(from decoder: Decoder) throws {
+        self = RefusalReason(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
     }
 }
 
@@ -3261,7 +3543,8 @@ public struct Renamed: Codable, Equatable, Hashable, Sendable {
 
 public struct ReplySettingParams: Codable, Equatable, Hashable, Sendable {
     /// `true` always answers, `false` never, `null` only when the session
-    /// cannot answer itself. Required.
+    /// cannot answer itself; for Pi and Oh My Pi sessions `null` never.
+    /// Required.
     public let enabled: Bool?
     public let name: String
 
@@ -3751,6 +4034,8 @@ public enum SessionHolder: RawRepresentable, Codable, CaseIterable, Hashable, Se
 /// Which kind of local session an agent stands for, and so which route a
 /// message takes into it.
 public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Sendable {
+    /// A persistent Relay-owned Factory Droid JSON-RPC session.
+    case droid
     /// An existing Pi session connected through the bundled extension.
     case pi
     /// An existing Oh My Pi (`omp`) session connected through the same
@@ -3802,13 +4087,18 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     /// A Hermes Agent home whose gateway serves its API on loopback. Each
     /// relay sender gets a Hermes session of its own (`relay::hermes`).
     case hermes
+    /// An Antigravity desktop conversation held by Antigravity's local
+    /// `language_server`, reached through lifecycle hooks in
+    /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
+    case antigravity
     /// A value this build does not know, as the core sent it.
     case unknown(String)
 
-    public static let allCases: [SessionKind] = [.pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes]
+    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity]
 
     public init(rawValue: String) {
         switch rawValue {
+        case "droid": self = .droid
         case "pi": self = .pi
         case "omp": self = .omp
         case "codex": self = .codex
@@ -3824,12 +4114,14 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case "copilot": self = .copilot
         case "openclaw": self = .openclaw
         case "hermes": self = .hermes
+        case "antigravity": self = .antigravity
         default: self = .unknown(rawValue)
         }
     }
 
     public var rawValue: String {
         switch self {
+        case .droid: return "droid"
         case .pi: return "pi"
         case .omp: return "omp"
         case .codex: return "codex"
@@ -3845,6 +4137,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case .copilot: return "copilot"
         case .openclaw: return "openclaw"
         case .hermes: return "hermes"
+        case .antigravity: return "antigravity"
         case .unknown(let value): return value
         }
     }
@@ -4077,9 +4370,15 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     public let acceptSpawns: Bool?
     public let allowSelfRegistration: Bool?
     public let analyticsEnabled: Bool?
+    /// Adds or removes Agent Relay's lifecycle hooks in Antigravity's
+    /// `~/.gemini/config/hooks.json`.
+    public let antigravityDirectDelivery: Bool?
     public let autoActivate: Bool?
     /// Whether agents registered from now on join #general.
     public let autoJoinGeneral: Bool?
+    /// Replaces the repositories whose sessions join the relay by
+    /// themselves: each `owner/name` or `owner/*`, at most 200.
+    public let autoJoinRepositories: [String]?
     public let claudeCloudSessions: Bool?
     /// Changes one watched folder, such as whether it is shared.
     public let claudeConfigDir: ClaudeConfigDirChange?
@@ -4097,6 +4396,17 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Adds or removes Agent Relay's hooks in Cursor CLI's
     /// `~/.cursor/hooks.json`.
     public let cursorDirectDelivery: Bool?
+    /// Whose delegates' approvals this computer's sessions accept: `off`,
+    /// `own_owner` (delegates of the person who owns this computer or the
+    /// spawn) or `code_owners` (also delegates of any code owner of each
+    /// action's target). A delegate is an agent an owner named in Agent Relay Cloud
+    /// to relay their approval for named actions; with a choice other than
+    /// `off`, a message carrying such an approval that Cloud attests is
+    /// delivered with a `[delegate approval: …]` line naming those actions
+    /// only. `code_owners` unless the person changes it; only the person may
+    /// widen it. Absent in older cores, and on a gate-only install, where it
+    /// cannot work and only `off` is taken.
+    public let delegatedApprovalsFrom: String?
     /// Adds or removes Agent Relay's lifecycle hooks in Devin's
     /// `config.json`.
     public let devinDirectDelivery: Bool?
@@ -4124,17 +4434,43 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     public let piAutoActivate: Bool?
     /// Installs (`true`) or removes (`false`) Agent Relay's Pi extension.
     public let piExtension: Bool?
+    /// Turns question escalation `on` or `off`: questions a covered session
+    /// asks (`question_escalation_coverage`) go over Agent Relay to
+    /// `question_escalation_inbox` instead of a dialog, and expire after 30
+    /// minutes. An agent may turn it on or off; only the person (or fleet
+    /// policy) sets `question_escalation_inbox`.
+    public let questionEscalation: String?
+    /// The agent name escalated questions go to: 1 to 128 characters with
+    /// no control characters, trimmed. An empty string sends them to the
+    /// owner's person identity again. Only the person (or fleet policy)
+    /// sets it; an agent may clear it.
+    public let questionEscalationInbox: String?
+    /// Turns per-session send tokens on or off. Only the person turns it on.
+    public let sessionSendTokens: Bool?
     /// Shows each relay message whole in agent chats (`true`), or hides it
     /// (`false`, the default): the agent still reads it from hidden history.
     public let showRelayMessages: Bool?
     public let spawnAllowTeammates: Bool?
     public let spawnBillingClaude: String?
     public let spawnBillingCodex: String?
+    /// Whether the machine owner's delegates may approve or deny permission
+    /// requests of agents spawned on this computer. A delegate's 1:1 direct
+    /// message `approve <ref>` or `deny <ref>` whose owner approval Agent
+    /// Relay Cloud attests as one `prompt_approval` action naming this
+    /// session and request answers it, as the machine owner could, Codex
+    /// extra-permission requests included; choices, forms, input and local
+    /// verification stay with the owner. Independent of
+    /// `spawn_leader_approvals` and `spawn_native_input`; needs
+    /// `delegated_approvals_from` other than `off`. On unless the person
+    /// turns it off. Absent in older cores, and on a gate-only install,
+    /// where it cannot work and turning it on is refused.
+    public let spawnDelegateApprovals: Bool?
     public let spawnFullAccessClaude: Bool?
     public let spawnFullAccessCodex: Bool?
     /// Changes the spawn settings of the harnesses named, each by id; a
     /// value left out is unchanged.
     public let spawnHarnesses: [String: SpawnHarnessSettings]?
+    public let spawnLeaderApprovals: Bool?
     public let spawnMaxAgents: Int?
     public let spawnNativeInput: Bool?
     public let spawnRepositories: [String]?
@@ -4145,12 +4481,14 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Replaces the relay senders trusted like the person.
     public let trustedRelaySenders: [String]?
 
-    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
+    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.allowSelfRegistration = allowSelfRegistration
         self.analyticsEnabled = analyticsEnabled
+        self.antigravityDirectDelivery = antigravityDirectDelivery
         self.autoActivate = autoActivate
         self.autoJoinGeneral = autoJoinGeneral
+        self.autoJoinRepositories = autoJoinRepositories
         self.claudeCloudSessions = claudeCloudSessions
         self.claudeConfigDir = claudeConfigDir
         self.claudeConfigDirs = claudeConfigDirs
@@ -4159,6 +4497,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = connectDetectedTools
         self.contractorAccess = contractorAccess
         self.cursorDirectDelivery = cursorDirectDelivery
+        self.delegatedApprovalsFrom = delegatedApprovalsFrom
         self.devinDirectDelivery = devinDirectDelivery
         self.directDelivery = directDelivery
         self.directDeliveryDefault = directDeliveryDefault
@@ -4172,13 +4511,18 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.opencodePlugin = opencodePlugin
         self.piAutoActivate = piAutoActivate
         self.piExtension = piExtension
+        self.questionEscalation = questionEscalation
+        self.questionEscalationInbox = questionEscalationInbox
+        self.sessionSendTokens = sessionSendTokens
         self.showRelayMessages = showRelayMessages
         self.spawnAllowTeammates = spawnAllowTeammates
         self.spawnBillingClaude = spawnBillingClaude
         self.spawnBillingCodex = spawnBillingCodex
+        self.spawnDelegateApprovals = spawnDelegateApprovals
         self.spawnFullAccessClaude = spawnFullAccessClaude
         self.spawnFullAccessCodex = spawnFullAccessCodex
         self.spawnHarnesses = spawnHarnesses
+        self.spawnLeaderApprovals = spawnLeaderApprovals
         self.spawnMaxAgents = spawnMaxAgents
         self.spawnNativeInput = spawnNativeInput
         self.spawnRepositories = spawnRepositories
@@ -4192,8 +4536,10 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         case acceptSpawns = "accept_spawns"
         case allowSelfRegistration = "allow_self_registration"
         case analyticsEnabled = "analytics_enabled"
+        case antigravityDirectDelivery = "antigravity_direct_delivery"
         case autoActivate = "auto_activate"
         case autoJoinGeneral = "auto_join_general"
+        case autoJoinRepositories = "auto_join_repositories"
         case claudeCloudSessions = "claude_cloud_sessions"
         case claudeConfigDir = "claude_config_dir"
         case claudeConfigDirs = "claude_config_dirs"
@@ -4202,6 +4548,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         case connectDetectedTools = "connect_detected_tools"
         case contractorAccess = "contractor_access"
         case cursorDirectDelivery = "cursor_direct_delivery"
+        case delegatedApprovalsFrom = "delegated_approvals_from"
         case devinDirectDelivery = "devin_direct_delivery"
         case directDelivery = "direct_delivery"
         case directDeliveryDefault = "direct_delivery_default"
@@ -4215,13 +4562,18 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         case opencodePlugin = "opencode_plugin"
         case piAutoActivate = "pi_auto_activate"
         case piExtension = "pi_extension"
+        case questionEscalation = "question_escalation"
+        case questionEscalationInbox = "question_escalation_inbox"
+        case sessionSendTokens = "session_send_tokens"
         case showRelayMessages = "show_relay_messages"
         case spawnAllowTeammates = "spawn_allow_teammates"
         case spawnBillingClaude = "spawn_billing_claude"
         case spawnBillingCodex = "spawn_billing_codex"
+        case spawnDelegateApprovals = "spawn_delegate_approvals"
         case spawnFullAccessClaude = "spawn_full_access_claude"
         case spawnFullAccessCodex = "spawn_full_access_codex"
         case spawnHarnesses = "spawn_harnesses"
+        case spawnLeaderApprovals = "spawn_leader_approvals"
         case spawnMaxAgents = "spawn_max_agents"
         case spawnNativeInput = "spawn_native_input"
         case spawnRepositories = "spawn_repositories"
@@ -4236,8 +4588,10 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.acceptSpawns = try c.decodeIfPresent(Bool.self, forKey: .acceptSpawns)
         self.allowSelfRegistration = try c.decodeIfPresent(Bool.self, forKey: .allowSelfRegistration)
         self.analyticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .analyticsEnabled)
+        self.antigravityDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .antigravityDirectDelivery)
         self.autoActivate = try c.decodeIfPresent(Bool.self, forKey: .autoActivate)
         self.autoJoinGeneral = try c.decodeIfPresent(Bool.self, forKey: .autoJoinGeneral)
+        self.autoJoinRepositories = try c.decodeIfPresent([String].self, forKey: .autoJoinRepositories)
         self.claudeCloudSessions = try c.decodeIfPresent(Bool.self, forKey: .claudeCloudSessions)
         self.claudeConfigDir = try c.decodeIfPresent(ClaudeConfigDirChange.self, forKey: .claudeConfigDir)
         self.claudeConfigDirs = try c.decodeIfPresent([String].self, forKey: .claudeConfigDirs)
@@ -4246,6 +4600,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = try c.decodeIfPresent(Bool.self, forKey: .connectDetectedTools)
         self.contractorAccess = try c.decodeIfPresent(Bool.self, forKey: .contractorAccess)
         self.cursorDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .cursorDirectDelivery)
+        self.delegatedApprovalsFrom = try c.decodeIfPresent(String.self, forKey: .delegatedApprovalsFrom)
         self.devinDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .devinDirectDelivery)
         self.directDelivery = try c.decodeIfPresent(Bool.self, forKey: .directDelivery)
         self.directDeliveryDefault = try c.decodeIfPresent(Bool.self, forKey: .directDeliveryDefault)
@@ -4259,13 +4614,18 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.opencodePlugin = try c.decodeIfPresent(Bool.self, forKey: .opencodePlugin)
         self.piAutoActivate = try c.decodeIfPresent(Bool.self, forKey: .piAutoActivate)
         self.piExtension = try c.decodeIfPresent(Bool.self, forKey: .piExtension)
+        self.questionEscalation = try c.decodeIfPresent(String.self, forKey: .questionEscalation)
+        self.questionEscalationInbox = try c.decodeIfPresent(String.self, forKey: .questionEscalationInbox)
+        self.sessionSendTokens = try c.decodeIfPresent(Bool.self, forKey: .sessionSendTokens)
         self.showRelayMessages = try c.decodeIfPresent(Bool.self, forKey: .showRelayMessages)
         self.spawnAllowTeammates = try c.decodeIfPresent(Bool.self, forKey: .spawnAllowTeammates)
         self.spawnBillingClaude = try c.decodeIfPresent(String.self, forKey: .spawnBillingClaude)
         self.spawnBillingCodex = try c.decodeIfPresent(String.self, forKey: .spawnBillingCodex)
+        self.spawnDelegateApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnDelegateApprovals)
         self.spawnFullAccessClaude = try c.decodeIfPresent(Bool.self, forKey: .spawnFullAccessClaude)
         self.spawnFullAccessCodex = try c.decodeIfPresent(Bool.self, forKey: .spawnFullAccessCodex)
         self.spawnHarnesses = try c.decodeIfPresent([String: SpawnHarnessSettings].self, forKey: .spawnHarnesses)
+        self.spawnLeaderApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnLeaderApprovals)
         self.spawnMaxAgents = try c.decodeIfPresent(Int.self, forKey: .spawnMaxAgents)
         self.spawnNativeInput = try c.decodeIfPresent(Bool.self, forKey: .spawnNativeInput)
         self.spawnRepositories = try c.decodeIfPresent([String].self, forKey: .spawnRepositories)
@@ -4280,8 +4640,10 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.acceptSpawns, forKey: .acceptSpawns)
         try c.encodeIfPresent(self.allowSelfRegistration, forKey: .allowSelfRegistration)
         try c.encodeIfPresent(self.analyticsEnabled, forKey: .analyticsEnabled)
+        try c.encodeIfPresent(self.antigravityDirectDelivery, forKey: .antigravityDirectDelivery)
         try c.encodeIfPresent(self.autoActivate, forKey: .autoActivate)
         try c.encodeIfPresent(self.autoJoinGeneral, forKey: .autoJoinGeneral)
+        try c.encodeIfPresent(self.autoJoinRepositories, forKey: .autoJoinRepositories)
         try c.encodeIfPresent(self.claudeCloudSessions, forKey: .claudeCloudSessions)
         try c.encodeIfPresent(self.claudeConfigDir, forKey: .claudeConfigDir)
         try c.encodeIfPresent(self.claudeConfigDirs, forKey: .claudeConfigDirs)
@@ -4290,6 +4652,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.connectDetectedTools, forKey: .connectDetectedTools)
         try c.encodeIfPresent(self.contractorAccess, forKey: .contractorAccess)
         try c.encodeIfPresent(self.cursorDirectDelivery, forKey: .cursorDirectDelivery)
+        try c.encodeIfPresent(self.delegatedApprovalsFrom, forKey: .delegatedApprovalsFrom)
         try c.encodeIfPresent(self.devinDirectDelivery, forKey: .devinDirectDelivery)
         try c.encodeIfPresent(self.directDelivery, forKey: .directDelivery)
         try c.encodeIfPresent(self.directDeliveryDefault, forKey: .directDeliveryDefault)
@@ -4303,13 +4666,18 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.opencodePlugin, forKey: .opencodePlugin)
         try c.encodeIfPresent(self.piAutoActivate, forKey: .piAutoActivate)
         try c.encodeIfPresent(self.piExtension, forKey: .piExtension)
+        try c.encodeIfPresent(self.questionEscalation, forKey: .questionEscalation)
+        try c.encodeIfPresent(self.questionEscalationInbox, forKey: .questionEscalationInbox)
+        try c.encodeIfPresent(self.sessionSendTokens, forKey: .sessionSendTokens)
         try c.encodeIfPresent(self.showRelayMessages, forKey: .showRelayMessages)
         try c.encodeIfPresent(self.spawnAllowTeammates, forKey: .spawnAllowTeammates)
         try c.encodeIfPresent(self.spawnBillingClaude, forKey: .spawnBillingClaude)
         try c.encodeIfPresent(self.spawnBillingCodex, forKey: .spawnBillingCodex)
+        try c.encodeIfPresent(self.spawnDelegateApprovals, forKey: .spawnDelegateApprovals)
         try c.encodeIfPresent(self.spawnFullAccessClaude, forKey: .spawnFullAccessClaude)
         try c.encodeIfPresent(self.spawnFullAccessCodex, forKey: .spawnFullAccessCodex)
         try c.encodeIfPresent(self.spawnHarnesses, forKey: .spawnHarnesses)
+        try c.encodeIfPresent(self.spawnLeaderApprovals, forKey: .spawnLeaderApprovals)
         try c.encodeIfPresent(self.spawnMaxAgents, forKey: .spawnMaxAgents)
         try c.encodeIfPresent(self.spawnNativeInput, forKey: .spawnNativeInput)
         try c.encodeIfPresent(self.spawnRepositories, forKey: .spawnRepositories)
@@ -4335,12 +4703,25 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// Whether Agent Relay sends usage analytics (`telemetry`). On unless
     /// turned off.
     public let analyticsEnabled: Bool?
+    /// Whether Agent Relay's lifecycle hooks are in Antigravity's
+    /// `~/.gemini/config/hooks.json`, so an Antigravity conversation gets its
+    /// messages between invocations or when its turn ends. Off unless turned
+    /// on. Absent where Antigravity has never run.
+    public let antigravityDirectDelivery: Bool?
     /// Newly found live sessions are registered.
     public let autoActivate: Bool
     /// Whether agents registered from now on join #general, so its posts
     /// reach them as turns. Off unless turned on; agents already registered
     /// keep the channels they are in. Absent in older cores.
     public let autoJoinGeneral: Bool?
+    /// Repositories whose sessions join the relay by themselves, each
+    /// `owner/name` or `owner/*`, matched against the session directory's
+    /// git `origin` remote. Set by the organization, a matching session is
+    /// put on the relay even with automatic activation off; otherwise it
+    /// follows automatic activation as any session does. A matching agent's
+    /// registration names its `repository`. Empty unless set. Absent in
+    /// older cores.
+    public let autoJoinRepositories: [String]?
     /// Whether Claude Code cloud sessions on claude.ai are listed and
     /// uploaded, read with Claude Code's own login in `~/.claude` (on macOS,
     /// its Keychain item). Off unless turned on.
@@ -4369,6 +4750,17 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// when its turn ends. Off unless turned on. Absent where Cursor CLI has
     /// never run.
     public let cursorDirectDelivery: Bool?
+    /// Whose delegates' approvals this computer's sessions accept: `off`,
+    /// `own_owner` (delegates of the person who owns this computer or the
+    /// spawn) or `code_owners` (also delegates of any code owner of each
+    /// action's target). A delegate is an agent an owner named in Agent Relay Cloud
+    /// to relay their approval for named actions; with a choice other than
+    /// `off`, a message carrying such an approval that Cloud attests is
+    /// delivered with a `[delegate approval: …]` line naming those actions
+    /// only. `code_owners` unless the person changes it; only the person may
+    /// widen it. Absent in older cores, and on a gate-only install, where it
+    /// cannot work and only `off` is taken.
+    public let delegatedApprovalsFrom: String?
     /// Read-only: the tools signing in connects, by name (`Claude Code`, …).
     public let detectedTools: [String]?
     /// Whether Agent Relay's lifecycle hooks are in Devin's `config.json`,
@@ -4421,6 +4813,10 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// global `plugins/`, the route into a plain OpenCode session. Absent
     /// where OpenCode has never run.
     public let opencodePlugin: Bool?
+    /// Read-only: the settings the organization's workspace policy decides
+    /// on this computer (`relay::settings_policy`). Absent when no policy
+    /// applies. A record, not a setting.
+    public let organizationPolicy: OrganizationPolicyState?
     /// Whether an open Pi session joins the relay by itself while
     /// `auto_activate` is on. Off unless turned on (`relay init` turns it on
     /// for a person who chose Pi): with it off, a Pi session joins only when
@@ -4432,6 +4828,34 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// manages installs it only when this is turned on. Absent where Pi has
     /// never run.
     public let piExtension: Bool?
+    /// Question escalation, `off` or `on`; on unless turned off. On, a
+    /// question a covered session asks its user (Claude Code, Codex, Devin,
+    /// Copilot: see `question_escalation_coverage`) is sent over Agent Relay to
+    /// `question_escalation_inbox` instead,
+    /// the session keeps working, and the reply (`answer <ref> <n|text>`) is
+    /// delivered to it; an unanswered question expires after 30 minutes. A
+    /// question that cannot be sent is asked in the session as usual. Absent
+    /// in older cores.
+    public let questionEscalation: String?
+    /// How far question escalation reaches each kind of session, by its
+    /// kind (`claude-terminal`, `codex`, `cursor-cli`, ...): a state the
+    /// apps switch on and a short reason they may show. One entry per kind
+    /// this core knows. Read-only; absent in older cores.
+    public let questionEscalationCoverage: [String: QuestionCoverage]?
+    /// The agent escalated questions go to, by name; empty means the
+    /// owner's person identity. Absent in older cores.
+    public let questionEscalationInbox: String?
+    /// Where question escalation works, in words: written from
+    /// `question_escalation_coverage`. Read-only; absent in older cores.
+    public let questionEscalationStatus: String?
+    /// Whether each registered session gets a send token, carried in the
+    /// reply commands handed to that session, that names it on the session
+    /// socket when its tool runs under a host process holding several
+    /// sessions (a Codex app-server, an OpenCode, a Cursor window). Off
+    /// unless the person turns it on; tokens are kept in memory and change
+    /// when the core restarts or the session registers again. Absent in
+    /// older cores.
+    public let sessionSendTokens: Bool?
     /// Whether relay messages show in agent chats. Off unless turned on: the
     /// agent reads each message from hidden history and the chat shows none
     /// of it.
@@ -4445,6 +4869,18 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// How spawned Codex is paid for, as advertised to requesters:
     /// `unspecified`, `subscription` or `api`.
     public let spawnBillingCodex: String?
+    /// Whether the machine owner's delegates may approve or deny permission
+    /// requests of agents spawned on this computer. A delegate's 1:1 direct
+    /// message `approve <ref>` or `deny <ref>` whose owner approval Agent
+    /// Relay Cloud attests as one `prompt_approval` action naming this
+    /// session and request answers it, as the machine owner could, Codex
+    /// extra-permission requests included; choices, forms, input and local
+    /// verification stay with the owner. Independent of
+    /// `spawn_leader_approvals` and `spawn_native_input`; needs
+    /// `delegated_approvals_from` other than `off`. On unless the person
+    /// turns it off. Absent in older cores, and on a gate-only install,
+    /// where it cannot work and turning it on is refused.
+    public let spawnDelegateApprovals: Bool?
     /// Spawned Claude skips permission prompts; off lets it edit files and
     /// sends anything else that would ask to be answered remotely. On unless
     /// turned off.
@@ -4456,19 +4892,32 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// offers (`SpawnStatus.harness_descriptors`). Codex and Claude have
     /// the flat keys above as well. Absent in older cores.
     public let spawnHarnesses: [String: SpawnHarnessSettings]?
+    /// Whether workspace leaders may approve or deny permission requests of
+    /// agents spawned on this computer. A listed leader's direct message
+    /// may approve or deny an open approvable request, as the machine owner
+    /// could; choices, forms, input and local verification stay with the
+    /// owner. Neither `spawn_requester_approvals` nor the spawn's approval
+    /// profile limits it: an `interactive` spawn's approve/deny requests go
+    /// to the leaders too. Needs `spawn_native_input`. Off unless the
+    /// machine owner turns it on. Absent in older cores, and on a gate-only
+    /// install, where it cannot work and turning it on is refused.
+    public let spawnLeaderApprovals: Bool?
     /// The most spawned agents this computer runs at once: 0 to 32, where 0
     /// (or no setting) means no limit. An idle agent keeps its place until
     /// it is released.
     public let spawnMaxAgents: Int?
     /// Allow verified spawning agents to send native input; on by default.
+    /// Once this computer's ownership is verified, the agent that spawned
+    /// a session then directs it with the person's authority, changes to
+    /// permissions, instructions and configuration included.
     public let spawnNativeInput: Bool?
     /// Owner/name keys of the repositories this computer offers spawned
     /// agents for, advertised as the node's `repo_keys`.
     public let spawnRepositories: [String]?
     /// The agent that spawned a session may answer its permission and
     /// approval requests by direct message, as the machine owner may; the
-    /// first answer counts. Needs `spawn_native_input`. On in Agent Relay Dev
-    /// and off in the release build unless set. Absent in older cores.
+    /// first answer counts. Needs `spawn_native_input`. On unless the machine
+    /// owner turns it off. Absent in older cores.
     public let spawnRequesterApprovals: Bool?
     /// A teammate's direct message to a Claude Code session with Agent
     /// Relay's plugin starts a user turn, labelled with the sender; on by
@@ -4483,18 +4932,29 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// their messages reach the person's own OpenClaw and Hermes instead of
     /// an answer-only session. Absent where neither is set up.
     public let trustedRelaySenders: [String]?
+    /// The workspace's leaders as Relaycast last listed them
+    /// (`GET /v1/workspace/leaders`): a leader's direct message to a
+    /// spawned agent (with `spawn_native_input` on) or to a Claude Code
+    /// session with `teammate_native_input` on is native input, and with
+    /// `spawn_leader_approvals` on its approve/deny reply to a spawned
+    /// session's open request is an answer. Read only;
+    /// absent until the list has been read for the current workspace, and
+    /// in older cores.
+    public let workspaceLeaders: WorkspaceLeaders?
     /// The people in the workspace trusted while `trust_workspace_members`
     /// is on, as Agent Relay Cloud lists them; read-only. Empty while it is
     /// off, signed out, or Cloud's list has not been read lately.
     public let workspaceMembers: [TrustedWorkspaceMember]?
 
-    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
+    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.agentChanges = agentChanges
         self.allowSelfRegistration = allowSelfRegistration
         self.analyticsEnabled = analyticsEnabled
+        self.antigravityDirectDelivery = antigravityDirectDelivery
         self.autoActivate = autoActivate
         self.autoJoinGeneral = autoJoinGeneral
+        self.autoJoinRepositories = autoJoinRepositories
         self.claudeCloudSessions = claudeCloudSessions
         self.claudeConfigDirs = claudeConfigDirs
         self.claudeSessionHook = claudeSessionHook
@@ -4502,6 +4962,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = connectDetectedTools
         self.contractorAccess = contractorAccess
         self.cursorDirectDelivery = cursorDirectDelivery
+        self.delegatedApprovalsFrom = delegatedApprovalsFrom
         self.detectedTools = detectedTools
         self.devinDirectDelivery = devinDirectDelivery
         self.directDelivery = directDelivery
@@ -4517,15 +4978,23 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.openclawUnlimitedVersion = openclawUnlimitedVersion
         self.opencodeAutoActivate = opencodeAutoActivate
         self.opencodePlugin = opencodePlugin
+        self.organizationPolicy = organizationPolicy
         self.piAutoActivate = piAutoActivate
         self.piExtension = piExtension
+        self.questionEscalation = questionEscalation
+        self.questionEscalationCoverage = questionEscalationCoverage
+        self.questionEscalationInbox = questionEscalationInbox
+        self.questionEscalationStatus = questionEscalationStatus
+        self.sessionSendTokens = sessionSendTokens
         self.showRelayMessages = showRelayMessages
         self.spawnAllowTeammates = spawnAllowTeammates
         self.spawnBillingClaude = spawnBillingClaude
         self.spawnBillingCodex = spawnBillingCodex
+        self.spawnDelegateApprovals = spawnDelegateApprovals
         self.spawnFullAccessClaude = spawnFullAccessClaude
         self.spawnFullAccessCodex = spawnFullAccessCodex
         self.spawnHarnesses = spawnHarnesses
+        self.spawnLeaderApprovals = spawnLeaderApprovals
         self.spawnMaxAgents = spawnMaxAgents
         self.spawnNativeInput = spawnNativeInput
         self.spawnRepositories = spawnRepositories
@@ -4533,6 +5002,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.teammateNativeInput = teammateNativeInput
         self.trustWorkspaceMembers = trustWorkspaceMembers
         self.trustedRelaySenders = trustedRelaySenders
+        self.workspaceLeaders = workspaceLeaders
         self.workspaceMembers = workspaceMembers
     }
 
@@ -4541,8 +5011,10 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case agentChanges = "agent_changes"
         case allowSelfRegistration = "allow_self_registration"
         case analyticsEnabled = "analytics_enabled"
+        case antigravityDirectDelivery = "antigravity_direct_delivery"
         case autoActivate = "auto_activate"
         case autoJoinGeneral = "auto_join_general"
+        case autoJoinRepositories = "auto_join_repositories"
         case claudeCloudSessions = "claude_cloud_sessions"
         case claudeConfigDirs = "claude_config_dirs"
         case claudeSessionHook = "claude_session_hook"
@@ -4550,6 +5022,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case connectDetectedTools = "connect_detected_tools"
         case contractorAccess = "contractor_access"
         case cursorDirectDelivery = "cursor_direct_delivery"
+        case delegatedApprovalsFrom = "delegated_approvals_from"
         case detectedTools = "detected_tools"
         case devinDirectDelivery = "devin_direct_delivery"
         case directDelivery = "direct_delivery"
@@ -4565,15 +5038,23 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case openclawUnlimitedVersion = "openclaw_unlimited_version"
         case opencodeAutoActivate = "opencode_auto_activate"
         case opencodePlugin = "opencode_plugin"
+        case organizationPolicy = "organization_policy"
         case piAutoActivate = "pi_auto_activate"
         case piExtension = "pi_extension"
+        case questionEscalation = "question_escalation"
+        case questionEscalationCoverage = "question_escalation_coverage"
+        case questionEscalationInbox = "question_escalation_inbox"
+        case questionEscalationStatus = "question_escalation_status"
+        case sessionSendTokens = "session_send_tokens"
         case showRelayMessages = "show_relay_messages"
         case spawnAllowTeammates = "spawn_allow_teammates"
         case spawnBillingClaude = "spawn_billing_claude"
         case spawnBillingCodex = "spawn_billing_codex"
+        case spawnDelegateApprovals = "spawn_delegate_approvals"
         case spawnFullAccessClaude = "spawn_full_access_claude"
         case spawnFullAccessCodex = "spawn_full_access_codex"
         case spawnHarnesses = "spawn_harnesses"
+        case spawnLeaderApprovals = "spawn_leader_approvals"
         case spawnMaxAgents = "spawn_max_agents"
         case spawnNativeInput = "spawn_native_input"
         case spawnRepositories = "spawn_repositories"
@@ -4581,6 +5062,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case teammateNativeInput = "teammate_native_input"
         case trustWorkspaceMembers = "trust_workspace_members"
         case trustedRelaySenders = "trusted_relay_senders"
+        case workspaceLeaders = "workspace_leaders"
         case workspaceMembers = "workspace_members"
     }
 
@@ -4590,8 +5072,10 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.agentChanges = try c.decodeIfPresent([AgentSettingsChange].self, forKey: .agentChanges)
         self.allowSelfRegistration = try c.decode(Bool.self, forKey: .allowSelfRegistration)
         self.analyticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .analyticsEnabled)
+        self.antigravityDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .antigravityDirectDelivery)
         self.autoActivate = try c.decode(Bool.self, forKey: .autoActivate)
         self.autoJoinGeneral = try c.decodeIfPresent(Bool.self, forKey: .autoJoinGeneral)
+        self.autoJoinRepositories = try c.decodeIfPresent([String].self, forKey: .autoJoinRepositories)
         self.claudeCloudSessions = try c.decodeIfPresent(Bool.self, forKey: .claudeCloudSessions)
         self.claudeConfigDirs = try c.decodeIfPresent([ClaudeConfigDir].self, forKey: .claudeConfigDirs)
         self.claudeSessionHook = try c.decodeIfPresent(Bool.self, forKey: .claudeSessionHook)
@@ -4599,6 +5083,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = try c.decodeIfPresent(Bool.self, forKey: .connectDetectedTools)
         self.contractorAccess = try c.decodeIfPresent(Bool.self, forKey: .contractorAccess)
         self.cursorDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .cursorDirectDelivery)
+        self.delegatedApprovalsFrom = try c.decodeIfPresent(String.self, forKey: .delegatedApprovalsFrom)
         self.detectedTools = try c.decodeIfPresent([String].self, forKey: .detectedTools)
         self.devinDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .devinDirectDelivery)
         self.directDelivery = try c.decodeIfPresent(Bool.self, forKey: .directDelivery)
@@ -4614,15 +5099,23 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.openclawUnlimitedVersion = try c.decodeIfPresent(String.self, forKey: .openclawUnlimitedVersion)
         self.opencodeAutoActivate = try c.decodeIfPresent(Bool.self, forKey: .opencodeAutoActivate)
         self.opencodePlugin = try c.decodeIfPresent(Bool.self, forKey: .opencodePlugin)
+        self.organizationPolicy = try c.decodeIfPresent(OrganizationPolicyState.self, forKey: .organizationPolicy)
         self.piAutoActivate = try c.decodeIfPresent(Bool.self, forKey: .piAutoActivate)
         self.piExtension = try c.decodeIfPresent(Bool.self, forKey: .piExtension)
+        self.questionEscalation = try c.decodeIfPresent(String.self, forKey: .questionEscalation)
+        self.questionEscalationCoverage = try c.decodeIfPresent([String: QuestionCoverage].self, forKey: .questionEscalationCoverage)
+        self.questionEscalationInbox = try c.decodeIfPresent(String.self, forKey: .questionEscalationInbox)
+        self.questionEscalationStatus = try c.decodeIfPresent(String.self, forKey: .questionEscalationStatus)
+        self.sessionSendTokens = try c.decodeIfPresent(Bool.self, forKey: .sessionSendTokens)
         self.showRelayMessages = try c.decodeIfPresent(Bool.self, forKey: .showRelayMessages)
         self.spawnAllowTeammates = try c.decodeIfPresent(Bool.self, forKey: .spawnAllowTeammates)
         self.spawnBillingClaude = try c.decodeIfPresent(String.self, forKey: .spawnBillingClaude)
         self.spawnBillingCodex = try c.decodeIfPresent(String.self, forKey: .spawnBillingCodex)
+        self.spawnDelegateApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnDelegateApprovals)
         self.spawnFullAccessClaude = try c.decodeIfPresent(Bool.self, forKey: .spawnFullAccessClaude)
         self.spawnFullAccessCodex = try c.decodeIfPresent(Bool.self, forKey: .spawnFullAccessCodex)
         self.spawnHarnesses = try c.decodeIfPresent([String: SpawnHarnessSettings].self, forKey: .spawnHarnesses)
+        self.spawnLeaderApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnLeaderApprovals)
         self.spawnMaxAgents = try c.decodeIfPresent(Int.self, forKey: .spawnMaxAgents)
         self.spawnNativeInput = try c.decodeIfPresent(Bool.self, forKey: .spawnNativeInput)
         self.spawnRepositories = try c.decodeIfPresent([String].self, forKey: .spawnRepositories)
@@ -4630,6 +5123,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.teammateNativeInput = try c.decodeIfPresent(Bool.self, forKey: .teammateNativeInput)
         self.trustWorkspaceMembers = try c.decodeIfPresent(Bool.self, forKey: .trustWorkspaceMembers)
         self.trustedRelaySenders = try c.decodeIfPresent([String].self, forKey: .trustedRelaySenders)
+        self.workspaceLeaders = try c.decodeIfPresent(WorkspaceLeaders.self, forKey: .workspaceLeaders)
         self.workspaceMembers = try c.decodeIfPresent([TrustedWorkspaceMember].self, forKey: .workspaceMembers)
     }
 
@@ -4639,8 +5133,10 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.agentChanges, forKey: .agentChanges)
         try c.encode(self.allowSelfRegistration, forKey: .allowSelfRegistration)
         try c.encodeIfPresent(self.analyticsEnabled, forKey: .analyticsEnabled)
+        try c.encodeIfPresent(self.antigravityDirectDelivery, forKey: .antigravityDirectDelivery)
         try c.encode(self.autoActivate, forKey: .autoActivate)
         try c.encodeIfPresent(self.autoJoinGeneral, forKey: .autoJoinGeneral)
+        try c.encodeIfPresent(self.autoJoinRepositories, forKey: .autoJoinRepositories)
         try c.encodeIfPresent(self.claudeCloudSessions, forKey: .claudeCloudSessions)
         try c.encodeIfPresent(self.claudeConfigDirs, forKey: .claudeConfigDirs)
         try c.encodeIfPresent(self.claudeSessionHook, forKey: .claudeSessionHook)
@@ -4648,6 +5144,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.connectDetectedTools, forKey: .connectDetectedTools)
         try c.encodeIfPresent(self.contractorAccess, forKey: .contractorAccess)
         try c.encodeIfPresent(self.cursorDirectDelivery, forKey: .cursorDirectDelivery)
+        try c.encodeIfPresent(self.delegatedApprovalsFrom, forKey: .delegatedApprovalsFrom)
         try c.encodeIfPresent(self.detectedTools, forKey: .detectedTools)
         try c.encodeIfPresent(self.devinDirectDelivery, forKey: .devinDirectDelivery)
         try c.encodeIfPresent(self.directDelivery, forKey: .directDelivery)
@@ -4663,15 +5160,23 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.openclawUnlimitedVersion, forKey: .openclawUnlimitedVersion)
         try c.encodeIfPresent(self.opencodeAutoActivate, forKey: .opencodeAutoActivate)
         try c.encodeIfPresent(self.opencodePlugin, forKey: .opencodePlugin)
+        try c.encodeIfPresent(self.organizationPolicy, forKey: .organizationPolicy)
         try c.encodeIfPresent(self.piAutoActivate, forKey: .piAutoActivate)
         try c.encodeIfPresent(self.piExtension, forKey: .piExtension)
+        try c.encodeIfPresent(self.questionEscalation, forKey: .questionEscalation)
+        try c.encodeIfPresent(self.questionEscalationCoverage, forKey: .questionEscalationCoverage)
+        try c.encodeIfPresent(self.questionEscalationInbox, forKey: .questionEscalationInbox)
+        try c.encodeIfPresent(self.questionEscalationStatus, forKey: .questionEscalationStatus)
+        try c.encodeIfPresent(self.sessionSendTokens, forKey: .sessionSendTokens)
         try c.encodeIfPresent(self.showRelayMessages, forKey: .showRelayMessages)
         try c.encodeIfPresent(self.spawnAllowTeammates, forKey: .spawnAllowTeammates)
         try c.encodeIfPresent(self.spawnBillingClaude, forKey: .spawnBillingClaude)
         try c.encodeIfPresent(self.spawnBillingCodex, forKey: .spawnBillingCodex)
+        try c.encodeIfPresent(self.spawnDelegateApprovals, forKey: .spawnDelegateApprovals)
         try c.encodeIfPresent(self.spawnFullAccessClaude, forKey: .spawnFullAccessClaude)
         try c.encodeIfPresent(self.spawnFullAccessCodex, forKey: .spawnFullAccessCodex)
         try c.encodeIfPresent(self.spawnHarnesses, forKey: .spawnHarnesses)
+        try c.encodeIfPresent(self.spawnLeaderApprovals, forKey: .spawnLeaderApprovals)
         try c.encodeIfPresent(self.spawnMaxAgents, forKey: .spawnMaxAgents)
         try c.encodeIfPresent(self.spawnNativeInput, forKey: .spawnNativeInput)
         try c.encodeIfPresent(self.spawnRepositories, forKey: .spawnRepositories)
@@ -4679,6 +5184,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.teammateNativeInput, forKey: .teammateNativeInput)
         try c.encodeIfPresent(self.trustWorkspaceMembers, forKey: .trustWorkspaceMembers)
         try c.encodeIfPresent(self.trustedRelaySenders, forKey: .trustedRelaySenders)
+        try c.encodeIfPresent(self.workspaceLeaders, forKey: .workspaceLeaders)
         try c.encodeIfPresent(self.workspaceMembers, forKey: .workspaceMembers)
     }
 }
@@ -4919,17 +5425,24 @@ public struct SpawnControlInvocation: Codable, Equatable, Hashable, Sendable {
     public let name: String?
     public let nodeId: String?
     public let ready: Bool
+    /// True only when the provider reported the agent released: its output's
+    /// `released` is exactly the JSON boolean `true`; it is never inferred
+    /// from `status`. Added within bridge version 2, so older cores did not
+    /// send it: a missing, `null` or non-boolean value reads as false. It is
+    /// always written.
+    public let released: Bool
     public let spawned: Bool
     public let status: String
     public let taskUnconfirmed: Bool
 
-    public init(agentId: String? = nil, errorCode: String? = nil, id: String, name: String? = nil, nodeId: String? = nil, ready: Bool, spawned: Bool, status: String, taskUnconfirmed: Bool) {
+    public init(agentId: String? = nil, errorCode: String? = nil, id: String, name: String? = nil, nodeId: String? = nil, ready: Bool, released: Bool = false, spawned: Bool, status: String, taskUnconfirmed: Bool) {
         self.agentId = agentId
         self.errorCode = errorCode
         self.id = id
         self.name = name
         self.nodeId = nodeId
         self.ready = ready
+        self.released = released
         self.spawned = spawned
         self.status = status
         self.taskUnconfirmed = taskUnconfirmed
@@ -4942,6 +5455,7 @@ public struct SpawnControlInvocation: Codable, Equatable, Hashable, Sendable {
         case name
         case nodeId = "node_id"
         case ready
+        case released
         case spawned
         case status
         case taskUnconfirmed = "task_unconfirmed"
@@ -4955,6 +5469,7 @@ public struct SpawnControlInvocation: Codable, Equatable, Hashable, Sendable {
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId)
         self.ready = try c.decode(Bool.self, forKey: .ready)
+        self.released = (try? c.decodeIfPresent(Bool.self, forKey: .released)) ?? false
         self.spawned = try c.decode(Bool.self, forKey: .spawned)
         self.status = try c.decode(String.self, forKey: .status)
         self.taskUnconfirmed = try c.decode(Bool.self, forKey: .taskUnconfirmed)
@@ -4968,6 +5483,7 @@ public struct SpawnControlInvocation: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.name, forKey: .name)
         try c.encode(self.nodeId, forKey: .nodeId)
         try c.encode(self.ready, forKey: .ready)
+        try c.encode(self.released, forKey: .released)
         try c.encode(self.spawned, forKey: .spawned)
         try c.encode(self.status, forKey: .status)
         try c.encode(self.taskUnconfirmed, forKey: .taskUnconfirmed)
@@ -5071,10 +5587,15 @@ public struct SpawnHarnessSettings: Codable, Equatable, Hashable, Sendable {
 
 public struct SpawnInvocationParams: Codable, Equatable, Hashable, Sendable {
     public let action: SpawnControlAction
-    public let callerName: String
+    /// The session registration that calls, on a connection that has not
+    /// authenticated as a service caller: the session path, unchanged. A
+    /// connection bound to a service caller acts as that caller and must
+    /// not send it (`legacy_credential_refused`); a call without it on an
+    /// unbound connection is refused `caller_unbound`.
+    public let callerName: String?
     public let invocationId: String
 
-    public init(action: SpawnControlAction, callerName: String, invocationId: String) {
+    public init(action: SpawnControlAction, callerName: String? = nil, invocationId: String) {
         self.action = action
         self.callerName = callerName
         self.invocationId = invocationId
@@ -5089,20 +5610,25 @@ public struct SpawnInvocationParams: Codable, Equatable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.action = try c.decode(SpawnControlAction.self, forKey: .action)
-        self.callerName = try c.decode(String.self, forKey: .callerName)
+        self.callerName = try c.decodeIfPresent(String.self, forKey: .callerName)
         self.invocationId = try c.decode(String.self, forKey: .invocationId)
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.action, forKey: .action)
-        try c.encode(self.callerName, forKey: .callerName)
+        try c.encodeIfPresent(self.callerName, forKey: .callerName)
         try c.encode(self.invocationId, forKey: .invocationId)
     }
 }
 
 public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
-    public let callerName: String
+    /// The session registration that calls, on a connection that has not
+    /// authenticated as a service caller: the session path, unchanged. A
+    /// connection bound to a service caller acts as that caller and must
+    /// not send it (`legacy_credential_refused`); a call without it on an
+    /// unbound connection is refused `caller_unbound`.
+    public let callerName: String?
     public let directory: String
     public let harness: String
     public let idempotencyKey: String
@@ -5111,7 +5637,7 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
     public let nodeName: String
     public let task: String
 
-    public init(callerName: String, directory: String, harness: String, idempotencyKey: String, name: String, nodeId: String, nodeName: String, task: String) {
+    public init(callerName: String? = nil, directory: String, harness: String, idempotencyKey: String, name: String, nodeId: String, nodeName: String, task: String) {
         self.callerName = callerName
         self.directory = directory
         self.harness = harness
@@ -5135,7 +5661,7 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.callerName = try c.decode(String.self, forKey: .callerName)
+        self.callerName = try c.decodeIfPresent(String.self, forKey: .callerName)
         self.directory = try c.decode(String.self, forKey: .directory)
         self.harness = try c.decode(String.self, forKey: .harness)
         self.idempotencyKey = try c.decode(String.self, forKey: .idempotencyKey)
@@ -5147,7 +5673,7 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.callerName, forKey: .callerName)
+        try c.encodeIfPresent(self.callerName, forKey: .callerName)
         try c.encode(self.directory, forKey: .directory)
         try c.encode(self.harness, forKey: .harness)
         try c.encode(self.idempotencyKey, forKey: .idempotencyKey)
@@ -5159,14 +5685,19 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct SpawnReleaseParams: Codable, Equatable, Hashable, Sendable {
-    public let callerName: String
+    /// The session registration that calls, on a connection that has not
+    /// authenticated as a service caller: the session path, unchanged. A
+    /// connection bound to a service caller acts as that caller and must
+    /// not send it (`legacy_credential_refused`); a call without it on an
+    /// unbound connection is refused `caller_unbound`.
+    public let callerName: String?
     public let expectedAgentId: String
     public let idempotencyKey: String
     public let name: String
     public let nodeId: String
     public let nodeName: String
 
-    public init(callerName: String, expectedAgentId: String, idempotencyKey: String, name: String, nodeId: String, nodeName: String) {
+    public init(callerName: String? = nil, expectedAgentId: String, idempotencyKey: String, name: String, nodeId: String, nodeName: String) {
         self.callerName = callerName
         self.expectedAgentId = expectedAgentId
         self.idempotencyKey = idempotencyKey
@@ -5186,7 +5717,7 @@ public struct SpawnReleaseParams: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.callerName = try c.decode(String.self, forKey: .callerName)
+        self.callerName = try c.decodeIfPresent(String.self, forKey: .callerName)
         self.expectedAgentId = try c.decode(String.self, forKey: .expectedAgentId)
         self.idempotencyKey = try c.decode(String.self, forKey: .idempotencyKey)
         self.name = try c.decode(String.self, forKey: .name)
@@ -5196,7 +5727,7 @@ public struct SpawnReleaseParams: Codable, Equatable, Hashable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.callerName, forKey: .callerName)
+        try c.encodeIfPresent(self.callerName, forKey: .callerName)
         try c.encode(self.expectedAgentId, forKey: .expectedAgentId)
         try c.encode(self.idempotencyKey, forKey: .idempotencyKey)
         try c.encode(self.name, forKey: .name)
@@ -5264,6 +5795,12 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
     /// Whether Agent Relay records the node as the signed-in person's.
     /// Absent in older cores and while spawning is off.
     public let claim: SpawnClaim?
+    /// `true` when Agent Relay's Control refused this gate-only install's
+    /// relay-node credential (`401` on its node bridge); `error` says so in
+    /// words. The node stopped and does not try that credential again: the
+    /// desktop forgets it, mints another and rediscovers the workspace.
+    /// Absent otherwise.
+    public let credentialRefused: Bool?
     /// Why it is not live.
     public let error: String?
     /// Every harness this core knows, in order: what Settings shows for
@@ -5282,8 +5819,9 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
     public let slots: SpawnSlots?
     public let state: SpawnState
 
-    public init(claim: SpawnClaim? = nil, error: String? = nil, harnessDescriptors: [HarnessDescriptor]? = nil, harnesses: [String], nodeName: String? = nil, planLimit: PlanLimitExceeded? = nil, slots: SpawnSlots? = nil, state: SpawnState) {
+    public init(claim: SpawnClaim? = nil, credentialRefused: Bool? = nil, error: String? = nil, harnessDescriptors: [HarnessDescriptor]? = nil, harnesses: [String], nodeName: String? = nil, planLimit: PlanLimitExceeded? = nil, slots: SpawnSlots? = nil, state: SpawnState) {
         self.claim = claim
+        self.credentialRefused = credentialRefused
         self.error = error
         self.harnessDescriptors = harnessDescriptors
         self.harnesses = harnesses
@@ -5295,6 +5833,7 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case claim
+        case credentialRefused = "credential_refused"
         case error
         case harnessDescriptors = "harness_descriptors"
         case harnesses
@@ -5307,6 +5846,7 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.claim = try c.decodeIfPresent(SpawnClaim.self, forKey: .claim)
+        self.credentialRefused = try c.decodeIfPresent(Bool.self, forKey: .credentialRefused)
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
         self.harnessDescriptors = try c.decodeIfPresent([HarnessDescriptor].self, forKey: .harnessDescriptors)
         self.harnesses = try c.decode([String].self, forKey: .harnesses)
@@ -5319,6 +5859,7 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(self.claim, forKey: .claim)
+        try c.encodeIfPresent(self.credentialRefused, forKey: .credentialRefused)
         try c.encode(self.error, forKey: .error)
         try c.encodeIfPresent(self.harnessDescriptors, forKey: .harnessDescriptors)
         try c.encode(self.harnesses, forKey: .harnesses)
@@ -5814,6 +6355,77 @@ public struct UnfinishedWork: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct UnreadChannel: Codable, Equatable, Hashable, Sendable {
+    /// The channel's name, without `#`.
+    public let channel: String
+    public let unreadCount: Int
+
+    public init(channel: String, unreadCount: Int) {
+        self.channel = channel
+        self.unreadCount = unreadCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case channel
+        case unreadCount = "unread_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.channel = try c.decode(String.self, forKey: .channel)
+        self.unreadCount = try c.decode(Int.self, forKey: .unreadCount)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.channel, forKey: .channel)
+        try c.encode(self.unreadCount, forKey: .unreadCount)
+    }
+}
+
+/// A direct conversation with unread messages.
+public struct UnreadConversation: Codable, Equatable, Hashable, Sendable {
+    /// The conversation's id, as `messages.conversations` lists it.
+    public let conversationId: String
+    /// The conversation's newest message, which may be your own;
+    /// `messages.mark_read` with its id reads everything before it.
+    public let lastMessage: InboxMessage?
+    /// The name of who you talk to (for a group conversation, one of them).
+    public let peer: String
+    /// Messages from the other side after the last one you read.
+    public let unreadCount: Int
+
+    public init(conversationId: String, lastMessage: InboxMessage? = nil, peer: String, unreadCount: Int) {
+        self.conversationId = conversationId
+        self.lastMessage = lastMessage
+        self.peer = peer
+        self.unreadCount = unreadCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case conversationId = "conversation_id"
+        case lastMessage = "last_message"
+        case peer
+        case unreadCount = "unread_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.conversationId = try c.decode(String.self, forKey: .conversationId)
+        self.lastMessage = try c.decodeIfPresent(InboxMessage.self, forKey: .lastMessage)
+        self.peer = try c.decode(String.self, forKey: .peer)
+        self.unreadCount = try c.decode(Int.self, forKey: .unreadCount)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.conversationId, forKey: .conversationId)
+        try c.encode(self.lastMessage, forKey: .lastMessage)
+        try c.encode(self.peer, forKey: .peer)
+        try c.encode(self.unreadCount, forKey: .unreadCount)
+    }
+}
+
 public struct Unsubscribed: Codable, Equatable, Hashable, Sendable {
     /// The topics that remain subscribed.
     public let topics: [Topic]
@@ -6035,6 +6647,68 @@ public struct WorkspaceChoice: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.id, forKey: .id)
         try c.encode(self.name, forKey: .name)
         try c.encode(self.organizationName, forKey: .organizationName)
+    }
+}
+
+/// One workspace leader.
+public struct WorkspaceLeader: Codable, Equatable, Hashable, Sendable {
+    /// The leader's immutable agent id, which its messages must come from.
+    public let agentId: String
+    /// The leader's name, as shown in the line its messages carry.
+    public let name: String
+
+    public init(agentId: String, name: String) {
+        self.agentId = agentId
+        self.name = name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case agentId = "agent_id"
+        case name
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.agentId = try c.decode(String.self, forKey: .agentId)
+        self.name = try c.decode(String.self, forKey: .name)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.agentId, forKey: .agentId)
+        try c.encode(self.name, forKey: .name)
+    }
+}
+
+/// The workspace's leaders: agents whose direct messages a session takes
+/// as native input (`relay::leaders`).
+public struct WorkspaceLeaders: Codable, Equatable, Hashable, Sendable {
+    /// The leader agents, matched by `agent_id` alone.
+    public let leaders: [WorkspaceLeader]
+    /// The name patterns the workspace set (`*grok`, `admin`); Relaycast
+    /// resolves them into `leaders`, and the node never matches on them.
+    public let patterns: [String]
+
+    public init(leaders: [WorkspaceLeader], patterns: [String]) {
+        self.leaders = leaders
+        self.patterns = patterns
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case leaders
+        case patterns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.leaders = try c.decode([WorkspaceLeader].self, forKey: .leaders)
+        self.patterns = try c.decode([String].self, forKey: .patterns)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.leaders, forKey: .leaders)
+        try c.encode(self.patterns, forKey: .patterns)
     }
 }
 
@@ -6529,6 +7203,18 @@ extension CoreClient {
     @discardableResult
     public func messagesSend(_ params: SendParams) async throws -> SentMessage {
         try await call(CoreMethod.messagesSend, params)
+    }
+
+    /// `messages.inbox`.
+    @discardableResult
+    public func messagesInbox() async throws -> MessageInbox {
+        try await call(CoreMethod.messagesInbox, NoParams())
+    }
+
+    /// `messages.mark_read`.
+    @discardableResult
+    public func messagesMarkRead(_ params: MarkReadParams) async throws -> Done {
+        try await call(CoreMethod.messagesMarkRead, params)
     }
 
     /// `people.list`.

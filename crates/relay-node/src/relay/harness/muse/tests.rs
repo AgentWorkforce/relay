@@ -51,8 +51,10 @@ fn registry(adapter: &MuseAdapter, capable: bool) {
 fn intent() -> Intent {
     Intent {
         invocation_id: "inv_muse".into(),
+        gate_launch: false,
         name: "muse-test".into(),
         harness: ID,
+        approval_profile: None,
         node_id: "node-test".into(),
         node_name: "test-desktop".into(),
         title: "test".into(),
@@ -70,8 +72,10 @@ fn intent() -> Intent {
         agent_id: None,
         token: None,
         requester: None,
+        launcher: None,
         target: None,
         process: None,
+        control_url: None,
     }
 }
 
