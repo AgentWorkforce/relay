@@ -212,9 +212,6 @@ pub struct MessagingState {
     /// name)`: an entry is there while that identity's reads are settled.
     /// The task settling them is marked by the number beside its queue.
     settling: HashMap<(String, String), (u64, Vec<acks::ConversationRead>)>,
-    /// The newest message marked read in each conversation, by
-    /// `(base url, identity name, conversation id)`.
-    marked: HashMap<(String, String, String), String>,
 }
 
 impl MessagingState {

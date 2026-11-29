@@ -129,9 +129,7 @@ impl Core {
                 self.settle_read(acks::ConversationRead {
                     scope: self.person_scope(&identity),
                     identity,
-                    conversation: message_id.to_string(),
-                    on_page: HashSet::from([message_id.to_string()]),
-                    latest: false,
+                    message_id: message_id.to_string(),
                 });
                 // Every client on this computer reads the inbox again now,
                 // without waiting for Relaycast's `message.read` echo.

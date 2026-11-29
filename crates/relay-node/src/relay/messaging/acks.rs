@@ -53,20 +53,7 @@ fn id_order(id: &str) -> (usize, &str) {
 pub(super) struct ConversationRead {
     pub identity: PersonIdentity,
     pub scope: WorkspaceScope,
-    pub conversation: String,
-    /// The ids of the messages read: the newest is acknowledged up to.
-    pub on_page: HashSet<String>,
-    /// Whether the newest is still to be marked read (it is not when
-    /// `messages.mark_read` already marked it).
-    pub latest: bool,
-}
-
-impl ConversationRead {
-    fn newest(&self) -> Option<&String> {
-        self.on_page
-            .iter()
-            .max_by(|a, b| id_order(a).cmp(&id_order(b)))
-    }
+    pub message_id: String,
 }
 
 /// Marks each settling task apart, across sign-outs.
@@ -108,9 +95,6 @@ impl Core {
     /// Reads `read`'s conversation on Relaycast in a task of its own, after
     /// the ones already being read as the same identity.
     pub(super) fn settle_read(self: &Arc<Self>, read: ConversationRead) {
-        if read.on_page.is_empty() {
-            return;
-        }
         let key = settling_key(&read.identity);
         // This task's own mark: sign-out forgets `settling` while a task
         // may still be running, and a task started after it for the same
@@ -119,12 +103,7 @@ impl Core {
         {
             let mut state = self.messaging.lock().unwrap();
             if let Some((_, queued)) = state.settling.get_mut(&key) {
-                let same = |r: &ConversationRead| {
-                    r.conversation == read.conversation
-                        && r.latest == read.latest
-                        && r.newest() == read.newest()
-                };
-                if !queued.iter().any(same) {
+                if !queued.iter().any(|r| r.message_id == read.message_id) {
                     queued.push(read);
                 }
                 return;
@@ -180,24 +159,17 @@ impl Core {
         }
     }
 
-    /// Marks the newest message of `read`'s newest page read, and
-    /// acknowledges the deliveries of its conversation, listing the queue
-    /// now. Returns how many deliveries were acknowledged, or the pause
-    /// that stopped it.
+    /// Acknowledges deliveries through the message explicitly marked read.
+    /// Returns how many were acknowledged or the pause that stopped it.
     async fn acknowledge_conversation(&self, read: &ConversationRead) -> Result<usize, Paused> {
         let identity = &read.identity;
         let scope = &read.scope;
-        let Some(newest) = read.newest().cloned() else {
-            return Ok(0);
-        };
+        let newest = &read.message_id;
         self.read_paused(read)?;
-        if read.latest {
-            self.mark_newest_read(read, &newest).await?;
-        }
         let Ok(http) = sdk_gaps::http(&identity.base_url, &identity.token) else {
             return Ok(0);
         };
-        let channel = match self.message_detail(&http, identity, scope, &newest).await {
+        let channel = match self.message_detail(&http, identity, scope, newest).await {
             Ok(detail) => text(&detail["channel_id"]),
             // A retired token reads nothing more: the next read, with the
             // identity's new token, acknowledges these.
@@ -210,9 +182,9 @@ impl Core {
         let ours = |delivery: &Delivery| match &channel {
             Some(channel) => {
                 delivery.channel_id.as_ref() == Some(channel)
-                    && id_order(&delivery.message_id) <= id_order(&newest)
+                    && id_order(&delivery.message_id) <= id_order(newest)
             }
-            None => read.on_page.contains(&delivery.message_id),
+            None => delivery.message_id == *newest,
         };
         let mut tried: HashSet<String> = HashSet::new();
         let mut acknowledged = 0;
@@ -248,40 +220,5 @@ impl Core {
             }
         }
         Ok(acknowledged)
-    }
-
-    /// Moves your read position in `read`'s conversation up to `newest`,
-    /// unless it was already moved there.
-    async fn mark_newest_read(&self, read: &ConversationRead, newest: &str) -> Result<(), Paused> {
-        let identity = &read.identity;
-        let key = (
-            identity.base_url.clone(),
-            identity.name.clone(),
-            read.conversation.clone(),
-        );
-        if self
-            .messaging
-            .lock()
-            .unwrap()
-            .marked
-            .get(&key)
-            .map(String::as_str)
-            == Some(newest)
-        {
-            return Ok(());
-        }
-        let marked = client::mark_read(&identity.base_url, &identity.token, newest);
-        match self.person_read(&read.scope, marked).await {
-            Ok(()) => {
-                let mut state = self.messaging.lock().unwrap();
-                if state.marked.len() >= DETAILS_KEPT {
-                    state.marked.clear();
-                }
-                state.marked.insert(key, newest.to_string());
-                Ok(())
-            }
-            // Not read now: the conversation's next read tries again.
-            Err(_) => self.read_paused(read),
-        }
     }
 }

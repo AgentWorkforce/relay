@@ -748,6 +748,34 @@ async fn a_pause_stops_the_read_before_any_ack() {
 }
 
 #[tokio::test]
+async fn a_delivery_lookup_pause_stops_background_acknowledgments() {
+    if ran_without_file_roots("a_delivery_lookup_pause_stops_background_acknowledgments") {
+        return;
+    }
+    let h = two_conversations(ids(500, 3), ids(100, 1)).await;
+    h.script
+        .lock()
+        .unwrap()
+        .failures
+        .insert("/v1/deliveries".into(), VecDeque::from([429]));
+
+    h.core.mark_read("502").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.script.lock().unwrap().count("GET", "/v1/deliveries") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background worker should list deliveries");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let script = h.script.lock().unwrap();
+    assert_eq!(script.read, ["502"]);
+    assert_eq!(script.count("GET", "/v1/deliveries"), 1);
+    assert!(script.acked.is_empty());
+}
+
+#[tokio::test]
 async fn a_read_left_from_before_sign_out_leaves_the_next_reads_alone() {
     if ran_without_file_roots("a_read_left_from_before_sign_out_leaves_the_next_reads_alone") {
         return;
