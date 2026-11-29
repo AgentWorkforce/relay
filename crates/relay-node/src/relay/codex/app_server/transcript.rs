@@ -740,16 +740,42 @@ pub struct Rollout {
     pub birth_ns: Option<i128>,
 }
 
+/// One stable observation of every writer lock and the open rollouts they
+/// vouch for. Locks for never-written chats remain in this value even though
+/// they have no rollout, so adding or removing one invalidates a caller proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldRollouts {
+    locks: BTreeSet<String>,
+    rollouts: BTreeMap<String, Rollout>,
+}
+
+impl HeldRollouts {
+    pub(crate) fn rollouts(&self) -> &BTreeMap<String, Rollout> {
+        &self.rollouts
+    }
+}
+
+/// Why the held rollouts could not be established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldRolloutsRefusal {
+    /// Two open files claimed to be the same chat's rollout.
+    ConflictingRollouts,
+    /// A held chat was recorded but did not have its rollout open.
+    RecordedWithoutRollout,
+    /// A required Codex store could not be inspected.
+    UninspectableStore,
+}
+
 /// The held chats' rollouts as the app-server has them open: thread →
-/// rollout. A lock for a chat that has not yet written any rollout can be
-/// ignored: that chat cannot have recorded the tool call which started this
-/// command. A recorded chat without an open rollout is still unknown, as are
-/// two open rollouts that disagree.
-pub fn held_rollouts(
+/// rollout. A lock with no durable history needs no transcript: it belongs to
+/// either a not-yet-persisted chat or a supported hard delete after the chat's
+/// runtime and managed commands were stopped. A recorded chat without an open
+/// rollout is still unknown, as are two open rollouts that disagree.
+pub(crate) fn held_rollouts(
     locks: &BTreeSet<String>,
     open: &[crate::relay::process::OpenedFile],
-    unstarted: impl Fn(&BTreeSet<String>) -> bool,
-) -> Option<BTreeMap<String, Rollout>> {
+    history: impl Fn(&BTreeSet<String>) -> super::super::rollout::DurableHistory,
+) -> Result<HeldRollouts, HeldRolloutsRefusal> {
     let mut rollouts: BTreeMap<String, Rollout> = BTreeMap::new();
     for file in open {
         let Some(thread) = crate::relay::process::rollout_thread_of_path(&file.path) else {
@@ -763,7 +789,9 @@ pub fn held_rollouts(
             birth_ns: file.birth_ns,
         };
         match rollouts.get(&thread) {
-            Some(existing) if *existing != rollout => return None,
+            Some(existing) if *existing != rollout => {
+                return Err(HeldRolloutsRefusal::ConflictingRollouts);
+            }
             _ => {
                 rollouts.insert(thread, rollout);
             }
@@ -774,7 +802,21 @@ pub fn held_rollouts(
         .filter(|thread| !rollouts.contains_key(*thread))
         .cloned()
         .collect();
-    (missing.is_empty() || unstarted(&missing)).then_some(rollouts)
+    if !missing.is_empty() {
+        match history(&missing) {
+            super::super::rollout::DurableHistory::Absent => {}
+            super::super::rollout::DurableHistory::Recorded => {
+                return Err(HeldRolloutsRefusal::RecordedWithoutRollout);
+            }
+            super::super::rollout::DurableHistory::Uninspectable => {
+                return Err(HeldRolloutsRefusal::UninspectableStore);
+            }
+        }
+    }
+    Ok(HeldRollouts {
+        locks: locks.clone(),
+        rollouts,
+    })
 }
 
 /// Why the transcripts did not name the caller, for diagnostics (no command

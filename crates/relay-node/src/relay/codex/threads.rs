@@ -208,8 +208,8 @@ fn rollout_sql() -> String {
 }
 
 /// Whether Codex has persisted none of these threads. An unreadable database
-/// is unknown, so a caller must not treat the threads as new empty chats.
-pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) -> bool {
+/// is `None`, so a caller must not treat the threads as new empty chats.
+pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) -> Option<bool> {
     with_connection(config, Duration::from_millis(250), |connection| {
         let mut statement = connection
             .prepare(&format!(
@@ -223,7 +223,7 @@ pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) ->
             }
         }
         Some(true)
-    }) == Some(true)
+    })
 }
 
 /// [`read_recent`]'s statement: the newest `?1` of the person's threads.
