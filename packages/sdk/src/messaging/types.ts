@@ -1029,6 +1029,12 @@ export type RelayMessagingEventMap = {
 };
 
 export interface RelayMessagingEventsSurface {
+  /**
+   * Credential scope known by the adapter. Custom agent streams should set
+   * 'agent'; all other values use the workspace fallback. Accept unrelated
+   * scope properties on existing custom adapters for source compatibility.
+   */
+  readonly scope?: unknown;
   connect(): void;
   disconnect(): Promise<void>;
   subscribe(channels: string[]): void;
