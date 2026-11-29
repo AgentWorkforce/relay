@@ -70,6 +70,22 @@ fn shell(pid: i32, script: &str) -> Spawned {
     }
 }
 
+/// The PowerShell process Codex starts on Windows, including its fixed UTF-8
+/// console-output wrapper that is absent from the recorded tool call.
+fn powershell(pid: i32, script: &str) -> Spawned {
+    Spawned {
+        pid,
+        start: pid as u64 * 1_000,
+        start_ms: STARTED,
+        argv: vec![
+            r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            format!("{POWERSHELL_UTF8_OUTPUT_PREFIX}{script}"),
+        ],
+    }
+}
+
 fn rollouts(paths: &[(&str, &PathBuf)]) -> BTreeMap<String, Rollout> {
     paths
         .iter()
@@ -121,6 +137,12 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
         "Get-Item x",
         &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", "Get-Item x"])
     ));
+    let wrapped = format!("{POWERSHELL_UTF8_OUTPUT_PREFIX}Get-Item x");
+    assert!(script_runs(
+        "Get-Item x",
+        &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", &wrapped])
+    ));
+    assert!(script_runs("Get-Item x", &argv(&["pwsh", "-c", &wrapped])));
     // Not a shell, or not the same script.
     assert!(!script_runs(
         "echo hi",
@@ -129,6 +151,10 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
     assert!(!script_runs(
         "echo hi",
         &argv(&["/bin/zsh", "-lc", "echo hi; id"])
+    ));
+    assert!(!script_runs(
+        "Get-Item x",
+        &argv(&["pwsh", "-Command", "Write-Output untrusted\nGet-Item x"])
     ));
     assert!(!script_runs("", &argv(&["/bin/zsh", "-lc", ""])));
 }
@@ -320,6 +346,61 @@ fn a_chat_copying_another_chats_thread_is_refused() {
     assert_eq!(
         vouch(&rollouts(&[(B, &b)]), A, &shell(8_005, script), 50, wait),
         Err(Refusal::NoOpenRollout)
+    );
+}
+
+#[test]
+fn a_powershell_wrapper_does_not_hide_a_sibling_chats_pending_call() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = "agent-relay-probe send --to lead --body windows";
+    let a = rollout(
+        dir.path(),
+        A,
+        &[
+            event(STARTED - 5_000, "task_started"),
+            exec(STARTED - 40, "call_windows_a", script),
+        ],
+    );
+    let b = rollout(
+        dir.path(),
+        B,
+        &[
+            event(STARTED - 5_000, "task_started"),
+            exec(STARTED - 30, "call_windows_b", script),
+        ],
+    );
+    let wait = Duration::from_millis(0);
+    assert_eq!(
+        vouch(
+            &rollouts(&[(A, &a), (B, &b)]),
+            A,
+            &powershell(8_101, script),
+            50,
+            wait
+        ),
+        Err(Refusal::OtherChats(vec![B.to_string()]))
+    );
+
+    // With the sibling still read but asking for a different command, the
+    // claimed chat's call vouches for the wrapped PowerShell process.
+    let b = rollout(
+        dir.path(),
+        B,
+        &[
+            event(STARTED - 5_000, "task_started"),
+            exec(STARTED - 30, "call_windows_other", "Get-Location"),
+        ],
+    );
+    assert_eq!(
+        vouch(
+            &rollouts(&[(A, &a), (B, &b)]),
+            A,
+            &powershell(8_101, script),
+            50,
+            wait
+        ),
+        Ok(())
     );
 }
 

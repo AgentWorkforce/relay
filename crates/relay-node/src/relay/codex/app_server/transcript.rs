@@ -62,6 +62,11 @@ const MAX_BOUND: usize = 4096;
 /// How long a binding is kept before it may make room for another: longer
 /// than any command a call keeps running.
 const BOUND_KEEP: Duration = Duration::from_secs(24 * 3600);
+/// Codex's exact PowerShell wrapper for UTF-8 console output. The transcript
+/// records the requested script without it, while Windows exposes the
+/// wrapped script in the child process's command line.
+const POWERSHELL_UTF8_OUTPUT_PREFIX: &str =
+    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 
 /// One tool call a chat has made in its current turn and has no output for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,33 +129,53 @@ pub(crate) fn argv_runs(announced: &[String], argv: &[String]) -> bool {
         && script_runs(&announced[count - 1], argv)
 }
 
-/// Whether `program flag <script>` is how a shell runs a script: `sh`,
-/// `bash`, `zsh`, `dash`, `ksh` or `fish` with `-c`/`-lc`, PowerShell with
-/// `-Command`, or `cmd /c`.
-fn is_shell_flag(program: &str, flag: &str) -> bool {
+/// A command line program's lower-case basename, without Windows' `.exe`.
+fn program_name(program: &str) -> String {
     let program = program
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(program)
         .to_ascii_lowercase();
-    let program = program.strip_suffix(".exe").unwrap_or(&program);
+    program.strip_suffix(".exe").unwrap_or(&program).to_string()
+}
+
+/// Whether `program flag <script>` is how a shell runs a script: `sh`,
+/// `bash`, `zsh`, `dash`, `ksh` or `fish` with `-c`/`-lc`, PowerShell with
+/// `-Command`/`-c`, or `cmd /c`.
+fn is_shell_flag(program: &str, flag: &str) -> bool {
+    let program = program_name(program);
     let flag = flag.to_ascii_lowercase();
-    (matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
-        && matches!(flag.as_str(), "-c" | "-lc"))
-        || (matches!(program, "powershell" | "pwsh") && flag == "-command")
+    (matches!(
+        program.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+    ) && matches!(flag.as_str(), "-c" | "-lc"))
+        || (matches!(program.as_str(), "powershell" | "pwsh")
+            && matches!(flag.as_str(), "-command" | "-c"))
         || (program == "cmd" && flag == "/c")
+}
+
+/// Whether Codex's exact PowerShell UTF-8 wrapper turns `script` into
+/// `running`. No other prefix is ignored: the pending call still has to name
+/// the complete command Codex asked PowerShell to run.
+fn powershell_wrapper_runs(program: &str, script: &str, running: &str) -> bool {
+    matches!(program_name(program).as_str(), "powershell" | "pwsh")
+        && running.strip_prefix(POWERSHELL_UTF8_OUTPUT_PREFIX) == Some(script)
 }
 
 /// Whether a process running `argv` runs `script` as Codex runs a command:
 /// `<shell> -c|-lc <script>` (PowerShell's `-Command`, `cmd /c`), or the
 /// script's own words when the shell replaced itself with a lone command.
+/// On PowerShell, Codex's exact UTF-8 output wrapper may precede the script.
 pub(crate) fn script_runs(script: &str, argv: &[String]) -> bool {
     if script.trim().is_empty() || argv.is_empty() {
         return false;
     }
     let count = argv.len();
-    if count >= 3 && argv[count - 1] == script && is_shell_flag(&argv[0], &argv[count - 2]) {
-        return true;
+    if count >= 3 && is_shell_flag(&argv[0], &argv[count - 2]) {
+        let running = &argv[count - 1];
+        if running == script || powershell_wrapper_runs(&argv[0], script, running) {
+            return true;
+        }
     }
     shell_words::split(script).is_ok_and(|words| words == argv)
 }
