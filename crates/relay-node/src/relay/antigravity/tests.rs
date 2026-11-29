@@ -894,3 +894,26 @@ fn hooks_lock_times_out_cleanly_without_modifying_hooks_json() {
     settings.set_enabled(true).unwrap();
     assert!(settings.enabled());
 }
+
+#[test]
+fn discover_and_session_read_last_modified_time_from_summaries_db() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, _ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let conn = Connection::open(config.summaries_db()).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '[]', parent_conversation_id TEXT NOT NULL DEFAULT '', last_modified_time DATETIME NOT NULL);
+         INSERT INTO conversation_summaries VALUES ('{SID_A}', 'Fixing Antigravity Conversation Display', '[\"file:///work/agentworkforce\"]', '', '2026-11-28 16:01:59.227828+00:00');"
+    ))
+    .unwrap();
+    let expected_ms = chrono::DateTime::parse_from_rfc3339("2026-11-28T16:01:59.227828+00:00")
+        .unwrap()
+        .timestamp_millis();
+    let rows = discover(&config, &table, 501).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].updated_at_ms, Some(expected_ms));
+    let single = session(&config, &table, 501, SID_A).unwrap();
+    assert_eq!(single.updated_at_ms, Some(expected_ms));
+}
