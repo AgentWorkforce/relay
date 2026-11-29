@@ -759,15 +759,25 @@ async fn a_delivery_lookup_pause_stops_background_acknowledgments() {
         .failures
         .insert("/v1/deliveries".into(), VecDeque::from([429]));
 
+    let identity = h.core.person_identity(false).await.unwrap();
+    let scope = h.core.person_scope(&identity);
     h.core.mark_read("502").await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while h.script.lock().unwrap().count("GET", "/v1/deliveries") == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        loop {
+            if let Some(wait) = h.core.relaycast_backoff.pause_left(&scope) {
+                assert!(wait > Duration::from_millis(200));
+                break;
+            }
+            tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("background worker should list deliveries");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    .expect("the delivery lookup should pause the workspace");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(200)).await;
+    tokio::time::resume();
+    assert!(h.core.relaycast_backoff.pause_left(&scope).is_some());
 
     let script = h.script.lock().unwrap();
     assert_eq!(script.read, ["502"]);

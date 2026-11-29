@@ -382,13 +382,11 @@ Limit: `GET /v1/deliveries` lists only your 200 oldest pending deliveries,
 with no cursor or channel filter. Acknowledged ones leave the list, so the
 core lists it again (20 times at most), but when all 200 belong to other
 conversations, the open conversation's deliveries cannot be reached without
-reading those others. They then stay queued and Relaycast keeps redriving
-them, while, on a newest-page read (no `before`), the conversation itself
-is still marked read by its newest message. An older-page read (`before`)
-moves no read position. A client that must read a conversation at a given
-message, for example from a notification, calls `messages.mark_read` with
-it, which reads it whatever the queue holds. Closing the limit needs a `channel_id`
-filter or a cursor on `GET /v1/deliveries` in Relaycast.
+reading those others. Relaycast keeps redriving the queued deliveries.
+`messages.mark_read` advances the conversation's read position even when
+the worker cannot reach its deliveries. Loading any page of history leaves
+the read position alone. Closing the queue limit needs a `channel_id` filter
+or a cursor on `GET /v1/deliveries` in Relaycast.
 
 **Platform services**
 
