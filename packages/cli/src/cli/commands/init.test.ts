@@ -15,7 +15,7 @@ import { readProjectWorkspaceKey } from '../lib/project-workspace-key.js';
 import { registerAgentCommands } from './agent.js';
 import { DownloadHttpError, engineAssetName } from '../lib/relaycast-engine-install.js';
 import { LOCAL_ENGINE_VERSION, registerInitCommand, type InitCommandDependencies } from './init.js';
-import { PROBE_VERSION, type CoreClient } from '../lib/probe-core.js';
+import type { CoreClient } from '../lib/relay-node.js';
 import {
   RELAY_SKILL_NAME,
   RELAY_SKILL_REF,
@@ -46,7 +46,7 @@ beforeEach(() => {
   vi.stubEnv('AGENT_RELAY_PROJECT', project);
   vi.stubEnv('RELAY_BASE_URL', '');
   vi.stubEnv('RELAY_WORKSPACE_KEY', '');
-  vi.stubEnv('AGENT_RELAY_PROBE_PATH', '');
+  vi.stubEnv('AGENT_RELAY_NODE_PATH', '');
   // Never reach a real Agent Relay core on the machine running the tests.
   vi.stubEnv('AGENT_RELAY_CORE_SOCKET', path.join(home, 'no-core.sock'));
 });
@@ -62,6 +62,8 @@ function jsonResponse(status: number, body: unknown = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
+const TEST_CLI_VERSION = '16.0.0';
+
 function setup(overrides: Partial<InitCommandDependencies> = {}) {
   const logs: string[] = [];
   const errors: string[] = [];
@@ -70,6 +72,7 @@ function setup(overrides: Partial<InitCommandDependencies> = {}) {
     workspaceKey: `rk_live_${name}_${baseUrl?.includes('127.0.0.1') ? 'local' : 'remote'}`,
   }));
   const deps: Partial<InitCommandDependencies> = {
+    cliVersion: TEST_CLI_VERSION,
     log: (...args) => logs.push(args.join(' ')),
     error: (...args) => errors.push(args.join(' ')),
     exit: vi.fn((code: number) => {
@@ -93,6 +96,8 @@ function setup(overrides: Partial<InitCommandDependencies> = {}) {
     }) as never,
     isInteractive: () => false,
     desktopInstalled: () => false,
+    // Never the real desktop app: no way to start it unless a test says so.
+    startDesktopCore: vi.fn(() => undefined),
     // No tool CLI on PATH and a private home: configs are written as files, here.
     toolContext: () => ({ projectRoot: project, home: toolHome, env: { PATH: '' } }),
     runTool: vi.fn(() => ({ status: 1, output: 'not used' })),
@@ -114,10 +119,10 @@ function setup(overrides: Partial<InitCommandDependencies> = {}) {
     startCore: vi.fn(() => {
       throw new Error('no core in this test');
     }),
-    downloadProbe: vi.fn(async () => {
+    downloadRelayNode: vi.fn(async () => {
       throw new Error('offline');
     }),
-    probeVersion: vi.fn(() => undefined),
+    relayNodeVersion: vi.fn(() => undefined),
     // Offline: the messaging skill cannot be fetched unless a test says so.
     runSkillsCli: vi.fn(() => ({ status: 1, output: 'offline' })),
     ...overrides,
@@ -1198,7 +1203,7 @@ function fakeCore(
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     fs.writeFileSync(marker, "Agent Relay's Pi extension was turned off (pi_extension).\n");
   };
-  let version = PROBE_VERSION;
+  let version = TEST_CLI_VERSION;
   const client: CoreClient = {
     async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
       calls.push([method, params]);
@@ -1271,6 +1276,12 @@ function fakeCore(
     calls,
     agents: () => agents,
     isUp: () => up,
+    /** A core another program started (the desktop app's) comes up on the socket. */
+    startForeign: (foreignPid = 777) => {
+      up = true;
+      pid = foreignPid;
+      version = TEST_CLI_VERSION;
+    },
     setVersion: (next: string) => {
       version = next;
     },
@@ -1280,20 +1291,20 @@ function fakeCore(
       startCore: vi.fn(() => {
         up = true;
         pid = 5151;
-        version = PROBE_VERSION;
+        version = TEST_CLI_VERSION;
         return pid;
       }),
       // Only the core's pid is alive; the fake local server's is separate.
-      probeVersion: vi.fn(() => PROBE_VERSION),
+      relayNodeVersion: vi.fn(() => TEST_CLI_VERSION),
     } satisfies Partial<InitCommandDependencies>,
   };
 }
 
-/** A probe binary already in the bin slot, so no download is needed. */
-function installedProbe(): string {
-  const binary = path.join(home, 'bin', 'agent-relay-probe');
+/** A relay node binary already in the bin slot, so no download is needed. */
+function installedRelayNode(): string {
+  const binary = path.join(home, 'bin', 'agent-relay-node');
   fs.mkdirSync(path.dirname(binary), { recursive: true });
-  fs.writeFileSync(binary, '#!/bin/sh\necho agent-relay-probe\n', { mode: 0o755 });
+  fs.writeFileSync(binary, '#!/bin/sh\necho agent-relay-node\n', { mode: 0o755 });
   return binary;
 }
 
@@ -1334,7 +1345,7 @@ describe('relay init joining a team after solo relay init', () => {
 
   /** Solo `relay init` with a running session on `local`. */
   async function solo(agents: FakeAgent[] = [SESSION], onLocal?: string[]) {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ agents, followStore: true });
     const net = servers(onLocal);
     await setup({ ...core.deps, ...net }).run('--tools', 'codex');
@@ -1387,7 +1398,7 @@ describe('relay init joining a team after solo relay init', () => {
 
   it('a real active workspace stays, and nothing in the core moves', async () => {
     writeWorkspaceStore({ active: 'ghsub-live', workspaces: { 'ghsub-live': { key: 'rk_live_fleet' } } });
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ agents: [SESSION] });
     const { run, logs } = setup(core.deps);
     await run('--hosted', '--name', 'team', '--tools', 'codex');
@@ -1483,7 +1494,7 @@ describe('relay init joining a team after solo relay init', () => {
         target: { kind: 'codex', id: 't3' },
       },
     ];
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ agents, followStore: true, ended: ['ended'] });
     const net = servers(agents.map((agent) => agent.name));
     await setup({ ...core.deps, ...net }).run('--tools', 'codex');
@@ -1495,7 +1506,7 @@ describe('relay init joining a team after solo relay init', () => {
   });
 
   it('prints the name a moved session got when its own is taken on the team', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ agents: [SESSION], followStore: true, refuseRegister: ['codex-api'] });
     const net = servers();
     await setup({ ...core.deps, ...net }).run('--tools', 'codex');
@@ -1505,7 +1516,7 @@ describe('relay init joining a team after solo relay init', () => {
   });
 
   it('names a session that left local but could not join the team', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({
       agents: [SESSION],
       followStore: true,
@@ -1519,7 +1530,7 @@ describe('relay init joining a team after solo relay init', () => {
   });
 
   it('a team saved under the name local still moves the sessions off the old key', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ agents: [SESSION], followStore: true });
     const net = servers([SESSION.name], 'local');
     await setup({ ...core.deps, ...net }).run('--tools', 'codex');
@@ -1549,8 +1560,24 @@ describe('relay init joining a team after solo relay init', () => {
     expect(logs.join('\n')).toContain('Moved running sessions to "team": codex-api.');
   });
 
+  it('a desktop core this run asked for still gets the sessions moved', async () => {
+    const { core, net } = await solo();
+    await setup({ ...core.deps, ...net, isAlive: vi.fn(() => false) }).run('--stop');
+    const startDesktopCore = vi.fn(() => {
+      core.startForeign(777);
+      return 'open -g -j -b com.agentrelay.desktop';
+    });
+    const { run, logs } = setup({ ...core.deps, ...net, desktopInstalled: () => true, startDesktopCore });
+    await run('--hosted', '--name', 'team', '--tools', 'codex');
+
+    expect(startDesktopCore).toHaveBeenCalledTimes(1);
+    expect(core.deps.startCore).toHaveBeenCalledTimes(1);
+    expect(logs).toContain('Switched this machine to workspace "team"');
+    expect(logs.join('\n')).toContain('Moved running sessions to "team": codex-api.');
+  });
+
   it('says what to do when the core stays on another workspace', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ agents: [SESSION], followStore: true });
     const net = servers();
     await setup({ ...core.deps, ...net }).run('--tools', 'codex');
@@ -1610,7 +1637,7 @@ describe('relay init joining a team after solo relay init', () => {
 
 describe('relay init message injection', () => {
   it('starts the core, turns on delivery for the chosen tools, and reuses it on re-run', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const { run, logs, deps } = setup(core.deps);
     await run('--tools', 'claude,codex');
@@ -1618,7 +1645,7 @@ describe('relay init message injection', () => {
     expect(core.deps.startCore).toHaveBeenCalledTimes(1);
     expect(core.deps.startCore).toHaveBeenCalledWith(
       expect.objectContaining({
-        binary: path.join(home, 'bin', 'agent-relay-probe'),
+        binary: path.join(home, 'bin', 'agent-relay-node'),
         socket: deps.coreSocket?.(),
       })
     );
@@ -1629,7 +1656,7 @@ describe('relay init message injection', () => {
       { auto_activate: true },
     ]);
     const output = logs.join('\n');
-    expect(output).toContain(`Started the Agent Relay core (agent-relay-probe ${PROBE_VERSION}, pid 5151)`);
+    expect(output).toContain(`Started the Agent Relay core (agent-relay-node ${TEST_CLI_VERSION}, pid 5151)`);
     expect(output).toMatch(/Claude Code\s+injected through Claude Code's session inbox/);
     expect(output).toMatch(/Codex\s+injected through PostToolUse, Stop and SessionStart hooks/);
     expect(output).toContain('apply in every project on this machine');
@@ -1654,12 +1681,12 @@ describe('relay init message injection', () => {
   });
 
   it('replaces an older core it started, and keeps it when the new one cannot be fetched', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     await setup(core.deps).run('--tools', 'codex');
 
     core.setVersion('15.0.5');
-    const failed = setup({ ...core.deps, probeVersion: vi.fn(() => '15.0.5') });
+    const failed = setup({ ...core.deps, relayNodeVersion: vi.fn(() => '15.0.5') });
     await failed.run('--tools', 'codex');
     expect(core.deps.startCore).toHaveBeenCalledTimes(1);
     expect(failed.logs.join('\n')).toContain('Keeping the Agent Relay core 15.0.5');
@@ -1668,7 +1695,213 @@ describe('relay init message injection', () => {
     await run('--tools', 'codex');
     expect(core.calls.map(([method]) => method)).toContain('daemon.shutdown');
     expect(core.deps.startCore).toHaveBeenCalledTimes(2);
-    expect(logs.join('\n')).toContain(`Updating the Agent Relay core from 15.0.5 to ${PROBE_VERSION}`);
+    expect(logs.join('\n')).toContain(`Updating the Agent Relay core from 15.0.5 to ${TEST_CLI_VERSION}`);
+  });
+
+  describe('starting the desktop app core', () => {
+    const corePath = () => path.join(home, 'local', 'core.json');
+
+    it('starts the desktop app core when the app is installed and none runs, and writes no core.json', async () => {
+      installedRelayNode();
+      const core = fakeCore();
+      const startDesktopCore = vi.fn(() => {
+        core.startForeign(777);
+        return 'open -g -j -b com.agentrelay.desktop';
+      });
+      const { run, logs, deps } = setup({ ...core.deps, desktopInstalled: () => true, startDesktopCore });
+      await run('--tools', 'codex');
+
+      expect(startDesktopCore).toHaveBeenCalledTimes(1);
+      expect(core.deps.startCore).not.toHaveBeenCalled();
+      expect(deps.downloadRelayNode).not.toHaveBeenCalled();
+      expect(fs.existsSync(corePath())).toBe(false);
+      const output = logs.join('\n');
+      expect(output).toContain(
+        `Asked the Agent Relay desktop app to start its core; using the core now running on this machine (agent-relay-node ${TEST_CLI_VERSION}, pid 777)`
+      );
+      expect(output).not.toContain('could not be started');
+      expect(core.sets()).toContainEqual({ codex_stop_hook: true });
+    });
+
+    it.each([
+      [
+        'its start fails',
+        () => {
+          throw new Error('open -g -j -b com.agentrelay.desktop exited with 1');
+        },
+        'exited with 1',
+      ],
+      ['its core never answers', () => 'systemctl --user start agent-relay.service', 'no core answered on'],
+    ])('falls back to the public core with one warning when %s', async (_, start, reason) => {
+      installedRelayNode();
+      const core = fakeCore();
+      const startDesktopCore = vi.fn(start);
+      const { run, logs } = setup({ ...core.deps, desktopInstalled: () => true, startDesktopCore });
+      await run('--tools', 'codex');
+
+      expect(startDesktopCore).toHaveBeenCalledTimes(1);
+      expect(core.deps.startCore).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(fs.readFileSync(corePath(), 'utf8')).pid).toBe(5151);
+      const warnings = logs.filter((line) => line.includes('its core could not be started'));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(
+        '! The Agent Relay desktop app is installed, but its core could not be started'
+      );
+      expect(warnings[0]).toContain(reason);
+      expect(warnings[0]).toContain('relay init started the public Agent Relay core instead');
+      expect(warnings[0]).toContain('open the Agent Relay desktop app');
+      expect(logs.join('\n')).toContain('Started the Agent Relay core (agent-relay-node');
+    });
+
+    it('says why in the result when the public core does not start either', async () => {
+      installedRelayNode();
+      const core = fakeCore();
+      const { run, logs } = setup({
+        ...core.deps,
+        startCore: vi.fn(() => {
+          throw new Error('EACCES');
+        }),
+        desktopInstalled: () => true,
+        startDesktopCore: vi.fn(() => {
+          throw new Error('open -g -j -b com.agentrelay.desktop exited with 1');
+        }),
+      });
+      await run('--tools', 'codex');
+      const output = logs.join('\n');
+      expect(output).toContain(
+        'Message injection is not available (the Agent Relay core could not be started (EACCES)'
+      );
+      expect(output).toContain("the Agent Relay desktop app's core did not start either (open -g -j -b");
+      expect(output.match(/did not start either/g)).toHaveLength(1);
+    });
+
+    it('asks the desktop app once the outdated core init started is retired', async () => {
+      installedRelayNode();
+      const core = fakeCore();
+      await setup(core.deps).run('--tools', 'codex');
+      core.setVersion('15.0.5');
+      const startDesktopCore = vi.fn(() => {
+        core.startForeign(777);
+        return 'open -g -j -b com.agentrelay.desktop';
+      });
+      const { run, logs } = setup({ ...core.deps, desktopInstalled: () => true, startDesktopCore });
+      await run('--tools', 'codex');
+
+      expect(core.calls.map(([method]) => method)).toContain('daemon.shutdown');
+      expect(startDesktopCore).toHaveBeenCalledTimes(1);
+      expect(core.deps.startCore).toHaveBeenCalledTimes(1);
+      expect(logs.join('\n')).toContain('Asked the Agent Relay desktop app to start its core');
+    });
+
+    it('gives up on the desktop core by the clock when each attempt stalls', async () => {
+      installedRelayNode();
+      const core = fakeCore();
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      // Every connection attempt hangs for 15 seconds before giving up.
+      const connectCore = vi.fn(async (socket: string) => {
+        now += 15_000;
+        return core.deps.connectCore(socket);
+      });
+      try {
+        const { run, logs } = setup({
+          ...core.deps,
+          connectCore,
+          desktopInstalled: () => true,
+          startDesktopCore: vi.fn(() => 'open -g -j -b com.agentrelay.desktop'),
+        });
+        await run('--tools', 'codex');
+        expect(core.deps.startCore).toHaveBeenCalledTimes(1);
+        expect(connectCore.mock.calls.length).toBeLessThan(10);
+        expect(logs.join('\n')).toContain('no core answered on');
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('never tries the desktop app when it is not installed', async () => {
+      installedRelayNode();
+      const core = fakeCore();
+      const { run, logs, deps } = setup(core.deps);
+      await run('--tools', 'codex');
+
+      expect(deps.startDesktopCore).not.toHaveBeenCalled();
+      expect(core.deps.startCore).toHaveBeenCalledTimes(1);
+      expect(logs.join('\n')).not.toContain('desktop app');
+    });
+
+    it('attaches to a desktop core that comes up while the public one starts, stopping only its own', async () => {
+      installedRelayNode();
+      const core = fakeCore();
+      // The desktop app's core takes the socket first; the one init started finds it taken.
+      const startCore = vi.fn(() => {
+        core.startForeign(777);
+        return 5151;
+      });
+      const isAlive = vi.fn(() => true);
+      const stop = vi.fn();
+      const { run, logs } = setup({
+        ...core.deps,
+        startCore,
+        isAlive,
+        stop,
+        desktopInstalled: () => true,
+        startDesktopCore: vi.fn(() => {
+          throw new Error('not yet');
+        }),
+      });
+      await run('--tools', 'codex');
+
+      expect(stop).toHaveBeenCalledWith(5151);
+      expect(stop).not.toHaveBeenCalledWith(777);
+      expect(core.calls.some(([method]) => method === 'daemon.shutdown')).toBe(false);
+      expect(fs.existsSync(corePath())).toBe(false);
+      const output = logs.join('\n');
+      expect(output).toContain('Using the Agent Relay core already running on this machine');
+      expect(output).not.toContain('could not be started');
+    });
+
+    it('attaches to a desktop core that comes up while the public one downloads', async () => {
+      installedRelayNode();
+      const core = fakeCore();
+      const relayNodeVersion = vi.fn(() => {
+        core.startForeign(777);
+        return TEST_CLI_VERSION;
+      });
+      const stop = vi.fn();
+      const { run, logs } = setup({
+        ...core.deps,
+        relayNodeVersion,
+        stop,
+        desktopInstalled: () => true,
+        startDesktopCore: vi.fn(() => {
+          throw new Error('not yet');
+        }),
+      });
+      await run('--tools', 'codex');
+
+      expect(core.deps.startCore).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(fs.existsSync(corePath())).toBe(false);
+      expect(logs.join('\n')).not.toContain('could not be started');
+    });
+
+    it('leaves a core it did not start alone, and asks the desktop app for nothing', async () => {
+      const core = fakeCore({ running: true });
+      const stop = vi.fn();
+      const startDesktopCore = vi.fn(() => 'open -g -j -b com.agentrelay.desktop');
+      const { run, logs } = setup({ ...core.deps, stop, desktopInstalled: () => true, startDesktopCore });
+      await run('--tools', 'codex');
+
+      expect(startDesktopCore).not.toHaveBeenCalled();
+      expect(core.deps.startCore).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(core.calls.some(([method]) => method === 'daemon.shutdown')).toBe(false);
+      expect(fs.existsSync(corePath())).toBe(false);
+      expect(logs.join('\n')).toContain(
+        'Using the Agent Relay core already running on this machine (agent-relay-node'
+      );
+    });
   });
 
   describe('with the desktop app on the machine', () => {
@@ -1760,7 +1993,7 @@ describe('relay init message injection', () => {
   });
 
   it('stops only the core it started', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const { run } = setup(core.deps);
     await run('--tools', 'claude');
@@ -1777,7 +2010,7 @@ describe('relay init message injection', () => {
     await mcp.run('--tools', 'claude', '--delivery', 'mcp', '--scope', 'project');
     expect(mcpJson().mcpServers).toHaveProperty('agent-relay');
 
-    installedProbe();
+    installedRelayNode();
     const { run, logs } = setup(fakeCore().deps);
     await run('--tools', 'claude', '--scope', 'project');
     expect(fs.existsSync(path.join(project, '.mcp.json'))).toBe(false);
@@ -1785,7 +2018,7 @@ describe('relay init message injection', () => {
   });
 
   it("keeps the person's own crossSessionInbound and says messages are held", async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ settings: { direct_delivery: false } });
     const { run, logs } = setup(core.deps);
     await run('--tools', 'claude');
@@ -1794,7 +2027,7 @@ describe('relay init message injection', () => {
   });
 
   it('reports a core refusing Cursor delivery and leaves it off', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({
       running: true,
       settings: { auto_activate: true, cursor_direct_delivery: false },
@@ -1807,7 +2040,7 @@ describe('relay init message injection', () => {
   });
 
   it('turns on Cursor delivery and turns it off again on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true, settings: { auto_activate: true } });
     await setup(core.deps).run('--tools', 'cursor');
     expect(core.settings.cursor_direct_delivery).toBe(true);
@@ -1819,7 +2052,7 @@ describe('relay init message injection', () => {
   });
 
   it('leaves Cursor delivery on at --uninstall when the person had it on already', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({
       running: true,
       settings: { auto_activate: true, cursor_direct_delivery: true },
@@ -1830,7 +2063,7 @@ describe('relay init message injection', () => {
   });
 
   it('turns off on --uninstall exactly what it turned on, and only for the user scope', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true, settings: { auto_activate: true } });
     await setup(core.deps).run('--tools', 'claude,devin');
 
@@ -1854,7 +2087,7 @@ describe('relay init message injection', () => {
   });
 
   it('removes the crossSessionInbound it added rather than leaving the hold the core writes', async () => {
-    installedProbe();
+    installedRelayNode();
     const claudeSettings = path.join(toolHome, '.claude', 'settings.json');
     fs.mkdirSync(path.dirname(claudeSettings), { recursive: true });
     fs.writeFileSync(claudeSettings, JSON.stringify({ theme: 'dark' }));
@@ -1867,7 +2100,7 @@ describe('relay init message injection', () => {
   });
 
   it('starts a core just to turn injection off when none runs, and stops it again', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     await setup(core.deps).run('--tools', 'opencode');
     await setup({ ...core.deps, isAlive: vi.fn(() => false) }).run('--stop');
@@ -1879,7 +2112,7 @@ describe('relay init message injection', () => {
   });
 
   it('warns when the core serves a different workspace than this project', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true, workspaceName: 'ghsub-live' });
     const { run, logs } = setup(core.deps);
     await run('--tools', 'claude');
@@ -1890,7 +2123,7 @@ describe('relay init message injection', () => {
   });
 
   it('uses the MCP server for a tool the core cannot deliver to', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const connect = core.deps.connectCore;
     const { run, logs } = setup({
@@ -1917,7 +2150,7 @@ describe('relay init message injection', () => {
   });
 
   it('installs the Pi extension only for Pi, records it, and removes it on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     await setup(core.deps).run('--tools', 'codex');
     expect(core.settings.pi_extension).toBe(false);
@@ -1954,7 +2187,7 @@ describe('relay init message injection', () => {
   });
 
   it('lets OpenCode sessions join on their own and turns exactly that off on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     await setup(core.deps).run('--tools', 'opencode');
     expect(core.sets()).toEqual([
@@ -1985,7 +2218,7 @@ describe('relay init message injection', () => {
   // The relay init end-to-end run on 2026-10-29: --uninstall left `{}` in
   // ~/.claude/settings.json and plugins/agent-relay.js.off behind.
   it('leaves the Claude and OpenCode folders as it found them on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const claude = path.join(toolHome, '.claude');
     fs.mkdirSync(claude);
     fs.writeFileSync(path.join(claude, 'history.jsonl'), 'x\n');
@@ -2007,7 +2240,7 @@ describe('relay init message injection', () => {
   // ~/.agentworkforce/desktop/pi-extension.off, which keeps the desktop app
   // from installing the extension (Pi sessions off), and an empty extensions folder.
   it("leaves Pi's folder and the core's Pi opt-out as it found them on --uninstall", async () => {
-    installedProbe();
+    installedRelayNode();
     const agent = path.join(toolHome, '.pi', 'agent');
     fs.mkdirSync(agent, { recursive: true });
     fs.writeFileSync(path.join(agent, 'auth.json'), '{}');
@@ -2029,7 +2262,7 @@ describe('relay init message injection', () => {
 
   // Review on #2022: turning Pi off in the desktop app after init is the person's choice.
   it('keeps a Pi opt-out marker the person left after init on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const agent = path.join(toolHome, '.pi', 'agent');
     fs.mkdirSync(agent, { recursive: true });
     const marker = path.join(toolHome, '.agentworkforce', 'desktop', 'pi-extension.off');
@@ -2046,7 +2279,7 @@ describe('relay init message injection', () => {
   });
 
   it("keeps a Pi opt-out marker that links to the person's own file on --uninstall", async () => {
-    installedProbe();
+    installedRelayNode();
     const agent = path.join(toolHome, '.pi', 'agent');
     fs.mkdirSync(agent, { recursive: true });
     const marker = path.join(toolHome, '.agentworkforce', 'desktop', 'pi-extension.off');
@@ -2063,7 +2296,7 @@ describe('relay init message injection', () => {
   });
 
   it('keeps a Pi opt-out marker that was there before init', async () => {
-    installedProbe();
+    installedRelayNode();
     const agent = path.join(toolHome, '.pi', 'agent');
     fs.mkdirSync(agent, { recursive: true });
     const marker = path.join(toolHome, '.agentworkforce', 'desktop', 'pi-extension.off');
@@ -2079,7 +2312,7 @@ describe('relay init message injection', () => {
 
   // Review on #2021: a tool rolled back in the same run is tidied too.
   it('removes the Claude settings file it created when Claude is rolled back to MCP', async () => {
-    installedProbe();
+    installedRelayNode();
     const claude = path.join(toolHome, '.claude');
     fs.mkdirSync(claude);
     const core = fakeCore({
@@ -2092,7 +2325,7 @@ describe('relay init message injection', () => {
   });
 
   it('keeps a Claude settings file and an OpenCode marker that were there before init', async () => {
-    installedProbe();
+    installedRelayNode();
     const claude = path.join(toolHome, '.claude');
     fs.mkdirSync(claude);
     const file = path.join(claude, 'settings.json');
@@ -2115,7 +2348,7 @@ describe('relay init message injection', () => {
   });
 
   it('leaves a Pi or OpenCode opt-in the person turned on themselves on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true, settings: { opencode_auto_activate: true } });
     await setup(core.deps).run('--tools', 'opencode');
     expect(core.sets()).toEqual([{ opencode_plugin: true }, { auto_activate: true }]);
@@ -2128,7 +2361,7 @@ describe('relay init message injection', () => {
   });
 
   it('gives Pi the MCP server, with no opt-in left on, when the core refuses Pi auto-activation', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ refuse: ['pi_auto_activate'] });
     const { run, logs } = setup(core.deps);
     await run('--tools', 'pi');
@@ -2141,7 +2374,7 @@ describe('relay init message injection', () => {
   });
 
   it('turns off what it enabled when its record cannot be saved, then uses the MCP server', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true });
     // A directory where the record goes: writing it fails.
     fs.mkdirSync(path.join(home, 'local', 'core-settings.json'), { recursive: true });
@@ -2155,7 +2388,7 @@ describe('relay init message injection', () => {
   });
 
   it('stops without adding MCP when an unrecorded setting cannot be turned off again', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true });
     fs.mkdirSync(path.join(home, 'local', 'core-settings.json'), { recursive: true });
     const connect = core.deps.connectCore;
@@ -2181,7 +2414,7 @@ describe('relay init message injection', () => {
   });
 
   it('rolls back the settings of a tool whose delivery fails, so it has only the MCP route', async () => {
-    installedProbe();
+    installedRelayNode();
     const claudeSettings = path.join(toolHome, '.claude', 'settings.json');
     const core = fakeCore({ refuse: ['claude_session_hook'], claudeFiles: [claudeSettings] });
     fs.mkdirSync(path.dirname(claudeSettings), { recursive: true });
@@ -2200,7 +2433,7 @@ describe('relay init message injection', () => {
   });
 
   it('turns off what it injected before adding the MCP server for --delivery mcp', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true });
     await setup(core.deps).run('--tools', 'claude,codex', '--scope', 'project');
     expect(core.settings).toMatchObject({
@@ -2232,7 +2465,7 @@ describe('relay init message injection', () => {
   });
 
   it('adds no MCP server for --delivery mcp when injection it turned on cannot be turned off', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true });
     await setup(core.deps).run('--tools', 'claude');
     // The core has gone and one started for the change never answers.
@@ -2248,7 +2481,7 @@ describe('relay init message injection', () => {
   });
 
   it('never signals the pid of a recorded core that no longer answers', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     await setup(core.deps).run('--tools', 'opencode');
     // The core exits and its pid is reused by an unrelated process.
@@ -2267,7 +2500,7 @@ describe('relay init message injection', () => {
   });
 
   it('warns when the core serves another workspace on the same self-hosted server', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({ running: true, workspaceId: 'rw_core' });
     core.settings.auto_activate = true;
     const workspaceFetch = (id: string) =>
@@ -2314,7 +2547,7 @@ describe('relay init message injection', () => {
   // core serving another hosted workspace of the same name is not taken
   // for it when neither side names a workspace id.
   it('does not confirm a joined hosted workspace by its name alone', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({
       running: true,
       baseUrl: 'https://cast.agentrelay.com',
@@ -2339,7 +2572,7 @@ describe('relay init message injection', () => {
   });
 
   it('restores crossSessionInbound on every Claude login the core changed', async () => {
-    installedProbe();
+    installedRelayNode();
     const own = path.join(toolHome, '.claude', 'settings.json');
     const work = path.join(toolHome, '.claude-work', 'settings.json');
     const chosen = path.join(toolHome, '.claude-mine', 'settings.json');
@@ -2377,7 +2610,7 @@ describe('relay init message injection', () => {
   }
 
   it("puts back each login's own crossSessionInbound when its record cannot be saved", async () => {
-    installedProbe();
+    installedRelayNode();
     const logins = twoClaudeLogins();
     const core = fakeCore({
       running: true,
@@ -2392,7 +2625,7 @@ describe('relay init message injection', () => {
   });
 
   it("puts back each login's own crossSessionInbound on a switch to MCP", async () => {
-    installedProbe();
+    installedRelayNode();
     const logins = twoClaudeLogins();
     const core = fakeCore({
       running: true,
@@ -2408,7 +2641,7 @@ describe('relay init message injection', () => {
   });
 
   it("puts back each login's own crossSessionInbound when Claude's delivery is rolled back", async () => {
-    installedProbe();
+    installedRelayNode();
     const logins = twoClaudeLogins();
     const core = fakeCore({
       running: true,
@@ -2423,7 +2656,7 @@ describe('relay init message injection', () => {
   });
 
   it('stops without adding MCP when a failed tool cannot be rolled back', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore({
       running: true,
       settings: { auto_activate: true },
@@ -2458,7 +2691,7 @@ describe('relay init message injection', () => {
   });
 
   it('falls back to the MCP server when the core cannot be started', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const { run, logs } = setup({
       ...core.deps,
@@ -2475,7 +2708,7 @@ describe('relay init message injection', () => {
     'says so when an earlier MCP entry could not be removed',
     async () => {
       await setup().run('--tools', 'claude', '--delivery', 'mcp', '--scope', 'project');
-      installedProbe();
+      installedRelayNode();
       fs.chmodSync(project, 0o555);
       try {
         const { run, logs } = setup(fakeCore().deps);
@@ -2496,40 +2729,51 @@ describe('relay init message injection', () => {
     expect(mcpJson().mcpServers).toHaveProperty('agent-relay');
   });
 
-  it('downloads, verifies and installs the pinned core from its probe-v release', async () => {
-    const asset = `agent-relay-probe-${PROBE_VERSION}-linux-x64`;
-    const url = `https://github.com/AgentWorkforce/relay/releases/download/probe-v${PROBE_VERSION}/${asset}`;
-    const body = new TextEncoder().encode('#!/bin/sh\necho agent-relay-probe\n');
-    const digest = createHash('sha256').update(body).digest('hex');
-    const downloadProbe = vi.fn(async (requested: string) => {
-      if (requested === url) return body;
-      if (requested === `${url}.sha256`) return new TextEncoder().encode(`${digest}  ${asset}\n`);
-      throw new DownloadHttpError(requested, 404);
-    });
-    const core = fakeCore();
-    const probeVersion = vi.fn((binary: string) => (binary.endsWith('.tmp') ? PROBE_VERSION : undefined));
-    const { run, logs } = setup({ ...core.deps, downloadProbe, probeVersion });
-    await run('--tools', 'claude');
-    expect(downloadProbe).toHaveBeenCalledWith(url, expect.anything());
-    expect(fs.readFileSync(path.join(home, 'bin', 'agent-relay-probe'))).toEqual(Buffer.from(body));
-    expect(logs.join('\n')).toContain(`Installed agent-relay-probe v${PROBE_VERSION}`);
-    expect(core.deps.startCore).toHaveBeenCalledTimes(1);
+  it('keeps the MCP route when the CLI release version is unavailable', async () => {
+    const { run, logs, deps } = setup({ cliVersion: undefined });
+    await run('--tools', 'claude', '--scope', 'project');
+    expect(deps.downloadRelayNode).not.toHaveBeenCalled();
+    expect(logs.join('\n')).toContain('Message injection is not available (the CLI version is unavailable)');
+    expect(mcpJson().mcpServers).toHaveProperty('agent-relay');
   });
 
+  it.each(['16.0.0', '16.1.0-next.6'])(
+    'downloads and verifies the core from CLI release v%s',
+    async (cliVersion) => {
+      const asset = `agent-relay-node-${cliVersion}-linux-x64`;
+      const url = `https://github.com/AgentWorkforce/relay/releases/download/v${cliVersion}/${asset}`;
+      const body = new TextEncoder().encode('#!/bin/sh\necho agent-relay-node\n');
+      const digest = createHash('sha256').update(body).digest('hex');
+      const downloadRelayNode = vi.fn(async (requested: string) => {
+        if (requested === url) return body;
+        if (requested === `${url}.sha256`) return new TextEncoder().encode(`${digest}  ${asset}\n`);
+        throw new DownloadHttpError(requested, 404);
+      });
+      const core = fakeCore();
+      const relayNodeVersion = vi.fn((binary: string) => (binary.endsWith('.tmp') ? cliVersion : undefined));
+      const { run, logs } = setup({ ...core.deps, cliVersion, downloadRelayNode, relayNodeVersion });
+      await run('--tools', 'claude');
+      expect(downloadRelayNode).toHaveBeenCalledWith(url, expect.anything());
+      expect(fs.readFileSync(path.join(home, 'bin', 'agent-relay-node'))).toEqual(Buffer.from(body));
+      expect(logs.join('\n')).toContain(`Installed agent-relay-node v${cliVersion}`);
+      expect(core.deps.startCore).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('refuses a core whose checksum does not match, and uses the MCP server', async () => {
-    const downloadProbe = vi.fn(async (requested: string) =>
+    const downloadRelayNode = vi.fn(async (requested: string) =>
       requested.endsWith('.sha256') ? new TextEncoder().encode(`${'0'.repeat(64)}  x\n`) : new Uint8Array([1])
     );
     const core = fakeCore();
-    const { run, logs } = setup({ ...core.deps, downloadProbe });
+    const { run, logs } = setup({ ...core.deps, downloadRelayNode });
     await run('--tools', 'claude');
-    expect(fs.existsSync(path.join(home, 'bin', 'agent-relay-probe'))).toBe(false);
+    expect(fs.existsSync(path.join(home, 'bin', 'agent-relay-node'))).toBe(false);
     expect(core.deps.startCore).not.toHaveBeenCalled();
     expect(logs.join('\n')).toMatch(/Message injection is not available \(SHA-256 mismatch/);
   });
 
   it('guided: shows the injection routes, asks no scope, and proceeds', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const script = scriptedPrompter([['claude'], true]);
     const { run } = setup({ ...core.deps, isInteractive: () => true, prompter: () => script.prompter });
@@ -2545,8 +2789,8 @@ describe('relay init message injection', () => {
 
 /**
  * The `skills` CLI as `add --global --copy` runs it: one copy per agent's
- * global skills folder (Codex, OpenCode and Pi share ~/.agents/skills) and
- * the skill's entry in its lock file.
+ * global skills folder (Codex, OpenCode, Pi and Cursor share
+ * ~/.agents/skills) and the skill's entry in its lock file.
  */
 function fakeSkillsCli(status = 0, lockFile?: string) {
   const dirs: Record<string, string> = {
@@ -2554,6 +2798,7 @@ function fakeSkillsCli(status = 0, lockFile?: string) {
     codex: path.join(toolHome, '.agents', 'skills'),
     opencode: path.join(toolHome, '.agents', 'skills'),
     pi: path.join(toolHome, '.agents', 'skills'),
+    cursor: path.join(toolHome, '.agents', 'skills'),
     grok: path.join(toolHome, '.grok', 'skills'),
     devin: path.join(toolHome, '.config', 'devin', 'skills'),
   };
@@ -2613,7 +2858,7 @@ function toolHomeTree(): string[] {
 
 describe('relay init messaging skill', () => {
   it('installs the pinned skill globally for each injected tool, records it, and --uninstall removes exactly that', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     const { run, logs } = setup({ ...core.deps, runSkillsCli: skills.run });
@@ -2666,8 +2911,24 @@ describe('relay init messaging skill', () => {
     expect(fs.existsSync(path.join(home, 'local', 'core-settings.json'))).toBe(false);
   });
 
+  it("records Cursor's copy in the shared ~/.agents/skills, and --uninstall removes it", async () => {
+    installedRelayNode();
+    const core = fakeCore({ running: true, settings: { auto_activate: true } });
+    const skills = fakeSkillsCli();
+    const { run, logs } = setup({ ...core.deps, runSkillsCli: skills.run });
+    await run('--tools', 'cursor');
+
+    const copy = path.join(toolHome, '.agents', 'skills', RELAY_SKILL_NAME);
+    expect(logs.join('\n')).toContain(`✓ Agent skill        installed ${RELAY_SKILL_NAME} for Cursor`);
+    const record = JSON.parse(fs.readFileSync(path.join(home, 'local', 'core-settings.json'), 'utf8'));
+    expect(record.relaySkill.copies).toEqual([expect.objectContaining({ path: copy, ref: RELAY_SKILL_REF })]);
+
+    await setup(core.deps).run('--uninstall');
+    expect(fs.existsSync(copy)).toBe(false);
+  });
+
   it('installs without asking anything, even in a terminal, and prints one line', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     const script = scriptedPrompter([]);
@@ -2684,7 +2945,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('leaves a copy that was there before init, and installs only where there is none', async () => {
-    installedProbe();
+    installedRelayNode();
     const own = path.join(toolHome, '.claude', 'skills', RELAY_SKILL_NAME, 'SKILL.md');
     fs.mkdirSync(path.dirname(own), { recursive: true });
     fs.writeFileSync(own, 'my own copy\n');
@@ -2710,7 +2971,7 @@ describe('relay init messaging skill', () => {
   });
 
   it("removes every folder its install created, even where a folder above holds the person's files", async () => {
-    installedProbe();
+    installedRelayNode();
     const state = path.join(toolHome, 'xdg', 'state');
     const core = fakeCore();
     const skills = fakeSkillsCli(0, path.join(state, 'skills', '.skill-lock.json'));
@@ -2727,7 +2988,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps recording what an --uninstall in another environment could not reach', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     const claudeDir = path.join(toolHome, 'claude-config');
@@ -2754,7 +3015,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('tracks each lock file it wrote when the state folder differs between runs', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     const under = (name: string) => {
@@ -2781,7 +3042,7 @@ describe('relay init messaging skill', () => {
   });
 
   it("takes this run's copies back out when the record cannot be saved", async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     const settings = path.join(home, 'local', 'core-settings.json');
@@ -2799,7 +3060,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('names what it could not take back out when the record cannot be saved', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     const settings = path.join(home, 'local', 'core-settings.json');
@@ -2823,7 +3084,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('replaces a shared lock file in one step, keeping its mode and leaving no temporary file', async () => {
-    installedProbe();
+    installedRelayNode();
     const lock = path.join(toolHome, '.agents', '.skill-lock.json');
     fs.mkdirSync(path.dirname(lock), { recursive: true });
     fs.writeFileSync(lock, JSON.stringify({ version: 3, skills: { other: { ref: 'x' } } }), { mode: 0o640 });
@@ -2837,7 +3098,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('says no copies were added when the install failed and the record cannot be saved', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const settings = path.join(home, 'local', 'core-settings.json');
     const blocked: RunSkillsCli = () => {
@@ -2852,7 +3113,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps a link to the lock file a link, and restores the entry in its target', async () => {
-    installedProbe();
+    installedRelayNode();
     const target = path.join(toolHome, 'dotfiles', 'skill-lock.json');
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, JSON.stringify({ version: 3, skills: { other: { ref: 'x' } } }));
@@ -2868,7 +3129,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps the lock file mode under a restrictive umask', async () => {
-    installedProbe();
+    installedRelayNode();
     const lock = path.join(toolHome, '.agents', '.skill-lock.json');
     fs.mkdirSync(path.dirname(lock), { recursive: true });
     fs.writeFileSync(lock, JSON.stringify({ version: 3, skills: { other: { ref: 'x' } } }));
@@ -2886,7 +3147,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps the copies a parallel relay init recorded while it ran', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'codex');
@@ -2909,7 +3170,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('puts a refreshed copy back when the record cannot be saved', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     skills.write('old\n');
@@ -2933,7 +3194,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps recording a copy or lock it could not read on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'codex');
@@ -2965,7 +3226,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps a saved refresh when its backup cannot be deleted', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     skills.write('old\n');
@@ -2990,7 +3251,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('removes the other copies and keeps recording one it could not remove', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'claude,codex');
@@ -3012,7 +3273,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps a copy with a file added after init on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'codex');
@@ -3023,7 +3284,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('retries a refresh that failed, and refreshes each copy by its own ref', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'claude,codex');
@@ -3054,7 +3315,7 @@ describe('relay init messaging skill', () => {
   });
 
   it("puts back the person's own lock entry that the install replaced", async () => {
-    installedProbe();
+    installedRelayNode();
     const lock = path.join(toolHome, '.agents', '.skill-lock.json');
     fs.mkdirSync(path.dirname(lock), { recursive: true });
     const own = { source: 'AgentWorkforce/skills', ref: 'their-ref' };
@@ -3068,7 +3329,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('never removes a folder outside the skills folders, whatever the record says', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'codex');
@@ -3084,7 +3345,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('finishes init with a warning when the skills state folder cannot be read', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     const blocked = path.join(toolHome, 'state-is-a-file');
@@ -3101,7 +3362,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps a copy changed after init on --uninstall', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'codex');
@@ -3114,7 +3375,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('warns and finishes init when the skill cannot be installed, recording nothing', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli(1);
     const { run, logs } = setup({ ...core.deps, runSkillsCli: skills.run });
@@ -3135,7 +3396,7 @@ describe('relay init messaging skill', () => {
   });
 
   it('keeps the skill on --uninstall --scope project, like injection', async () => {
-    installedProbe();
+    installedRelayNode();
     const core = fakeCore();
     const skills = fakeSkillsCli();
     await setup({ ...core.deps, runSkillsCli: skills.run }).run('--tools', 'codex');
@@ -3223,43 +3484,6 @@ describe('relay init outside a project', () => {
     } finally {
       fs.rmSync(userHome, { recursive: true, force: true });
     }
-  });
-});
-
-describe('relay init --uninstall and the command-line copy of the core', () => {
-  const copyPath = () => path.join(toolHome, '.local', 'bin', 'agent-relay-probe');
-  const corePath = () => path.join(home, 'bin', 'agent-relay-probe');
-  function place(file: string, bytes: string): void {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, bytes, { mode: 0o755 });
-  }
-
-  it('removes ~/.local/bin/agent-relay-probe when it is a copy of the core relay init installed', async () => {
-    place(corePath(), 'core 15.0.3');
-    place(copyPath(), 'core 15.0.3');
-    const { run, logs } = setup();
-    await run('--uninstall');
-    expect(fs.existsSync(copyPath())).toBe(false);
-    expect(fs.existsSync(corePath())).toBe(true);
-    expect(logs.join('\n')).toContain(`removed the copy a core relay init started left at ${copyPath()}`);
-  });
-
-  it("leaves any other build there (the desktop app's), a link, and a partial uninstall alone", async () => {
-    place(corePath(), 'core 15.0.3');
-    place(copyPath(), 'desktop core 16.0.0');
-    await setup().run('--uninstall');
-    expect(fs.readFileSync(copyPath(), 'utf8')).toBe('desktop core 16.0.0');
-
-    fs.rmSync(copyPath());
-    fs.symlinkSync(corePath(), copyPath());
-    await setup().run('--uninstall');
-    expect(fs.lstatSync(copyPath()).isSymbolicLink()).toBe(true);
-
-    fs.rmSync(copyPath());
-    place(copyPath(), 'core 15.0.3');
-    await setup().run('--uninstall', '--scope', 'project');
-    await setup().run('--uninstall', '--tools', 'claude');
-    expect(fs.existsSync(copyPath())).toBe(true);
   });
 });
 

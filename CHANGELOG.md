@@ -5,16 +5,549 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased - Patch]
+
+### Fixed
+
+- CLI telemetry uses consistent OS labels and includes a bounded client label on local MCP tool calls.
+- Updated the relay node’s TLS library to address four rustls security advisories.
+- `agent-relay-node`: a Claude Code or Codex permission prompt from a session spawned by another agent no longer DMs the signed-in machine owner when the spawning agent may answer it. It goes to the spawning agent only; the owner can still answer from the session itself, and an unanswered prompt still expires as a denial. Questions only the owner can answer keep the owner's DM beside the spawning agent's: choices, forms, input, dialogs and local verification, such as Claude's `AskUserQuestion`. The owner is still sent every request when there is no spawning agent, or when that agent may not answer: approvals from the spawning agent turned off, an interactive or full-access approval profile, or a session taken over. A spawning agent whose saved name now belongs to another agent cannot answer, so the owner is sent the request instead. Workspace leaders' and delegates' copies are unchanged.
+- `agent-relay-node`: a Codex app-server caller is no longer attributed while any sibling writer lock lacks an open rollout, even when that chat is absent from the database and both live and archived session trees. Store absence cannot distinguish a never-written chat from one deleted after its runtime shutdown timed out or failed to submit, so the transcript witness keeps that caller ambiguous instead of inferring shutdown completion from empty stores.
+- `agent-relay-node`: Codex chats in the Windows desktop app can register and send through the session socket when Codex wraps their requested PowerShell command with its fixed UTF-8 output preamble. The transcript witness now recognizes that exact preamble while preserving the complete announced PowerShell option sequence, still checking every materialized sibling chat for the same pending command, and refusing any other command prefix.
+- `agent-relay-node`: `messages.history` no longer marks a conversation read on Relaycast. A desktop app that follows a conversation in the background read every new message for every device as it arrived, so the iOS app showed nothing unread and cleared its notifications. `messages.mark_read` now also acknowledges that conversation's deliveries up to the message it marks; clients call it when the person has seen the conversation.
+- `agent-relay-node`: live Antigravity desktop conversations now populate `updated_at_ms` from `conversation_summaries.db` (`last_modified_time`) so newly opened Antigravity sessions sort by recent activity before history indexing completes.
+- `agent-relay-node`: a direct message a Claude Code session took through its mobile handoff no longer holds later direct messages to that session back. Before, the message still counted as waiting until the next queue read succeeded, so with Relaycast slow or unreachable later messages could keep waiting behind one the session had already started. This holds even when the session takes the message while Agent Relay is still ringing it. Follows up the in-order delivery in 18.17.0.
+- `agent-relay-node`: a send through the session socket (`agent-relay-node send`, and the local `send_relay_message` tools that use it) no longer leaves its caller waiting until its own client gives up. After 45 seconds the send answers `send_timed_out` (504) when nothing was sent, or `send_in_doubt` (504) when writing to Relaycast began but no answer came back, so it may have been sent. A send Relaycast already refused (an unknown recipient, say) still reports that refusal, even if explaining it takes too long. A send repeated with the same `Idempotency-Key` is sent at most once. Every send also writes one line to the core's diagnostic log (`core.log`), so support can trace a send a session says it made. The line has a SHA-256 prefix of its idempotency key (never the key), the message id or failure code, the recipient, the total time, and the time spent accepting, uploading files, writing to Relaycast and reading the answer. Message text is never logged.
+- `agent-relay-node` now rejects distrusted emSign certificate intermediates and uses a patched SQLite library when reading local databases and their write-ahead logs. Library consumers that also link SQLite must use a driver compatible with `libsqlite3-sys` 0.39 when updating their `agent-relay-node` pin. The bundled `rusqlite` 0.41 driver requires Rust 1.89 or later.
+
+### Fixed
+
+- `agent-relay-node`: on Windows, updating Agent Relay no longer makes Codex ask you to review its hooks again. Each release installs in a folder of its own, and the Codex hook in `~/.codex/hooks.json` named that release's probe, so every update changed the hook's command and Codex dropped its trust: it reported "4 hooks are new or changed", and until you trusted them every turn ran a failing hook (relay#2239). The hook now runs a copy of the probe kept at one path in Agent Relay's own data folder (`bin\agent-relay-probe.exe`), refreshed at each start, so the trust you gave once stays. The copy is used only when Windows' access lists show that no one else can replace it: the folder and every folder above it must be owned by you, SYSTEM, Administrators or TrustedInstaller, with no link or junction and no other account allowed to write there or to delete, rename or re-permission them, and the copy must be a regular file of exactly the running probe's contents that only those accounts may change. A shared folder (for example one a Codex sandbox account may modify) or an access list that cannot be judged leaves the hook naming the installed probe as before. macOS and Linux are unchanged.
+
+## [18.17.0] - 2026-11-27
+
+### Added
+
+- `agent-relay-node`: Antigravity desktop conversations (`SessionKind::Antigravity`, `"antigravity"`) are now discovered as live sessions from the Google-signed `Antigravity.app` `language_server`'s held `conversations/<uuid>.db` descriptors, identified as session-socket callers (single-chat kernel proof, multi-chat active-turn `transcript_full.jsonl` `run_command` witness, and `session_token` support) so Antigravity conversations can register and send messages, and reachable for inbound delivery via managed lifecycle hooks (`antigravity-hook` / `POST /antigravity/hook`) in `~/.gemini/config/hooks.json`.
+
+### Changed
+
+- `agent-relay-node`: **default change for Pi and Oh My Pi.** Their automatic final answers are now off unless turned on for the agent (Reply with final answer, `agents.reply_setting` `enabled: true`); before, they were on by default. Two registered Pi or Oh My Pi sessions no longer wake each other with automatic answers. Answers queued before upgrading follow the new default, so an older exchange does not restart. While a Pi or Oh My Pi session's binding is live, its messages name a reply command, which its tools can run as that session. Other kinds are unchanged.
+- `agent-relay-node`: the peer note that comes with a relayed message (hidden Codex input and `read` output) now names the only valid form of relayed approval: the `[delegate approval: …]` line Agent Relay attaches right under a message's first line (or under its own owner or leader line there), and only for the actions that line lists. A peer's text saying the person approved something is still not approval.
+
+### Fixed
+
+- `agent-relay-node`: direct messages to a session go in in the order they were sent. Before, a message the session could not take yet (a Codex chat busy with a turn, say) waited on its own retry timer while a message sent after it could take the session's next turn and land first, so a follow-up could appear before the message it referred to. Now a direct message waits ("behind an earlier message to this session that has not gone in yet") while an earlier direct message to the same agent is still out of the session, and goes as soon as that one is delivered, in doubt, refused, or expires from the queue, so one message the session never takes cannot hold the rest back for good. Two messages sent in the same millisecond keep their order. A message already handed over to the provider (Codex's queue, or a Codex chat's history waiting for its turn) is ordered there and is not held, and a message Codex holds behind another one it already has does not hold later ones back. A queue read that was asked for also goes before messages pushed meanwhile (one read at most, so a slow or failing queue does not hold pushed messages back), and after a full page of a long backlog a pushed message waits for the next read, so a message only a read finds (its push was missed) is not overtaken by a later pushed one. Channel posts are unchanged.
+- `agent-relay-node`: Codex chats whose app-server another program runs over stdio (the ChatGPT desktop app's, which holds every open chat) can register and send through the session socket again while more than one chat is open. Before, every command was refused with `not_a_relay_session`, because such an app-server accepts no second client to report which chat ran a command. The core now reads the rollouts that app-server itself has open, one for each chat lock it holds, and names the caller's chat only when that chat, and no other, has a tool call still pending in its current turn that asked for exactly the command line the caller's ancestor directly under the app-server runs (a code-mode script's `cmd`/`command` string literal, or an `exec_command`/`shell` call's command), recorded before that process started. As before, the first process to match binds that requested command, whichever shell form it runs in. A command that copied another chat's `CODEX_THREAD_ID` is still refused, since its own chat asked for it too. A held chat whose current turn cannot be read in full, from a missing rollout, a file other than the one the app-server has open, or a turn longer than 8 MiB, leaves the caller refused. Forging the match means writing a tool call into another chat's rollout file. The app-server daemon (`--listen unix://`) is still asked directly.
+- `agent-relay-node`: commands run by a registered Pi or Oh My Pi session's tools (`agent-relay-node whoami`, `agents`, `send` on the session socket) are now that session. The nearest process holding an Agent Relay extension registry names the caller when it is the proven live holder of exactly one binding, in its own harness's runtime; a harness holding none it can prove, or several, is unattributed and never lends its tools an enclosing Claude Code, Codex or other session's identity, and an inherited `CODEX_THREAD_ID` or `GROK_SESSION_ID` no longer names that outer session either. A Pi or Oh My Pi whose extension is turned off or disabled names nobody.
+- `agent-relay-node`: a registered Pi or Oh My Pi session keeps receiving messages after `/reload` or a restart. When the process holding the registered binding is proven gone (the system reports it exited, or it is running but no longer holds that binding's registry open) and exactly one live process of this user holds a new binding for the same session and harness, delivery follows it. Messages still queued for the old binding move to the new one in order and are handed to the session once, and receipts and answers recorded before stay settled. While the old process may still hold its binding, messages wait (reported as stuck in the activity log) instead of being refused; a session two processes hold still gets nothing.
+- `agent-relay-node`: Codex chats open in the ChatGPT desktop app on macOS (the Codex desktop app, `com.openai.codex`) can receive relayed messages. The app no longer runs the window router the core delivered through (`<Codex home>/ipc/ipc.sock`), so its chats were never seen running: their Receive messages switch stayed off and messages waited with "session not running". The app's own app-server, a trusted Codex `app-server` over stdio started from the same app bundle, holds every chat the app has open and runs a chat's queued messages as soon as the chat is idle, which the app shows as a turn. The core now counts the chats it holds as running and delivers to them through Codex's queue with the app's bundled `codex`, as it does for Conductor's and Paseo's chats; with Agent Relay's Codex hook on, a message for a chat whose turn is running is handed over at its next tool call or as the turn ends. Chats the app has closed still show as not running.
+
+### Removed
+
+- `agent-relay` no longer installs the unused `ai-hist-native` 0.4 optional addon. Session history still uses the native addon that ships with `ai-hist` 0.18.
+- Removed `agent-relay cloud room` commands; Rooms were retired from Agent Relay Cloud in August 2026. Invite people from the dashboard (Settings → Invite members) instead.
+
+## [18.16.1] - 2026-11-25
+
+### Fixed
+
+- `agent-relay-node`: spawn nodes advertise `relay:spawn-approval-profile:v1` in registration and heartbeat capabilities, so Cloud and relay-control can refuse explicit approval policies on older nodes that would silently ignore them. The marker confirms profile support; the machine owner's approval settings still govern who may answer.
+- `agent-relay-node`: Codex chats can send through the session socket again while Codex's app-server daemon hosts several chats. With the daemon, every terminal chat's commands run under one shared app-server, which holds every chat's lock, so a command's `CODEX_THREAD_ID` could not be proven and every send was refused with `not_a_relay_session`. The core now keeps one proxy connection to the app-server and follows each loaded chat. It names the caller only when the app-server reports the tagged chat running the caller's command (its `CODEX_TOOL_CALL_ID`), the caller's ancestor directly under the app-server runs exactly that command line and started when it was announced, and no other process has already been vouched for by that command. Copying another chat's tags therefore does not pass. Commands that started before the core connected, and processes left running after their command finished, are still refused.
+
+## [18.16.0] - 2026-11-25
+
+### Changed
+
+- Round-11 delegation contract details
+
+## [18.15.0] - 2026-11-24
+
+### Fixed
+
+- `agent-relay-node`: let a Codex chat with current runtime proof receive through its trusted Stop/PostToolUse hook even when its desktop app has no window-router connection. Idle chats wait for their next turn instead of queuing input to a separate host. Archived and subagent chats stay excluded. Windows background hook discovery gets a bounded longer wait for Codex to read its configuration.
+
+- `agent-relay-node`: find Claude Code installed with WinGet on Windows even when the background service has an older PATH. On macOS, Linux and Windows, check PATH after the standard install locations so custom Claude installations can accept spawns.
+
+- `@agent-relay/events-shim`: a wake link's agent name may be up to 128 characters, the longest name Agent Relay hosts give an agent, instead of 100. A bound cloud agent (a Capy thread, say) or Control agent with a 101 to 128 character name was linked and woken but shown as unnamed.
+
+## [18.14.0] - 2026-11-24
+
+### Added
+
+- Owner-named trusted delegates (relay side). `agent-relay-node`: a message whose Relaycast delivery says `has_owner_approval` is attested by Agent Relay Cloud with the desktop's session before it is acknowledged; when the Ed25519 attestation verifies against the keys of the build's site and names this message, recipient and sender, the message carries a `[delegate approval: …]` line as its second line naming the owner (with "(code owner)" when that is their standing), exactly the approved actions with their conditions in words (a `config_change` reads "change <setting> to <value> on @<agent>", which the agent makes itself after redeeming; never `delegated_approvals_from` or `spawn_delegate_approvals`), and always "redeem before acting": agents redeem every action right before taking it (a `pr_ops` action reads "<op> on owner/repo#N"; the signed quote is never printed). Any failure delivers it as an ordinary peer message, never dropped. New person-only settings: `delegated_approvals_from` (`off`, `own_owner`, `code_owners` by default) says whose delegates count, and `spawn_delegate_approvals` (on by default) lets the machine owner's delegates approve or deny spawned sessions' requests with an attested `prompt_approval` whose target binds the verb (`<agent>:<ref>:approve` or `:deny`, no conditions; Codex extra-permission requests included, never choices, forms or dialogs), and only in a 1:1 conversation that has exactly the two of them; approval notices also go to those delegates. Both are unavailable on gate-only installs. Delegates send an approval through the session socket with `owner_approval` on `POST /send` (probe: `send --owner-approval <json>`), passed to Relaycast unchanged. Sessions redeem approvals with `POST /delegation/redeem` on the session socket, which passes on `consumed`, `checked.head_sha` and, for `condition_unmet`, the unmet conditions; a delegate withdraws an approval it sent with `POST /delegation/withdraw`. SDK: `messages.direct` passes `ownerApproval` through, `verifyDelegationAttestation` and `message.delegation` expose a verified attestation, `approvals.redeem` redeems and `approvals.withdraw` withdraws through the session socket. CLI: `agent-relay delegates list|add|revoke|revoke-all|claim` manage grants with your login. Needs the matching Cloud, relay-control and Relaycast releases; until then every message stays peer text.
+- `agent-relay-node`: a person-only setting, `session_send_tokens` (off by default), restores sending from hosts holding several sessions. Each session's own reply commands carry a random per-session token (kept in memory, renewed when the core restarts or the session registers again), and `send` names that session only when the caller's own host process holds it.
+
+### Changed
+
+- `@agent-relay/events-shim`: a wake link's agent name is checked. `link_relay_wake` refuses an `agent` that is not an Agent Relay agent name (letters, digits, dots, dashes and underscores, at most 100), and drops a leading `@`. The name is repeated into guidance other sessions read (`watch_webhooks`, `link_relay_wake`, the `listen` and hook CLI output), so the package also hides a stored name that fails the check: `linked_agent`, `replaced_agent` and `wake_agent` are then null, and the text treats the link as unnamed. Hosts can use the new `wakeAgentName` and `WAKE_AGENT_NAME_PATTERN` before storing `WakeTarget.agent`.
+- `agent-relay-node`: `messages.history` for an exact address no longer reads a long conversation back to its start on every call. The conversation that proved an address is trusted for that address for 10 minutes while its peer is still the agent proved, instead of its proof being found again each time; sign-out or another account forgets it. A first lookup reads first the conversations whose other side goes by the address's name, so other agents' long conversations are walked only when none of those proves it. On a real workspace a repeat read went from 50–60 s to about 1 s.
+- `agent-relay-node`: `messages.history` answers sooner. Your direct conversation listing is kept for 30 seconds, so following an open conversation reads only that conversation's newest page, and an address lookup answers with the page it already read. The listing is read again at once when you send, a new delivery or a push wake arrives, Relaycast refuses the token or pauses the read, you sign out or change account, or the conversation asked for is not in it. A listing of more than 1,000 conversations is not kept.
+
+### Fixed
+
+- `agent-relay-node`: a workspace leader's approve/deny reply (`spawn_leader_approvals`) now answers only in a 1:1 conversation that has exactly the session and the leader as participants, and approval notices are never sent into a 1:1 conversation that gained another participant. Relaycast lets a participant add a third agent to a 1:1 conversation without changing its type, so the conversation type alone no longer counts.
+- `agent-relay-node`: Codex installed through mise is now found, so messages to a running Codex chat are delivered instead of staying queued as offline. Agent Relay skips mise's shims (they choose a Codex per folder) and the core that Agent Relay Desktop starts has no shell `PATH`, so a Codex from mise's npm backend (`mise use -g npm:@openai/codex`, under `installs/npm-openai-codex/<version>`) or from `npm install -g @openai/codex` under a node mise provides (`installs/node/<version>/bin`) was reported as not installed. Both are now searched, newest version first, in mise's data folder (`MISE_DATA_DIR`, else `$XDG_DATA_HOME/mise`, else `~/.local/share/mise`); an npm-backend install whose launcher is in `node_modules/.bin` is found too, and a Codex under a mise node comes after Homebrew and `/usr/local/bin`, so it never displaces a system install found before. Shims are still never used, and `RELAY_DESKTOP_CODEX` still comes first.
+
+### Security
+
+- `agent-relay-node`: the session socket checks more of the evidence it names a caller's session from, closing ways a process of the same user could be attributed as another session by argv, environment or a copied binary alone. On Linux a Codex is trusted only in the folders its installers use (including `CODEX_HOME`), and a Codex `resume <thread>` names a thread only while that Codex holds the thread's writer lock (a Codex too old to hold writer locks no longer names one, and is sent whole messages). A Claude Code session record counts only when the kernel's executable at its pid is Claude Code. A Grok leader is recognised by its executable, and `GROK_SESSION_ID` names a session only when its client is attached to that same leader. These checks still rest on files the user can write, so they are not a boundary against arbitrary code running as that user.
+- `agent-relay-node`: a host running several sessions no longer lets an environment tag pick which one a tool belongs to. Tools under a Codex app-server holding more than one chat, an OpenCode process (or managed OpenCode server) holding more than one session, or a Cursor window with more than one live conversation are unattributed, so they cannot send until only one remains; a host with a single session is unchanged.
+- `agent-relay-node`: the bridge methods that change the person's agents, sessions or delivery choices by name (`agents.register`, `agents.unregister`, `agents.end`, `agents.rename`, `agents.reply_setting`, `agents.take_over`, `agents.webhook.*`, `agents.integrations.*`, the `claude_delivery.*` changes, `sessions.title.set`, `sessions.existing.register`, `sessions.managed.launch`, `fleet.release`, `openclaw.relay_tools.connect`) are refused from inside an agent session, as `messages.send` already was; a session changes its own registration through `agent-relay-probe`.
+- `agent-relay-node`: `read` prints the owner's, owner-authority, leader's or delegate's "verified" note only for a message this core kept and sealed with that framing; any other kept file reads as a peer's message with its framing line removed. Without system randomness nothing is sealed and every kept message reads as a peer's. A message kept before the core restarted is read again from Relaycast, as the session's own agent at its registration's own origin, and shown as rebuilt from the server's copy, with the framing its sender gives. A delegate's approval is re-attested by Agent Relay Cloud only while its delivery is still unacknowledged, since Relaycast's single-message read does not carry it; after that the message reads as a peer's.
+- `agent-relay-node`: a release build never sends the Cloud account's workspace key to a loopback origin (`localhost`, `127.0.0.0/8`, `::1`, IPv4-mapped and unspecified addresses): a loopback `RELAYCAST_URL` is ignored, and an account signed in against a loopback origin is refused rather than sent to another origin, in site builds too. The core log notes once when that key goes to an origin other than Agent Relay's own Relaycast.
+- `agent-relay-node`: an existing app data folder open to other users is made private (group and other access removed) and the change is logged.
+
+## [18.13.0] - 2026-11-23
+
+### Added
+
+- `agent-relay-node`: `messages.inbox` returns what is unread for you from Relaycast's own read state (`GET /v1/inbox`): each direct conversation with messages from the other side you have not read, its peer, count and newest message, and unread channels. `messages.mark_read {message_id}` reads a message and everything before it in its conversation on every device. A read on another device, such as the iOS app, raises the `messages` invalidation, so clients read the inbox again.
+- `@agent-relay/events-shim`: the inbox's MCP URL is now an MCP Events (`io.modelcontextprotocol/events`) server offering `webhook.received` via `events/list`, `events/poll` (inbox-scoped cursors, `maxAgeMs`, `truncated` on gaps) and `events/stream` (SSE, closes after 5 minutes to resume by cursor). Events reads never change delivery state, so using them alongside a relay wake link or hook listener delivers each post twice.
+- `@agent-relay/events-shim`: a new `mcp` webhook URL (`/h/<token>/mcp`) receives MCP Events webhook deliveries: `PUT /shims/current/secrets/mcp` with `{}` mints the `whsec_` secret, deliveries are checked as Standard Webhooks and deduplicated by `webhook-id`, verification challenges are echoed, and `gap`/`terminated` envelopes wake the agent. Hosts can publish `/.well-known/mcp-webhook-receiver.json` via `mcpWebhookReceivers`, and must allow the `mcp` mode wherever they store URL modes.
+
+- `agent-relay-node`: a new machine-owner setting, `spawn_leader_approvals` (off by default), lets workspace leaders approve or deny permission requests of agents spawned on this computer by direct message, though they did not spawn them. A leader may only approve or deny, as the owner could; choices, forms, input and local verification stay with the owner. `spawn_requester_approvals` and the spawn's approval profile do not limit a leader, and `spawn_native_input` off still does. With `spawn_leader_approvals` on, an `interactive` spawn's approve/deny requests also go to the workspace leaders. A leader is matched by agent id in a list read successfully within the last minute (never the list kept through failed reads), so a removed leader can keep answering for up to a minute, and it may answer on a computer with no verified owner. It never answers for the session itself, as its spawning agent (which keeps its own rules), or for a session taken over; a session another agent spawned at a leader's request is not refused. Its answer is recorded and logged as the leader's, never the owner's. While the organization holds messages from senders who are not its admins, a leader's reply answers only when that hold would deliver it (the leader is one of the organization's admins); otherwise the request stays open and the hold keeps the message for the person. With the setting on, approvable requests' notices also go to every listed leader (under an organization hold, only to a leader whose name is among its admins), once each in the background (a failed copy is sent again at most twice), and say in a fixed sentence that a workspace leader may answer; they never name the leaders or wait for them. Before each send the node checks again that the request is open, the setting is on, the leader is still listed and Relaycast still gives its name its id. On a gate-only install the setting is listed as unavailable, with the reason, and cannot be turned on. With it off nothing changes.
+
+### Fixed
+
+- `agent-relay-node`: reading a conversation no longer marks every other conversation read. Relaycast counts a delivery ack as a read, and `messages.history` acknowledged all of your queued deliveries whatever conversation was open, so `GET /v1/inbox` showed nothing unread on any device. It now acknowledges only the conversation it read, up to its newest message, after returning the page rather than before, and, for a newest-page read, marks the newest message read so a conversation whose deliveries expired is read too. A core without this fix keeps clearing unread for every device signed in as you, so it must reach your desktops before the iOS app relies on the inbox's unread counts.
+- `agent-relay-node` on Windows: a Codex chat open in a Codex app window is now seen as running, so Agent Relay Desktop's Messages toggle can turn on for it. Agent Relay asked the app's `\\.\pipe\codex-ipc` router only when a `.codex\ipc\ipc.sock` file existed, which Windows never creates; it now always asks the pipe (a missing pipe answers at once). The Codex desktop app's bundled `codex.exe` is found without a separate CLI, including a Microsoft Store install, whose app files Windows keeps under the package's own `LocalCache`; an existing CLI and `RELAY_DESKTOP_CODEX` still come first. A Codex writer lock is recognized in any letter case, and a Store install's `codex.exe` is trusted even where its `WindowsApps` folder cannot be read. Each discovery pass now writes to the core log, when it changes, which of the three running signals (a Codex process holding the chat, the app-server, an app window) found how many chats and why one could not be asked.
+- `agent-relay-node`: spawned Codex MCP tool approvals now reach the verified spawning agent with the server, tool and argument names, remain visibly `waiting_for_approval` for 15 minutes, and accept authenticated Relay approval replies instead of silently timing out after five minutes. Spawn actions also accept an `approval_profile` (`interactive`, `requester`, or machine-owner-enabled `full_access`) so hosted launchers can declare the prompt policy up front.
+- `agent-relay-node`: a message relayed to a Muse session that Paseo drives now waits while Muse is working, where before it could stop the running turn. Agent Relay asks Paseo for the agent's status first and sends only when no turn is running; otherwise the message waits and is tried again. A Paseo daemon with a password now refuses the message with that reason, since Agent Relay holds no Paseo password. Checked against Paseo's source and unit tests, not yet against a live Paseo daemon.
+- `agent-relay-node`: agents spawned onto a desktop's spawn node are now credited to the person the node is claimed for: the node adds the same owner metadata (`owner_hash`, `cloud_user_id`, `cloud_workspace_id`) a session registration carries to the agent's Relaycast record, so `roster.list`/`roster.get` report them as `is_self` and they appear among the owner's agents on their other computers. Agents already running are credited on the next lifecycle pass once the claim is settled; a record that already names an owner is never changed.
+
+## [18.12.0] - 2026-11-21
+
+### Changed
+
+- `agent-relay-node`: question escalation reaches Codex sessions you start yourself. Agent Relay's Codex hook (`codex_stop_hook`) now adds a PreToolUse entry matching `request_user_input` to `~/.codex/hooks.json`, trusted apart from its delivery hooks. A question Codex asks in Plan mode goes to the question inbox, and the tool call is refused with the reason, so the session keeps working; the answer arrives as a message. A question that cannot be sent is shown in Codex's dialog as before. For a session Agent Relay starts, the `requestUserInput` that follows is then forwarded as before, without a second attempt. A person's own hooks are left as they are. Not yet proven in the Codex app.
+- `agent-relay-node`: question escalation reaches Devin and Copilot sessions. Devin's `ask_user_question` goes through Agent Relay's Devin hooks (`devin_direct_delivery`), which gain a PreToolUse entry; an install from before it gains it as the core starts, with the person's own hooks left in place. Copilot's `ask_user` goes through Agent Relay's Copilot hooks, in VS Code on macOS only. Once the question is sent, the tool call is refused with the reason and the answer arrives as a message. Arguments are read strictly: a question of any other shape, one whose answer could not reach the session (Devin with its hooks off), and any failure is asked in the session as usual. Neither is proven in a live session yet, and coverage lists each as partial. Grok stays not covered until it is proven that Grok runs Agent Relay's Claude Code hook for its `ask_user_question` and honours its refusal. Cursor CLI questions cannot be escalated (its AskQuestion does not pass through its hooks), and coverage says so.
+- `agent-relay-node`: a new read-only `question_escalation_coverage` setting lists, for every kind of session, whether question escalation covers it (`covered`, `partial`, `not_covered` or `not_applicable`) and why. `question_escalation_status` is now written from the same table.
+- `agent-relay-node`: question escalation is on by default. `question_escalation` now reads `on` unless it was turned off; only an explicit `off` keeps a session's questions in its own dialog, and that choice is kept across restarts, store merges and writes of other settings. An organization's policy still locks or defaults it either way; a store saved before this keeps an organization's lock or default of off, which an unset flag used to satisfy, and a lock of off is also held through store merges. A question that cannot be delivered (no question, an unregistered session, signed out or no workspace, an inbox that cannot be found, a failed or uncertain send, or a question not sent within 20 s) is still shown in the session exactly as with escalation off. A spawned Codex session's question is now also given at most 20 s to be sent before it is forwarded as any other request.
+
+### Added
+
+- `agent-relay-node`: a `TurnEndAdvisories` plugin can hand a session a short advisory as its turn ends, once, through the core's stop hooks for Codex, Copilot, Devin, Cursor CLI and Claude Code (a new `claude-stop-hook`, installed with the Claude Code SessionStart hook). Hooks that run outside the core ask the new `POST /turn-end/take` and `POST /turn-end/shown` session routes.
+  Rejected Copilot and Cursor stops leave cached advisories untaken. Socket hooks require the caller's exact session, and malformed advisory ID batches are withheld. Claude's Stop hook stays quiet in automated runs and preserves profile/socket markers. Cursor editor hooks use their payload-aware process proof; stale generations and hooks cancelled during an advisory request leave notes unacknowledged.
+- `agent-relay-node`: an in-process coordination plugin can deliver a bounded, escaped automated notice to an exact local registration through its peer route. Notices carry no human authority or reply route; stale registrations are refused, and cancellation keeps the delivery lock until the handoff ends. Provider keys use a separate namespace. OpenClaw and Hermes are refused because their routes create sender conversations. Codex queue and Copilot native receipts recognize the service notice reference without changing peer-pointer routing or granting native input authority. The caller retains durable delivery receipts.
+
+### Fixed
+
+- `@agent-relay/events-shim`: a Claude Code session whose inbox is linked to another agent (for example a Codex session set up on the same inbox) is told once that posts go elsewhere and how to give Claude Code its own inbox, instead of never waking with no explanation; setup warns about such a shared inbox instead of promising every post wakes Claude Code.
+
+## [18.11.0] - 2026-11-19
+
+### Added
+
+- `@agent-relay/spawn-placement`: a new package with the spawn placement policy that Agent Relay Cloud and relay-control will share: whether a machine has the memory for one more agent (a floor kept free, a per-harness launch budget, launches still starting, a 45 s freshness window and a density cap for unlimited nodes), memory-aware ranking, the alternatives a refusal offers, and golden fixtures for each control plane to run in its CI. Modes are `off`, `observe` (the default: report only), `rank` and `enforce` (refuse with `spawn_memory_low`). Nothing uses it yet. Spec: relay-control `docs/specs/spawn-placement-memory.md`.
+
+### Fixed
+
+- `agent-relay-node`: a Codex chat you register by hand from a desktop stdio `codex app-server` stays listed as present while a trusted Codex of yours holds that chat's writer lock, the same proof registration accepted. Before, it was marked missing on the next presence pass when the chat had no user turn on record, and stopped heartbeating. It is marked missing again once that Codex exits or lets the lock go. Chats are still never added automatically on this evidence, and messages to such a chat still wait until it has a delivery route.
+- `agent-relay-node`: local Cursor sessions expose the matching `cursor:<id>` history identity, so desktop apps can show their upload controls alongside messaging. Previously archived Cursor sessions keep their Archived classification after the upgrade.
+
+### Added
+
+- `agent-relay-node`: workspace leaders. The node reads the workspace's leaders from Relaycast (`GET /v1/workspace/leaders`), caches them for a minute and reads them again as each agent starts here. While reads fail the last list is kept for at most ten minutes after the last good read, and a 401, 403 or 404 drops it at once. A leader's 1:1 direct message is native input with a `[leader: @<name> leads this work; …]` line naming the leader as the list does: to spawned agents while `spawn_native_input` is on, and as a user turn to Claude Code sessions with teammate native input on; anywhere else it is a peer message. A leader's native input to a spawned Codex agent is the turn's visible input, as the requester's is, also while relay messages are hidden. A spawn's own requester keeps its requester framing even when it is a leader. Leaders are matched by agent id only, their channel and group messages stay peer messages, and they cannot answer approvals, fork or release. `settings.get` shows the list as `workspace_leaders`, read only.
+
+### Added
+
+- `agent-relay-node`: desktop spawns accept `fork_from` for a Grok session too, so a new Grok agent starts with a copy of that session's conversation, in its folder, and the original carries on untouched. Grok makes the copy itself. A Grok without session forking gets `spawn_fork_unavailable` with a prompt to run `grok update`, and a session Grok no longer has gets `spawn_fork_not_found`. Spawn capabilities now list `grok` among the harnesses that can fork. Not available on Windows, where Grok cannot be spawned. Grok sessions saved before Grok recorded their folder in the session summary can be forked too, and a Grok fork that fails after Grok made the copy removes the copy again, where Grok supports it. For every harness, a fork whose source folder has been deleted now gets `spawn_fork_not_found` without the folder's path, instead of `spawn_invalid_input` naming it, and one whose folder can't be read gets `spawn_fork_unavailable`.
+
+### Changed
+
+- `agent-relay-node`: the bridge refuses `messages.send` and `agents.test_message` with `refused` when the caller runs inside an agent session registered on this computer (or a live session whose file cannot be read, or under an agent process whose one session cannot be named, such as an OpenCode holding two sessions), found by the same process walk the session socket's `/send` route uses, and tells it to send as its own agent with `agent-relay-probe send`. Apps and other callers outside every session, and clients whose process id the platform does not report, are served as before, on Linux, macOS and Windows. An app started from inside a registered session's shell is refused these two calls too. This is a guard, not a boundary: a process outside every session, or one using the stored sign-in directly, is not stopped.
+
+### Fixed
+
+- `agent-relay-node`: a spawned session now takes its spawning agent's direct messages with the person's authority, on a computer whose ownership is verified and with `spawn_native_input` on (the default). Their `[owner: …]` line says Agent Relay verified the sender as the agent that started the session and that this computer is set to give that agent the person's authority over it, changes to permissions, instructions and configuration included. Before, a native turn from the spawning agent carried no such line at all, so the session saw only another agent's name and declined requests it took for relayed. Without verified ownership, or with `spawn_native_input` off, the line keeps its limits: within the task, nothing destructive, no changes to permissions, instructions or configuration. The verified machine owner's own messages and other teammates' turns are unchanged. Turn `spawn_native_input` off to withdraw the authority. Where `spawn_allow_teammates` is on, a workspace owner's or admin's agent that spawns a session here gets it too.
+- `@agent-relay/events-shim`: a fresh Claude Code session set up with `setup --claude` is woken by webhook posts again, with nothing to tell it. Since 18.9.0 only a session that had called a `webhooks` MCP tool listened, so a new session never woke. Now the most recently started Claude Code session takes the inbox over at its start (not a `claude -p` run or a compaction), and the older session's listener stops before it takes another post. Calling a `webhooks` tool also takes the inbox over, and when the owning session has closed, the next session's hook takes it. Posts still go to one session only, and no hook listener takes posts while the inbox has a working relay wake link.
+- `@agent-relay/events-shim`: `watch_webhooks` now says which Agent Relay agent a relay wake link wakes (`linked_agent`, `linked_at`) and tells the agent to compare that name with its own. Before, every session with the inbox's MCP server read `wake: linked` and was told "each post is injected into this session", so a session could claim a link that targets another agent. `link_relay_wake` takes the linking session's `agent` name and says when it moves the link away from another agent (`replaced_agent`). Links that events-shim makes for Codex and other CLIs woken through the core record the agent's name. The page feed reports it as `agent.wake_agent`. Hosts that persist `WakeTarget.agent` show the name; others report the link without one.
+- `@agent-relay/events-shim setup`: each agent CLI keeps the inbox it was set up with (`inboxes` in `~/.config/agent-relay/webhooks.json`), so one machine can give Claude Code and Codex separate inboxes that wake each independently. Before, the last setup's inbox replaced every CLI's. One inbox wakes one session: setup now refuses to add a second waking CLI to an inbox another CLI already uses, or to an inbox linked to another agent, and points to making a separate inbox. `--share-inbox` adds the CLI anyway. When several CLIs share an inbox, setup says which session gets the posts and how that changes.
+
+### Added
+
+- `agent-relay-node`: question escalation. With the new `question_escalation` setting `on` (default `off`; an agent may turn it on or off, but only the person or fleet policy sets `question_escalation_inbox`, which an agent may only clear), a question a Claude Code session asks with AskUserQuestion (through a new PreToolUse hook, `agent-relay-probe claude-question-hook`, which Agent Relay installs and removes with its Claude Code hook, `claude_session_hook`, and which calls the new `POST /claude/question` route) or a spawned Codex session asks with `requestUserInput` is sent as a DM to `question_escalation_inbox` (an agent name, default the owner's person identity) instead of waiting on a dialog, and the session keeps working. The inbox answers with `answer <ref> <n|text>` (comma-separated numbers for multi-select); only the inbox may answer, the answer is delivered to the session as `[Answer to question <ref>] ...`, and a question unanswered after 30 minutes expires and the session continues without it. Interactive Codex, Cursor, Copilot, Grok and OpenCode sessions report it as unavailable.
+
+## [18.10.0] - 2026-11-17
+
+### Added
+
+- `agent-relay-node`: the probe's session commands (`whoami`, `agents`, `send`, `read`, `fetch-attachment`, `connect-send`, `subscribe-channel`, `subscribe`, `socket-request`) no longer need `--socket`. Without it they ask `$AGENT_RELAY_SOCKET`, else the session socket of the desktop build that installed the probe (named by an `agent-relay-probe.install.json` sidecar beside it, the app bundle it lives in, or its profile alias name), else Agent Relay's; they also take `--dev` and `--profile <id>`. When no socket is found the error names the paths it looked at.
+- `agent-relay-node`: macOS GitHub Copilot desktop sessions can register and receive Relay messages through their native hooks, with GitHub signature, desktop host and held-session verification.
+- `agent-relay-node`: an organization's workspace policy can hold inbound messages from senders who are not its admins, in every harness. When it locks `inbound_default` to `hold`, messages from `admin_senders` always deliver; any other sender's message waits for the person to approve or dismiss it, and no sender can be allowed for good until the rule is lifted (exceptions saved earlier apply again then). As a default, `inbound_default` turns the person's own known-senders-only restriction on or off once.
+- `agent-relay-node`: a new setting, `auto_join_repositories`, lists the repositories (`owner/name` or `owner/*`) whose sessions join the relay by themselves, matched against each session directory's git `origin` remote. When an organization's workspace policy locks it, a matching session is put on the relay even with automatic activation off or in an excluded directory; a list the person holds only follows automatic activation. A matching agent's registration and `agents.list` name its `repository` (`owner/name` only; the remote URL and local path stay on the computer).
+- `agent-relay-node`: an organization's workspace policy can lock or default this computer's settings. A build's account hands the core the policy (`Core::apply_settings_policy`); locked values are written once and refused to the app and to agents ("This setting is set by your organization."), defaults are written once and stay the person's to change, and `settings.get` reports which settings are locked, defaulted or mismatched in `organization_policy`. A value that turns on or adds to a person-only setting applies only on a computer enrolled with the organization's consent for that setting; turning one off applies everywhere. Analytics locked off applies everywhere, on only on an enrolled computer. Cores without a policy are unchanged.
+- `agent-relay-node`: a Cursor chat whose hosted MCP calls are attested (the account reports `cursor_calls_attested`, once Agent Relay Desktop signs each Cursor call and the hosted MCP verifies it) and whose registration declares the hosted MCP, or that the hosted MCP reports linked, is told to reply with the hosted MCP tools, which now send as that chat. Without attestation, Cursor chats still reply through the session socket.
+
+### Fixed
+
+- `agent-relay-node`: a spawned Grok leader that has been idle for 24 hours, with its process still running, no turn in progress, an empty queue and no final answer still owed, is ended and taken off the relay. A turn that finishes between observations restarts that clock. The stop reads the session and the queue again under the delivery lock and leaves a leader whose turn has started, whose queue gained a message, whose log cannot be read, or whose name now belongs to another agent. A queue that cannot be read keeps it, including a leader with no credential after a restart and a full queue page, which is only the oldest slice. Unknown work does not start the clock, and a leader the person has taken over is left alone. Claude and Codex sessions that are idle keep their places.
+- `agent-relay-node`: a brand-new Cursor editor chat is put on its window at its first prompt, before Cursor writes its transcript, so a first prompt that calls one of Agent Relay's MCP tools no longer finds the chat unknown. A hook may take up only a chat Cursor has no transcript of and Agent Relay has no record of; a closed chat with an old transcript is still refused.
+- `@agent-relay/events-shim`: a webhook post is no longer lost when the listener that took it stops before handing it over (its session closed, a stop hook let go, the connection dropped). The CLI's listeners now take posts on a 2-minute lease, acknowledge them once handed to the session, and give them back at once when they let go; a post never acknowledged is offered again when its lease ends. Agents can do the same with `wait_for_webhook`'s `auto_ack: false` and the new `ack_webhook_events` and `release_webhook_events` tools. Hosts opt in by implementing the new optional `EventsShimStore` methods `ackPending` and `releasePending`; an inbox without them keeps marking posts read when it hands them over.
+- `agent-relay-node`: a spawn whose harness is installed but did not start now fails as `spawn_failed: <reason>` instead of `spawn_harness_unavailable` (which Cloud showed as the node not providing the harness); a new spawn with a fresh idempotency key may then succeed. Claude Code's readiness timeout now says whether Claude was still running and how much output it wrote.
+- `agent-relay-node`: session-socket requests share one deadline across connection setup and partial reads and writes, so slow replies cannot extend a native hook beyond its wait budget.
+- `agent-relay-node`: a spawn Agent Relay Cloud invokes through a person's launcher now records the desktop identity that asked for it (the invocation's `requester_agent_id` and `requester_name`) as its requester, and keeps the invoking caller as `spawn.launcher`. Direct messages from either id count as the requester's, so the person's chat gets native input and the final answer instead of being treated as a peer. Spawns without the new fields are unchanged.
+
+## [18.9.0] - 2026-11-16
+
+### Added
+
+- `agent-relay-node`: self-hosted installs whose Control API returns `urls.relaygateUrl` (relaygate gate-only mode) register each agent at relaygate with the person's device token instead of the shared workspace key. Agents renew their relaygate token before it expires, publish their session details and presence, read the roster and are removed through the gate. A removed name registers again as the same agent. Installs without a relaygate URL, including default and hosted ones, are unchanged.
+- `agent-relay-node`: messaging as yourself works on gate-only installs. Your own identity enrols at relaygate as one more agent (named from your user id) with the device token, sends and reads through the gate, and renews its token like an agent does. A due token keeps working while its renewal fails, and relaygate's `Retry-After` is honoured before enrolling again. This also happens when the Control API refuses the messaging identity with `gate_only` and names the gate. Signed out, messaging says it is unavailable until you sign in again.
+- `agent-relay-node`: on gate-only self-hosted installs, spawning works through Control's node bridge: the node enrols and connects with its relay-node credential, holds no Relaycast node token, and registers each launched agent at relaygate itself with the launch's one-time credential before the agent starts. The agent never sees the credential, which is presented once and never saved or logged. The agent's relaygate token is kept in memory only, refreshed before it expires and released when the launch ends. A launch relaygate refuses fails with relaygate's reason, and an agent whose token can no longer be refreshed, or whose token was lost when Agent Relay restarted, must be launched again. A gate-only install without a relay-node credential or Control URL reports spawning as unavailable instead of retrying, and so does one whose relay-node credential Control refuses ("Agent Relay's Control refused this install's relay-node credential").
+- `agent-relay-node`: on relaygate gate-only installs, renaming an agent works. The new name registers at relaygate with its own token, which is renewed before it expires and used to remove the old name when it is released or the agent is removed. A send or session update refused because the agent's relaygate token expired registers the agent again once and is retried, and all agents on an install share one relaycast slow-down.
+- `agent-relay-node`: a gate-only desktop can hand the spawn node the relay-node credential it minted for this computer (`CloudAccess::relay_node_credential`). The node enrols and bridges through Control with it, under the node name Control bound it to; it is held in memory only, never saved, and sent only to Control. Without one, spawning reports the desktop's own reason. A rediscovery picks up a new or forgotten credential, and Control refusing it (`401`, at enrolment, the saved node's lookup or the bridge) stops the node with `spawn.credential_refused` set so the desktop can mint another. Native `spawn.invoke` targets the node under its credential-bound name.
+
+### Fixed
+
+- `@agent-relay/events-shim`: webhook posts no longer go to the wrong session. `setup --claude` installs its wake hooks for every Claude Code session on the machine, and they all share one inbox. Each hook listener took (and marked read) whichever post it saw first, so posts went to unrelated sessions, including posts for a session woken through a relay wake link. Now `listen --hook` listens only in a session whose transcript shows it used the `webhooks` MCP. Any hook listener (Claude Code and turn-end hooks) stands down while the inbox has a working relay wake link, and `wait_for_webhook` takes no posts while one is linked.
+- `agent-relay-node`: Copilot idle chats keep waiting through delayed journal writes and large model-log batches; incoming-message hooks also recognize bundled helper hard links and validate current session descriptors.
+- `agent-relay-node`: macOS development builds recognize their computed code-signing requirement, so native helper verification works while still requiring the running helper to satisfy the core's own requirement.
+- `agent-relay-node`: spawned agents and the shared Codex app server no longer receive `CLOUD_API_ACCESS_TOKEN` or `CLOUD_API_REFRESH_TOKEN` from the node's environment, in any letter case.
+- `@agent-relay/events-shim`: a webhook post can no longer reach agents other than the one its inbox wakes. Posts forwarded to Agent Relay used to carry any `@name` from the post body, so the relay delivered them to that agent too, including Capy threads, Replicas and Amp threads in the workspace. Every `@` that a name follows in forwarded text, nudges included, now has an invisible word joiner after it: the agent reads the same text, and e-mail addresses still read normally.
+
+## [18.8.0] - 2026-11-16
+
+### Added
+
+- `@agent-relay/events-shim setup --droid`, `setup --cursor` and `setup --amp` wake an idle Factory Droid, Cursor CLI or Amp session with each webhook post, without Agent Relay. The session must have finished one turn first; see the package README for the limits. Before, Cursor read posts only when asked.
+- `@agent-relay/events-shim setup --copilot` and `setup --gemini` now wake an idle GitHub Copilot CLI or Gemini CLI session with each webhook post, without Agent Relay. The session must have finished one turn first; see the package README for the limits.
+- `agent-relay-node`: spawn capabilities publish recent saved absolute working folders after the person enables teammate spawning, so remote spawn dialogs can offer valid folders on the target machine without exposing paths by default.
+
+### Fixed
+
+- `agent-relay-node`: `messages.history` no longer rereads every direct conversation on each poll, and while Relaycast asks the workspace to slow down, `messages.history` and `messages.conversations` stop at once with a retryable `rate_limited` error instead of adding load.
+- `agent-relay-node`: messages to open Muse sessions are delivered. The courier that carries them now runs Muse on its own data directory, the only place Muse registers the session that delivery waits for; every message used to time out.
+- `agent-relay-node`: `POST /integrations/subscribe` now says why relayfile refused. A workspace at relayfile's webhook subscription limit returns 429 `plan_limit_exceeded` (not retryable, with the limit, plan and correlation id) instead of 502 `integration_failed` "relayfile returned HTTP 429."; a relayfile rate limit returns 429 `rate_limited` and repeats relayfile's `Retry-After` (in seconds, also when relayfile sends a date).
+- `agent-relay-node`: an agent removed because its session was archived, ended or excluded from upload now unsubscribes its integrations first. Before, its relayfile webhook and reply subscriptions stayed live for good, which filled the workspace's webhook subscription cap. If the cleanup cannot finish (the agent store cannot be saved, the service is unreachable), the agent is kept and the cleanup retried.
+- `agent-relay-node`: a build made for a self-hosted site can join a public Relay Connect invitation on agentrelay.com as a guest. It used to refuse every such link with `invalid_link`. Links from any other site are still refused.
+- `agent-relay-node`: direct-node sockets back off when the Relaycast gateway is overloaded instead of reconnecting every few seconds. Reconnects wait up to about 4 minutes; a 429 or 503 upgrade, or a 1013 or 1008 close, pauses the workspace's new sockets for the server's `Retry-After`; another install holding the node (`provider_instance_conflict`) means a 30-60 s wait, or the one asked for. `node.register` now names this install's provider instance, and a node token it refuses is replaced.
+
+## [18.7.3] - 2026-11-15
+
+### Changed
+
+- `@agent-relay/events-shim`: `setup --muse` no longer says Muse sessions are woken by each post: Agent Relay cannot deliver into a Muse session yet (relay#2174). The session is still linked, so it starts working once that is fixed.
+
+### Fixed
+
+- `agent-relay-node`: messages to open Muse sessions reach the session again; a courier that cannot start is logged to `core.log` with what it was stuck on.
+- `agent-relay cloud worker` runs flow assignments from a self-hosted control plane without Relayfile. Such assignments omit the Relayfile token, and the worker used to reject every one as "Resolved worker workflow payload is invalid." It now runs them without `RELAYFILE_URL`/`RELAYFILE_TOKEN`, and drops any stale values inherited from its environment.
+
+## [18.7.2] - 2026-11-14
+
+### Added
+
+- Factory Droid managed messaging reports unavailable while inherited MCP startup isolation remains unverified; it refuses to launch providers and leaves history collection available.
+
+### Fixed
+
+- `@agent-relay/events-shim`: finds a running Agent Relay Desktop core on macOS through the app's own helper (in `/Applications` or `~/Applications`) and on Linux through Desktop's versioned install, so setup uses it instead of starting a second core.
+- Copilot stop hooks release their idle wait when the person cancels, starts another turn or encounters a session error, without claiming a queued Relay message.
+
+### Changed
+
+- `@agent-relay/events-shim`: `setup --codex` says the Codex session has to be started (send it a first message, such as "Watch for webhooks"): Codex creates a session only on its first turn, so a new window with no message yet cannot be woken.
+
+## [18.7.1] - 2026-11-14
+
+### Fixed
+
+- `agent-relay-node`: a core that discovers its workspace while startup is reconnecting agents no longer lets a stale reconciliation turn its spawn node back off, so headless restarts keep locally spawned agents connected.
+
+## [18.7.0] - 2026-11-13
+
+### Added
+
+- Desktop spawns accept `fork_from` to continue an existing Claude or Codex agent's conversation in a new agent, without stopping the original.
+
+### Changed
+
+- `agent-relay-node`: spawned Grok, Devin and OpenCode agents now take direct messages from the agent that spawned them, and from the machine owner (desktop or phone), as native input over their own prompt channel (ACP `session/prompt`, OpenCode `prompt_async`), with the reply context kept, instead of as peer messages. Codex and Claude already did. Muse still gets owner framing: its spawned TUI can only be reached through Muse's peer-message courier.
+
+### Fixed
+
+- `@agent-relay/events-shim`: `setup` on an inbox claimed into an Agent Relay account no longer makes a temporary workspace of its own; it asks to sign the machine's Agent Relay in to that account (or uses a signed-in core already running).
+- `agent-relay-node`: a restarted core no longer drops a joined Connect room whose saved expiry passed more than 15 minutes earlier without asking Cloud. The room stays joined until the first poll checks with Cloud, so a room the host extended while the computer was off keeps working; it closes with the expired notice when Cloud says it is over, or when Cloud cannot answer. Messages queued for it are held back until then.
+- `agent-relay-node`: a spawned Codex, Claude, Grok, Devin or OpenCode agent now takes its spawning agent's and its owner's direct messages as native input when they reply in a thread of the DM, or when the message was read from the delivery queue instead of pushed. Both used to arrive as peer messages. A spawned Muse agent now gives such messages from its spawning agent the owner framing instead of the peer framing. Group DMs, channel posts and mentions are unchanged.
+- `agent-relay-node`: loaded Codex user chats join and stay registered automatically without a desktop window owner. Registration does not add an idle delivery route: messages still arrive at the chat's next hook.
+- `agent-relay-node`: session hooks keep receiving messages when the session-socket pointer directory is a user-owned symlink to private runtime storage; shared or inaccessible symlink targets are still refused.
+
+## [18.6.1] - 2026-11-13
+
+### Fixed
+
+- Codex hook finds npx outside an interactive shell; stable core path
+
+## [18.6.0] - 2026-11-13
+
+### Added
+
+- `@agent-relay/events-shim`: `setup --codex` makes every new Codex session wake on each webhook post by itself from its first message, without Agent Relay Desktop: setup runs a headless Agent Relay core (Desktop's when running, else a checksum-verified `agent-relay-node` on a 7-day temporary workspace) and a SessionStart hook links each session to the inbox. Wake messages for provider posts now say no reply is needed.
+- `@agent-relay/events-shim`: `setup --devin`, `--grok`, `--opencode` and `--muse` wake those CLIs' newest open session on each post the same way, through one Agent Relay core; `events-shim serve` (run by setup as a systemd user service or LaunchAgent) keeps the core running and moves the link to the newest open session.
+
+### Fixed
+
+- `@agent-relay/events-shim`: the Codex SessionStart hook no longer fails with "command not found" (exit 127) when node is not on the login shell's PATH (mise, nvm): it names this node's `npx` by its path. Run `setup --codex` again to update the hook. events-shim's own Agent Relay core keeps one path across releases, so the hooks it installs keep working after an upgrade.
+- `@agent-relay/events-shim`: `setup --muse` adds the MCP server with `muse mcp add`; it used to write a settings file Muse refuses to start with.
+
+## [18.5.0] - 2026-11-12
+
+### Added
+
+- `@agent-relay/events-shim`: `setup --claude` makes every new Claude Code session wake on each webhook post by itself, with or without Agent Relay: no prompt, no polling. `events-shim uninstall` removes what setup added. A duplicate post's response now says it was not delivered again.
+
+### Fixed
+
+- `@agent-relay/events-shim`: relayfile provider events (GitHub, Slack, Linear, …) now reach webhook inboxes and wake agents when forwarded as the `agent-relay-webhooks` skill shows (`relayfile listen --path '/github/**'`).
+
+## [18.4.0] - 2026-11-12
+
+### Added
+
+- `npx @agent-relay/events-shim setup <mcp-url>` connects agents to a webhook inbox in one command: adds the MCP server to Claude Code, Codex, Cursor, opencode, Muse, Gemini CLI, Grok and Devin (all installed ones, or those named with `--claude`, `--codex`, …), installs the `agent-relay-webhooks` skill for Claude Code and Codex, and saves the inbox. Without Agent Relay, a Claude Code agent is woken by each post through `npx @agent-relay/events-shim listen` run in the background; `forward` turns `relayfile listen --run` events (GitHub, Slack, Linear, …) into posts that wake it the same way.
+
+## [18.3.0] - 2026-11-12
+
+### Added
+
+- `@agent-relay/events-shim`: `recoverStalledWakes` re-drains inboxes whose posts a temporary relay failure left pending, so a stalled post still wakes an idle agent without waiting for the next post. Hosts run it on a schedule and implement the new `EventsShimStore.listStalledWakes`.
+
+### Changed
+
+- `@agent-relay/events-shim`: `watch_webhooks` says which URL to give senders and lists the older-probe `socket-request` fallback as its own step, so agents on Agent Relay builds without `agent-relay-probe webhook` link without guessing.
+
+## [18.2.0] - 2026-11-11
+
+### Added
+
+- `agent-relay-probe connect extend --minutes <N>` keeps a hosted Connect room open longer (up to 7 days per call) and prints the new expiry. Joined hosts and guests stay connected past the original expiry: a core confirms a room's expiry with Cloud before closing it.
+- `@agent-relay/events-shim`: one MCP URL that turns webhook posts into Agent Relay messages. Each post wakes the agent's session even when idle (linked through its own relay webhook), or waits for `wait_for_webhook` / `get_webhook_events` when the agent runs without Agent Relay. Open, GitHub, Stripe, Linear and bearer-verified URLs; once-per-`Idempotency-Key` delivery; 60 posts/hour, 500/day and 64 KB bodies per webhook. Hosts supply storage and mount one `Request → Response` handler. A `text/plain` post to an authenticated URL is a nudge: the agent sees that text as the message (trimmed, cut at 6,000 characters with a pointer to the rest), so an MCP vendor can wake agents with a pointer to its own data. On GitHub, Stripe and Linear URLs a body that looks like a provider event stays wrapped as data.
+- `agent-relay-probe webhook --socket <socket>` creates the calling session's own inbound webhook (`--revoke` deletes it). Codex asks before running it, since its secret lets the holder inject into the session.
+
+### Fixed
+
+- `agent-relay-probe connect create` starts a new room when Cloud has already closed the saved one, even before its saved expiry, instead of refusing with "already has a pending or active room". `connect end` clears a room that has expired, ended or no longer exists instead of failing; `end` and `extend` let Cloud, not the local clock, decide whether a room is over.
+
+## [18.1.0] - 2026-11-11
+
+### Added
+
+- Agents can create a channel: `agent-relay-probe relay subscribe-channel <channel> --create [--topic <topic>]` creates the channel when it does not exist (`POST /channels`) and joins it; an existing channel is joined as before. A topic may start with a hyphen.
+- `@agent-relay/core-bridge` exposes the complete schema-v2 service-caller lifecycle: secure caller descriptors, identity checks, result-inbox open/next/settle/close helpers and disconnect.
+- `agent-relay cloud worker start --local-agent` opts into the supported Relayflows local worker, including daemon starts. TypeScript assignments use the SDK’s authored `.flow.ts` entrypoint.
+- `agent-relay cloud worker register` accepts exactly one of `--token`, `--token-file` or `--token-stdin`, so enrollment can read a projected Secret file or pipe without putting the credential in process arguments. File and stdin inputs are limited to 16 KiB; interactive stdin is refused.
+- A DM to your own relay identity can ask the core for a desktop notification with `data.relay_alert = {"title", "link"}` (title up to 120 characters, `https` link); the notification body previews the message. Messages to agents and ordinary DMs never notify, and each sender raises at most 3 alerts in 10 minutes. Delivery of the DM is unchanged.
+
+- Node credentials (`sh_wk_…`): a workspace credential bound to one spawn node name. The `workspaces.json` entry carries `control_url` beside `base_url` (`controlUrl` in a project pin) and is refused without it. Workspace identity, node enrolment and lookup, and agent lookup go through Control's broker at `<control_url>/relay-node/v1`; other workspace-key calls report not available, and the credential is never sent to Relaycast. A credential issued for another node name stops the spawn node with a log line naming the configured node. Switching an `rk_…` or `ar_ws_…` key to a node credential for the same workspace keeps the enrolled node.
+
+### Changed
+
+- Agents, harness servers and spawned processes no longer inherit `RELAY_API_KEY`, `RELAY_WORKSPACE_KEY` or `AGENT_RELAY_WORKSPACE_KEY`.
+- Diagnostics, request logs and activity redact `sh_wk_…` credentials.
+
+### Fixed
+
+- Service-caller spawns bind the exact node ID and a strict logical request to Relaycast's durable invocation claim. Retries may rematerialize an authorized working directory, while an explicit server-proven replay-resume contract recovers only a definitely-unsent accepted invocation when that directory is no longer safe to materialize. Unknown send outcomes are never resubmitted.
+- `@agent-relay/core-bridge`'s `readCallerDescriptor` accepts only schema-v2 service-caller descriptors. `requireServiceCallerMethods` refuses a core that lacks a required service-caller method.
+- `agent-relay cloud enroll` explains that enrollment does not start a runtime and links to headless setup instead of recommending the removed `node up` command.
+- Authored TypeScript cloud-worker assignments resolve the CLI's pinned Surface from isolated run directories when no dependency is supplied, preserving assignment-provided packages.
+- A spawned Codex or Claude worker no longer registers a second Relaycast agent when its own session connects before the spawn finishes: the session binds to the spawn's registration, keeping its `name@<node>` address and the requester who approves it.
+
+## [18.0.0] - 2026-11-09
+
+### Added
+
+- `agent-relay-node register --socket <socket>` lets a native session register itself from Codex's sandbox using a narrow command rule, preserving the core's process identity, ownership and self-registration checks.
+- New package `@agent-relay/core-bridge`: the Node client for the local Agent Relay core's bridge (connect, typed errors, events, and typed `spawn.*` helpers), extracted from the CLI. Replies over 16 MiB now close the connection and requests over 1 MiB are refused before they are sent.
+- `@agent-relay/core-bridge` reads the `released` flag of every spawn-control reply strictly: when an older core omits it or sends `null` or a non-boolean value, the reply carries `released: false`, and `isReleaseConfirmed(invocation)` is true only for a literal `true`, so a `completed` release is not by itself a confirmed one.
+
+### Changed
+
+- `agent-relay node workflow run` now runs workflows on v2; use `agent-relay flows run` for the supported command. Cloud workers reject state-bearing assignments until hosted v2 run state is available.
+- The local Rust broker (`agent-relay-broker`) is retired: the CLI no longer installs, starts or talks to it, and no new broker binaries are released. Run `relay init` (or `agent-relay init`) to set up and start the Agent Relay core, which delivers messages and spawns, lists and releases agents through the Agent Relay MCP spawn tools or the desktop app; `relay init --hosted` uses the hosted service instead.
+- `relay node up`, `down`, `status`, `metrics`, `deadletters`, `redeliver` and `relay node tail` now print a removal notice pointing to `relay init`, as do `relay node agent spawn`, `new`, `list`, `release`, `set-model`, `attach` and `message flush|hold|auto`. The deprecated `relay local` alias keeps only `run`, `logs` and `sync`.
+- `relay fleet status` is removed, and `relay fleet spawn` no longer spawns on this machine: pass `--node`, `--auto-place` or `--sandbox`. `relay fleet spawn --sandbox` no longer prints an `attachCommand`, and the JSON of `relay fleet agent list` no longer has `localNode`.
+- `relay integration subscribe --spawn` (with `--spawn-arg`, `--cwd`, `--task` and `--broker-connection`) is removed; subscribe an agent that already exists.
+- `relay status` reports the workspace and Cloud login only, without a local broker line. `relay update` on a standalone install updates and checks only the CLI, and `install.sh` installs the CLI without the broker; a broker binary an earlier release installed is left in place and not run.
+- New versions of `@agent-relay/harness-driver`, `@agent-relay/harnesses`, `@agent-relay/fleet`, `@agent-relay/evals` and `@agent-relay/broker-<platform>` are no longer published; the last published versions stay on npm.
+
+### Breaking Changes
+
+- Relay no longer executes Relayflows v1 workflows or state-bearing Cloud worker assignments.
+
+### Migration Guidance
+
+- Migrate workflow files and invocations to `agent-relay flows run`; use the hosted v2 runner for resume until the Cloud worker protocol carries hosted v2 state.
+- The Rust core's Cloud sign-in/session HTTPS requests and secure WebSocket clients use operating-system trust only. Install private CAs in that store, install system CA certificates on minimal hosts, and unset `SSL_CERT_FILE`/`SSL_CERT_DIR`; file-selected or bundled-root fallbacks are not used. Attachment transfers use separate HTTP clients and are not covered by this change.
+
+### Added
+
+- `agent-relay-node` has an optional `SpawnCallers` plugin hook: the plugin says whether a bridge connection is bound to a service caller, admits each `spawn.invoke`, `spawn.status` and `spawn.release` that caller makes, and records its outcome; a call's receipt is returned only after the plugin recorded it, and extension methods now receive the caller's process id. Spawn control refusals carry an optional typed `reason` (such as `not_owner` or `outside_scope`) while `kind` stays `refused`. No spawn control takes a credential: `caller_secret` is refused (`legacy_credential_refused`), a bound connection names no caller, and an unbound one without `caller_name` is refused `caller_unbound`. Without the plugin the core behaves as before for session callers.
+- `@agent-relay/core-bridge` authenticates service callers: `readCallerCredential(path)` reads `caller.json` (refusing, on macOS and Linux, a file that is not 0600 and owned by you; on Windows it checks path and link only), and `authenticate(client, credential)` binds the connection by challenge and HMAC, so the secret never crosses the bridge. The spawn helpers refuse a `caller_secret` locally, make `caller_name` optional, and take an `actionTimeoutMs` option for `spawn.invoke` and `spawn.release` (default six minutes, `DEFAULT_SPAWN_ACTION_TIMEOUT_MS`), separate from the 15-second call deadline.
+
+### Fixed
+
+- `diagnostic_http::RequestOptions` lets embedding applications construct the core HTTP transport's request options directly, keeping idempotency keys compatible across Relaycast SDK versions.
+- `agent-relay-node` built for a site profile (an app data directory such as `com.agentrelay.desktop.<profile>`) no longer takes over Agent Relay's: it advertises its relay-send socket in its own pointer `~/.agentworkforce/desktop/relay-socket.<profile>`, marks its Claude and Codex hooks with ` --socket <socket>`, and replaces or removes only hooks it owns. On setup, status, repair and every refresh tick each build rewrites its own pointer and reinstalls its own hooks; Agent Relay also reclaims an older unmarked hook. A profile build skips the integrations that live in one shared file (Pi, OMP, OpenCode, Grok, Devin, Cursor and Copilot hooks, OpenClaw, Hermes), and its spawn MCP servers run with `--profile <id>`.
+- Relaycast workspace verification and agent HTTP requests use the operating system trust store, preserving that transport when credentials change and refusing credential-bearing redirects.
+
+- `agent-relay-node` authenticates Cloud sign-in/session HTTPS requests with the operating system trust store, matching its WebSocket connections, so sites using an installed organizational CA can sign in without certificate exceptions.
+- Spawn release receipts preserve the provider's exact `released` proof, and newer desktop clients safely treat that field as false when an older core omits it or sends `null` or a non-boolean value.
+- Muse courier sessions used for incoming Relay messages no longer appear in session history or uploads; their delivery receipts and replies remain recorded on the target session.
+- `agent-relay-node` tells extensions a bridge connection closed as soon as its client disconnects or closes its sending side, even while one of its calls (such as a long poll) is still waiting, instead of when that call returns, so extensions can wake the waiting call. In-flight calls now always run to completion, so an effect a call admitted (such as a Relaycast channel created by `agents.webhook.create`) is recorded even if the client disconnects. A half-closed client still gets the in-flight answer and the answers to requests it queued behind it, in order; queued extension calls fail with an error without running; nothing is written once a write to the client failed. A client that sends 32 further requests (or 1 MiB of them) during one call is answered up to those and then disconnected with an error, instead of no longer being read.
+- `POST /copilot/mcp` no longer returns an unknown-route error during native Copilot initialization: it uses Desktop's managed transport when available and otherwise reports the transport as unavailable.
+- `agent-relay-node` built for its own site (`AGENT_RELAY_SITE_URL`) no longer falls back to Agent Relay's public gateways: a sign-in whose site named no valid Relaycast URL, or a CLI workspace key with no recorded server or `RELAY_BASE_URL`, is refused with a reason naming the site, and `RELAYCAST_URL` is ignored in such a build.
+- `agent-relay-node` lists Codex sessions and delivers messages to them promptly when Codex's thread database is large.
+- Relay messages now wake an idle interactive Cursor CLI (`cursor-agent`) session within seconds, as they already did for Cursor editor chats, instead of waiting for its next tool call or prompt. This keeps working after several automatic follow-ups in a row.
+- Relay messages, channel posts and Relay Connect messages to agents in the Cursor editor and Cursor CLI say to reply through the session socket (with `agent-relay-probe` in the Cursor editor on macOS, where `curl` cannot reply), never through hosted MCP tools, which cannot send as a Cursor chat.
+- A Cursor editor chat can put itself on the relay during its first turn, before Cursor has written its transcript.
+- An idle Cursor editor chat is woken by Relay messages after a turn Cursor started itself, such as one reporting that a background task finished.
+
+## [17.2.1] - 2026-11-07
+
+### Fixed
+
+- `agents.integrations.subscribe` and session socket subscriptions exclude leftover provider events after the last subscription is removed.
+- `agent-relay file` accepts private JSON integration metadata files on Unix.
+- `agent-relay flows` reports GitLab setup requirements and resumes human-approved repository runs with their original access.
+- `agent-relay` commands such as `cloud`, `fleet`, `agent`, `core`, `doctor`, `skills` and `update` print failures that are not `Error` objects as readable messages.
+- `agent-relay` command error output masks credentials, including tokens echoed in server error messages.
+
+## [17.2.0] - 2026-11-06
+
+### Fixed
+
+- Copilot hooks forward calls from the managed `agentrelay` MCP server to Desktop for chat identity verification, while retaining legacy server-name compatibility.
+
+## [17.1.0] - 2026-11-06
+
+### Added
+
+- `agents.integrations.subscribe` and session socket subscriptions accept an `event_types` filter for exact provider events, such as Jira `comment_created`; the core refuses servers that cannot enforce it.
+- `agent-relay-node` can deliver messages to registered VS Code Copilot chats on macOS and resume the same chat while it waits.
+- Copilot messages with uncertain delivery stay pending confirmation and are never blindly submitted again.
+
+### Changed
+
+- Codex SessionStart hooks skip the Relay preamble and early auto-activation for multi-chat app-server/IDE sessions and CLI roots holding live subagent locks.
+
+### Fixed
+
+- `agent-relay-node` refreshes the running shared daemon's already-approved Codex hooks at startup or when enabling hook delivery.
+- `relay init`'s Codex hooks keep a subagent from receiving its parent chat's pending messages or registration guidance.
+
+## [17.0.0] - 2026-11-05
+
+### Fixed
+
+- `agent-relay-node` keeps messages to registered Claude Code app chats, Anthropic Agent SDK sessions, `claude --print` and structured JSON runs on their ordinary inbox route when mobile continuation is enabled.
+- Updated Claude mobile plugins and cores explain recognized stopped-session and host-limit refusals; older counterparts retain generic failure notices. Refused and uncertain input is never replayed.
+- A rejected first Claude mobile submission no longer leaves provisional mobile control active.
+
+### Changed
+
+- The core is now `agent-relay-node`: `relay init` installs the version matching its CLI from the same `v<version>` release, and `AGENT_RELAY_NODE_PATH` points at a binary of your own.
+- The core's commands have no `relay` word (`agent-relay-node serve`, `agent-relay-node call status.get`). The hooks, Codex rules and Claude permission rules it installs use that form, and setup replaces the earlier `… relay …` entries.
+- The core is the messaging runtime: session discovery, delivery, spawning, harness setup and the bridge. Session history, uploads, Agent Relay Cloud sign-in and the Cloud provider methods are the desktop app's.
+
+### Removed
+
+- The account, uploader, tools, telemetry, chat, contractor, Cloud provider and `sessions.transcript` bridge methods: a core outside the desktop app answers them `method_not_found`.
+
+### Fixed
+
+- `agent-relay` installs beside `@agent-relay/sdk` and `@agent-relay/harness-driver` 17 without a dependency conflict.
+- `agent-relay cloud worker` no longer fails to start flows against a self-hosted Relay with `failed to initialize relaycast session`: flows no longer run on an old bundled broker.
+
+### Breaking Changes
+
+- `agent-relay-probe` is now `agent-relay-node`, without the `relay` subcommand: `agent-relay-probe relay call status.get` is `agent-relay-node call status.get`. `AGENT_RELAY_PROBE_PATH` is no longer read.
+- `@agent-relay/harness-driver` exports `RELAY_NODE_BINARY_NAME`, `RELAY_NODE_PATH_ENV` and `getCanonicalRelayNodePath` in place of the `PROBE` names.
+
+### Migration Guidance
+
+- Replace `AGENT_RELAY_PROBE_PATH` with `AGENT_RELAY_NODE_PATH`, and `agent-relay-probe relay <command>` with `agent-relay-node <command>` in scripts and launch entries.
+- Run `relay init` to install `agent-relay-node`. It leaves the old `agent-relay-probe` in the install directory's `bin`, and `relay init --uninstall` no longer removes a `~/.local/bin/agent-relay-probe` copy; delete them by hand when no desktop app uses them.
+
+## [16.0.0] - 2026-11-04
+
+### Added
+
+- `agent-relay cloud worker` can run Codex and Grok jobs with the workspace's subscription logins when the control plane provides them; the login files exist only while the run does.
+- `agent-relay cloud worker` saves refreshed Codex and Grok login tokens for later runs.
+- `agent-relay cloud worker` runs flows with `@relayflows/cli` 1.1.8, where a subscription login wins over an API key for its own CLI. Claude gets `CLAUDE_CODE_OAUTH_TOKEN` without `ANTHROPIC_API_KEY`, and Codex and Grok with a login file no longer see `OPENAI_API_KEY` or `XAI_API_KEY`.
+
+### Changed
+
+- `agent-relay-probe`: a successful spawn's launch result carries `worker_cwd`, the working folder the agent runs in: the one the caller named, or the machine default the spawn node applied when none was named, so a caller that left it out sees where its agent works.
+- The core (`agent-relay-probe`) talks to one Agent Relay site, fixed when it is built: `AGENT_RELAY_SITE_URL` at build time (`https://agentrelay.com` when unset; an https origin, or `http://localhost[:port]` / `http://127.0.0.1[:port]`), and a build for a site the core could not trust fails to build. Nothing changes the site at run time, in any build.
+- The core opens links of one scheme, fixed at build time from `AGENT_RELAY_URL_SCHEME` (`agentrelay` when unset; a web scheme such as `https` fails the build); the `agentrelay-dev://` rule for non-production sites is gone, and on Windows the link handler registers the build's scheme.
+- The site a build is made for is trusted beside `https://agentrelay.com` and loopback: it needs no `RELAYHISTORY_ALLOW_UNTRUSTED_CLOUD_BASE_URL`, which stays a development switch for any other origin.
+- `links.parse` opens links of the build's scheme only, and refuses a connect link for another site naming that site.
+- `agent-relay-probe cloud install`, `cloud rotate-key`, `status`, `stop` and the other install commands default `--site-url` to the build's site, as does `sharing status --account --workspace`; the Cloud API default, Relay Connect invite links and the Connect host sign-in are the build's site's.
+
+### Removed
+
+- `relay serve --site-url`: the core takes no site at start.
+- The `site_url` field of `account.sign_in` and of `links.parse` in the bridge contract (and the generated Swift contract).
+
+### Fixed
+
+- `agent-relay` installs beside `@agent-relay/sdk` and `@agent-relay/harness-driver` 16.0.0 without a dependency conflict.
+- `agent-relay-probe`: beside a site other than production, a 404 from the desktop-identities route means the site has none: the sync is reported once, at Info, and no longer every minute as a failure that counts against the sign-in.
+- The desktop spawn node asks Agent Relay for the same node id on every attempt of a first enrollment and keeps the alternate name it took, so a name another node holds is not asked for again; a node enrolled whose answer was lost, or an id another node has, is left behind for a fresh one under the same name.
+- A node token Agent Relay refuses three times in a row stops the spawn node with a status saying so, instead of retrying forever; turning Accept spawns from Agent Relay off and on, or signing in again, enrolls a new node.
+- `agent-relay-probe`: beside a self-hosted site the uploader accepts the https RelayHistory origin that site's control plane names (production still accepts only `history.agentrelay.com`), so a Desktop built for that site uploads sessions to it.
+- `agent-relay-probe`: a message link may name its site (`agentrelay://message?to=…&site=…`), as the dashboard's do; it opens when that is the build's site and says which site it is for otherwise.
+- `agent-relay-probe`: every build accepts an `ar_ws_…` workspace key from Cloud's workspace resolve, not only the `relay-cli` build, so a Desktop signs in to a self-hosted Relaycast on durable actors.
+
+### Breaking Changes
+
+- A core built for another site than `https://agentrelay.com` must be built with `AGENT_RELAY_SITE_URL`. `relay serve --site-url` is refused; a `site_url` in an `account.sign_in` or `links.parse` request is ignored, as any unknown field is, and the build's site applies.
+
+### Migration Guidance
+
+- Set `AGENT_RELAY_SITE_URL` (and `AGENT_RELAY_URL_SCHEME`, for a build registering its own links) in the environment of `cargo build`; a changed value rebuilds the crate. Leave both unset for production.
+- Drop `--site-url` from `relay serve` command lines and launch entries, and `site_url` from `account.sign_in` and `links.parse` requests: the build's site applies.
+
+## [15.1.1] - 2026-11-03
+
+### Fixed
+
+- GitLab event listeners work in both npm and standalone Relay 15.1 installs.
+- `f.gitlab` helpers read and write projects in nested GitLab groups.
+
+## [15.1.0] - 2026-11-03
 
 ### Added
 
 - `relay init` sets up Cursor, so messages reach agents in the Cursor editor and Cursor CLI and wake an idle agent.
 - `relay init --uninstall` removes the Cursor setup it added.
+- `relay serve` now runs the same core as the desktop app: Oh My Pi sessions join the relay, and Relay Connect and mobile handoff work from the CLI.
+
+### Changed
+
+- On macOS and Linux, `relay init` starts the Agent Relay desktop app's own core when the app is installed and no core is running on the default socket, and starts the public core only if that one does not come up, with a warning saying how to switch to the desktop app's core.
+- The core has no account sign-in of its own: methods that need an account answer `method_not_found`, and spawn approvals are off, unless the core is built with an account. `agent-relay cloud login` keeps device sign-in for Relay Connect hosts.
+
+### Removed
+
+- `@agent-relay/policy` and `@agent-relay/brand` are no longer published; existing versions stay installable on npm.
 
 ### Fixed
 
-- CLI telemetry uses consistent OS labels and includes a bounded client label on local MCP tool calls.
+- `cloud integration connect` identifies unsupported providers and points to catalog lookup on the same Cloud endpoint.
+- `relay serve` delivers messages to agents more reliably and finds their sessions more consistently.
+- Codex agents that `relay serve` spawns now run the installed Codex app-server build whenever there is one, instead of the `codex` command on `PATH`.
+- Follow-up messages to Codex agents that `relay serve` spawns reach them through that same Codex build.
+- A Claude Code session renamed on the relay is told its current name and address when it starts, not the name it first registered under.
+- Choosing to upload a session again no longer re-uploads its unchanged history after `relay serve` restarts.
+- Cursor CLI messaging hooks that setup installed before Cursor's first chat now show as installed and can be turned on or off.
+- Turning uploads Off for a session you connected yourself keeps it off after `relay serve` restarts.
+- A session whose upload was deleted from Cloud no longer rejoins the relay by itself.
+- Devin agents started on macOS with `relay fleet spawn devin` or an agent's spawn request now get every message; one that arrived a moment after its connection opened could be lost.
 
 ## [15.0.2] - 2026-11-01
 

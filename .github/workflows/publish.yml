@@ -12,7 +12,6 @@ on:
           - main
           - cli-prerelease
           - sdk
-          - brand
         default: 'all'
       version:
         description: 'Version bump type'
@@ -77,137 +76,104 @@ env:
   WITHDRAWN_STABLE_TAG_PATTERN: '^(v6\.3\.6)$'
 
 jobs:
-  # Build Rust broker binary for all platforms (needed by SDK's AgentRelayClient)
-  build-broker:
-    name: Build broker (${{ matrix.target }})
-    # Depends on `build` so we can pass the shipped product version into the
-    # broker at compile time via `AGENT_RELAY_VERSION`. See
-    # crates/broker/src/util/version.rs — released binaries report this
-    # version through health/session/telemetry payloads.
-    needs: build
-    # This job can run on a third-party runner (CI_*_RUNNER), so it gets no OIDC
-    # token, which npm provenance needs, and read-only repo access.
+  build-node:
+    name: Build node (${{ matrix.suffix }})
     permissions:
       contents: read
+    needs: build
     runs-on: ${{ matrix.os }}
-    if: github.event.inputs.package == 'all' || github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease' || github.event.inputs.package == 'sdk'
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ${{ vars.CI_MACOS_RUNNER || 'macos-latest' }}
+          # Ubuntu 22.04 keeps the glibc floor at 2.35.
+          - suffix: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: ''
+            smoke: true
+          - suffix: linux-arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: ''
+            smoke: true
+          # GitHub's macOS pool queued this build for 16 minutes on 2026-10-31.
+          # The Linux builds stay on 22.04 for the glibc floor.
+          - suffix: darwin-arm64
+            os: ${{ vars.CI_MACOS_RUNNER || 'macos-latest' }}
             target: aarch64-apple-darwin
-            broker_pkg: broker-darwin-arm64
-            binary_name: agent-relay-broker-darwin-arm64
-            binary_file: agent-relay-broker
-          - os: macos-latest
+            ext: ''
+            smoke: true
+          # Cross-compiled on Apple silicon; --version is not runtime-tested
+          # for this target here. The other four targets run the version smoke.
+          - suffix: darwin-x64
+            os: macos-latest
             target: x86_64-apple-darwin
-            broker_pkg: broker-darwin-x64
-            binary_name: agent-relay-broker-darwin-x64
-            binary_file: agent-relay-broker
-          - os: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-            target: x86_64-unknown-linux-musl
-            broker_pkg: broker-linux-x64
-            binary_name: agent-relay-broker-linux-x64
-            binary_file: agent-relay-broker
-          - os: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-            target: aarch64-unknown-linux-musl
-            broker_pkg: broker-linux-arm64
-            binary_name: agent-relay-broker-linux-arm64
-            binary_file: agent-relay-broker
-          - os: windows-latest
+            ext: ''
+            smoke: false
+          - suffix: windows-x64
+            os: windows-latest
             target: x86_64-pc-windows-msvc
-            broker_pkg: broker-win32-x64
-            binary_name: agent-relay-broker-win32-x64.exe
-            binary_file: agent-relay-broker.exe
-
+            ext: .exe
+            smoke: true
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.build.outputs.new_version }}
+      SUFFIX: ${{ matrix.suffix }}
+      EXT: ${{ matrix.ext }}
+      TARGET: ${{ matrix.target }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Allow long paths
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Install musl tools (x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-
-      - name: Install cross (aarch64)
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        uses: taiki-e/install-action@cross
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
-          key: broker-${{ matrix.target }}
+          workspaces: crates/relay-node
+          key: release-${{ matrix.target }}
           cache-bin: false
-
-      - name: Build broker binary (unix)
-        if: runner.os != 'Windows'
-        # POSTHOG_PROJECT_KEY is a repository *variable* (Settings →
-        # Variables, NOT Secrets) — the PostHog ingest key is
-        # public-by-design (same category as Sentry DSN). We map it into
-        # the code-side env var `AGENT_RELAY_POSTHOG_KEY`, which
-        # `option_env!` in crates/broker/src/telemetry.rs consumes at compile time.
-        # Unset variable → telemetry ships disabled (acceptable for
-        # forks / pre-release pipelines).
-        #
-        # `AGENT_RELAY_VERSION` is consumed by `option_env!` in
-        # crates/broker/src/util/version.rs and becomes the broker version
-        # reported through health/session/telemetry payloads. We pin it to
-        # the release-line version so a `6.2.x` artifact does not report
-        # the Cargo crate version (`3.0.0`).
-        env:
-          AGENT_RELAY_POSTHOG_KEY: ${{ vars.POSTHOG_PROJECT_KEY }}
-          AGENT_RELAY_VERSION: ${{ needs.build.outputs.new_version }}
+      - name: Build
+        working-directory: crates/relay-node
         run: |
-          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-musl" ]]; then
-            RUSTFLAGS="-C target-feature=+crt-static" cross build --release --bin agent-relay-broker --target ${{ matrix.target }}
+          AGENT_RELAY_PROBE_VERSION="$VERSION" cargo build --locked --release --target "$TARGET" \
+            --bin agent-relay-node
+      - name: Package with a .sha256 sidecar
+        run: |
+          set -euo pipefail
+          ASSET="agent-relay-node-${VERSION}-${SUFFIX}${EXT}"
+          mkdir -p dist
+          cp "crates/relay-node/target/${TARGET}/release/agent-relay-node${EXT}" "dist/${ASSET}"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ASSET" > "${ASSET}.sha256"
           else
-            RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --bin agent-relay-broker --target ${{ matrix.target }}
+            shasum -a 256 "$ASSET" > "${ASSET}.sha256"
           fi
-          strip target/${{ matrix.target }}/release/${{ matrix.binary_file }} 2>/dev/null || true
-
-      - name: Build broker binary (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          AGENT_RELAY_POSTHOG_KEY: ${{ vars.POSTHOG_PROJECT_KEY }}
-          AGENT_RELAY_VERSION: ${{ needs.build.outputs.new_version }}
+          cat "${ASSET}.sha256"
+          echo "ASSET=${ASSET}" >> "$GITHUB_ENV"
+      - name: Smoke test (--version reports the release version)
+        if: matrix.smoke
         run: |
-          $env:RUSTFLAGS = "-C target-feature=+crt-static"
-          cargo build --release --bin agent-relay-broker --target ${{ matrix.target }}
-
-      - name: Copy binary with platform name (unix)
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p release-binaries
-          cp target/${{ matrix.target }}/release/${{ matrix.binary_file }} release-binaries/${{ matrix.binary_name }}
-
-      - name: Copy binary with platform name (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path release-binaries | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary_file }}" "release-binaries/${{ matrix.binary_name }}"
-
-      # Ad-hoc sign macOS binaries at build time.
-      - name: Ad-hoc sign macOS broker
-        if: runner.os == 'macOS'
-        run: codesign --force --sign - release-binaries/${{ matrix.binary_name }}
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
+          set -euo pipefail
+          reported="$("dist/${ASSET}" --version)"
+          echo "$reported"
+          [ "$reported" = "agent-relay-node ${VERSION}" ] || { echo "::error::expected agent-relay-node ${VERSION}"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ matrix.binary_name }}
-          path: release-binaries/${{ matrix.binary_name }}
-          retention-days: 1
+          name: agent-relay-node-${{ matrix.suffix }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
 
   # Build standalone binaries using bun compile (cross-platform, no Node.js required)
   build-standalone:
@@ -357,7 +323,6 @@ jobs:
     outputs:
       new_version: ${{ steps.bump.outputs.new_version }}
       is_prerelease: ${{ steps.bump.outputs.is_prerelease }}
-      smoke_matrix: ${{ steps.plan.outputs.smoke_matrix }}
       standalone_macos_matrix: ${{ steps.plan.outputs.standalone_macos_matrix }}
 
     steps:
@@ -367,24 +332,14 @@ jobs:
           HOTFIX: ${{ github.event.inputs.hotfix }}
         run: |
           set -euo pipefail
-          smoke='[
-            {"platform":"darwin-arm64","os":"macos-15","broker_pkg":"broker-darwin-arm64","binary_name":"agent-relay-broker-darwin-arm64","binary_file":"agent-relay-broker","pkg_os":"darwin","pkg_cpu":"arm64"},
-            {"platform":"linux-x64","os":"ubuntu-latest","broker_pkg":"broker-linux-x64","binary_name":"agent-relay-broker-linux-x64","binary_file":"agent-relay-broker","pkg_os":"linux","pkg_cpu":"x64"},
-            {"platform":"linux-arm64","os":"ubuntu-24.04-arm","broker_pkg":"broker-linux-arm64","binary_name":"agent-relay-broker-linux-arm64","binary_file":"agent-relay-broker","pkg_os":"linux","pkg_cpu":"arm64"},
-            {"platform":"win32-x64","os":"windows-latest","broker_pkg":"broker-win32-x64","binary_name":"agent-relay-broker-win32-x64.exe","binary_file":"agent-relay-broker.exe","pkg_os":"win32","pkg_cpu":"x64"}
-          ]'
           standalone='[
-            {"binary_name":"agent-relay-darwin-arm64","broker_name":"agent-relay-broker-darwin-arm64","expected_arch":"arm64"},
-            {"binary_name":"agent-relay-darwin-x64","broker_name":"agent-relay-broker-darwin-x64","expected_arch":"x86_64"}
+            {"binary_name":"agent-relay-darwin-arm64","expected_arch":"arm64"},
+            {"binary_name":"agent-relay-darwin-x64","expected_arch":"x86_64"}
           ]'
           if [ "$HOTFIX" = "true" ]; then
-            smoke=$(jq '[.[] | select(.platform == "darwin-arm64" or .platform == "linux-x64")]' <<<"$smoke")
             standalone=$(jq '[.[] | select(.expected_arch == "arm64")]' <<<"$standalone")
           fi
-          {
-            echo "smoke_matrix=$(jq -c . <<<"$smoke")"
-            echo "standalone_macos_matrix=$(jq -c . <<<"$standalone")"
-          } >> "$GITHUB_OUTPUT"
+          echo "standalone_macos_matrix=$(jq -c . <<<"$standalone")" >> "$GITHUB_OUTPUT"
 
       - name: Checkout code
         uses: actions/checkout@v4
@@ -398,9 +353,6 @@ jobs:
           cache: 'npm'
           cache-dependency-path: package-lock.json
           registry-url: 'https://registry.npmjs.org'
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
 
       - name: Install dependencies
         run: npm ci
@@ -448,15 +400,16 @@ jobs:
 
             // Update @agent-relay/* references across every dep section so
             // sibling packages stay pinned to the same version we're about
-            // to publish. optionalDependencies is critical here: @agent-relay/sdk
-            // pins the per-platform broker packages by exact version, and
-            // forgetting this section leaves a freshly-published SDK pointing
-            // at the prior release's broker packages.
+            // to publish. The harness driver and the per-platform broker
+            // packages are no longer built here: they stay frozen at the last
+            // version on npm (17.2.1), so their pins are left alone.
             const DEP_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
+            const isFrozenRelease = (dep) =>
+              dep === '@agent-relay/harness-driver' || dep.startsWith('@agent-relay/broker-');
             const rewriteInternalRefs = (pkg) => {
               for (const depType of DEP_SECTIONS) {
                 for (const dep of Object.keys(pkg[depType] || {})) {
-                  if (dep.startsWith('@agent-relay/')) {
+                  if (dep.startsWith('@agent-relay/') && !isFrozenRelease(dep)) {
                     pkg[depType][dep] = version;
                   }
                 }
@@ -481,7 +434,6 @@ jobs:
                 ? relayflowsOverride
                 : {}),
               '@agent-relay/sdk': version,
-              '@agent-relay/harness-driver': version,
             };
 
             fs.writeFileSync('package.json', JSON.stringify(rootPkg, null, 2) + '\n');
@@ -524,8 +476,7 @@ jobs:
 
       - name: Upgrade npm before fresh resolution
         # npm <=10.9.x's arborist crashes ("Cannot read properties of null
-        # (reading 'edgesOut')", npm/cli#8261) walking the peer set of
-        # @agent-relay/harnesses' @ai-sdk/harness-pi -> pi-coding-agent chain
+        # (reading 'edgesOut')", npm/cli#8261) walking deep optional peer sets
         # once the lockfile is gone and it has to fully re-resolve. Confirmed
         # this is an npm-version bug, not a Node-version one: the same crash
         # reproduces on npm 10.9.4 (Node 22.22.0) and clears on npm 11.19.1
@@ -583,188 +534,6 @@ jobs:
             dist/
           retention-days: 1
 
-  # End-to-end smoke test of the optional-dep broker pattern on every target
-  # platform, using locally-packed tarballs — no registry round-trip, no
-  # mocking. Each matrix leg:
-  #   1. Stages the platform's broker binary into its package tree and
-  #      injects os/cpu so the package validates like the published one.
-  #   2. `npm pack`s the harness driver and SDK (with packages/sdk/bin emptied
-  #      so the SDK tarball cannot fall back to a bundled binary).
-  #   3. `npm pack`s the matching broker package.
-  #   4. Installs the tarballs into a scratch project.
-  #   5. Asserts getBrokerBinaryPath() resolves through the optional-dep
-  #      package and returns an executable file.
-  #   6. Runs HarnessDriverClient.spawn() end-to-end and shuts it down.
-  # Gates publish-broker-packages — we do not ship if any platform fails.
-  smoke-broker-packages:
-    name: Smoke ${{ matrix.platform }}
-    needs: [build, build-broker]
-    if: github.event.inputs.package == 'all' || github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease' || github.event.inputs.package == 'sdk'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      # From build.outputs.smoke_matrix: a hotfix keeps darwin-arm64 and linux-x64.
-      # darwin-x64 smoke is intentionally omitted: GitHub's macos-13 (Intel)
-      # runner pool is capacity-constrained and routinely queues for hours. The
-      # x86_64-apple-darwin broker binary is still cross-compiled and published;
-      # we just don't exercise it in CI.
-      matrix:
-        include: ${{ fromJSON(needs.build.outputs.smoke_matrix) }}
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22.14.0'
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: build-output
-          path: .
-
-      - name: Download broker binary
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.binary_name }}
-          path: /tmp/broker
-
-      - name: Stage broker binary (unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "packages/${{ matrix.broker_pkg }}/bin"
-          cp "/tmp/broker/${{ matrix.binary_name }}" "packages/${{ matrix.broker_pkg }}/bin/${{ matrix.binary_file }}"
-          chmod +x "packages/${{ matrix.broker_pkg }}/bin/${{ matrix.binary_file }}"
-
-      - name: Stage broker binary (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "packages/${{ matrix.broker_pkg }}/bin" | Out-Null
-          Copy-Item "/tmp/broker/${{ matrix.binary_name }}" "packages/${{ matrix.broker_pkg }}/bin/${{ matrix.binary_file }}"
-
-      - name: Inject os/cpu for ${{ matrix.pkg_os }}-${{ matrix.pkg_cpu }}
-        shell: bash
-        run: |
-          node -e "
-            const fs = require('fs');
-            const p = 'packages/${{ matrix.broker_pkg }}/package.json';
-            const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
-            pkg.os = ['${{ matrix.pkg_os }}'];
-            pkg.cpu = ['${{ matrix.pkg_cpu }}'];
-            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
-          "
-
-      - name: Pack harness driver, SDK, and broker
-        shell: bash
-        run: |
-          set -euo pipefail
-          TARBALLS="$RUNNER_TEMP/tarballs"
-          mkdir -p "$TARBALLS"
-          echo "TARBALLS=$TARBALLS" >> "$GITHUB_ENV"
-          # Empty packages/sdk/bin so the SDK tarball has NO bundled broker
-          # binary. This forces the smoke test to exercise the optional-dep
-          # resolution path instead of the legacy bundled fallback.
-          rm -rf packages/sdk/bin
-          mkdir -p packages/sdk/bin
-          (cd packages/harness-driver && npm pack --ignore-scripts --pack-destination "$TARBALLS")
-          (cd packages/sdk && npm pack --ignore-scripts --pack-destination "$TARBALLS")
-          (cd "packages/${{ matrix.broker_pkg }}" && npm pack --ignore-scripts --pack-destination "$TARBALLS")
-          ls -lh "$TARBALLS"
-
-      - name: Install tarballs into scratch project
-        shell: bash
-        run: |
-          set -euo pipefail
-          SCRATCH="$RUNNER_TEMP/smoke"
-          mkdir -p "$SCRATCH"
-          echo "SCRATCH=$SCRATCH" >> "$GITHUB_ENV"
-          cd "$SCRATCH"
-          npm init -y --silent >/dev/null
-          HARNESS_DRIVER_TGZ=$(ls "$TARBALLS"/agent-relay-harness-driver-*.tgz | head -n1)
-          SDK_TGZ=$(ls "$TARBALLS"/agent-relay-sdk-*.tgz | head -n1)
-          BROKER_TGZ=$(ls "$TARBALLS"/agent-relay-broker-${{ matrix.platform }}-*.tgz | head -n1)
-          echo "Installing $HARNESS_DRIVER_TGZ + $SDK_TGZ + $BROKER_TGZ"
-          npm install --ignore-scripts --no-audit --no-fund \
-            "$HARNESS_DRIVER_TGZ" "$SDK_TGZ" "$BROKER_TGZ"
-          ls node_modules/@agent-relay/
-
-      - name: Resolver smoke — getBrokerBinaryPath()
-        shell: bash
-        run: |
-          cd "$SCRATCH"
-          node --input-type=module -e "
-            import { getBrokerBinaryPath, getOptionalDepPackageName } from '@agent-relay/harness-driver/broker-path';
-            import { accessSync, constants } from 'node:fs';
-            const expectedPkg = getOptionalDepPackageName();
-            const p = getBrokerBinaryPath();
-            console.log('expected pkg:', expectedPkg);
-            console.log('resolved:', p);
-            if (!p) { console.error('FAIL: resolver returned null'); process.exit(1); }
-            if (!p.includes('${{ matrix.broker_pkg }}')) {
-              console.error('FAIL: expected path through ${{ matrix.broker_pkg }}, got', p);
-              process.exit(1);
-            }
-            accessSync(p, constants.X_OK);
-            console.log('OK: resolver returned executable binary from optional-dep package');
-          "
-
-      - name: Spawn smoke — HarnessDriverClient.spawn()
-        shell: bash
-        run: |
-          cd "$SCRATCH"
-          node --input-type=module -e "
-            import { HarnessDriverClient } from '@agent-relay/harness-driver';
-            const client = await HarnessDriverClient.spawn({
-              cwd: process.cwd(),
-              channels: ['general'],
-              startupTimeoutMs: 45000,
-              onStderr: (line) => console.error('[broker]', line),
-            });
-            console.log('OK: HarnessDriverClient.spawn() returned');
-            await client.shutdown();
-            console.log('OK: client.shutdown() completed');
-          " || { echo 'SPAWN_FAILED'; exit 1; }
-
-      - name: Negative smoke — optional dep missing (linux-x64 only)
-        if: matrix.platform == 'linux-x64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          NEGATIVE="$RUNNER_TEMP/smoke-negative"
-          mkdir -p "$NEGATIVE"
-          cd "$NEGATIVE"
-          npm init -y --silent >/dev/null
-          HARNESS_DRIVER_TGZ=$(ls "$TARBALLS"/agent-relay-harness-driver-*.tgz | head -n1)
-          SDK_TGZ=$(ls "$TARBALLS"/agent-relay-sdk-*.tgz | head -n1)
-          # Install harness driver and SDK, but skip the broker optional deps
-          # entirely. The resolver should return null and spawn() should throw
-          # the clear error.
-          npm install --ignore-scripts --no-audit --no-fund --no-optional \
-            "$HARNESS_DRIVER_TGZ" "$SDK_TGZ"
-          node --input-type=module -e "
-            import { HarnessDriverClient } from '@agent-relay/harness-driver';
-            try {
-              await HarnessDriverClient.spawn({ cwd: process.cwd() });
-              console.error('FAIL: spawn() should have thrown');
-              process.exit(1);
-            } catch (err) {
-              const msg = err && err.message ? err.message : String(err);
-              console.log('got error:', msg);
-              const expected = 'couldn\\'t find an agent-relay-broker binary for linux-x64';
-              if (!msg.includes(expected)) {
-                console.error('FAIL: error message does not name platform/package');
-                process.exit(1);
-              }
-              console.log('OK: spawn() threw the expected clear error');
-            }
-          "
-
   # Publish the SDK's exact-version internal runtime dependencies before the
   # SDK. @agent-relay/sdk imports these packages at runtime and pins them to
   # the release version, so they must exist on the registry before the SDK can
@@ -772,7 +541,7 @@ jobs:
   # package=main and package=cli-prerelease also need this chain.
   publish-sdk-internal-deps:
     name: Publish SDK internal dep ${{ matrix.package }}
-    needs: [build, smoke-broker-packages]
+    needs: [build, create-release]
     runs-on: ubuntu-latest
     if: github.event.inputs.package == 'all' || github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease' || github.event.inputs.package == 'sdk'
     strategy:
@@ -820,175 +589,12 @@ jobs:
           fi
           npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
 
-  # Publish the per-platform broker packages first. @agent-relay/sdk declares
-  # these as exact-version optionalDependencies, so they must exist on the
-  # registry at the matching version before the SDK is published — otherwise
-  # `npm install @agent-relay/sdk@<v>` races the registry for the broker
-  # package at the same version.
-  publish-broker-packages:
-    name: Publish ${{ matrix.broker_pkg }}
-    needs: [build, build-broker, smoke-broker-packages]
-    runs-on: ubuntu-latest
-    if: github.event.inputs.package == 'all' || github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease' || github.event.inputs.package == 'sdk'
-    strategy:
-      fail-fast: false
-      max-parallel: 5
-      matrix:
-        include:
-          - broker_pkg: broker-darwin-arm64
-            binary_name: agent-relay-broker-darwin-arm64
-            binary_file: agent-relay-broker
-            os: darwin
-            cpu: arm64
-          - broker_pkg: broker-darwin-x64
-            binary_name: agent-relay-broker-darwin-x64
-            binary_file: agent-relay-broker
-            os: darwin
-            cpu: x64
-          - broker_pkg: broker-linux-arm64
-            binary_name: agent-relay-broker-linux-arm64
-            binary_file: agent-relay-broker
-            os: linux
-            cpu: arm64
-          - broker_pkg: broker-linux-x64
-            binary_name: agent-relay-broker-linux-x64
-            binary_file: agent-relay-broker
-            os: linux
-            cpu: x64
-          - broker_pkg: broker-win32-x64
-            binary_name: agent-relay-broker-win32-x64.exe
-            binary_file: agent-relay-broker.exe
-            os: win32
-            cpu: x64
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: build-output
-          path: .
-
-      - name: Download broker binary
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.binary_name }}
-          path: /tmp/broker
-
-      - name: Stage broker binary into package tree
-        run: |
-          set -euo pipefail
-          mkdir -p packages/${{ matrix.broker_pkg }}/bin
-          cp "/tmp/broker/${{ matrix.binary_name }}" "packages/${{ matrix.broker_pkg }}/bin/${{ matrix.binary_file }}"
-          chmod +x "packages/${{ matrix.broker_pkg }}/bin/${{ matrix.binary_file }}"
-          # SHA-256 sidecar: the CLI verifies it before copying this broker
-          # into ~/.agentworkforce/relay/bin on first run.
-          (cd "packages/${{ matrix.broker_pkg }}/bin" && sha256sum "${{ matrix.binary_file }}" > "${{ matrix.binary_file }}.sha256")
-          ls -lh packages/${{ matrix.broker_pkg }}/bin/
-
-      # os/cpu constraints are injected at publish time. Keeping them out of
-      # the committed package.json lets these packages live as plain
-      # workspaces during development — otherwise npm install trips
-      # EBADPLATFORM on the machines that don't match every platform.
-      - name: Inject os/cpu for ${{ matrix.os }}-${{ matrix.cpu }}
-        run: |
-          node -e "
-            const fs = require('fs');
-            const p = 'packages/${{ matrix.broker_pkg }}/package.json';
-            const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
-            pkg.os = ['${{ matrix.os }}'];
-            pkg.cpu = ['${{ matrix.cpu }}'];
-            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
-            console.log('Staged', pkg.name, 'for', pkg.os, pkg.cpu);
-          "
-
-      - name: Update npm for OIDC support
-        run: npm install -g npm@latest
-
-      - name: Dry run check
-        if: github.event.inputs.dry_run == 'true'
-        working-directory: packages/${{ matrix.broker_pkg }}
-        run: |
-          echo "Dry run - would publish @agent-relay/${{ matrix.broker_pkg }}"
-          npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
-
-      # Retry up to 3 times — npm registry occasionally flakes and we cannot
-      # reuse the version on rerun, so transient failures must be absorbed
-      # here rather than failing the whole release.
-      - name: Publish to NPM (attempt 1)
-        id: publish_1
-        if: github.event.inputs.dry_run != 'true'
-        continue-on-error: true
-        working-directory: packages/${{ matrix.broker_pkg }}
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "${PKG_NAME}@${PKG_VERSION} already exists on npm; skipping publish"
-            exit 0
-          fi
-          npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
-
-      - name: Wait before retry
-        if: github.event.inputs.dry_run != 'true' && steps.publish_1.outcome == 'failure'
-        run: sleep 30
-
-      - name: Publish to NPM (attempt 2)
-        id: publish_2
-        if: github.event.inputs.dry_run != 'true' && steps.publish_1.outcome == 'failure'
-        continue-on-error: true
-        working-directory: packages/${{ matrix.broker_pkg }}
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "${PKG_NAME}@${PKG_VERSION} already exists on npm; skipping publish"
-            exit 0
-          fi
-          npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
-
-      - name: Wait before retry
-        if: github.event.inputs.dry_run != 'true' && steps.publish_2.outcome == 'failure'
-        run: sleep 60
-
-      - name: Publish to NPM (attempt 3)
-        id: publish_3
-        if: github.event.inputs.dry_run != 'true' && steps.publish_1.outcome == 'failure' && steps.publish_2.outcome == 'failure'
-        working-directory: packages/${{ matrix.broker_pkg }}
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "${PKG_NAME}@${PKG_VERSION} already exists on npm; skipping publish"
-            exit 0
-          fi
-          npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
-
-      - name: Fail if all publish attempts failed
-        if: >-
-          github.event.inputs.dry_run != 'true' &&
-          steps.publish_1.outcome == 'failure' &&
-          steps.publish_2.outcome == 'failure' &&
-          steps.publish_3.outcome == 'failure'
-        run: exit 1
-
   # Publish remaining packages in parallel. SDK runtime deps that are pinned by
   # exact version are published by publish-sdk-internal-deps before this matrix
   # can publish @agent-relay/sdk.
   publish-packages:
     name: Publish ${{ matrix.package }}
-    needs: [build, build-broker, publish-broker-packages, publish-sdk-internal-deps]
+    needs: [build, publish-sdk-internal-deps, create-release]
     runs-on: ubuntu-latest
     if: github.event.inputs.package == 'all'
     strategy:
@@ -1005,13 +611,13 @@ jobs:
           # an exact version, so it must land before publish-main.
           - cli-surface
           - connect
-          - policy
+          - core-bridge
           - utils
           - sdk
-          - brand
-          - harness-driver
           - integration-prompts
           - session
+          - events-shim
+          - spawn-placement
 
     steps:
       - name: Checkout code
@@ -1029,25 +635,6 @@ jobs:
           name: build-output
           path: .
 
-      # Keep bundling all platform broker binaries into the SDK tarball for
-      # one release cycle. The SDK prefers the optional-dep package but falls
-      # back to this bundled copy so mixed-version installs keep working
-      # during the migration. Delete this step in the next major.
-      - name: Download broker binaries (SDK only)
-        if: matrix.package == 'sdk'
-        uses: actions/download-artifact@v4
-        with:
-          pattern: agent-relay-broker-*
-          path: packages/sdk/bin/
-          merge-multiple: true
-
-      - name: Make broker binaries executable (SDK only)
-        if: matrix.package == 'sdk'
-        run: |
-          chmod +x packages/sdk/bin/agent-relay-broker-* || true
-          # Remove stale generic binary — SDK resolves platform-specific names at runtime
-          rm -f packages/sdk/bin/agent-relay-broker
-
       - name: Update npm for OIDC support
         run: npm install -g npm@latest
 
@@ -1055,126 +642,12 @@ jobs:
         if: github.event.inputs.dry_run == 'true'
         working-directory: packages/${{ matrix.package }}
         run: |
-          if [ "${{ matrix.package }}" = "brand" ]; then
-            echo "Dry run - would publish @agent-relay/brand"
-          else
-            echo "Dry run - would publish @agent-relay/${{ matrix.package }}"
-          fi
+          echo "Dry run - would publish @agent-relay/${{ matrix.package }}"
           npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
 
       - name: Publish to NPM
         if: github.event.inputs.dry_run != 'true'
         working-directory: packages/${{ matrix.package }}
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "${PKG_NAME}@${PKG_VERSION} already exists on npm; skipping publish"
-            exit 0
-          fi
-          npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
-
-  # Publish @agent-relay/harnesses and @agent-relay/evals after the
-  # publish-packages matrix, which is where their exact-version workspace deps
-  # (@agent-relay/sdk and @agent-relay/harness-driver) land on the registry.
-  # Publishing these before those exist would leave a window where
-  # `npm install @agent-relay/harnesses@<v>` or `@agent-relay/evals@<v>`
-  # cannot resolve their dependencies — the same install race the broker/sdk
-  # ordering above is built to avoid.
-  publish-harnesses:
-    name: Publish ${{ matrix.package }}
-    needs: [build, publish-packages]
-    runs-on: ubuntu-latest
-    if: github.event.inputs.package == 'all'
-    env:
-      PUBLISH_PACKAGE: ${{ matrix.package }}
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        package:
-          - harnesses
-          - evals
-
-    steps: &publish-harnesses-steps
-      - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: build-output
-          path: .
-
-      - name: Update npm for OIDC support
-        run: npm install -g npm@latest
-
-      - name: Dry run check
-        if: github.event.inputs.dry_run == 'true'
-        working-directory: packages/${{ env.PUBLISH_PACKAGE }}
-        run: npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
-
-      - name: Publish to NPM
-        if: github.event.inputs.dry_run != 'true'
-        working-directory: packages/${{ env.PUBLISH_PACKAGE }}
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "${PKG_NAME}@${PKG_VERSION} already exists on npm; skipping publish"
-            exit 0
-          fi
-          npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
-
-  # Publish @agent-relay/fleet after @agent-relay/harnesses lands on the
-  # registry. fleet pins @agent-relay/{harnesses,harness-driver,sdk} by exact
-  # version, so publishing it before harnesses exists would leave a window where
-  # `npm install @agent-relay/fleet@<v>` cannot resolve its dependencies — the
-  # same install race the broker/sdk/harnesses ordering above is built to avoid.
-  # The root CLI depends on @agent-relay/fleet, so this must finish before
-  # publish-main (wired via publish-main's needs).
-  publish-fleet:
-    name: Publish fleet
-    needs: [build, publish-harnesses]
-    runs-on: ubuntu-latest
-    if: github.event.inputs.package == 'all'
-    env:
-      PUBLISH_PACKAGE: fleet
-    steps: &publish-fleet-steps
-      - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: build-output
-          path: .
-
-      - name: Update npm for OIDC support
-        run: npm install -g npm@latest
-
-      - name: Dry run check
-        if: github.event.inputs.dry_run == 'true'
-        working-directory: packages/${{ env.PUBLISH_PACKAGE }}
-        run: npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
-
-      - name: Publish to NPM
-        if: github.event.inputs.dry_run != 'true'
-        working-directory: packages/${{ env.PUBLISH_PACKAGE }}
         run: |
           set -euo pipefail
           PKG_NAME=$(node -p "require('./package.json').name")
@@ -1191,7 +664,7 @@ jobs:
   # cannot point npm at versions that do not exist.
   publish-main-runtime-deps:
     name: Publish main runtime dep ${{ matrix.package }}
-    needs: [build, build-broker, publish-broker-packages, publish-sdk-internal-deps]
+    needs: [build, publish-sdk-internal-deps, create-release]
     runs-on: ubuntu-latest
     if: github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease'
     strategy:
@@ -1202,10 +675,10 @@ jobs:
           # cloud and config are published by publish-sdk-internal-deps, which
           # this job depends on; listing them again races that publish.
           - cli-surface
+          - core-bridge
           - sdk
           - session
           - utils
-          - harness-driver
 
     steps:
       - name: Checkout code
@@ -1222,21 +695,6 @@ jobs:
         with:
           name: build-output
           path: .
-
-      # Keep the SDK tarball equivalent to the package=all path.
-      - name: Download broker binaries (SDK only)
-        if: matrix.package == 'sdk'
-        uses: actions/download-artifact@v4
-        with:
-          pattern: agent-relay-broker-*
-          path: packages/sdk/bin/
-          merge-multiple: true
-
-      - name: Make broker binaries executable (SDK only)
-        if: matrix.package == 'sdk'
-        run: |
-          chmod +x packages/sdk/bin/agent-relay-broker-* || true
-          rm -f packages/sdk/bin/agent-relay-broker
 
       - name: Update npm for OIDC support
         run: npm install -g npm@latest
@@ -1259,72 +717,10 @@ jobs:
           fi
           npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
 
-  # @agent-relay/harnesses pins the SDK and harness driver to the exact release
-  # version. Keep it after the main runtime dependency matrix so package=main
-  # cannot publish a root CLI whose harness dependency was never released.
-  publish-main-harnesses:
-    name: Publish main runtime dep harnesses
-    needs: [build, publish-main-runtime-deps]
-    runs-on: ubuntu-latest
-    if: github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease'
-    env:
-      PUBLISH_PACKAGE: harnesses
-    steps: *publish-harnesses-steps
-
-  # @agent-relay/fleet pins harnesses, the harness driver, and the SDK to the
-  # exact release version. It is the final package=main dependency in the
-  # ordered chain before the root CLI can be published.
-  publish-main-fleet:
-    name: Publish main runtime dep fleet
-    needs: [build, publish-main-harnesses]
-    runs-on: ubuntu-latest
-    if: github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease'
-    env:
-      PUBLISH_PACKAGE: fleet
-    steps: *publish-fleet-steps
-
-  # Publish brand package only (when selected)
-  publish-brand-only:
-    name: Publish Brand to NPM
-    needs: build
-    runs-on: ubuntu-latest
-    if: github.event.inputs.package == 'brand'
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: build-output
-          path: .
-
-      - name: Update npm for OIDC support
-        run: npm install -g npm@latest
-
-      - name: Dry run check
-        if: github.event.inputs.dry_run == 'true'
-        working-directory: packages/brand
-        run: |
-          echo "Dry run - would publish @agent-relay/brand"
-          npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
-
-      - name: Publish Brand to NPM
-        if: github.event.inputs.dry_run != 'true'
-        working-directory: packages/brand
-        run: npm publish --access public --provenance --tag "$NPM_TAG" --ignore-scripts
-
   # Publish SDK only (when selected)
   publish-sdk-only:
     name: Publish SDK to NPM
-    needs: [build, build-broker, publish-broker-packages, publish-sdk-internal-deps]
+    needs: [build, publish-sdk-internal-deps, create-release]
     runs-on: ubuntu-latest
     if: github.event.inputs.package == 'sdk'
 
@@ -1343,23 +739,6 @@ jobs:
         with:
           name: build-output
           path: .
-
-      # Bundled broker binaries in packages/sdk/bin/ are kept for one release
-      # cycle as a fallback. New installs resolve the binary via the
-      # per-platform @agent-relay/broker-* optional deps published by the
-      # publish-broker-packages job above.
-      - name: Download broker binaries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: agent-relay-broker-*
-          path: packages/sdk/bin/
-          merge-multiple: true
-
-      - name: Make broker binaries executable
-        run: |
-          chmod +x packages/sdk/bin/agent-relay-broker-* || true
-          # Remove stale generic binary — SDK resolves platform-specific names at runtime
-          rm -f packages/sdk/bin/agent-relay-broker
 
       - name: Update npm for OIDC support
         run: npm install -g npm@latest
@@ -1428,7 +807,7 @@ jobs:
   # Verify standalone binaries on macOS
   verify-standalone-macos:
     name: Verify Standalone (macOS)
-    needs: [build, build-standalone, build-broker]
+    needs: [build, build-standalone]
     runs-on: macos-15
     if: github.event.inputs.package == 'all' || github.event.inputs.package == 'main'
     strategy:
@@ -1447,12 +826,6 @@ jobs:
           name: ${{ matrix.binary_name }}
           path: bin/
 
-      - name: Download broker binary
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.broker_name }}
-          path: broker/
-
       - name: Download compressed binary
         uses: actions/download-artifact@v4
         with:
@@ -1464,15 +837,6 @@ jobs:
           echo "Testing uncompressed binary..."
           scripts/verify-macos-binary.sh "bin/${{ matrix.binary_name }}" "${{ matrix.expected_arch }}" -- --version
           echo "✓ Uncompressed binary verified"
-
-      - name: Smoke standalone lifecycle
-        run: |
-          if [ "$(uname -m)" != "${{ matrix.expected_arch }}" ]; then
-            echo "Skipping lifecycle smoke for ${{ matrix.expected_arch }} on $(uname -m) host"
-            exit 0
-          fi
-          chmod +x "broker/${{ matrix.broker_name }}"
-          bash scripts/ci-standalone-smoke.sh "$PWD/bin/${{ matrix.binary_name }}" "$PWD/broker/${{ matrix.broker_name }}"
 
       - name: Verify compressed binary
         run: |
@@ -1497,23 +861,13 @@ jobs:
             echo "All platform binaries verified and ready for publish"
             echo ""
             echo "### Verified Binaries"
-            echo "- agent-relay-broker: Linux x64, Linux ARM64, macOS x64, macOS ARM64"
             echo "- agent-relay: Linux x64, macOS x64, macOS ARM64 (compressed and uncompressed)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Publish main package
   publish-main:
     name: Publish Main Package
-    needs:
-      [
-        build,
-        verify-binaries,
-        publish-packages,
-        publish-fleet,
-        publish-main-runtime-deps,
-        publish-main-harnesses,
-        publish-main-fleet,
-      ]
+    needs: [build, verify-binaries, create-release, publish-packages, publish-main-runtime-deps]
     runs-on: ubuntu-latest
     outputs:
       published: ${{ steps.publish_root.outputs.published }}
@@ -1521,12 +875,10 @@ jobs:
       always() &&
       (github.event.inputs.package == 'all' || github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease') &&
       needs.build.result == 'success' &&
+      needs.create-release.result == 'success' &&
       (needs.verify-binaries.result == 'success' || (needs.verify-binaries.result == 'skipped' && github.event.inputs.package == 'cli-prerelease')) &&
       (needs.publish-packages.result == 'success' || ((github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease') && needs.publish-packages.result == 'skipped')) &&
-      (needs.publish-fleet.result == 'success' || ((github.event.inputs.package == 'main' || github.event.inputs.package == 'cli-prerelease') && needs.publish-fleet.result == 'skipped')) &&
-      (needs.publish-main-runtime-deps.result == 'success' || (github.event.inputs.package == 'all' && needs.publish-main-runtime-deps.result == 'skipped')) &&
-      (needs.publish-main-harnesses.result == 'success' || (github.event.inputs.package == 'all' && needs.publish-main-harnesses.result == 'skipped')) &&
-      (needs.publish-main-fleet.result == 'success' || (github.event.inputs.package == 'all' && needs.publish-main-fleet.result == 'skipped'))
+      (needs.publish-main-runtime-deps.result == 'success' || (github.event.inputs.package == 'all' && needs.publish-main-runtime-deps.result == 'skipped'))
 
     steps:
       - name: Checkout code
@@ -1543,11 +895,6 @@ jobs:
         with:
           name: build-output
           path: .
-
-      # NOTE: the root `agent-relay` CLI no longer bundles broker binaries in
-      # its own tarball. Brokers ship as `@agent-relay/broker-<platform>-<arch>`
-      # optional-deps of `@agent-relay/sdk`, which the root package installs as
-      # an exact-version runtime dependency.
 
       - name: Update npm for OIDC support
         run: npm install -g npm@latest
@@ -1660,25 +1007,23 @@ jobs:
           npm publish "$NPM_TARBALL" --access public --provenance --tag "$NPM_TAG"
           echo "published=true" >> "$GITHUB_OUTPUT"
 
-  # Create git tag and release
+  # Publish release assets before any npm package can become installable.
   create-release:
     name: Create Release
-    needs: [build, build-broker, build-standalone, verify-binaries, publish-main, publish-harnesses]
+    needs: [build, build-node, build-standalone, verify-binaries]
     runs-on: ubuntu-latest
-    # publish-harnesses only runs for package=all; for a package=main release it
-    # is skipped, which must not block the tag. Gate on "not failed" rather than
-    # "succeeded" so a real harness publish failure stops the release but a
-    # skipped one does not.
+    # Standalone checks are absent for sdk and cli-prerelease. The node
+    # binaries are always built, including during dry runs.
     if: |
       always() &&
-      github.event.inputs.package != 'cli-prerelease' &&
-      github.event.inputs.dry_run != 'true' &&
-      needs.publish-main.result == 'success' &&
-      (needs.publish-harnesses.result == 'success' || needs.publish-harnesses.result == 'skipped') &&
-      needs.publish-main.outputs.published == 'true'
+      needs.build.result == 'success' &&
+      needs.build-node.result == 'success' &&
+      (needs.build-standalone.result == 'success' || (needs.build-standalone.result == 'skipped' && (github.event.inputs.package == 'sdk' || github.event.inputs.package == 'cli-prerelease'))) &&
+      (needs.verify-binaries.result == 'success' || (needs.verify-binaries.result == 'skipped' && (github.event.inputs.package == 'sdk' || github.event.inputs.package == 'cli-prerelease')))
 
     steps:
       - name: Setup Github App
+        if: github.event.inputs.dry_run != 'true'
         uses: actions/create-github-app-token@v2
         id: create_github_app_token
         with:
@@ -1689,7 +1034,33 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ steps.create_github_app_token.outputs.token }}
+          token: ${{ steps.create_github_app_token.outputs.token || github.token }}
+
+      - name: Check existing release tag
+        id: release_tag
+        env:
+          GH_TOKEN: ${{ steps.create_github_app_token.outputs.token || github.token }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          VERSION: ${{ needs.build.outputs.new_version }}
+          PACKAGE_MODE: ${{ github.event.inputs.package }}
+        run: |
+          set -euo pipefail
+          if git rev-parse "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+            annotation=$(git for-each-ref --format='%(contents)' "refs/tags/v${VERSION}")
+            if ! grep -Fxq "Source: ${GITHUB_SHA}" <<<"$annotation" || ! grep -Fxq "Mode: ${PACKAGE_MODE}" <<<"$annotation"; then
+              echo "::error::v${VERSION} already exists for a different source or release mode; choose a new version."
+              exit 1
+            fi
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+            if [ "$DRY_RUN" != "true" ]; then
+              if response=$(gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/v${VERSION}"); then
+                echo 'release_exists=true' >> "$GITHUB_OUTPUT"
+              elif ! grep -Eq '^HTTP/[0-9.]+ 404' <<<"$response"; then
+                echo '::error::Could not check the existing release safely.'
+                exit 1
+              fi
+            fi
+          fi
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -1704,12 +1075,18 @@ jobs:
           path: release-binaries/
           merge-multiple: true
 
-      - name: Download broker binaries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: agent-relay-broker-*
-          path: release-binaries/
-          merge-multiple: true
+      - name: Verify node assets and checksums
+        env:
+          VERSION: ${{ needs.build.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          cd release-binaries
+          for suffix in linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64.exe; do
+            asset="agent-relay-node-${VERSION}-${suffix}"
+            test -f "$asset"
+            test -f "${asset}.sha256"
+            sha256sum -c "${asset}.sha256"
+          done
 
       - name: Make binaries executable
         run: |
@@ -1721,6 +1098,7 @@ jobs:
           done
 
       - name: Verify all binaries present
+        if: github.event.inputs.package == 'all' || github.event.inputs.package == 'main'
         run: |
           echo "=== Verifying release binaries ==="
           ls -la release-binaries/
@@ -1761,6 +1139,7 @@ jobs:
           node-version: '22.14.0'
 
       - name: Generate changelog entry
+        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
         run: |
           NEW_VERSION="${{ needs.build.outputs.new_version }}"
           IS_PRERELEASE="${{ needs.build.outputs.is_prerelease }}"
@@ -1794,7 +1173,7 @@ jobs:
           const [,, lastTag, newVersion, today] = process.argv;
 
           const log = execSync(
-            `git log ${lastTag}..HEAD --pretty=format:"%H|%s|%b%x00" --no-merges`,
+            `git log ${lastTag}..HEAD --pretty=format:"%s%x00" --no-merges`,
             { encoding: 'utf-8' }
           ).trim();
 
@@ -1802,25 +1181,6 @@ jobs:
             console.log('No commits since last tag, skipping changelog');
             process.exit(0);
           }
-
-          const commits = log.split('\0').filter(Boolean).map(record => {
-            const normalized = record.trimStart();
-            const idx = normalized.indexOf('|');
-            const idx2 = normalized.indexOf('|', idx + 1);
-            const hash = normalized.slice(0, 8);
-            const files = execSync(`git show --pretty=format: --name-only ${hash}`, {
-              encoding: 'utf-8',
-            })
-              .split('\n')
-              .map(file => file.trim())
-              .filter(Boolean);
-            return {
-              hash,
-              subject: normalized.slice(idx + 1, idx2).trim(),
-              body: normalized.slice(idx2 + 1).trim(),
-              files,
-            };
-          });
 
           function parseSubject(subject) {
             const conventional = subject.match(
@@ -1855,20 +1215,10 @@ jobs:
             return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
           }
 
-          function shouldSkip({ type, scope, title }, files) {
+          function shouldSkip({ type, scope, title }) {
             const text = title.toLowerCase();
             if (type === 'chore' && (scope === 'release' || scope === 'prerelease')) return true;
             if (scope === 'trajectories' || scope === 'comments') return true;
-            // relay-feature-guardian is an internal Slack feature-check agent, not a
-            // user-facing Relay surface — keep its changes out of the release changelog.
-            if (scope === 'feature-guardian' || scope === 'relay-feature-guardian') return true;
-            if (text.includes('relay-feature-guardian')) return true;
-            if (
-              files.length > 0 &&
-              files.every(file => file.startsWith('.agentworkforce/agents/relay-feature-guardian/'))
-            ) {
-              return true;
-            }
             if (text.includes('compact trajectories')) return true;
             if (text.includes('record ') && text.includes('trajectory')) return true;
             if (text.includes('address pr review')) return true;
@@ -1905,9 +1255,9 @@ jobs:
             ['Security', []],
           ]);
 
-          for (const c of commits) {
-            const parsed = parseSubject(c.subject);
-            if (shouldSkip(parsed, c.files)) continue;
+          for (const subject of log.split('\0').map(subject => subject.trim()).filter(Boolean)) {
+            const parsed = parseSubject(subject);
+            if (shouldSkip(parsed)) continue;
             const section = sectionFor(parsed);
             const entries = sections.get(section);
             if (!entries.includes(parsed.title)) entries.push(parsed.title);
@@ -1967,7 +1317,9 @@ jobs:
           node /tmp/gen-changelog.mjs "$LAST_TAG" "$NEW_VERSION" "$TODAY"
 
       - name: Compact trajectories
+        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
         run: |
+          cp package-lock.json /tmp/release-package-lock.json
           if command -v npx &>/dev/null && [ -d ".trajectories" ]; then
             LAST_TAG=$(
               git tag -l --sort=-v:refname |
@@ -1991,13 +1343,14 @@ jobs:
           if ! git diff --staged --quiet; then
             git commit -m "chore: compact trajectories for v${{ needs.build.outputs.new_version }}"
           fi
-          # Discard package-lock.json changes from npx side-effects
-          # (version-bumped files and CHANGELOG must be preserved for the release commit)
-          git checkout -- package-lock.json 2>/dev/null || true
+          # Restore the versioned lockfile after any npx side effects.
+          cp /tmp/release-package-lock.json package-lock.json
 
       - name: Commit and tag
+        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true'
         env:
           GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
+          PACKAGE_MODE: ${{ github.event.inputs.package }}
         run: |
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
@@ -2010,120 +1363,124 @@ jobs:
           git add package.json package-lock.json packages/*/package.json CHANGELOG.md
           # Stage optional paths that may not exist (trajectories already committed in prior step)
           git add .trajectories/ 2>/dev/null || true
-          TAG_TARGET=""
+          # Keep generated version/compaction commits on the immutable tag.
+          # Release branches advance only after npm publication and verification.
           if ! git diff --staged --quiet; then
             if [ "$IS_PRERELEASE" = "true" ]; then
               git commit -m "chore(prerelease): v${NEW_VERSION}"
-              # Prerelease: push to staging branch, not main
-              git push origin HEAD:staging
             else
               git commit -m "chore(release): v${NEW_VERSION}"
-              # Tag the commit whose tree is exactly what this run built and
-              # published. If main advanced during the pipeline, the rebased
-              # copy pushed below also carries those newer commits, which the
-              # published artifacts do not contain.
-              TAG_TARGET=$(git rev-parse HEAD)
-              # Rebase on latest main in case it advanced during the pipeline
-              git pull --rebase origin main
-              git push origin HEAD:main
             fi
           fi
 
-          TAG_TARGET="${TAG_TARGET:-$(git rev-parse HEAD)}"
-          git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}" "$TAG_TARGET"
+          TAG_TARGET=$(git rev-parse HEAD)
+          git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}" -m "Source: ${GITHUB_SHA}" -m "Mode: ${PACKAGE_MODE}" "$TAG_TARGET"
           git push origin "v${NEW_VERSION}"
 
+      - name: Write mode-specific release notes
+        env:
+          VERSION: ${{ needs.build.outputs.new_version }}
+          PACKAGE_MODE: ${{ github.event.inputs.package }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Agent Relay v${VERSION}"
+            echo
+            echo "Release mode: ${PACKAGE_MODE}; npm dist-tag: ${NPM_TAG}."
+            echo "npm packages are published after the release assets are verified."
+            echo
+            if [ "$PACKAGE_MODE" = "sdk" ]; then
+              echo "Install the SDK: npm install @agent-relay/sdk@${VERSION}"
+            else
+              echo "Install the CLI: npm install -g agent-relay@${VERSION}"
+              echo "Install the SDK: npm install @agent-relay/sdk@${VERSION}"
+            fi
+            echo
+            echo "### agent-relay-node binaries"
+            echo "The CLI downloads agent-relay-node-${VERSION}-{linux,darwin}-{x64,arm64}"
+            echo "or agent-relay-node-${VERSION}-windows-x64.exe from this release"
+            echo 'and verifies the matching .sha256 sidecar.'
+            if [ "$PACKAGE_MODE" = "all" ] || [ "$PACKAGE_MODE" = "main" ]; then
+              echo
+              echo "### Standalone CLI binaries"
+              echo 'agent-relay-{linux,darwin}-{x64,arm64}, also available compressed as .gz.'
+              if [ "$IS_PRERELEASE" != "true" ]; then
+                echo
+                echo 'Install the latest stable release: curl -fsSL https://raw.githubusercontent.com/AgentWorkforce/relay/main/install.sh | bash'
+              fi
+            fi
+          } > /tmp/release-notes.md
+
       - name: Create GitHub Release (stable)
-        if: needs.build.outputs.is_prerelease != 'true'
+        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists != 'true' && needs.build.outputs.is_prerelease != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.build.outputs.new_version }}
           name: v${{ needs.build.outputs.new_version }}
-          body: |
-            ## agent-relay v${{ needs.build.outputs.new_version }}
-
-            ### Quick Install (no Node.js required!)
-            ```bash
-            curl -fsSL https://raw.githubusercontent.com/AgentWorkforce/relay/main/install.sh | bash
-            ```
-
-            ### npm install
-            ```bash
-            npm install -g agent-relay@${{ needs.build.outputs.new_version }}
-            npm install @agent-relay/sdk@${{ needs.build.outputs.new_version }}
-            npm install @agent-relay/brand@${{ needs.build.outputs.new_version }}
-            ```
-
-            ### Standalone binaries
-            Self-contained executables (no runtime dependencies).
-            **Use `.gz` versions for faster downloads (~60-70% smaller).**
-
-            | Platform | Compressed (recommended) | Uncompressed |
-            |----------|--------------------------|--------------|
-            | Linux x64 | `agent-relay-linux-x64.gz` | `agent-relay-linux-x64` |
-            | Linux ARM64 | `agent-relay-linux-arm64.gz` | `agent-relay-linux-arm64` |
-            | macOS Intel | `agent-relay-darwin-x64.gz` | `agent-relay-darwin-x64` |
-            | macOS Apple Silicon | `agent-relay-darwin-arm64.gz` | `agent-relay-darwin-arm64` |
-
-            ### agent-relay-broker binaries
-            Broker binary for spawning and managing agents:
-            - `agent-relay-broker-linux-x64` - Linux x86_64
-            - `agent-relay-broker-linux-arm64` - Linux ARM64
-            - `agent-relay-broker-darwin-x64` - macOS Intel
-            - `agent-relay-broker-darwin-arm64` - macOS Apple Silicon
-            - `agent-relay-broker-win32-x64.exe` - Windows x86_64
-
+          make_latest: false
+          body_path: /tmp/release-notes.md
           files: |
             release-binaries/*
+          overwrite_files: false
+          fail_on_unmatched_files: true
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
 
       - name: Create GitHub Release (prerelease)
-        if: needs.build.outputs.is_prerelease == 'true'
+        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists != 'true' && needs.build.outputs.is_prerelease == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.build.outputs.new_version }}
           name: v${{ needs.build.outputs.new_version }} (prerelease)
           prerelease: true
-          body: |
-            ## agent-relay v${{ needs.build.outputs.new_version }} (prerelease)
-
-            > This is a **prerelease** version published under the `${{ github.event.inputs.tag }}` npm dist-tag.
-            > It is not installed by default. Use `npm install agent-relay@${{ github.event.inputs.tag }}` to test.
-
-            ### Install this prerelease
-            ```bash
-            npm install -g agent-relay@${{ needs.build.outputs.new_version }}
-            npm install @agent-relay/sdk@${{ needs.build.outputs.new_version }}
-            npm install @agent-relay/brand@${{ needs.build.outputs.new_version }}
-            ```
-
-            Or by dist-tag:
-            ```bash
-            npm install -g agent-relay@${{ github.event.inputs.tag }}
-            ```
-
-            ### Standalone binaries
-            | Platform | Compressed | Uncompressed |
-            |----------|------------|--------------|
-            | Linux x64 | `agent-relay-linux-x64.gz` | `agent-relay-linux-x64` |
-            | Linux ARM64 | `agent-relay-linux-arm64.gz` | `agent-relay-linux-arm64` |
-            | macOS Intel | `agent-relay-darwin-x64.gz` | `agent-relay-darwin-x64` |
-            | macOS Apple Silicon | `agent-relay-darwin-arm64.gz` | `agent-relay-darwin-arm64` |
-
-            ### agent-relay-broker binaries
-            - `agent-relay-broker-{linux,darwin}-{x64,arm64}`
-
-            ### Next Steps
-            1. Deploy to staging: Run **Deploy Staging** workflow in relay-cloud with `relay_version=${{ needs.build.outputs.new_version }}`
-            2. Test on staging environment
-            3. If validated, run this workflow again with `tag=latest` for the stable release
+          make_latest: false
+          body_path: /tmp/release-notes.md
           files: |
             release-binaries/*
+          overwrite_files: false
+          fail_on_unmatched_files: true
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
+
+      - name: Upload only missing assets on release retries
+        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists == 'true'
+        env:
+          GH_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
+          VERSION: ${{ needs.build.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          # Leave existing release metadata (including latest) and assets intact.
+          gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' > /tmp/existing-release-assets
+          for asset in release-binaries/*; do
+            if ! grep -Fxq "${asset##*/}" /tmp/existing-release-assets; then
+              gh release upload "v${VERSION}" "$asset" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+
+      - name: Verify published node assets
+        if: github.event.inputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
+          VERSION: ${{ needs.build.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/published-node-assets
+          # Existing assets remain immutable on retries, even if rebuilding the
+          # same source produces different bytes. The tag's Source annotation
+          # pins their source; verify the actual published binary/sidecar pairs.
+          gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
+            --pattern "agent-relay-node-${VERSION}-*" --dir /tmp/published-node-assets
+          cd /tmp/published-node-assets
+          for suffix in linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64.exe; do
+            asset="agent-relay-node-${VERSION}-${suffix}"
+            test -f "$asset"
+            test -f "${asset}.sha256"
+            sha256sum -c "${asset}.sha256"
+          done
 
   # Trigger post-publish verification
   verify-publish:
@@ -2138,44 +1495,116 @@ jobs:
       version: ${{ needs.build.outputs.new_version }}
       hotfix: ${{ github.event.inputs.hotfix == 'true' }}
 
-  # Post-publish cross-platform verification of @agent-relay/harness-driver and
-  # its per-platform broker optional deps. Installs from the registry on every
-  # target (macOS arm64, Linux x64/arm64, Windows x64) and runs spawn
-  # end-to-end. Catches registry-round-trip failures that smoke-broker-packages
-  # can't see (missing/wrong os/cpu on published manifests, CDN propagation).
-  verify-publish-sdk:
-    name: Verify Published Harness Driver (Cross-Platform)
-    needs: [build, publish-broker-packages, publish-packages, publish-sdk-only]
+  # A public asset release is deliberately not latest until every required npm
+  # publisher and registry verification succeeds. Partial modes remain tag-only.
+  finalize-release:
+    name: Finalize verified release
+    needs:
+      [
+        build,
+        create-release,
+        publish-sdk-internal-deps,
+        publish-packages,
+        publish-main-runtime-deps,
+        publish-main,
+        verify-publish,
+      ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     if: |
       always() &&
       github.event.inputs.dry_run != 'true' &&
-      github.event.inputs.hotfix != 'true' &&
-      github.event.inputs.package == 'all' &&
-      needs.publish-broker-packages.result == 'success' &&
-      needs.publish-packages.result == 'success'
-    uses: ./.github/workflows/verify-publish-sdk.yml
-    with:
-      version: ${{ needs.build.outputs.new_version }}
+      (github.event.inputs.package == 'all' || github.event.inputs.package == 'main') &&
+      needs.build.result == 'success' &&
+      needs.create-release.result == 'success' &&
+      needs.publish-sdk-internal-deps.result == 'success' &&
+      needs.publish-main.result == 'success' &&
+      needs.verify-publish.result == 'success' &&
+      ((github.event.inputs.package == 'all' &&
+        needs.publish-packages.result == 'success') ||
+       (github.event.inputs.package == 'main' &&
+        needs.publish-main-runtime-deps.result == 'success'))
+    steps:
+      - name: Setup Github App
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        id: create_github_app_token
+        with:
+          app-id: ${{ secrets.GH_APP_PUSHER_ID }}
+          private-key: ${{ secrets.GH_APP_PUSHER_PRIVATE_KEY }}
+
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          token: ${{ steps.create_github_app_token.outputs.token }}
+
+      - name: Advance release branch without rewriting history
+        env:
+          VERSION: ${{ needs.build.outputs.new_version }}
+          PACKAGE_MODE: ${{ github.event.inputs.package }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          TAG="v${VERSION}"
+          annotation=$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}")
+          grep -Fxq "Source: ${GITHUB_SHA}" <<<"$annotation"
+          grep -Fxq "Mode: ${PACKAGE_MODE}" <<<"$annotation"
+          git merge-base --is-ancestor "$GITHUB_SHA" "$TAG"
+          BRANCH=main
+          if [ "$IS_PRERELEASE" = "true" ]; then BRANCH=staging; fi
+          BASE="$GITHUB_SHA"
+          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null; then
+            git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+            BASE="origin/${BRANCH}"
+          else
+            status=$?
+            # A first prerelease can create staging. Network/authentication
+            # errors must fail instead of being treated as an absent branch.
+            if [ "$status" -ne 2 ] || [ "$BRANCH" != "staging" ]; then exit "$status"; fi
+          fi
+          # Staging can still point at an earlier prerelease's source. Include
+          # this release's source before replaying generated metadata. Merge
+          # conflicts fail safely rather than losing either branch's changes.
+          git checkout --detach "$BASE"
+          git merge --no-edit "$GITHUB_SHA"
+          BASE=$(git rev-parse HEAD)
+          # Replay only generated release commits, including optional trajectory
+          # compaction, onto the current branch. Already applied patches are
+          # skipped on retries. The immutable tag continues to identify what
+          # was built; newer source commits on the branch are preserved.
+          git rebase --onto "$BASE" "$GITHUB_SHA" "$TAG"
+          test "$(node -p "require('./package.json').version")" = "$VERSION"
+          # A concurrent branch advance causes a safe non-fast-forward failure;
+          # retrying fetches the newer branch. Never force-push a release branch.
+          git push origin "HEAD:refs/heads/${BRANCH}"
+
+      - name: Promote verified stable release to latest
+        if: needs.build.outputs.is_prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
+          VERSION: ${{ needs.build.outputs.new_version }}
+        run: gh release edit "v${VERSION}" --repo "$GITHUB_REPOSITORY" --latest
 
   summary:
     name: Summary
     needs:
       [
         build,
-        build-broker,
+        build-node,
+        create-release,
+        finalize-release,
         build-standalone,
         verify-binaries,
         verify-standalone-linux,
         verify-standalone-macos,
-        smoke-broker-packages,
         publish-sdk-internal-deps,
-        publish-broker-packages,
         publish-packages,
-        publish-harnesses,
-        publish-brand-only,
         publish-main,
         verify-publish,
-        verify-publish-sdk,
       ]
     runs-on: ubuntu-latest
     if: always()
@@ -2205,20 +1634,17 @@ jobs:
           echo "| Stage | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
           echo "| Build | ${{ needs.build.result == 'success' && '✅' || '❌' }} ${{ needs.build.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Build Broker (Rust) | ${{ needs.build-broker.result == 'success' && '✅' || (needs.build-broker.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.build-broker.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Node | ${{ needs.build-node.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Finalize Release | ${{ needs.finalize-release.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Release Assets | ${{ needs.create-release.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Build Standalone (Bun) | ${{ needs.build-standalone.result == 'success' && '✅' || (needs.build-standalone.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.build-standalone.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Verify Binaries | ${{ needs.verify-binaries.result == 'success' && '✅' || (needs.verify-binaries.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-binaries.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Verify Standalone (Linux) | ${{ needs.verify-standalone-linux.result == 'success' && '✅' || (needs.verify-standalone-linux.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-standalone-linux.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Verify Standalone (macOS) | ${{ needs.verify-standalone-macos.result == 'success' && '✅' || (needs.verify-standalone-macos.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-standalone-macos.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Smoke Broker Packages | ${{ needs.smoke-broker-packages.result == 'success' && '✅' || (needs.smoke-broker-packages.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.smoke-broker-packages.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Publish SDK Internal Deps | ${{ needs.publish-sdk-internal-deps.result == 'success' && '✅' || (needs.publish-sdk-internal-deps.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-sdk-internal-deps.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Publish Broker Packages | ${{ needs.publish-broker-packages.result == 'success' && '✅' || (needs.publish-broker-packages.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-broker-packages.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Publish Packages | ${{ needs.publish-packages.result == 'success' && '✅' || (needs.publish-packages.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-packages.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Publish Harnesses | ${{ needs.publish-harnesses.result == 'success' && '✅' || (needs.publish-harnesses.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-harnesses.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Publish Brand | ${{ needs.publish-brand-only.result == 'success' && '✅' || (needs.publish-brand-only.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-brand-only.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Publish Main | ${{ needs.publish-main.result == 'success' && '✅' || (needs.publish-main.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-main.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Post-Publish Verify | ${{ needs.verify-publish.result == 'success' && '✅' || (needs.verify-publish.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-publish.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Post-Publish Verify SDK (cross-platform) | ${{ needs.verify-publish-sdk.result == 'success' && '✅' || (needs.verify-publish-sdk.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-publish-sdk.result }} |" >> $GITHUB_STEP_SUMMARY
           if [ "$IS_PRERELEASE" = "true" ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "### Next Steps" >> $GITHUB_STEP_SUMMARY

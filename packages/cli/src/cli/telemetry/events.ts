@@ -71,7 +71,10 @@ export interface CommonProperties {
   cli_version?: string;
   /** `@agent-relay/sdk` version, if resolvable. */
   sdk_version?: string;
-  /** `agent-relay-broker` Rust binary version, if known. */
+  /**
+   * `agent-relay-broker` Rust binary version, if known. Only events from
+   * releases that still shipped the (now retired) broker carry it.
+   */
   broker_version?: string;
   /** Bounded operating system (macos, windows, linux, ios, android, unknown). */
   os: string;
@@ -280,11 +283,7 @@ export interface CliUpdateEvent {
 }
 
 export type AgentRelayToolCallType =
-  | 'agent.create'
-  | 'agent.release'
-  | 'agent.attach'
-  | 'agent.status'
-  | (string & {});
+  'agent.create' | 'agent.release' | 'agent.attach' | 'agent.status' | (string & {});
 
 export type AgentRelayToolCallCategory =
   | 'spawn'
