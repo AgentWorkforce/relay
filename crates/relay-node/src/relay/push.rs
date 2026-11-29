@@ -253,7 +253,7 @@ impl PushChannel {
 
     /// Hosted Muse lets Cloud mint the node token while keeping the connector's
     /// agent credential on the server.
-    #[cfg(all(target_os = "linux", feature = "relay-cli"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn spawn_with_hosted_mint(
         target: PushTarget,
         context: PushContext,
