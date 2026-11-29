@@ -17,6 +17,7 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,6 +86,7 @@ pub(super) fn run(command: Command) -> Result<()> {
             replace_receiver,
         } => {
             let _lease = stopped_lease(&root)?;
+            persist_spool_directories(&inbox)?;
             let identity = Identity {
                 workspace_id: workspace,
                 grant_id: grant,
@@ -94,6 +96,7 @@ pub(super) fn run(command: Command) -> Result<()> {
         }
         Action::Serve => {
             let _lease = stopped_lease(&root)?;
+            persist_spool_directories(&inbox)?;
             tokio::runtime::Runtime::new()?.block_on(serve(&root, config, &spool))
         }
         Action::Disconnect => {
@@ -150,6 +153,19 @@ pub(super) fn run(command: Command) -> Result<()> {
         }
         Action::Finish { id } => Ok(spool.finish(&id)?),
     }
+}
+
+fn persist_spool_directories(inbox: &Path) -> io::Result<()> {
+    // Persist the directory entries as well as their contents before an ack.
+    // Stop after the first parent outside the receiver user's directory tree.
+    for directory in inbox.ancestors() {
+        let file = File::open(directory)?;
+        file.sync_all()?;
+        if file.metadata()?.uid() != crate::relay::peer::current_uid() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn stopped_lease(root: &Path) -> Result<File> {
