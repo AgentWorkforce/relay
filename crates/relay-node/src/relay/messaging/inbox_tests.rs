@@ -768,15 +768,14 @@ async fn a_delivery_lookup_pause_stops_background_acknowledgments() {
                 assert!(wait > Duration::from_millis(200));
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("the delivery lookup should pause the workspace");
 
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(200)).await;
-    tokio::time::resume();
+    // The workspace pause uses wall-clock time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(h.core.relaycast_backoff.pause_left(&scope).is_some());
 
     let script = h.script.lock().unwrap();

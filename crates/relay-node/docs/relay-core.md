@@ -372,7 +372,9 @@ conversation read with `messages.mark_read` when the person has seen it.
 On Relaycast acknowledging a delivery is also a read, so `messages.mark_read`
 then acknowledges only the deliveries of that message's conversation, up to
 it; the others stay queued and unread until their own conversation is marked
-read. That runs after the answer, in the background, one conversation at a
+read. If message details do not identify the channel, the worker can
+acknowledge only the marked message's delivery. That runs after the answer,
+in the background, one conversation at a
 time per identity. It honours the workspace's Relaycast pause: it sends
 nothing while a pause lasts, waits it out and starts over (three tries at
 most). What it leaves queued is acknowledged by the conversation's next
