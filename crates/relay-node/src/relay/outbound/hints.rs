@@ -123,18 +123,37 @@ pub fn fetch_hint(
 }
 
 pub(crate) fn curl_hint(parts: &[&str], kind: SessionKind) -> String {
-    let mut command = parts
+    let command = parts
         .iter()
         .map(|part| shell_quote(part))
         .collect::<Vec<_>>()
         .join(" ");
     if cfg!(target_os = "linux") && kind == SessionKind::Codex {
         // Zsh can exec the final curl even after running earlier commands.
-        // Keep the shell's full argv visible to the shared Codex witness
-        // while curl connects, without changing curl's exit status.
-        command.push_str(" && true");
+        // The eval builtin keeps that shell and its full script visible to
+        // the shared Codex witness. It runs one generated command whose
+        // arguments are already quoted, with curl's stdin, stdout and status.
+        return format!("eval {}", shell_quote(&command));
     }
     command
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_codex_curl_hints_keep_stdio_status_and_argument_quoting() {
+    use std::process::Command;
+
+    let argument = "literal 'quote' and $(printf surprise)";
+    let hint = curl_hint(&["curl", argument], SessionKind::Codex);
+    let script = format!(
+        "curl() {{ printf '%s\\n' \"$1\"; cat; return 7; }}\n{hint} <<'BODY'\nreply from stdin\nBODY\n"
+    );
+    let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{argument}\nreply from stdin\n")
+    );
+    assert_eq!(output.status.code(), Some(7));
 }
 
 /// `command` through the current probe executable, as a hint names it: one

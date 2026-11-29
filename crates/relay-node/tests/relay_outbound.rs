@@ -136,10 +136,18 @@ async fn connect_deliveries_are_injected_once_with_a_shell_safe_reply_command() 
     )));
     // The curl form; Windows hands sessions the probe client instead.
     #[cfg(not(windows))]
-    assert!(injected[0].text.contains(&format!(
-        "[reply: curl -s --unix-socket '{}' 'http://relay/connect/send?to=connect-host' --data-binary @-]",
-        h.relay_socket.to_string_lossy().replace('\'', "'\\''")
-    )));
+    {
+        let reply = format!(
+            "curl -s --unix-socket '{}' 'http://relay/connect/send?to=connect-host' --data-binary @-",
+            h.relay_socket.to_string_lossy().replace('\'', "'\\''")
+        );
+        #[cfg(target_os = "linux")]
+        let reply = format!(
+            "eval {}",
+            agent_relay_node::relay::outbound::shell_quote(&reply)
+        );
+        assert!(injected[0].text.contains(&format!("[reply: {reply}]")));
+    }
     assert!(injected[0].text.ends_with(&format!(
         "\n\nPlease review this.\n[end of Agent Relay message · ref {message_ref}]"
     )));

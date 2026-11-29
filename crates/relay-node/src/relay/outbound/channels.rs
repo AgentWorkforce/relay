@@ -705,23 +705,27 @@ mod tests {
         let socket = PathBuf::from("/run/user/1000/agent-relay/relay.sock");
         let reply =
             channel_reply_command(&socket, "swarm", "123", SessionKind::Codex, false).unwrap();
-        let suffix = if cfg!(target_os = "linux") {
-            " && true"
-        } else {
-            ""
+        let command = |line: &str| {
+            if cfg!(target_os = "linux") {
+                format!("eval {}", super::super::shell_quote(line))
+            } else {
+                line.to_string()
+            }
         };
         assert_eq!(
             reply,
-            format!("curl -s -X POST --unix-socket /run/user/1000/agent-relay/relay.sock \
-                     'http://relay/send?channel=swarm&thread_id=123' --data-binary 'your reply'{suffix}")
+            command(
+                "curl -s -X POST --unix-socket /run/user/1000/agent-relay/relay.sock \
+                     'http://relay/send?channel=swarm&thread_id=123' --data-binary 'your reply'"
+            )
         );
         let leave =
             channel_subscription_command(&socket, "a b", false, SessionKind::Codex, false).unwrap();
         assert_eq!(
             leave,
-            format!(
+            command(
                 "curl -s -X DELETE --unix-socket /run/user/1000/agent-relay/relay.sock \
-                     'http://relay/channels/subscribe?channel=a%20b'{suffix}"
+                     'http://relay/channels/subscribe?channel=a%20b'"
             )
         );
     }

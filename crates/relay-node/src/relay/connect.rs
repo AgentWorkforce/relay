@@ -2377,7 +2377,8 @@ mod tests {
             assert!(codex.contains(" connect-send "));
             assert!(!codex.contains("curl"));
         } else if cfg!(target_os = "linux") {
-            assert!(codex.ends_with("--data-binary @- && true]"), "{codex}");
+            assert!(codex.starts_with("[reply: eval "), "{codex}");
+            assert!(codex.ends_with("--data-binary @-']"), "{codex}");
         } else {
             assert!(codex.ends_with("--data-binary @-]"), "{codex}");
         }
