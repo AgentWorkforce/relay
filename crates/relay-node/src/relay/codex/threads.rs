@@ -6,7 +6,7 @@
 
 use super::CodexConfig;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -205,6 +205,25 @@ fn exists_sql(archived: bool) -> String {
 /// [`rollout_column`]'s statement.
 fn rollout_sql() -> String {
     format!("select rollout_path from threads where {ID_MATCHES} limit 1")
+}
+
+/// Whether Codex has persisted none of these threads. An unreadable database
+/// is `None`, so a caller must not treat the threads as new empty chats.
+pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) -> Option<bool> {
+    with_connection(config, Duration::from_millis(250), |connection| {
+        let mut statement = connection
+            .prepare(&format!(
+                "select exists(select 1 from threads where {ID_MATCHES})"
+            ))
+            .ok()?;
+        for thread in threads {
+            let recorded: bool = statement.query_row([thread], |row| row.get(0)).ok()?;
+            if recorded {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })
 }
 
 /// [`read_recent`]'s statement: the newest `?1` of the person's threads.

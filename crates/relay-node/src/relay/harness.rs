@@ -6,10 +6,11 @@
 //! (`spawn_harnesses.<id>`). Each adapter module owns everything particular
 //! to its harness: its descriptor (label, full-access wording and default,
 //! whether billing may be stated), whether it is installed, and optional
-//! facets. Spawning is the one facet so far (`SpawnFacet`): starting an
+//! facets. Spawning is the spawn facet (`SpawnFacet`): starting an
 //! agent headless and watching it, behind the spawn module's `Spawner` and
 //! `Observe` seams (`spawn::launch::RegistrySpawner`,
-//! `spawn::observe::RegistryObserver`).
+//! `spawn::observe::RegistryObserver`). Per-runtime message delivery lives
+//! behind `messaging::MessagingHarness`.
 //!
 //! Adding a harness is one module here and one line in `BUILTINS`; nothing
 //! else names harnesses. The apps render the per-harness settings from the
@@ -23,6 +24,7 @@ pub mod droid;
 #[cfg(test)]
 pub mod fake;
 pub mod grok;
+pub mod messaging;
 pub mod muse;
 pub mod opencode;
 pub mod relay_mcp;

@@ -1,31 +1,26 @@
-//! Reading a conversation on Relaycast, after its history has been returned.
+//! Acknowledging a conversation's deliveries on Relaycast, once you marked
+//! it read (`messages.mark_read`). Reading its history acknowledges nothing:
+//! an app following a conversation in the background must not read it for
+//! you on every device.
 //!
 //! On Relaycast acking a delivery is also reading it: the ack writes a read
 //! receipt and moves your read position in its channel, which is what
-//! `GET /v1/inbox` counts unread from, on every device. So reading one
-//! conversation acknowledges only that conversation's deliveries: those in
-//! its channel up to the newest message on the page read. The channel is
-//! what `GET /v1/messages/{id}` names for that newest message (DM history
-//! and the conversation list do not name it); when it cannot be read, only
-//! the deliveries of messages on the page are acknowledged. A message that
-//! arrived after the page was read stays queued.
+//! `GET /v1/inbox` counts unread from, on every device. So marking one
+//! conversation read acknowledges only that conversation's deliveries: those
+//! in its channel up to the message marked. The channel is what
+//! `GET /v1/messages/{id}` names for that message; when it cannot be read,
+//! only that message's delivery is acknowledged. A message that arrived
+//! after it stays queued.
 //!
-//! The read position does not depend on the queue: a delivery that expired,
-//! or one that cannot be reached (below), would leave the conversation
-//! unread. So reading a conversation's newest page also marks its newest
-//! message read (`POST /v1/messages/{id}/read`), once per newest message.
-//!
-//! None of this holds up `messages.history`: the page is returned first and
-//! the conversation is read in a task of its own, one at a time per identity
-//! (reads made meanwhile wait their turn). The queue is listed in that task,
-//! after the page was read, so a delivery that arrived while it was read is
-//! among those acknowledged.
+//! The ack runs in a task of its own, after `messages.mark_read` answered,
+//! one conversation at a time per identity (marks made meanwhile wait their
+//! turn).
 //!
 //! Every call goes through the workspace's Relaycast pause: once a pause
 //! starts, by one of these calls or anyone else's, the task stops sending,
 //! waits the pause out and starts over, up to [`SETTLE_ATTEMPTS`] times.
 //! What it did not acknowledge stays queued (not lost, only redriven) and
-//! the conversation's next read acknowledges it.
+//! the conversation's next mark acknowledges it.
 //!
 //! `GET /v1/deliveries` has neither a cursor nor a channel filter: it lists
 //! your oldest pending deliveries, at most 200. Acked ones leave the list,
@@ -52,25 +47,13 @@ fn id_order(id: &str) -> (usize, &str) {
     (id.len(), id)
 }
 
-/// A conversation's history page, returned, and still to be read on
-/// Relaycast.
+/// A conversation marked read, whose deliveries are still to be
+/// acknowledged on Relaycast.
 #[derive(Clone, Debug)]
 pub(super) struct ConversationRead {
     pub identity: PersonIdentity,
     pub scope: WorkspaceScope,
-    pub conversation: String,
-    /// The ids of the messages on the page.
-    pub on_page: HashSet<String>,
-    /// Whether the page is the conversation's newest (read without `before`).
-    pub latest: bool,
-}
-
-impl ConversationRead {
-    fn newest(&self) -> Option<&String> {
-        self.on_page
-            .iter()
-            .max_by(|a, b| id_order(a).cmp(&id_order(b)))
-    }
+    pub message_id: String,
 }
 
 /// Marks each settling task apart, across sign-outs.
@@ -112,9 +95,6 @@ impl Core {
     /// Reads `read`'s conversation on Relaycast in a task of its own, after
     /// the ones already being read as the same identity.
     pub(super) fn settle_read(self: &Arc<Self>, read: ConversationRead) {
-        if read.on_page.is_empty() {
-            return;
-        }
         let key = settling_key(&read.identity);
         // This task's own mark: sign-out forgets `settling` while a task
         // may still be running, and a task started after it for the same
@@ -123,12 +103,7 @@ impl Core {
         {
             let mut state = self.messaging.lock().unwrap();
             if let Some((_, queued)) = state.settling.get_mut(&key) {
-                let same = |r: &ConversationRead| {
-                    r.conversation == read.conversation
-                        && r.latest == read.latest
-                        && r.newest() == read.newest()
-                };
-                if !queued.iter().any(same) {
+                if !queued.iter().any(|r| r.message_id == read.message_id) {
                     queued.push(read);
                 }
                 return;
@@ -184,24 +159,17 @@ impl Core {
         }
     }
 
-    /// Marks the newest message of `read`'s newest page read, and
-    /// acknowledges the deliveries of its conversation, listing the queue
-    /// now. Returns how many deliveries were acknowledged, or the pause
-    /// that stopped it.
+    /// Acknowledges deliveries through the message explicitly marked read.
+    /// Returns how many were acknowledged or the pause that stopped it.
     async fn acknowledge_conversation(&self, read: &ConversationRead) -> Result<usize, Paused> {
         let identity = &read.identity;
         let scope = &read.scope;
-        let Some(newest) = read.newest().cloned() else {
-            return Ok(0);
-        };
+        let newest = &read.message_id;
         self.read_paused(read)?;
-        if read.latest {
-            self.mark_newest_read(read, &newest).await?;
-        }
         let Ok(http) = sdk_gaps::http(&identity.base_url, &identity.token) else {
             return Ok(0);
         };
-        let channel = match self.message_detail(&http, identity, scope, &newest).await {
+        let channel = match self.message_detail(&http, identity, scope, newest).await {
             Ok(detail) => text(&detail["channel_id"]),
             // A retired token reads nothing more: the next read, with the
             // identity's new token, acknowledges these.
@@ -214,9 +182,9 @@ impl Core {
         let ours = |delivery: &Delivery| match &channel {
             Some(channel) => {
                 delivery.channel_id.as_ref() == Some(channel)
-                    && id_order(&delivery.message_id) <= id_order(&newest)
+                    && id_order(&delivery.message_id) <= id_order(newest)
             }
-            None => read.on_page.contains(&delivery.message_id),
+            None => delivery.message_id == *newest,
         };
         let mut tried: HashSet<String> = HashSet::new();
         let mut acknowledged = 0;
@@ -252,40 +220,5 @@ impl Core {
             }
         }
         Ok(acknowledged)
-    }
-
-    /// Moves your read position in `read`'s conversation up to `newest`,
-    /// unless it was already moved there.
-    async fn mark_newest_read(&self, read: &ConversationRead, newest: &str) -> Result<(), Paused> {
-        let identity = &read.identity;
-        let key = (
-            identity.base_url.clone(),
-            identity.name.clone(),
-            read.conversation.clone(),
-        );
-        if self
-            .messaging
-            .lock()
-            .unwrap()
-            .marked
-            .get(&key)
-            .map(String::as_str)
-            == Some(newest)
-        {
-            return Ok(());
-        }
-        let marked = client::mark_read(&identity.base_url, &identity.token, newest);
-        match self.person_read(&read.scope, marked).await {
-            Ok(()) => {
-                let mut state = self.messaging.lock().unwrap();
-                if state.marked.len() >= DETAILS_KEPT {
-                    state.marked.clear();
-                }
-                state.marked.insert(key, newest.to_string());
-                Ok(())
-            }
-            // Not read now: the conversation's next read tries again.
-            Err(_) => self.read_paused(read),
-        }
     }
 }

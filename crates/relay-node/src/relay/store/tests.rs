@@ -506,6 +506,10 @@ fn upload_keys_match_the_uploaders_session_keys() {
             Some(format!("devin:{id}"))
         );
     }
+    assert_eq!(
+        Target::new(SessionKind::Antigravity, THREAD).upload_key(),
+        Some(format!("antigravity:{THREAD}"))
+    );
     for kind in [
         SessionKind::OpenClaw,
         SessionKind::Hermes,

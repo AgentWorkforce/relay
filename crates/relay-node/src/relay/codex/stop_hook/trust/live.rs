@@ -89,7 +89,7 @@ fn absolute(value: String) -> Result<PathBuf, String> {
 }
 
 /// Use the inspectable kernel environment, retaining Codex's home defaults.
-fn process_home(
+pub(crate) fn process_home(
     table: &dyn ProcessTable,
     pid: i32,
     default_user_home: Option<&Path>,
@@ -115,7 +115,11 @@ fn process_home(
 }
 
 /// Resolve SQLite state only for the matching owner, never an unrelated home.
-fn sqlite_home(table: &dyn ProcessTable, pid: i32, home: &Path) -> Result<PathBuf, String> {
+pub(crate) fn sqlite_home(
+    table: &dyn ProcessTable,
+    pid: i32,
+    home: &Path,
+) -> Result<PathBuf, String> {
     match table
         .environment_var(pid, "CODEX_SQLITE_HOME")
         .filter(|v| !v.trim().is_empty())

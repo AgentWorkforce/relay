@@ -23,7 +23,35 @@ struct Record {
 struct Summary {
     title: Option<String>,
     directory: Option<String>,
+    updated_at_ms: Option<i64>,
     is_subagent: bool,
+}
+
+fn has_last_modified_time_column(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM pragma_table_info('conversation_summaries') WHERE name = 'last_modified_time'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn parse_summary_timestamp_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
+        format!("{}T{}", &trimmed[..10], &trimmed[11..])
+    } else {
+        trimmed.to_owned()
+    };
+    chrono::DateTime::parse_from_rfc3339(&normalized)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
 }
 
 fn read_record(config: &AntigravityConfig, sid: &str) -> io::Result<Option<Record>> {
@@ -48,11 +76,12 @@ fn read_summaries(config: &AntigravityConfig) -> Option<HashMap<String, Summary>
     }
     let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(500));
-    let mut stmt = conn
-        .prepare(
-            "SELECT conversation_id, title, workspace_uris, parent_conversation_id FROM conversation_summaries",
-        )
-        .ok()?;
+    let query = if has_last_modified_time_column(&conn) {
+        "SELECT conversation_id, title, workspace_uris, parent_conversation_id, COALESCE(CAST(last_modified_time AS TEXT), '') FROM conversation_summaries"
+    } else {
+        "SELECT conversation_id, title, workspace_uris, parent_conversation_id, '' FROM conversation_summaries"
+    };
+    let mut stmt = conn.prepare(query).ok()?;
     let rows = stmt
         .query_map([], |row| {
             Ok((
@@ -60,17 +89,19 @@ fn read_summaries(config: &AntigravityConfig) -> Option<HashMap<String, Summary>
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })
         .ok()?;
     let mut out = HashMap::new();
     for row in rows {
-        let (id, title, workspace_uris, parent) = row.ok()?;
+        let (id, title, workspace_uris, parent, last_modified_time) = row.ok()?;
         out.insert(
             id,
             Summary {
                 title: non_blank(&title),
                 directory: first_workspace_dir(&workspace_uris),
+                updated_at_ms: parse_summary_timestamp_ms(&last_modified_time),
                 is_subagent: !parent.trim().is_empty(),
             },
         );
@@ -91,17 +122,21 @@ fn read_summary(config: &AntigravityConfig, sid: &str) -> Option<Option<Summary>
     }
     let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(500));
-    let row: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT title, workspace_uris, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?1",
-            [sid],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+    let query = if has_last_modified_time_column(&conn) {
+        "SELECT title, workspace_uris, parent_conversation_id, COALESCE(CAST(last_modified_time AS TEXT), '') FROM conversation_summaries WHERE conversation_id = ?1"
+    } else {
+        "SELECT title, workspace_uris, parent_conversation_id, '' FROM conversation_summaries WHERE conversation_id = ?1"
+    };
+    let row: Option<(String, String, String, String)> = conn
+        .query_row(query, [sid], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .optional()
         .ok()?;
-    Some(row.map(|(title, workspace_uris, parent)| Summary {
+    Some(row.map(|(title, workspace_uris, parent, last_modified_time)| Summary {
         title: non_blank(&title),
         directory: first_workspace_dir(&workspace_uris),
+        updated_at_ms: parse_summary_timestamp_ms(&last_modified_time),
         is_subagent: !parent.trim().is_empty(),
     }))
 }
@@ -193,7 +228,7 @@ fn build_row(sid: &str, summary: Option<&Summary>, record: Option<&Record>) -> D
         target: Target::new(SessionKind::Antigravity, sid),
         title,
         directory,
-        updated_at_ms: None,
+        updated_at_ms: summary.and_then(|s| s.updated_at_ms),
         host: Some("Antigravity".into()),
         live: true,
         holder: None,
@@ -317,20 +352,10 @@ pub fn session(
 }
 
 fn record_lock(config: &AntigravityConfig, sid: &str) -> io::Result<std::fs::File> {
-    config.prepare()?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
-    let lock = crate::platform::fs::no_follow(crate::platform::fs::private(&mut options))
-        .open(config.state().join(format!("{sid}.lock")))?;
-    let metadata = lock.metadata()?;
-    if !metadata.is_file()
-        || !crate::platform::fs::owned_by_current_user(&metadata)
-        || !crate::platform::fs::private_to_owner(&metadata, 0o077)
-    {
-        return Err(io::Error::other("Antigravity state lock is not private"));
-    }
-    super::lock_exclusive_bounded(&lock, super::LOCK_TIMEOUT)?;
-    Ok(lock)
+    crate::platform::fs::lock_exclusive_bounded(
+        &config.state().join(format!("{sid}.lock")),
+        super::LOCK_TIMEOUT,
+    )
 }
 
 fn observe(

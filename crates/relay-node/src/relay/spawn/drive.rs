@@ -398,9 +398,9 @@ impl Core {
         });
     }
 
-    /// Sends `notice` to the verified owner and, when they may answer, the
-    /// spawning agent; with approvals from workspace leaders on, it goes to
-    /// the listed leaders too (`notify_leaders`), once, apart from the
+    /// Sends `notice` to the spawning agent when it may answer, otherwise to
+    /// the verified owner (never both: `send_approval`); with approvals from
+    /// workspace leaders on, it goes to the listed leaders too (`notify_leaders`), once, apart from the
     /// others. Only the owner's or the requester's copy marks it forwarded:
     /// with neither it is tried again each tick (the leaders' copies are
     /// not) until the request expires to a refusal.
@@ -431,7 +431,14 @@ impl Core {
             },
         );
         if self
-            .send_approval(registration, token, &notice.reference, &text, requester)
+            .send_approval(
+                registration,
+                token,
+                &notice.reference,
+                &text,
+                requester,
+                notice.approvable,
+            )
             .await
         {
             drive::mark_forwarded(&notice.reference);
@@ -486,9 +493,26 @@ impl Core {
         planned
     }
 
-    /// Sends an approval DM about `reference` to the verified owner and to
-    /// `requester`. True once someone may answer it and everyone it is for
-    /// has it; until then it is sent again, under the same keys.
+    /// Sends an approval DM about `reference`, choosing recipients by what
+    /// the request lets each of them answer.
+    ///
+    /// - An `approvable` request (a permission prompt the spawning agent may
+    ///   `approve` or `deny`) goes to the spawning agent alone when it may
+    ///   answer (`requester`, from `approving_requester`): the signed-in
+    ///   person is not sent a copy, though they can still answer from the
+    ///   session itself.
+    /// - A request that is not approvable (a choice, form, input, dialog or
+    ///   local verification, where `choose` or input is the owner's alone)
+    ///   keeps the owner's copy, and the spawning agent's too.
+    /// - No spawning agent, or one that may not answer (interactive or
+    ///   full-access profile, taken over, requester approvals off): the
+    ///   owner's copy, as before.
+    /// - A spawning agent whose saved name Relaycast now gives another id
+    ///   provably cannot answer: the owner is sent it instead. A failed name
+    ///   lookup sends the owner nothing new and is tried again.
+    ///
+    /// True once someone may answer it and everyone it is for has it; until
+    /// then it is sent again, under the same keys.
     pub(crate) async fn send_approval(
         &self,
         registration: &Registration,
@@ -496,20 +520,29 @@ impl Core {
         reference: &str,
         text: &str,
         requester: Option<SpawnRequester>,
+        approvable: bool,
     ) -> bool {
-        let owner = self.verified_owner(registration).await;
-        // A name can be taken again: the requester's copy goes to its saved
-        // name only while Relaycast still gives it the requester's id.
-        let (requester, mut sent) = match requester {
-            None => (None, true),
+        let mut sent = true;
+        let (owner_copy, requester) = match requester {
+            None => (true, None),
+            // A name can be taken again: the requester's copy goes to its
+            // saved name only while Relaycast still gives it the requester's id.
             Some(requester) => match self
                 .holds_name(registration, &requester.name, &requester.agent_id)
                 .await
             {
-                Some(true) => (Some(requester), true),
-                Some(false) => (None, true),
-                None => (None, false),
+                Some(true) => (!approvable, Some(requester)),
+                Some(false) => (true, None),
+                None => {
+                    sent = false;
+                    (!approvable, None)
+                }
             },
+        };
+        let owner = if owner_copy {
+            self.verified_owner(registration).await
+        } else {
+            None
         };
         let recipients: Vec<(String, String)> = owner
             .into_iter()
