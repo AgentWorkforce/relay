@@ -400,30 +400,75 @@ pub fn rollout_path(config: &CodexConfig, thread: &str) -> Option<PathBuf> {
     find_rollout(&config.home.join("sessions"), &suffix, 0)
 }
 
-/// A writer lock can precede a chat's first turn. Only a thread absent from
-/// both Codex's database and its session files is known to have made no tool
-/// call. Any unreadable state is unknown and keeps caller admission closed.
-pub(crate) fn never_written(config: &CodexConfig, threads: &BTreeSet<String>) -> bool {
+/// What Codex's durable stores establish about writer locks without open
+/// rollouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeverWritten {
+    /// Every lock is absent from every inspectable Codex store.
+    Confirmed,
+    /// At least one lock has a database row or rollout.
+    Recorded,
+    /// Some required store could not be inspected.
+    Uninspectable,
+}
+
+/// A writer lock can precede a chat's first turn. For a live Codex recorder,
+/// the lock and rollout file stay open together after the first persistence;
+/// archive and delete first stop that recorder and release its lock. Therefore
+/// a stable lock without an open rollout can be new only while the thread is
+/// also absent from Codex's database, active sessions and archived sessions.
+/// Any unreadable state is unknown and keeps caller admission closed.
+pub(crate) fn never_written(config: &CodexConfig, threads: &BTreeSet<String>) -> NeverWritten {
     if threads.is_empty()
         || threads
             .iter()
             .any(|thread| !crate::relay::store::is_uuid(thread))
-        || !threads::none_recorded(config, threads)
     {
-        return false;
+        return NeverWritten::Uninspectable;
+    }
+    match threads::none_recorded(config, threads) {
+        Some(true) => {}
+        Some(false) => return NeverWritten::Recorded,
+        None => return NeverWritten::Uninspectable,
     }
     let suffixes: BTreeSet<String> = threads
         .iter()
         .map(|thread| format!("-{}.jsonl", thread.to_lowercase()))
         .collect();
-    no_rollout(&config.home.join("sessions"), &suffixes, 0) == Some(true)
+    for (directory, max_depth, missing_ok) in [
+        (config.home.join("sessions"), SESSION_DEPTH, false),
+        (config.home.join("archived_sessions"), 0, true),
+    ] {
+        match no_rollout(&directory, &suffixes, 0, max_depth, missing_ok) {
+            Some(true) => {}
+            Some(false) => return NeverWritten::Recorded,
+            None => return NeverWritten::Uninspectable,
+        }
+    }
+    NeverWritten::Confirmed
 }
 
 /// A complete scan of Codex's session tree. Unlike `find_rollout`, this
-/// distinguishes no match from a directory that could not be inspected.
-fn no_rollout(directory: &Path, suffixes: &BTreeSet<String>, depth: usize) -> Option<bool> {
+/// distinguishes no match from a directory that could not be inspected. The
+/// archive collection is optional until Codex first archives a session, but an
+/// existing collection must be completely readable.
+fn no_rollout(
+    directory: &Path,
+    suffixes: &BTreeSet<String>,
+    depth: usize,
+    max_depth: usize,
+    missing_root_ok: bool,
+) -> Option<bool> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
+        Err(error)
+            if depth == 0 && missing_root_ok && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return match std::fs::symlink_metadata(directory) {
+                Err(metadata) if metadata.kind() == std::io::ErrorKind::NotFound => Some(true),
+                _ => None,
+            };
+        }
         Err(_) => return None,
     };
     for entry in entries {
@@ -439,7 +484,10 @@ fn no_rollout(directory: &Path, suffixes: &BTreeSet<String>, depth: usize) -> Op
                 }
             }
         } else if kind.is_dir() {
-            if depth >= SESSION_DEPTH || !no_rollout(&entry.path(), suffixes, depth + 1)? {
+            if depth >= max_depth {
+                return None;
+            }
+            if !no_rollout(&entry.path(), suffixes, depth + 1, max_depth, false)? {
                 return Some(false);
             }
         } else {
@@ -1132,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_locked_chat_has_never_written_only_while_both_codex_stores_are_readable() {
+    fn an_empty_locked_chat_has_never_written_only_while_every_codex_store_is_readable() {
         let home = tempfile::tempdir().unwrap();
         let config = config(home.path());
         let other = "01a0e91e-da81-7632-8367-789d27af58be";
@@ -1142,23 +1190,43 @@ mod tests {
             .unwrap();
         let day = home.path().join("sessions/2026/11/28");
         std::fs::create_dir_all(&day).unwrap();
-        assert!(never_written(&config, &empty));
+        assert_eq!(never_written(&config, &empty), NeverWritten::Confirmed);
 
         let path = day.join(format!("rollout-2026-11-28T13-16-21-{other}.jsonl"));
         std::fs::write(&path, b"{}\n").unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(never_written(&config, &empty), NeverWritten::Recorded);
         std::fs::remove_file(&path).unwrap();
+        let archive = home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-28T13-16-21-{other}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert_eq!(never_written(&config, &empty), NeverWritten::Recorded);
+        std::fs::remove_file(&archived).unwrap();
+        let unexpected = archive.join("unexpected");
+        std::fs::create_dir(&unexpected).unwrap();
+        assert_eq!(never_written(&config, &empty), NeverWritten::Uninspectable);
+        std::fs::remove_dir(&unexpected).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert_eq!(never_written(&config, &empty), NeverWritten::Uninspectable);
+        std::fs::remove_file(&archive).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path().join("missing-archive"), &archive).unwrap();
+            assert_eq!(never_written(&config, &empty), NeverWritten::Uninspectable);
+            std::fs::remove_file(&archive).unwrap();
+        }
         db.execute(
             "insert into threads (id, rollout_path) values (?1, ?2)",
             (THREAD, path.to_string_lossy().as_ref()),
         )
         .unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(never_written(&config, &empty), NeverWritten::Recorded);
         db.execute("delete from threads", []).unwrap();
         std::fs::remove_dir_all(home.path().join("sessions")).unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(never_written(&config, &empty), NeverWritten::Uninspectable);
         std::fs::write(home.path().join("sessions"), b"not a directory").unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(never_written(&config, &empty), NeverWritten::Uninspectable);
     }
 
     // A driven turn's claim ends with the turn its message started, finished

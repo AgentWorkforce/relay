@@ -460,12 +460,12 @@ impl LocalSessions {
             // stores can prove that these locked chats have never written.
             let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server.pid, None)
             else {
-                return false;
+                return codex::rollout::NeverWritten::Uninspectable;
             };
             let Ok(sqlite_home) =
                 codex::stop_hook::trust::live::sqlite_home(table, app_server.pid, &home)
             else {
-                return false;
+                return codex::rollout::NeverWritten::Uninspectable;
             };
             let config = CodexConfig {
                 home,
@@ -474,11 +474,25 @@ impl LocalSessions {
             };
             codex::rollout::never_written(&config, threads)
         };
-        let Some(rollouts) = transcript::held_rollouts(&locks, &open, unstarted) else {
-            crate::relay::diagnostics::write(format_args!(
-                "codex transcript witness: refused {thread}: a recorded held chat has no open rollout"
-            ));
-            return false;
+        let held = match transcript::held_rollouts(&locks, &open, unstarted) {
+            Ok(held) => held,
+            Err(refusal) => {
+                let detail = match refusal {
+                    transcript::HeldRolloutsRefusal::ConflictingRollouts => {
+                        "the open rollouts disagree"
+                    }
+                    transcript::HeldRolloutsRefusal::RecordedWithoutRollout => {
+                        "a recorded held chat has no open rollout"
+                    }
+                    transcript::HeldRolloutsRefusal::UninspectableStore => {
+                        "a held chat has no rollout and its Codex stores cannot prove it empty"
+                    }
+                };
+                crate::relay::diagnostics::write(format_args!(
+                    "codex transcript witness: refused {thread}: {detail}"
+                ));
+                return false;
+            }
         };
         // Linux reads its boot time in whole seconds, so a process's start
         // there can show up to a second early or late.
@@ -487,7 +501,7 @@ impl LocalSessions {
             crate::relay::process::StartClock::Micros
             | crate::relay::process::StartClock::Windows => 50,
         };
-        let held = |open: &[crate::relay::process::OpenedFile]| {
+        let reread = |open: &[crate::relay::process::OpenedFile]| {
             let locks: std::collections::BTreeSet<String> = open
                 .iter()
                 .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
@@ -495,7 +509,7 @@ impl LocalSessions {
             transcript::held_rollouts(&locks, open, unstarted)
         };
         match transcript::vouch(
-            &rollouts,
+            held.rollouts(),
             thread,
             spawned,
             slack_ms,
@@ -503,7 +517,7 @@ impl LocalSessions {
         ) {
             // The chats the app-server holds must be the ones read: a chat
             // that opened meanwhile was never checked.
-            Ok(()) if held(&table.opened_files(app_server.pid)).as_ref() == Some(&rollouts) => true,
+            Ok(()) if reread(&table.opened_files(app_server.pid)).as_ref() == Ok(&held) => true,
             Ok(()) => {
                 crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: the held chats changed while reading"
@@ -3366,10 +3380,13 @@ mod tests {
         relay_db
             .execute_batch("create table if not exists threads (id text primary key)")
             .unwrap();
-        assert!(codex::rollout::never_written(
-            &world.sessions.config.codex,
-            &BTreeSet::from([ghost.to_string()]),
-        ));
+        assert_eq!(
+            codex::rollout::never_written(
+                &world.sessions.config.codex,
+                &BTreeSet::from([ghost.to_string()]),
+            ),
+            codex::rollout::NeverWritten::Confirmed
+        );
         let other_home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();
         let other_db =
@@ -3404,6 +3421,22 @@ mod tests {
             Err(CallerMiss::Unattributed)
         ));
         other_db.execute("delete from threads", []).unwrap();
+        let archive = other_home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-25T16-29-28-{ghost}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archived).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archive).unwrap();
         assert_eq!(
             world.sessions.caller(410).map(|row| row.target).ok(),
             Some(codex(THREAD))
