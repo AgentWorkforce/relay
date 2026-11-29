@@ -482,6 +482,9 @@ impl LocalSessions {
                     transcript::HeldRolloutsRefusal::ConflictingRollouts => {
                         "the open rollouts disagree"
                     }
+                    transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof => {
+                        "a held chat has no rollout and store absence cannot prove shutdown"
+                    }
                     transcript::HeldRolloutsRefusal::RecordedWithoutRollout => {
                         "a recorded held chat has no open rollout"
                     }
@@ -3374,8 +3377,10 @@ mod tests {
             Err(CallerMiss::Unattributed)
         ));
 
-        // A different app-server CODEX_HOME cannot borrow the relay's
-        // empty-thread verdict. The alternate home has recorded this lock.
+        // A different app-server CODEX_HOME cannot borrow the relay's store
+        // verdict. Even once every durable record is absent, that does not
+        // prove whether this is a never-written chat or a delete whose
+        // runtime shutdown timed out or failed to submit.
         let ghost = "019a0000-0000-7000-8000-0000000000d3";
         let relay_db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
         relay_db
@@ -3438,10 +3443,10 @@ mod tests {
             Err(CallerMiss::Unattributed)
         ));
         std::fs::remove_file(&archive).unwrap();
-        assert_eq!(
-            world.sessions.caller(410).map(|row| row.target).ok(),
-            Some(codex(THREAD))
-        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
         world
             .table
             .unreadable_environment

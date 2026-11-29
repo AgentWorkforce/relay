@@ -404,7 +404,9 @@ pub fn rollout_path(config: &CodexConfig, thread: &str) -> Option<PathBuf> {
 /// rollouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DurableHistory {
-    /// Every lock is absent from every inspectable Codex store.
+    /// Every lock is absent from every inspectable Codex store. This does not
+    /// distinguish a never-written chat from deleted history and is not proof
+    /// that its runtime shutdown completed.
     Absent,
     /// At least one lock has a database row or rollout.
     Recorded,
@@ -412,16 +414,10 @@ pub(crate) enum DurableHistory {
     Uninspectable,
 }
 
-/// A writer lock can precede a chat's first turn. For a live Codex recorder,
-/// the lock and rollout file stay open together after the first persistence.
-/// Supported archive and delete first shut down the chat runtime, including
-/// its managed commands, before closing that recorder. Archive leaves durable
-/// history; delete can then reacquire the writer lock while removing every
-/// durable record, but that deleted chat can no longer own the caller. Thus a
-/// stable lock absent from all three stores needs no transcript in the caller
-/// ambiguity set. The full lock set is still retained in the before/after
-/// witness so any lifecycle transition invalidates it. Any unreadable state
-/// is unknown and keeps caller admission closed.
+/// A writer lock can precede a chat's first turn, while deletion can remove all
+/// three durable records. This scan reports that store state only: it cannot
+/// observe whether deletion submitted and completed the chat runtime's
+/// shutdown. Any unreadable state is unknown.
 pub(crate) fn durable_history(config: &CodexConfig, threads: &BTreeSet<String>) -> DurableHistory {
     if threads.is_empty()
         || threads
