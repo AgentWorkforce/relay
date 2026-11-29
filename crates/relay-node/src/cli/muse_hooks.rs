@@ -43,9 +43,14 @@ enum Action {
         grant: String,
         #[arg(long)]
         agent_id: String,
+        /// Take over a previous receiver for this inbox after stopping its hook.
+        #[arg(long)]
+        replace_receiver: bool,
     },
     /// Run the receive-only core in the foreground.
     Serve,
+    /// Release the queue back to Cloud after stopping the receiver.
+    Disconnect,
     /// Start the core if needed and print wake or silent for Muse hooks.add.
     Tick,
     /// Show receiver and local spool status.
@@ -77,6 +82,7 @@ pub(super) fn run(command: Command) -> Result<()> {
             workspace,
             grant,
             agent_id,
+            replace_receiver,
         } => {
             let _lease = stopped_lease(&root)?;
             let identity = Identity {
@@ -84,11 +90,21 @@ pub(super) fn run(command: Command) -> Result<()> {
                 grant_id: grant,
                 agent_id,
             };
-            tokio::runtime::Runtime::new()?.block_on(sign_in(config, identity))
+            tokio::runtime::Runtime::new()?.block_on(sign_in(config, identity, replace_receiver))
         }
         Action::Serve => {
             let _lease = stopped_lease(&root)?;
             tokio::runtime::Runtime::new()?.block_on(serve(&root, config, &spool))
+        }
+        Action::Disconnect => {
+            let _lease = stopped_lease(&root)?;
+            let saved = Config::read(&config)?;
+            let cloud = Cloud::new(config, saved);
+            tokio::runtime::Runtime::new()?
+                .block_on(cloud.call("disconnect", &[]))
+                .map_err(safe_cloud)?;
+            write_atomic(&root.join("setup-required"), b"")?;
+            Ok(())
         }
         Action::Tick => {
             if config.is_file() && !root.join("setup-required").is_file() && !running(&root)? {
@@ -179,7 +195,7 @@ fn start(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn sign_in(path: PathBuf, identity: Identity) -> Result<()> {
+async fn sign_in(path: PathBuf, identity: Identity, replace_receiver: bool) -> Result<()> {
     if !crate::relay::store::is_uuid(&identity.workspace_id)
         || !crate::relay::store::is_uuid(&identity.grant_id)
         || identity.agent_id.is_empty()
@@ -235,6 +251,9 @@ async fn sign_in(path: PathBuf, identity: Identity) -> Result<()> {
     let cloud = Cloud::new(path.clone(), config);
     let binding = cloud.describe().await.map_err(safe_cloud)?;
     cloud.save().await?;
+    if replace_receiver {
+        cloud.call("replace", &[]).await.map_err(safe_cloud)?;
+    }
     let marker = path.with_file_name("setup-required");
     if marker.try_exists()? {
         fs::remove_file(marker)?;
@@ -264,9 +283,13 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let binding = tokio::select! {
-        binding = describe(root, &cloud) => binding?,
-        _ = terminate.recv() => return Ok(()),
-        _ = interrupt.recv() => return Ok(()),
+        binding = describe(root, &cloud) => Some(binding?),
+        _ = terminate.recv() => None,
+        _ = interrupt.recv() => None,
+    };
+    let Some(binding) = binding else {
+        cloud.finish_refresh().await;
+        return Ok(());
     };
 
     let base_url = validated_base_url(&binding.base_url)
@@ -294,10 +317,15 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
     )
     .with_install_id(install_id);
     let mint = cloud.clone();
+    let (invalid, mut invalidated) = mpsc::channel(1);
     context.hosted_mint = Some(Arc::new(move || {
         let mint = mint.clone();
+        let invalid = invalid.clone();
         Box::pin(async move {
             let value = mint.call("mint", &[]).await.map_err(|error| {
+                if cloud::needs_setup(&error) {
+                    let _ = invalid.try_send(());
+                }
                 if !cloud::transient(&error) {
                     eprintln!("Muse receiver setup: {error}");
                 }
@@ -315,7 +343,7 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
     let (queue, wake) = mpsc::channel(1);
     let mut drain = std::pin::pin!(drain_wakes(&cloud, spool, wake));
     let mut reconnect = false;
-    loop {
+    let setup_required = loop {
         tokio::select! {
             signal = watch.recv() => match signal {
                 Some(PushSignal::Wake { .. }) => { let _ = queue.try_send(()); }
@@ -324,15 +352,21 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
                     PushState::Live => "live",
                     PushState::Waiting { .. } => "reconnecting",
                 }),
-                None | Some(PushSignal::Stopped { .. }) => { reconnect = true; break; }
+                None | Some(PushSignal::Stopped { .. }) => { reconnect = true; break false; }
                 _ => {}
             },
-            _ = &mut drain => break,
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            result = &mut drain => break result.is_err(),
+            _ = invalidated.recv() => break true,
+            _ = terminate.recv() => break false,
+            _ = interrupt.recv() => break false,
         }
-    }
+    };
     channel.stop().await;
+    cloud.finish_refresh().await;
+    if setup_required {
+        write_atomic(&root.join("setup-required"), b"")?;
+        return Err(SafeError("The Muse receiver needs a new device sign-in.".into()).into());
+    }
     status(root, "stopped");
     if reconnect {
         return Err(SafeError("The Muse push channel stopped.".into()).into());
@@ -358,12 +392,19 @@ async fn describe(root: &Path, cloud: &Cloud) -> Result<Binding> {
     }
 }
 
-async fn drain_wakes(cloud: &Cloud, spool: &Spool<'_>, mut wake: mpsc::Receiver<()>) {
+async fn drain_wakes(cloud: &Cloud, spool: &Spool<'_>, mut wake: mpsc::Receiver<()>) -> Result<()> {
     while wake.recv().await.is_some() {
         let mut delay = Duration::from_secs(2);
         loop {
             match drain_queue(cloud, spool).await {
                 Ok(()) => break,
+                Err(error)
+                    if error
+                        .downcast_ref::<CloudError>()
+                        .is_some_and(cloud::needs_setup) =>
+                {
+                    return Err(error)
+                }
                 Err(error)
                     if error
                         .downcast_ref::<CloudError>()
@@ -384,6 +425,7 @@ async fn drain_wakes(cloud: &Cloud, spool: &Spool<'_>, mut wake: mpsc::Receiver<
             }
         }
     }
+    Ok(())
 }
 
 async fn drain_queue(cloud: &Cloud, spool: &Spool<'_>) -> Result<()> {

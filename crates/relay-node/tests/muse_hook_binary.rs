@@ -13,12 +13,14 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
 const RECEIVER_TOKEN: &str = "nt_hook_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const INSTALLATION_ID: &str = "33333333-3333-4333-8333-333333333333";
 
 #[derive(Default)]
 struct Queue {
     messages: Vec<Value>,
     reads: usize,
     acks: usize,
+    denied: bool,
 }
 
 struct Install {
@@ -39,7 +41,7 @@ impl Install {
             state.join("device.json"),
             json!({
                 "identity": { "workspace_id": "fixture", "grant_id": "fixture", "agent_id": "123" },
-                "install_id": "fixture-install",
+                "install_id": INSTALLATION_ID,
                 "session": { "siteURL": cloud, "accessToken": "test-device-fixture" }
             })
             .to_string(),
@@ -124,6 +126,8 @@ async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>
     stream.read_exact(&mut bytes).await.unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["identity"]["agent_id"], "123");
+    assert_eq!(body["receiver_id"], INSTALLATION_ID);
+    let mut status = "200 OK";
     let response = match body["operation"].as_str().unwrap() {
         "describe" => json!({ "agent_id": "123", "name": "test-muse", "address": "test-muse@cloud-123",
             "relay_workspace_id": "fixture", "base_url": relay }),
@@ -131,7 +135,12 @@ async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>
         "queue" => {
             let mut queue = queue.lock().unwrap();
             queue.reads += 1;
-            json!(queue.messages)
+            if queue.denied {
+                status = "403 Forbidden";
+                json!({ "error": "This Muse hook no longer owns its inbox queue." })
+            } else {
+                json!(queue.messages)
+            }
         }
         "ack" => {
             // The receiver has already committed a whole message locally.
@@ -147,7 +156,7 @@ async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>
         }
         operation => panic!("Unexpected Cloud operation: {operation}"),
     }.to_string();
-    let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
+    let headers = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
     stream
         .get_mut()
         .write_all(headers.as_bytes())
@@ -269,8 +278,17 @@ async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
     assert!(installed.take().stdout.is_empty());
     assert_eq!(installed.tick(), "silent\n");
 
-    installed.stop();
-    until(|| installed.status()["running"] == false).await;
+    queue.lock().unwrap().denied = true;
+    assert!(push.send(()).is_ok());
+    until(|| {
+        let state = installed.status();
+        state["running"] == false && state["transport"] == "setup-required"
+    })
+    .await;
+    let reads = queue.lock().unwrap().reads;
+    assert_eq!(installed.tick(), "silent\n");
+    assert_eq!(installed.status()["running"], false);
+    assert_eq!(queue.lock().unwrap().reads, reads);
     cloud_server.abort();
     ws_server.abort();
 }

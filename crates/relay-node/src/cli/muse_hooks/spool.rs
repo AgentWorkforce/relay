@@ -18,6 +18,7 @@ pub(super) struct Message {
     pub channel_id: Option<String>,
     pub channel_name: Option<String>,
     pub thread_id: Option<String>,
+    pub sequence: Option<u64>,
     #[serde(default, rename = "ref")]
     pub reference: String,
 }
@@ -110,16 +111,25 @@ impl<'a> Spool<'a> {
 
     pub fn take(&self) -> io::Result<Option<Message>> {
         let _locked = self.lock()?;
-        let Some(name) = self.pending()?.into_iter().min() else {
+        let mut oldest: Option<(Message, String)> = None;
+        for name in self.pending()? {
+            let message: Message = serde_json::from_slice(&fs::read(self.path(PENDING, &name))?)?;
+            if filename(&message.id) != name {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid Muse spool record",
+                ));
+            }
+            if oldest
+                .as_ref()
+                .is_none_or(|(current, _)| order(&message) < order(current))
+            {
+                oldest = Some((message, name));
+            }
+        }
+        let Some((message, name)) = oldest else {
             return Ok(None);
         };
-        let message: Message = serde_json::from_slice(&fs::read(self.path(PENDING, &name))?)?;
-        if filename(&message.id) != name {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid Muse spool record",
-            ));
-        }
         // Claim durably before a worker sees the text. An interrupted worker
         // may already have acted, so a claim never expires back into pending.
         self.move_message(&name, PENDING, CLAIMED)?;
@@ -134,6 +144,12 @@ impl<'a> Spool<'a> {
         }
         self.move_message(&name, CLAIMED, HANDLED)
     }
+}
+
+fn order(message: &Message) -> (u64, usize, &str) {
+    // Relaycast decimal IDs can span widths. Older spool files without a
+    // queue sequence retain stable message-ID order.
+    (message.sequence.unwrap_or(0), message.id.len(), &message.id)
 }
 
 fn filename(id: &str) -> String {
@@ -155,8 +171,23 @@ mod tests {
             channel_id: None,
             channel_name: None,
             thread_id: None,
+            sequence: None,
             reference: String::new(),
         }
+    }
+
+    #[test]
+    fn claims_delivery_sequence_before_message_hash_order() {
+        let root = tempfile::tempdir().unwrap();
+        let spool = Spool::open(root.path()).unwrap();
+        let mut later = message("abc", "later");
+        later.sequence = Some(2);
+        let mut first = message("xyz", "first");
+        first.sequence = Some(1);
+        spool.store(later).unwrap();
+        spool.store(first).unwrap();
+        assert_eq!(spool.take().unwrap().unwrap().id, "xyz");
+        assert_eq!(spool.take().unwrap().unwrap().id, "abc");
     }
 
     #[test]

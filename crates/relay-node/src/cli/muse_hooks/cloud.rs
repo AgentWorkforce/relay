@@ -4,6 +4,7 @@ use crate::relay::store::CloudSession;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -33,7 +34,7 @@ impl Config {
 
 pub(super) struct Cloud {
     path: PathBuf,
-    state: Mutex<SessionState>,
+    state: Arc<Mutex<SessionState>>,
 }
 
 struct SessionState {
@@ -53,15 +54,19 @@ impl Cloud {
     pub fn new(path: PathBuf, config: Config) -> Self {
         Self {
             path,
-            state: Mutex::new(SessionState {
+            state: Arc::new(Mutex::new(SessionState {
                 config,
                 dirty: false,
-            }),
+            })),
         }
     }
 
     pub async fn save(&self) -> anyhow::Result<()> {
         self.state.lock().await.save(&self.path)
+    }
+
+    pub async fn finish_refresh(&self) {
+        let _guard = self.state.lock().await;
     }
 
     pub async fn describe(&self) -> Result<Binding, CloudError> {
@@ -88,7 +93,8 @@ impl Cloud {
             let config = &state.config;
             (
                 config.session.clone(),
-                json!({ "identity": config.identity, "operation": operation, "delivery_ids": delivery_ids }),
+                json!({ "identity": config.identity, "receiver_id": config.install_id,
+                    "operation": operation, "delivery_ids": delivery_ids }),
             )
         };
         let now = crate::relay::state::now_ms();
@@ -102,17 +108,22 @@ impl Cloud {
     }
 
     async fn refresh(&self, replaced: &CloudSession) -> Result<CloudSession, CloudError> {
-        let mut state = self.state.lock().await;
-        if &state.config.session == replaced {
-            state.config.session = cloud_session::refresh(&state.config.session).await?;
-            state.dirty = true;
-        }
-        // A failed save still keeps the replacement in memory. The next
-        // refresh attempt cannot spend the already rotated credential again.
-        state
-            .save(&self.path)
-            .map_err(|_| CloudError::Unreachable)?;
-        Ok(state.config.session.clone())
+        let mut state = self.state.clone().lock_owned().await;
+        let replaced = replaced.clone();
+        let path = self.path.clone();
+        // Hold the lease through both remote rotation and local persistence.
+        // A stopped caller can drop its response future while this operation
+        // still owns the lease. Receiver shutdown waits for that lease.
+        tokio::spawn(async move {
+            if state.config.session == replaced {
+                state.config.session = cloud_session::refresh(&state.config.session).await?;
+                state.dirty = true;
+            }
+            state.save(&path).map_err(|_| CloudError::Unreachable)?;
+            Ok(state.config.session.clone())
+        })
+        .await
+        .map_err(|_| CloudError::Unreachable)?
     }
 }
 
@@ -142,6 +153,18 @@ pub(super) fn transient(error: &CloudError) -> bool {
         CloudError::Unreachable
             | CloudError::Status {
                 status: 429 | 500..=599,
+                ..
+            }
+    )
+}
+
+pub(super) fn needs_setup(error: &CloudError) -> bool {
+    matches!(
+        error,
+        CloudError::SignedOut
+            | CloudError::Rejected
+            | CloudError::Status {
+                status: 403 | 409 | 424,
                 ..
             }
     )

@@ -132,11 +132,15 @@ A hook tick restarts a stopped receiver when the hook script, binary and
 device state survive. To verify VM replacement, check those paths after the
 replacement and perform the two-message test again. If Muse recreates the home
 filesystem, restore the approved installation and persistent spool through
-the host's bootstrap or repeat setup. A fresh VM with no copy of the spool
-cannot recover messages already acknowledged by the prior VM.
+the host's bootstrap. If the old receiver and its spool are gone, disable
+its hook before repeating device sign-in with `--replace-receiver` to claim
+the inbox from the new installation. A fresh spool starts with messages
+still queued on Relaycast. Messages acknowledged by the prior VM require
+restoring its spool.
 
 To stop the receiver, disable this Muse hook, then send SIGTERM to the
 receiver PID shown in `muse-hooks status` after verifying it is the
-`agent-relay-node muse-hooks serve` process for this install. The local
-spool remains available for review. If sign-in must be renewed, use the same
-three IDs and keep the spool.
+`agent-relay-node muse-hooks serve` process for this install. To return
+inbox delivery to Cloud, run `muse-hooks disconnect` after the receiver exits.
+The local spool remains available for review. To enable hooks again, use the
+same three IDs for sign-in and keep the spool.
