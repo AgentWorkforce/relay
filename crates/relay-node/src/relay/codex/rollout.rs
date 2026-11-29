@@ -433,7 +433,7 @@ pub(crate) fn never_written(config: &CodexConfig, threads: &BTreeSet<String>) ->
     }
     let suffixes: BTreeSet<String> = threads
         .iter()
-        .map(|thread| format!("-{}.jsonl", thread.to_lowercase()))
+        .map(|thread| format!("-{}", thread.to_lowercase()))
         .collect();
     for (directory, max_depth, missing_ok) in [
         (config.home.join("sessions"), SESSION_DEPTH, false),
@@ -479,7 +479,11 @@ fn no_rollout(
             let name = name.to_string_lossy();
             if name.starts_with("rollout-") {
                 let lower = name.to_lowercase();
-                if suffixes.iter().any(|suffix| lower.ends_with(suffix)) {
+                let plain = lower.strip_suffix(".zst").unwrap_or(&lower);
+                if plain
+                    .strip_suffix(".jsonl")
+                    .is_some_and(|stem| suffixes.iter().any(|suffix| stem.ends_with(suffix)))
+                {
                     return Some(false);
                 }
             }
@@ -1202,6 +1206,10 @@ mod tests {
         std::fs::write(&archived, b"{}\n").unwrap();
         assert_eq!(never_written(&config, &empty), NeverWritten::Recorded);
         std::fs::remove_file(&archived).unwrap();
+        let compressed = archived.with_extension("jsonl.zst");
+        std::fs::write(&compressed, b"compressed").unwrap();
+        assert_eq!(never_written(&config, &empty), NeverWritten::Recorded);
+        std::fs::remove_file(&compressed).unwrap();
         let unexpected = archive.join("unexpected");
         std::fs::create_dir(&unexpected).unwrap();
         assert_eq!(never_written(&config, &empty), NeverWritten::Uninspectable);
