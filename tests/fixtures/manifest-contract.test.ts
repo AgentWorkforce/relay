@@ -11,8 +11,8 @@ type Manifest = {
   categories: Record<string, Category>;
 };
 
-const manifestPath = new URL('../../features/manifest.yaml', import.meta.url);
-const proceduresPath = new URL('../../features/verify/procedures.md', import.meta.url);
+const manifestPath = new URL('../../.agentworkforce/features/manifest.yaml', import.meta.url);
+const proceduresPath = new URL('../../.agentworkforce/features/verify/procedures.md', import.meta.url);
 const manifest = parse(readFileSync(manifestPath, 'utf8')) as Manifest;
 const procedures = readFileSync(proceduresPath, 'utf8');
 const features = Object.values(manifest.categories).flatMap((category) => category.features ?? []);
