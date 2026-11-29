@@ -454,27 +454,28 @@ impl LocalSessions {
         if !locks.contains(thread) {
             return false;
         }
-        let unstarted = |threads: &BTreeSet<String>| {
+        let history = |threads: &BTreeSet<String>| {
             // The app-server may use a different CODEX_HOME or
             // CODEX_SQLITE_HOME from the relay. Only its own inspectable
-            // stores can prove that these locked chats have never written.
+            // stores can prove that these locked chats have no durable
+            // history requiring another pending-call check.
             let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server.pid, None)
             else {
-                return codex::rollout::NeverWritten::Uninspectable;
+                return codex::rollout::DurableHistory::Uninspectable;
             };
             let Ok(sqlite_home) =
                 codex::stop_hook::trust::live::sqlite_home(table, app_server.pid, &home)
             else {
-                return codex::rollout::NeverWritten::Uninspectable;
+                return codex::rollout::DurableHistory::Uninspectable;
             };
             let config = CodexConfig {
                 home,
                 sqlite_home,
                 ..self.config.codex.clone()
             };
-            codex::rollout::never_written(&config, threads)
+            codex::rollout::durable_history(&config, threads)
         };
-        let held = match transcript::held_rollouts(&locks, &open, unstarted) {
+        let held = match transcript::held_rollouts(&locks, &open, history) {
             Ok(held) => held,
             Err(refusal) => {
                 let detail = match refusal {
@@ -506,7 +507,7 @@ impl LocalSessions {
                 .iter()
                 .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
                 .collect();
-            transcript::held_rollouts(&locks, open, unstarted)
+            transcript::held_rollouts(&locks, open, history)
         };
         match transcript::vouch(
             held.rollouts(),
@@ -3381,11 +3382,11 @@ mod tests {
             .execute_batch("create table if not exists threads (id text primary key)")
             .unwrap();
         assert_eq!(
-            codex::rollout::never_written(
+            codex::rollout::durable_history(
                 &world.sessions.config.codex,
                 &BTreeSet::from([ghost.to_string()]),
             ),
-            codex::rollout::NeverWritten::Confirmed
+            codex::rollout::DurableHistory::Absent
         );
         let other_home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();

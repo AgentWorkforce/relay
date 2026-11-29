@@ -719,14 +719,14 @@ pub(crate) enum HeldRolloutsRefusal {
 }
 
 /// The held chats' rollouts as the app-server has them open: thread →
-/// rollout. A lock for a chat that has not yet written any rollout can be
-/// ignored: that chat cannot have recorded the tool call which started this
-/// command. A recorded chat without an open rollout is still unknown, as are
-/// two open rollouts that disagree.
+/// rollout. A lock with no durable history needs no transcript: it belongs to
+/// either a not-yet-persisted chat or a supported hard delete after the chat's
+/// runtime and managed commands were stopped. A recorded chat without an open
+/// rollout is still unknown, as are two open rollouts that disagree.
 pub(crate) fn held_rollouts(
     locks: &BTreeSet<String>,
     open: &[crate::relay::process::OpenedFile],
-    unstarted: impl Fn(&BTreeSet<String>) -> super::super::rollout::NeverWritten,
+    history: impl Fn(&BTreeSet<String>) -> super::super::rollout::DurableHistory,
 ) -> Result<HeldRollouts, HeldRolloutsRefusal> {
     let mut rollouts: BTreeMap<String, Rollout> = BTreeMap::new();
     for file in open {
@@ -755,12 +755,12 @@ pub(crate) fn held_rollouts(
         .cloned()
         .collect();
     if !missing.is_empty() {
-        match unstarted(&missing) {
-            super::super::rollout::NeverWritten::Confirmed => {}
-            super::super::rollout::NeverWritten::Recorded => {
+        match history(&missing) {
+            super::super::rollout::DurableHistory::Absent => {}
+            super::super::rollout::DurableHistory::Recorded => {
                 return Err(HeldRolloutsRefusal::RecordedWithoutRollout);
             }
-            super::super::rollout::NeverWritten::Uninspectable => {
+            super::super::rollout::DurableHistory::Uninspectable => {
                 return Err(HeldRolloutsRefusal::UninspectableStore);
             }
         }

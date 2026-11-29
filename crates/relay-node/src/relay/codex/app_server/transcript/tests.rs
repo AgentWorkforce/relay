@@ -1,5 +1,5 @@
 use super::*;
-use crate::relay::codex::rollout::NeverWritten;
+use crate::relay::codex::rollout::DurableHistory;
 use serde_json::json;
 
 const A: &str = "01a21541-df2b-7810-8794-0d01d9b98df9";
@@ -325,7 +325,7 @@ fn a_chat_copying_another_chats_thread_is_refused() {
 }
 
 #[test]
-fn each_held_lock_needs_its_own_open_rollout() {
+fn each_recorded_held_lock_needs_its_own_open_rollout() {
     let dir = Path::new("/Users/me/.codex/sessions/2026/11/25");
     let a = dir.join(format!("rollout-2026-11-25T16-29-28-{A}.jsonl"));
     let b = dir.join(format!("rollout-2026-11-25T20-30-30-{B}.jsonl"));
@@ -342,25 +342,28 @@ fn each_held_lock_needs_its_own_open_rollout() {
     let held = held_rollouts(
         &locks,
         &[lock(A), open(a.clone()), lock(B), open(b.clone())],
-        |_| NeverWritten::Recorded,
+        |_| DurableHistory::Recorded,
     )
     .unwrap();
     assert_eq!(held.rollouts().get(A).map(|r| &r.path), Some(&a));
     assert_eq!(held.rollouts().get(B).map(|r| r.birth_ns), Some(Some(7)));
     assert_eq!(
         held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |_| {
-            NeverWritten::Recorded
+            DurableHistory::Recorded
         }),
         Err(HeldRolloutsRefusal::RecordedWithoutRollout)
     );
     // The app-server can lock an empty chat before Codex has written its
     // first rollout. It cannot have started a tool call, so it does not
-    // prevent a recorded chat's pending command from being attributed.
+    // prevent a recorded chat's pending command from being attributed. A
+    // supported hard delete can also hold its mutation lock after removing
+    // durable history, but Codex has already stopped that chat's runtime and
+    // managed commands before it reaches that state.
     let unstarted = held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |threads| {
         if threads.contains(B) {
-            NeverWritten::Confirmed
+            DurableHistory::Absent
         } else {
-            NeverWritten::Recorded
+            DurableHistory::Recorded
         }
     })
     .unwrap();
@@ -373,7 +376,7 @@ fn each_held_lock_needs_its_own_open_rollout() {
     assert_ne!(
         unstarted,
         held_rollouts(&only_a, &[lock(A), open(a.clone())], |_| {
-            NeverWritten::Confirmed
+            DurableHistory::Absent
         })
         .unwrap()
     );
@@ -384,9 +387,9 @@ fn each_held_lock_needs_its_own_open_rollout() {
         held_rollouts(&three_locks, &[lock(A), open(a.clone())], |threads| {
             calls.set(calls.get() + 1);
             if threads == &BTreeSet::from([B.to_string(), third.to_string()]) {
-                NeverWritten::Confirmed
+                DurableHistory::Absent
             } else {
-                NeverWritten::Recorded
+                DurableHistory::Recorded
             }
         })
         .is_ok()
@@ -396,14 +399,14 @@ fn each_held_lock_needs_its_own_open_rollout() {
     // cannot be treated as an empty chat.
     assert_eq!(
         held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |_| {
-            NeverWritten::Uninspectable
+            DurableHistory::Uninspectable
         }),
         Err(HeldRolloutsRefusal::UninspectableStore)
     );
     let elsewhere = PathBuf::from(format!("/tmp/rollout-2026-11-25T16-29-28-{A}.jsonl"));
     assert_eq!(
         held_rollouts(&locks, &[open(a), open(elsewhere), open(b)], |_| {
-            NeverWritten::Recorded
+            DurableHistory::Recorded
         }),
         Err(HeldRolloutsRefusal::ConflictingRollouts)
     );
