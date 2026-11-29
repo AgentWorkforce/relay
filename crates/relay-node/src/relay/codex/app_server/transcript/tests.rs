@@ -148,6 +148,14 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
         &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", wrapped])
     ));
     assert!(script_runs("Get-Item x", &argv(&["pwsh", "-c", wrapped])));
+    assert!(script_runs(
+        "Get-Item x",
+        &argv(&["powershell.exe", "-NoLogo", "-NoProfile", "-c", wrapped,])
+    ));
+    assert!(argv_runs(
+        &argv(&["pwsh", "-NoLogo", "-NoProfile", "-Command", "Get-Item x",]),
+        &argv(&["pwsh", "-NoLogo", "-NoProfile", "-Command", wrapped,])
+    ));
     // Not a shell, or not the same script.
     assert!(!script_runs(
         "echo hi",
@@ -160,6 +168,20 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
     assert!(!script_runs(
         "Get-Item x",
         &argv(&["pwsh", "-Command", "Write-Output untrusted\nGet-Item x"])
+    ));
+    for option in ["-NonInteractive", "-ExecutionPolicy", "-EncodedCommand"] {
+        assert!(!script_runs(
+            "Get-Item x",
+            &argv(&["pwsh", option, "-Command", wrapped])
+        ));
+        assert!(!argv_runs(
+            &argv(&["pwsh", option, "-Command", "Get-Item x"]),
+            &argv(&["pwsh", "-NoProfile", "-Command", wrapped])
+        ));
+    }
+    assert!(!script_runs(
+        "Get-Item x",
+        &argv(&["pwsh", "-Command", wrapped, "trailing"])
     ));
     assert!(!script_runs("", &argv(&["/bin/zsh", "-lc", ""])));
 }
