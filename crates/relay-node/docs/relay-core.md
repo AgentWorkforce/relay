@@ -471,6 +471,13 @@ the bridge socket is for UIs, the relay-send socket for sessions
   OpenCode server holding several sessions, and a Cursor window with several
   live conversations, name none of them, and a Grok leader is recognised by
   its verified executable.
+- **Linux Codex shell calls.** When a Codex app-server hosts several chats, the
+  core checks the command Codex started for the calling chat. Zsh can replace
+  itself with the last command in a script, leaving only that command's
+  arguments visible to the core. Relay's Linux Codex curl hints end with
+  `&& true` to keep the shell and the full script visible while curl connects.
+  For a hand-written curl request, run it as its own tool call or add
+  `&& true` after curl if the call also runs diagnostics or other commands.
 - **Kept messages.** `GET /messages?ref=…` (the probe's `read`) answers
   the kept text and its `framing` (`peer`, `owner`, `owner_authority`,
   `leader`, `delegate`); `read` prints the matching note. The framing is proven by an

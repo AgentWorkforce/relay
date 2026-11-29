@@ -87,17 +87,10 @@ pub fn reply_hint_with_token(
         "your reply",
     ];
     let agents = ["curl", "-s", "--unix-socket", path, "http://relay/agents"];
-    let quoted = |parts: &[&str]| {
-        parts
-            .iter()
-            .map(|p| shell_quote(p))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     Some(format!(
         "[reply: {}]\n[agents: {}]",
-        quoted(&send),
-        quoted(&agents)
+        curl_hint(&send, kind),
+        curl_hint(&agents, kind)
     ))
 }
 
@@ -123,13 +116,25 @@ pub fn fetch_hint(
         }
     }
     let url = format!("http://relay{request_path}");
-    Some(
-        ["curl", "-s", "-X", "POST", "--unix-socket", path, &url]
-            .iter()
-            .map(|p| shell_quote(p))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(curl_hint(
+        &["curl", "-s", "-X", "POST", "--unix-socket", path, &url],
+        kind,
+    ))
+}
+
+pub(crate) fn curl_hint(parts: &[&str], kind: SessionKind) -> String {
+    let mut command = parts
+        .iter()
+        .map(|part| shell_quote(part))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cfg!(target_os = "linux") && kind == SessionKind::Codex {
+        // Zsh can exec the final curl even after running earlier commands.
+        // Keep the shell's full argv visible to the shared Codex witness
+        // while curl connects, without changing curl's exit status.
+        command.push_str(" && true");
+    }
+    command
 }
 
 /// `command` through the current probe executable, as a hint names it: one
