@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The Linux core can receive Agent Relay messages for muse.ai through a local spool and a five-second Muse hook.
+- The Linux core can receive Agent Relay messages for muse.ai in a local spool that the Muse hook checks every five seconds.
 
 ### Fixed
 

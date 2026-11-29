@@ -14,6 +14,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 const RECEIVER_TOKEN: &str = "nt_hook_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const INSTALLATION_ID: &str = "33333333-3333-4333-8333-333333333333";
+const SILENT: &str = "silent\tAgent Relay inbox has no pending messages\n";
+const WAKE: &str = "wake\tAgent Relay inbox has pending messages\t{}\n";
+const DRY_RUN: &str = "silent\tDry run leaves the Agent Relay receiver and inbox untouched\n";
 
 #[derive(Default)]
 struct Queue {
@@ -27,6 +30,8 @@ struct Install {
     temp: tempfile::TempDir,
     core: PathBuf,
     state: PathBuf,
+    hook: PathBuf,
+    runtime: PathBuf,
 }
 
 impl Install {
@@ -35,6 +40,28 @@ impl Install {
         let core = temp.path().join(".local/bin/agent-relay-node");
         std::fs::create_dir_all(core.parent().unwrap()).unwrap();
         std::fs::copy(env!("CARGO_BIN_EXE_agent-relay-node"), &core).unwrap();
+        let hook = temp.path().join("hooks/scripts/agent-relay-inbox.sh");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/muse-ai-relay-hook.sh"),
+            &hook,
+        )
+        .unwrap();
+        let runtime = temp.path().join("hook-runtime.sh");
+        std::fs::write(
+            &runtime,
+            r#"
+wake() {
+    [[ $# == 2 ]] || return 1
+    printf 'wake\t%s\t%s\n' "$1" "$2"
+}
+silent() {
+    [[ $# == 1 ]] || return 1
+    printf 'silent\t%s\n' "$1"
+}
+"#,
+        )
+        .unwrap();
         let state = temp.path().join(".local/state/agent-relay/muse-hooks");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(
@@ -47,7 +74,13 @@ impl Install {
             .to_string(),
         )
         .unwrap();
-        Self { temp, core, state }
+        Self {
+            temp,
+            core,
+            state,
+            hook,
+            runtime,
+        }
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
@@ -65,9 +98,15 @@ impl Install {
     }
 
     fn tick(&self) -> String {
+        self.run_hook(false)
+    }
+
+    fn run_hook(&self, dry_run: bool) -> String {
         let output = Command::new("/bin/bash")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/muse-ai-relay-hook.sh"))
-            .env("HOME", self.temp.path())
+            .arg(&self.hook)
+            .env("HOME", self.temp.path().join("hook-runner-home"))
+            .env("HATCH_HOOK_RUNTIME", &self.runtime)
+            .env("HATCH_HOOK_DRY_RUN", if dry_run { "1" } else { "0" })
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -242,10 +281,12 @@ async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
         }
     });
 
-    assert_eq!(installed.tick(), "silent\n");
+    assert_eq!(installed.run_hook(true), DRY_RUN);
+    assert!(!installed.state.join("receiver.lock").exists());
+    assert_eq!(installed.tick(), SILENT);
     until(|| installed.status()["transport"] == "live" && queue.lock().unwrap().reads == 1).await;
     let first_pid = installed.status()["pid"].clone();
-    assert_eq!(installed.tick(), "silent\n");
+    assert_eq!(installed.tick(), SILENT);
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(queue.lock().unwrap().reads, 1);
 
@@ -256,13 +297,14 @@ async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
     queue.lock().unwrap().messages.push(message.clone());
     assert!(push.send(()).is_ok());
     until(|| queue.lock().unwrap().acks == 1).await;
-    assert_eq!(installed.tick(), "wake\n");
+    assert_eq!(installed.run_hook(true), DRY_RUN);
+    assert_eq!(installed.tick(), WAKE);
     let taken = installed.take();
     let record: Value = serde_json::from_slice(&taken.stdout).unwrap();
     assert_eq!(record["id"], "message-123");
     assert_eq!(record["text"], "hello\nthere");
     assert_eq!(record["ref"].as_str().unwrap().len(), 12);
-    assert_eq!(installed.tick(), "silent\n");
+    assert_eq!(installed.tick(), SILENT);
     assert!(installed
         .command(&["finish", "--id", "message-123"])
         .status()
@@ -272,11 +314,11 @@ async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
     installed.stop();
     until(|| installed.status()["running"] == false).await;
     queue.lock().unwrap().messages.push(message);
-    assert_eq!(installed.tick(), "silent\n");
+    assert_eq!(installed.tick(), SILENT);
     until(|| installed.status()["transport"] == "live" && queue.lock().unwrap().acks == 2).await;
     assert_ne!(installed.status()["pid"], first_pid);
     assert!(installed.take().stdout.is_empty());
-    assert_eq!(installed.tick(), "silent\n");
+    assert_eq!(installed.tick(), SILENT);
 
     queue.lock().unwrap().denied = true;
     assert!(push.send(()).is_ok());
@@ -286,7 +328,7 @@ async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
     })
     .await;
     let reads = queue.lock().unwrap().reads;
-    assert_eq!(installed.tick(), "silent\n");
+    assert_eq!(installed.tick(), SILENT);
     assert_eq!(installed.status()["running"], false);
     assert_eq!(queue.lock().unwrap().reads, reads);
     cloud_server.abort();
