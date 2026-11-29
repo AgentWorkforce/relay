@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: Codex chats in the Windows desktop app can register and send through the session socket when Codex wraps their requested PowerShell command with its fixed UTF-8 output preamble. The transcript witness now recognizes that exact preamble while still checking every materialized sibling chat for the same pending command and refusing any other command prefix.
 - `agent-relay-node`: `messages.history` no longer marks a conversation read on Relaycast. A desktop app that follows a conversation in the background read every new message for every device as it arrived, so the iOS app showed nothing unread and cleared its notifications. `messages.mark_read` now also acknowledges that conversation's deliveries up to the message it marks; clients call it when the person has seen the conversation.
 - `agent-relay-node`: a Codex chat in the ChatGPT desktop app can use its Agent Relay session socket when another chat on the same app server has been opened but has not started a turn. The empty chat's writer lock no longer blocks the active chat's send, read, or agent list; a recorded chat whose rollout cannot be checked still blocks attribution.
 - `agent-relay-node`: live Antigravity desktop conversations now populate `updated_at_ms` from `conversation_summaries.db` (`last_modified_time`) so newly opened Antigravity sessions sort by recent activity before history indexing completes.
