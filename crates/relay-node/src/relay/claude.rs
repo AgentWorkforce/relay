@@ -400,6 +400,16 @@ fn follow_new_logins(config: &ClaudeConfig) {
 pub fn registry(config: &ClaudeConfig, table: &dyn ProcessTable) -> Registry {
     config.dirs.remember_running(table);
     follow_new_logins(config);
+    let registry = read_registry(config, table);
+    clear::remember_processes(&registry.sessions);
+    registry
+}
+
+/// Reads Claude Code's session registry without [`registry`]'s
+/// bookkeeping: it records no running login, follows no new one and
+/// remembers no process, so a short-lived hook process can read it without
+/// changing anything.
+pub fn read_registry(config: &ClaudeConfig, table: &dyn ProcessTable) -> Registry {
     let mut registry = Registry::default();
     let configured = config.registry();
     for (directory, path) in config
@@ -459,7 +469,6 @@ pub fn registry(config: &ClaudeConfig, table: &dyn ProcessTable) -> Registry {
             .cmp(&a.updated_at_ms)
             .then(a.pid.cmp(&b.pid))
     });
-    clear::remember_processes(&registry.sessions);
     registry
 }
 
