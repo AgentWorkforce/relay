@@ -693,11 +693,14 @@ pub struct Rollout {
 }
 
 /// The held chats' rollouts as the app-server has them open: thread →
-/// rollout, for each lock it holds. `None` when a held chat has no open
-/// rollout, or two that disagree.
+/// rollout. A lock for a chat that has not yet written any rollout can be
+/// ignored: that chat cannot have recorded the tool call which started this
+/// command. A recorded chat without an open rollout is still unknown, as are
+/// two open rollouts that disagree.
 pub fn held_rollouts(
     locks: &BTreeSet<String>,
     open: &[crate::relay::process::OpenedFile],
+    unstarted: impl Fn(&BTreeSet<String>) -> bool,
 ) -> Option<BTreeMap<String, Rollout>> {
     let mut rollouts: BTreeMap<String, Rollout> = BTreeMap::new();
     for file in open {
@@ -718,7 +721,12 @@ pub fn held_rollouts(
             }
         }
     }
-    (rollouts.len() == locks.len()).then_some(rollouts)
+    let missing: BTreeSet<String> = locks
+        .iter()
+        .filter(|thread| !rollouts.contains_key(*thread))
+        .cloned()
+        .collect();
+    (missing.is_empty() || unstarted(&missing)).then_some(rollouts)
 }
 
 /// Why the transcripts did not name the caller, for diagnostics (no command

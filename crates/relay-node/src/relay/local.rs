@@ -37,7 +37,7 @@ use crate::relay::sessions::{
 };
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use crate::relay::workspace;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -450,9 +450,29 @@ impl LocalSessions {
         if !locks.contains(thread) {
             return false;
         }
-        let Some(rollouts) = transcript::held_rollouts(&locks, &open) else {
+        let unstarted = |threads: &BTreeSet<String>| {
+            // The app-server may use a different CODEX_HOME or
+            // CODEX_SQLITE_HOME from the relay. Only its own inspectable
+            // stores can prove that these locked chats have never written.
+            let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server.pid, None)
+            else {
+                return false;
+            };
+            let Ok(sqlite_home) =
+                codex::stop_hook::trust::live::sqlite_home(table, app_server.pid, &home)
+            else {
+                return false;
+            };
+            let config = CodexConfig {
+                home,
+                sqlite_home,
+                ..self.config.codex.clone()
+            };
+            codex::rollout::never_written(&config, threads)
+        };
+        let Some(rollouts) = transcript::held_rollouts(&locks, &open, unstarted) else {
             crate::relay::diagnostics::write(format_args!(
-                "codex transcript witness: refused {thread}: a held chat has no open rollout"
+                "codex transcript witness: refused {thread}: a recorded held chat has no open rollout"
             ));
             return false;
         };
@@ -468,7 +488,7 @@ impl LocalSessions {
                 .iter()
                 .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
                 .collect();
-            transcript::held_rollouts(&locks, open)
+            transcript::held_rollouts(&locks, open, unstarted)
         };
         match transcript::vouch(
             &rollouts,
@@ -3329,6 +3349,66 @@ mod tests {
                 ..process(1, 130)
             },
         );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+
+        // A different app-server CODEX_HOME cannot borrow the relay's
+        // empty-thread verdict. The alternate home has recorded this lock.
+        let ghost = "019a0000-0000-7000-8000-0000000000d3";
+        let relay_db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        relay_db
+            .execute_batch("create table if not exists threads (id text primary key)")
+            .unwrap();
+        assert!(codex::rollout::never_written(
+            &world.sessions.config.codex,
+            &BTreeSet::from([ghost.to_string()]),
+        ));
+        let other_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();
+        let other_db =
+            rusqlite::Connection::open(other_home.path().join("state_5.sqlite")).unwrap();
+        other_db
+            .execute_batch("create table threads (id text primary key)")
+            .unwrap();
+        other_db
+            .execute("insert into threads (id) values (?1)", [ghost])
+            .unwrap();
+        world.table.remove(411);
+        world.table.remove(420);
+        world.table.remove(430);
+        world.table.remove(440);
+        write(THREAD, &[("call_stdio_own", script)]);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                environment: [(
+                    "CODEX_HOME".to_string(),
+                    other_home.path().to_string_lossy().into_owned(),
+                )]
+                .into(),
+                open_files: vec![lock(THREAD), rollout(THREAD), lock(ghost)],
+                ..process(1, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        other_db.execute("delete from threads", []).unwrap();
+        assert_eq!(
+            world.sessions.caller(410).map(|row| row.target).ok(),
+            Some(codex(THREAD))
+        );
+        world
+            .table
+            .unreadable_environment
+            .lock()
+            .unwrap()
+            .insert(400);
         assert!(matches!(
             world.sessions.caller(410),
             Err(CallerMiss::Unattributed)
