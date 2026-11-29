@@ -1,0 +1,276 @@
+#![cfg(all(target_os = "linux", feature = "production-binaries"))]
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::Message;
+
+const RECEIVER_TOKEN: &str = "nt_hook_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[derive(Default)]
+struct Queue {
+    messages: Vec<Value>,
+    reads: usize,
+    acks: usize,
+}
+
+struct Install {
+    temp: tempfile::TempDir,
+    core: PathBuf,
+    state: PathBuf,
+}
+
+impl Install {
+    fn new(cloud: String) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let core = temp.path().join(".local/bin/agent-relay-node");
+        std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_agent-relay-node"), &core).unwrap();
+        let state = temp.path().join(".local/state/agent-relay/muse-hooks");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("device.json"),
+            json!({
+                "identity": { "workspace_id": "fixture", "grant_id": "fixture", "agent_id": "123" },
+                "install_id": "fixture-install",
+                "session": { "siteURL": cloud, "accessToken": "test-device-fixture" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Self { temp, core, state }
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(&self.core);
+        command
+            .args(["muse-hooks"])
+            .args(arguments)
+            .env("HOME", self.temp.path());
+        command
+    }
+
+    fn status(&self) -> Value {
+        let output = self.command(&["status"]).output().unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn tick(&self) -> String {
+        let output = Command::new("/bin/bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/muse-ai-relay-hook.sh"))
+            .env("HOME", self.temp.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn take(&self) -> Output {
+        self.command(&["take"]).output().unwrap()
+    }
+
+    fn stop(&self) {
+        if let Some(pid) = self.status()["pid"].as_i64() {
+            // SAFETY: this pid is from the running receiver in this exclusive
+            // temporary installation, which this test started.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn until(mut predicate: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if predicate() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("receiver did not reach the expected state");
+}
+
+async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>>, state: PathBuf) {
+    let mut stream = BufReader::new(stream);
+    let mut request_line = String::new();
+    if stream.read_line(&mut request_line).await.unwrap() == 0 {
+        return;
+    }
+    assert!(request_line.starts_with("POST /cloud/api/v1/muse-hooks "));
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut bytes = vec![0; length];
+    stream.read_exact(&mut bytes).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["identity"]["agent_id"], "123");
+    let response = match body["operation"].as_str().unwrap() {
+        "describe" => json!({ "agent_id": "123", "name": "test-muse", "address": "test-muse@cloud-123",
+            "relay_workspace_id": "fixture", "base_url": relay }),
+        "mint" => json!({ "node_id": "node_direct_123", "node_name": "direct-test", "token": RECEIVER_TOKEN }),
+        "queue" => {
+            let mut queue = queue.lock().unwrap();
+            queue.reads += 1;
+            json!(queue.messages)
+        }
+        "ack" => {
+            // The receiver has already committed a whole message locally.
+            assert!(["pending", "in-flight", "handled"].iter().any(|directory| {
+                std::fs::read_dir(state.join("inbox").join(directory)).unwrap().any(|entry| {
+                    entry.unwrap().path().extension().is_some_and(|suffix| suffix == "json")
+                })
+            }));
+            let mut queue = queue.lock().unwrap();
+            queue.messages.retain(|message| !body["delivery_ids"].as_array().unwrap().contains(&message["delivery_id"]));
+            queue.acks += 1;
+            json!({ "acknowledged": true })
+        }
+        operation => panic!("Unexpected Cloud operation: {operation}"),
+    }.to_string();
+    let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
+    stream
+        .get_mut()
+        .write_all(headers.as_bytes())
+        .await
+        .unwrap();
+    stream
+        .get_mut()
+        .write_all(response.as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn socket(stream: TcpStream, mut pushes: broadcast::Receiver<()>) {
+    let mut socket =
+        tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
+            assert_eq!(
+                request.headers().get("authorization").unwrap(),
+                format!("Bearer {RECEIVER_TOKEN}").as_str()
+            );
+            assert!(!request.uri().query().unwrap_or_default().contains("token="));
+            Ok(response)
+        })
+        .await
+        .unwrap();
+    let register = socket.next().await.unwrap().unwrap();
+    let register: Value = serde_json::from_str(register.to_text().unwrap()).unwrap();
+    assert_eq!(register["machine_id"], "cloud-123");
+    assert_eq!(register["type"], "node.register");
+    socket
+        .send(Message::Text(
+            json!({
+                "v": 1, "type": "reply", "id": register["id"], "ok": true,
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        tokio::select! {
+            pushed = pushes.recv() => {
+                if pushed.is_err() || socket.send(Message::Text(json!({
+                    "v": 1, "type": "deliver"
+                }).to_string())).await.is_err() {
+                    break;
+                }
+            }
+            read = socket.next() => {
+                if read.is_none_or(|message| message.is_err() || message.as_ref().unwrap().is_close()) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let installed = Install::new(format!("http://{}", http.local_addr().unwrap()));
+    let relay = format!("http://{}", ws.local_addr().unwrap());
+    let state = installed.state.clone();
+    let queue = Arc::new(Mutex::new(Queue::default()));
+    let queue_for_server = queue.clone();
+    let cloud_server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = http.accept().await.unwrap();
+            cloud_request(
+                stream,
+                relay.clone(),
+                queue_for_server.clone(),
+                state.clone(),
+            )
+            .await;
+        }
+    });
+    let (push, _) = broadcast::channel(8);
+    let push_for_server = push.clone();
+    let ws_server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = ws.accept().await.unwrap();
+            tokio::spawn(socket(stream, push_for_server.subscribe()));
+        }
+    });
+
+    assert_eq!(installed.tick(), "silent\n");
+    until(|| installed.status()["transport"] == "live" && queue.lock().unwrap().reads == 1).await;
+    let first_pid = installed.status()["pid"].clone();
+    assert_eq!(installed.tick(), "silent\n");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(queue.lock().unwrap().reads, 1);
+
+    let message = json!({
+        "id": "message-123", "delivery_id": "del_fixture", "from": "peer", "sender_id": "456",
+        "text": "hello\nthere", "reason": "dm", "channel_id": null, "channel_name": null, "thread_id": null
+    });
+    queue.lock().unwrap().messages.push(message.clone());
+    assert!(push.send(()).is_ok());
+    until(|| queue.lock().unwrap().acks == 1).await;
+    assert_eq!(installed.tick(), "wake\n");
+    let taken = installed.take();
+    let record: Value = serde_json::from_slice(&taken.stdout).unwrap();
+    assert_eq!(record["id"], "message-123");
+    assert_eq!(record["text"], "hello\nthere");
+    assert_eq!(record["ref"].as_str().unwrap().len(), 12);
+    assert_eq!(installed.tick(), "silent\n");
+    assert!(installed
+        .command(&["finish", "--id", "message-123"])
+        .status()
+        .unwrap()
+        .success());
+
+    installed.stop();
+    until(|| installed.status()["running"] == false).await;
+    queue.lock().unwrap().messages.push(message);
+    assert_eq!(installed.tick(), "silent\n");
+    until(|| installed.status()["transport"] == "live" && queue.lock().unwrap().acks == 2).await;
+    assert_ne!(installed.status()["pid"], first_pid);
+    assert!(installed.take().stdout.is_empty());
+    assert_eq!(installed.tick(), "silent\n");
+
+    installed.stop();
+    until(|| installed.status()["running"] == false).await;
+    cloud_server.abort();
+    ws_server.abort();
+}

@@ -45,6 +45,8 @@ use crate::relay::integrations::retry_after_seconds;
 use crate::relay::machine::machine_name;
 use crate::relay::sdk_gaps::{self, NodeClose, NodeRead, NODE_HEARTBEAT_SECONDS};
 use crate::relay::workspace::Secret;
+#[cfg(target_os = "linux")]
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -191,6 +193,13 @@ pub fn busy_spread(delay: Duration, jitter: f64) -> Duration {
     delay.mul_f64(3.0 - 2.0 * jitter.clamp(0.5, 1.0))
 }
 
+#[cfg(target_os = "linux")]
+type HostedMint = Arc<
+    dyn Fn() -> BoxFuture<'static, relaycast::Result<relaycast::types::DirectNodeToken>>
+        + Send
+        + Sync,
+>;
+
 /// Everything a channel needs besides its target.
 #[derive(Clone)]
 pub struct PushContext {
@@ -204,6 +213,10 @@ pub struct PushContext {
     /// This install's id, persisted by the core; with the machine id it
     /// names the node's provider instance.
     pub install_id: String,
+    /// Hosted Muse uses Cloud to mint a node token without exporting the
+    /// connector's agent credential.
+    #[cfg(target_os = "linux")]
+    pub(crate) hosted_mint: Option<HostedMint>,
 }
 
 impl PushContext {
@@ -223,6 +236,8 @@ impl PushContext {
             backoff,
             tokens: Arc::default(),
             install_id: crate::relay::store::random_uuid(),
+            #[cfg(target_os = "linux")]
+            hosted_mint: None,
         }
     }
 
@@ -512,11 +527,8 @@ async fn connect_once(
     context: &PushContext,
     stopped: &mut watch::Receiver<bool>,
 ) -> Ended {
-    let Ok(agent) = super::client::agent_client(&target.base_url, &target.token) else {
-        return FAILED;
-    };
     let node = tokio::select! {
-        node = context.tokens.get(target, context, &agent) => match node {
+        node = context.tokens.get(target, context) => match node {
             Some(node) => node,
             None => return FAILED,
         },
