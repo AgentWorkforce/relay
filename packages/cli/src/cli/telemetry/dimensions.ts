@@ -16,6 +16,7 @@ export function telemetryClient(
   }
 }
 
+/** Map Node and canonical OS labels to reporting names, using unknown for unsupported values. */
 export function telemetryOs(
   platform: unknown
 ): 'macos' | 'windows' | 'linux' | 'ios' | 'android' | 'unknown' {
