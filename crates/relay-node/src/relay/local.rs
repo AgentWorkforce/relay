@@ -45,10 +45,10 @@ use std::time::Duration;
 
 mod codex_router;
 mod directory_trait;
+mod messaging;
 mod native_continuation;
 mod paths;
 use paths::{expand_path, is_under};
-mod registered;
 mod session_directory;
 use session_directory::fleet_key;
 mod routes;
@@ -107,6 +107,9 @@ pub struct LocalConfig {
     /// Whether this core is an Agent Relay Dev build; used only for
     /// backwards-compatible lookup of pre-upgrade `spawned-dev` runtimes.
     pub(crate) development_build: bool,
+    /// Where daemon-spawned Claude sessions keep their `<session>.input` FIFO
+    /// and `<session>.jsonl` output log (`spawn::launch::SPAWN_LOGS`).
+    pub spawn_logs: Option<PathBuf>,
 }
 
 impl LocalConfig {
@@ -153,6 +156,7 @@ impl LocalConfig {
             openclaw: None,
             hermes: None,
             development_build: false,
+            spawn_logs: None,
         }
     }
 }
@@ -886,21 +890,22 @@ type GrokInspect = Arc<
 >;
 
 /// Each session kind's route in, reply command and final answer.
+#[derive(Clone)]
 pub struct LocalInjector {
     config: LocalConfig,
     table: Arc<dyn ProcessTable>,
-    codex: CodexRouter,
+    codex: Arc<CodexRouter>,
     grok_inspect: GrokInspect,
     /// Fleet PTY Codex workers carry an isolated `CODEX_SQLITE_HOME`.
     /// Routers are retained by their kernel-proven process binding so a
     /// Waiting handoff keeps its duplicate fence across Connect polls.
-    fleet_codex: Mutex<HashMap<String, FleetCodexRouter>>,
+    fleet_codex: Arc<Mutex<HashMap<String, FleetCodexRouter>>>,
     serving: ServingPath,
     /// Runs `claude --cloud`, with the agents' environment.
     claude: claude::SystemRunner,
     managed: Option<Arc<ManagedSessions>>,
-    opencode: Option<opencode_existing::OpenCodeInjector>,
-    managed_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    opencode: Option<Arc<opencode_existing::OpenCodeInjector>>,
+    managed_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1176,7 +1181,7 @@ impl LocalInjector {
         LocalInjector {
             config,
             table,
-            codex,
+            codex: Arc::new(codex),
             grok_inspect: Arc::new(|binding, authority| {
                 crate::relay::existing_session::grok::inspect_session(
                     binding,
@@ -1184,12 +1189,12 @@ impl LocalInjector {
                     EXISTING_GROK_INSPECT_TIMEOUT,
                 )
             }),
-            fleet_codex: Mutex::default(),
+            fleet_codex: Arc::new(Mutex::default()),
             serving,
             claude: claude::SystemRunner::default(),
             managed: None,
             opencode: None,
-            managed_cancellations: Mutex::default(),
+            managed_cancellations: Arc::new(Mutex::default()),
         }
     }
 
@@ -1455,7 +1460,7 @@ impl LocalInjector {
 
     /// One delivery to a Grok session through the single route that claims
     /// it. A session both routes claim is refused before either is asked.
-    fn inject_grok(
+    pub(super) fn inject_grok(
         &self,
         target: &Target,
         delivery_id: &str,
@@ -1750,7 +1755,7 @@ impl LocalInjector {
     /// reached through Paseo's daemon `send_agent_prompt`, and the receipt
     /// is the serve log's `turn_queue_submit`. Dedupe and never-resend come
     /// from the shared journal.
-    fn inject_muse_open(
+    pub(super) fn inject_muse_open(
         &self,
         registration: &crate::relay::store::Registration,
         delivery_id: &str,
@@ -1903,42 +1908,10 @@ impl Injector for LocalInjector {
         self.deliver_native_continuation(registration, route, text, admit)
     }
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
-        match target.kind {
-            SessionKind::Codex | SessionKind::ClaudeTerminal => {
-                self.inject_terminal(target, message_id, text)
-            }
-            SessionKind::ClaudeCloud => {
-                claude::send_to_cloud(&self.config.claude, &self.claude, &target.id, text)
-            }
-            SessionKind::Grok => self.inject_grok(target, message_id, message_id, text, None),
-            // Only its registered agent, pinned to one binding, may send.
-            SessionKind::GrokOpen => InjectOutcome::Refused(
-                "An already-open Grok session takes messages only for its registered agent.".into(),
-            ),
-            SessionKind::OpenCode => self.inject_managed(target, message_id, message_id, text),
-            // Only its registered agent, pinned to a binding, may send.
-            SessionKind::MuseOpen => InjectOutcome::Refused(
-                "An open Muse session takes messages only for its registered agent.".into(),
-            ),
-            SessionKind::OpenCodeOpen => InjectOutcome::Refused(
-                "An open OpenCode session takes messages only for its registered agent.".into(),
-            ),
-            SessionKind::Copilot => InjectOutcome::Refused(
-                "A Copilot chat takes messages only through its registered Relay identity.".into(),
-            ),
-            SessionKind::Antigravity => InjectOutcome::Refused(
-                "An Antigravity conversation takes messages only through its registered Relay identity.".into(),
-            ),
-            SessionKind::Droid | SessionKind::Devin | SessionKind::CursorCli => {
-                lock_held::inject(&self.config, &*self.table, target, message_id, text)
-            }
-            // Each sender has a session of its own (`inject_routed`).
-            SessionKind::OpenClaw | SessionKind::Hermes | SessionKind::Pi | SessionKind::Omp => {
-                InjectOutcome::Refused(
-                    "This agent takes messages only through its registered agent.".into(),
-                )
-            }
-        }
+        self.deliver_via_messaging(
+            target,
+            crate::relay::harness::messaging::MessagePayload::new(message_id, text),
+        )
     }
 
     fn inject_routed(
@@ -1947,10 +1920,11 @@ impl Injector for LocalInjector {
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
     ) -> InjectOutcome {
-        self.inject_gateway(registration, route, text)
-            .unwrap_or_else(|| {
-                self.inject_registered(registration, route.delivery_id, route.message_id, text)
-            })
+        self.deliver_via_messaging(
+            &registration.target,
+            crate::relay::harness::messaging::MessagePayload::new(route.message_id, text)
+                .with_route(registration.clone(), route),
+        )
     }
 
     fn inject_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
@@ -2011,7 +1985,11 @@ impl Injector for LocalInjector {
         message_id: &str,
         text: &str,
     ) -> InjectOutcome {
-        self.deliver_registered(registration, delivery_id, message_id, text)
+        self.deliver_via_messaging(
+            &registration.target,
+            crate::relay::harness::messaging::MessagePayload::new(message_id, text)
+                .with_registration(registration.clone(), delivery_id),
+        )
     }
     fn note_pending(&self, target: &Target, from: &str, all: &[String], ids: Option<&[String]>) {
         if target.kind == SessionKind::Codex {
@@ -2460,6 +2438,7 @@ mod tests {
             openclaw: None,
             hermes: None,
             development_build: false,
+            spawn_logs: None,
         };
         World {
             sessions: LocalSessions::new(config, table.clone()),
@@ -2858,7 +2837,7 @@ mod tests {
             ServingPath::default(),
         )
         .with_managed(manager.clone());
-        injector.opencode = Some(
+        injector.opencode = Some(Arc::new(
             opencode_existing::OpenCodeInjector::new(
                 table,
                 http.clone(),
@@ -2866,7 +2845,7 @@ mod tests {
                 &manager.journal("opencode"),
             )
             .unwrap(),
-        );
+        ));
         (injector, http)
     }
 

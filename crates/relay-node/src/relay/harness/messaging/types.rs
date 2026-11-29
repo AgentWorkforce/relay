@@ -1,6 +1,8 @@
 //! Message intents, payloads, framing policies, and capability reports shared
 //! across [`super::MessagingHarness`] runtimes.
 
+use crate::relay::inject::DeliveryRoute;
+use crate::relay::store::Registration;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
@@ -185,6 +187,58 @@ impl MessageIntent {
     }
 }
 
+/// Owned snapshot of [`DeliveryRoute`] for runtimes that route per sender or
+/// conversation (such as OpenClaw and Hermes gateways).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteMetadata {
+    pub delivery_id: String,
+    pub message_id: String,
+    pub reason: Option<String>,
+    pub channel_id: Option<String>,
+    pub sender: Option<String>,
+    pub sender_id: Option<String>,
+    pub sender_address: Option<String>,
+    pub native: bool,
+}
+
+impl RouteMetadata {
+    pub fn from_route(route: &DeliveryRoute<'_>) -> Self {
+        Self {
+            delivery_id: route.delivery_id.to_string(),
+            message_id: route.message_id.to_string(),
+            reason: route.reason.map(str::to_string),
+            channel_id: route.channel_id.map(str::to_string),
+            sender: route.sender.map(str::to_string),
+            sender_id: route.sender_id.map(str::to_string),
+            sender_address: route.sender_address.map(str::to_string),
+            native: route.native,
+        }
+    }
+
+    pub fn as_delivery_route(&self) -> DeliveryRoute<'_> {
+        DeliveryRoute {
+            delivery_id: &self.delivery_id,
+            message_id: &self.message_id,
+            reason: self.reason.as_deref(),
+            channel_id: self.channel_id.as_deref(),
+            sender: self.sender.as_deref(),
+            sender_id: self.sender_id.as_deref(),
+            sender_address: self.sender_address.as_deref(),
+            native: self.native,
+        }
+    }
+}
+
+/// Optional local-delivery authority carried alongside a [`MessagePayload`]
+/// when delivering for a registered agent or gateway route. Skipped during wire
+/// serialization so [`MessagePayload`] keeps its stable JSON schema.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryContext {
+    pub delivery_id: Option<String>,
+    pub registration: Option<Registration>,
+    pub route: Option<RouteMetadata>,
+}
+
 /// Message content and idempotency identity carried by an [`OutboundMessage`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MessagePayload {
@@ -192,6 +246,63 @@ pub struct MessagePayload {
     pub id: String,
     /// Message text to deliver to the session.
     pub text: String,
+    /// Local registration / route authority when delivering for a registered agent.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub context: Option<DeliveryContext>,
+}
+
+impl MessagePayload {
+    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            context: None,
+        }
+    }
+
+    pub fn with_registration(
+        mut self,
+        registration: Registration,
+        delivery_id: impl Into<String>,
+    ) -> Self {
+        self.context = Some(DeliveryContext {
+            delivery_id: Some(delivery_id.into()),
+            registration: Some(registration),
+            route: None,
+        });
+        self
+    }
+
+    pub fn with_route(mut self, registration: Registration, route: &DeliveryRoute<'_>) -> Self {
+        self.context = Some(DeliveryContext {
+            delivery_id: Some(route.delivery_id.to_string()),
+            registration: Some(registration),
+            route: Some(RouteMetadata::from_route(route)),
+        });
+        self
+    }
+
+    pub fn delivery_id(&self) -> &str {
+        self.context
+            .as_ref()
+            .and_then(|ctx| ctx.delivery_id.as_deref())
+            .unwrap_or(&self.id)
+    }
+
+    pub fn registration(&self) -> Option<&Registration> {
+        self.context
+            .as_ref()
+            .and_then(|ctx| ctx.registration.as_ref())
+    }
+
+    pub fn route(&self) -> Option<&RouteMetadata> {
+        self.context.as_ref().and_then(|ctx| ctx.route.as_ref())
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.route().is_some_and(|route| route.native)
+    }
 }
 
 /// A message together with how and when it should be delivered.

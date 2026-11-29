@@ -9,7 +9,8 @@ impl LocalInjector {
             self.table.clone(),
             &managed.journal("opencode"),
         )
-        .ok();
+        .ok()
+        .map(Arc::new);
         self.managed = Some(managed);
         self
     }
@@ -429,7 +430,7 @@ mod tests {
             LocalInjector::new(config, table.clone(), router, ServingPath::default())
                 .with_managed(manager.clone());
         let provider = Arc::new(Provider::default());
-        injector.opencode = Some(
+        injector.opencode = Some(Arc::new(
             opencode_existing::OpenCodeInjector::new(
                 table,
                 provider.clone(),
@@ -437,7 +438,7 @@ mod tests {
                 &manager.journal("opencode"),
             )
             .unwrap(),
-        );
+        ));
         let registration: crate::relay::store::Registration = serde_json::from_value(json!({
             "name":"managed","agentID":"agent","target":{"kind":"opencode","id":"ses_native"},
             "baseURL":"https://example.test","registeredAt":"2026-10-25T00:00:00Z"

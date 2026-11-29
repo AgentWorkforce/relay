@@ -3,10 +3,7 @@ use crate::relay::store::SessionKind;
 use std::sync::Mutex;
 
 fn payload(id: &str, text: &str) -> MessagePayload {
-    MessagePayload {
-        id: id.into(),
-        text: text.into(),
-    }
+    MessagePayload::new(id, text)
 }
 
 fn target(kind: SessionKind, id: &str) -> Target {
