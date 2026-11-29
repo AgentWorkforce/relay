@@ -62,6 +62,11 @@ const MAX_BOUND: usize = 4096;
 /// How long a binding is kept before it may make room for another: longer
 /// than any command a call keeps running.
 const BOUND_KEEP: Duration = Duration::from_secs(24 * 3600);
+/// Codex's exact PowerShell wrapper for UTF-8 console output. The transcript
+/// records the requested script without it, while Windows exposes the
+/// wrapped script in the child process's command line.
+const POWERSHELL_UTF8_OUTPUT_PREFIX: &str =
+    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 
 /// One tool call a chat has made in its current turn and has no output for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,38 +123,131 @@ pub(crate) fn argv_runs(announced: &[String], argv: &[String]) -> bool {
     if announced == argv {
         return true;
     }
-    let count = announced.len();
-    count >= 3
-        && is_shell_flag(&announced[0], &announced[count - 2])
-        && script_runs(&announced[count - 1], argv)
+    if powershell_wrapper_argv_runs(announced, argv) {
+        return true;
+    }
+    plain_shell_script(announced).is_some_and(|script| script_runs(script, argv))
 }
 
-/// Whether `program flag <script>` is how a shell runs a script: `sh`,
-/// `bash`, `zsh`, `dash`, `ksh` or `fish` with `-c`/`-lc`, PowerShell with
-/// `-Command`, or `cmd /c`.
-fn is_shell_flag(program: &str, flag: &str) -> bool {
+/// A command line program's lower-case basename, without Windows' `.exe`.
+fn program_name(program: &str) -> String {
     let program = program
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(program)
         .to_ascii_lowercase();
-    let program = program.strip_suffix(".exe").unwrap_or(&program);
+    program.strip_suffix(".exe").unwrap_or(&program).to_string()
+}
+
+/// Whether `program flag <script>` is how a non-PowerShell shell runs a
+/// script: `sh`, `bash`, `zsh`, `dash`, `ksh` or `fish` with `-c`/`-lc`, or
+/// `cmd /c`.
+fn is_plain_shell_flag(program: &str, flag: &str) -> bool {
+    let program = program_name(program);
     let flag = flag.to_ascii_lowercase();
-    (matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
-        && matches!(flag.as_str(), "-c" | "-lc"))
-        || (matches!(program, "powershell" | "pwsh") && flag == "-command")
+    (matches!(
+        program.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+    ) && matches!(flag.as_str(), "-c" | "-lc"))
         || (program == "cmd" && flag == "/c")
+}
+
+/// The script a supported non-PowerShell shell invocation runs.
+fn plain_shell_script(argv: &[String]) -> Option<&str> {
+    let count = argv.len();
+    if count < 3 {
+        return None;
+    }
+    is_plain_shell_flag(&argv[0], &argv[count - 2]).then_some(&argv[count - 1])
+}
+
+/// The script in a PowerShell argv accepted by Codex's shared PowerShell
+/// parser. The command flag must immediately precede the final script; every
+/// earlier option is from the parser's closed, argument-free option set.
+fn powershell_script(argv: &[String]) -> Option<&str> {
+    let count = argv.len();
+    if count < 3 || !matches!(program_name(&argv[0]).as_str(), "powershell" | "pwsh") {
+        return None;
+    }
+    let command = argv[count - 2].to_ascii_lowercase();
+    if !matches!(command.as_str(), "-command" | "-c")
+        || !argv[1..count - 2].iter().all(|option| {
+            matches!(
+                option.to_ascii_lowercase().as_str(),
+                "-nologo" | "-noprofile"
+            )
+        })
+    {
+        return None;
+    }
+    Some(&argv[count - 1])
+}
+
+/// The two PowerShell argv shapes Codex 0.170 derives for a script literal:
+/// `[pwsh, -Command, script]` for a login shell, or
+/// `[pwsh, -NoProfile, -Command, script]` otherwise. Unlike an announced argv,
+/// a literal carries no options to compare, so accepting the shared parser's
+/// wider `-NoLogo`/`-c` grammar here would silently discard argv evidence.
+fn codex_powershell_script(argv: &[String]) -> Option<&str> {
+    if !matches!(
+        argv.first().map(|program| program_name(program)).as_deref(),
+        Some("powershell" | "pwsh")
+    ) {
+        return None;
+    }
+    match argv {
+        [_, command, script] if command.eq_ignore_ascii_case("-Command") => Some(script),
+        [_, profile, command, script]
+            if profile.eq_ignore_ascii_case("-NoProfile")
+                && command.eq_ignore_ascii_case("-Command") =>
+        {
+            Some(script)
+        }
+        _ => None,
+    }
+}
+
+/// Whether Codex's exact PowerShell UTF-8 wrapper turns `script` into
+/// `running`. No other prefix is ignored: the pending call still has to name
+/// the complete command Codex asked PowerShell to run.
+fn powershell_wrapper_runs(program: &str, script: &str, running: &str) -> bool {
+    matches!(program_name(program).as_str(), "powershell" | "pwsh")
+        && running.strip_prefix(POWERSHELL_UTF8_OUTPUT_PREFIX) == Some(script)
+}
+
+/// Whether Codex's PowerShell UTF-8 transform is the only difference between
+/// an announced argv and the process argv. Upstream copies every argument
+/// before the final script byte-for-byte, so the complete option sequence and
+/// command flag must match; parsing each side independently would erase that
+/// evidence.
+fn powershell_wrapper_argv_runs(announced: &[String], argv: &[String]) -> bool {
+    if announced.len() != argv.len() || announced.len() < 3 {
+        return false;
+    }
+    let Some(script) = powershell_script(announced) else {
+        return false;
+    };
+    let Some(running) = powershell_script(argv) else {
+        return false;
+    };
+    announced[..announced.len() - 1] == argv[..argv.len() - 1]
+        && powershell_wrapper_runs(&announced[0], script, running)
 }
 
 /// Whether a process running `argv` runs `script` as Codex runs a command:
 /// `<shell> -c|-lc <script>` (PowerShell's `-Command`, `cmd /c`), or the
 /// script's own words when the shell replaced itself with a lone command.
+/// On PowerShell, Codex's exact UTF-8 output wrapper may precede the script.
 pub(crate) fn script_runs(script: &str, argv: &[String]) -> bool {
     if script.trim().is_empty() || argv.is_empty() {
         return false;
     }
-    let count = argv.len();
-    if count >= 3 && argv[count - 1] == script && is_shell_flag(&argv[0], &argv[count - 2]) {
+    if let Some(running) = codex_powershell_script(argv) {
+        if running == script || powershell_wrapper_runs(&argv[0], script, running) {
+            return true;
+        }
+    }
+    if plain_shell_script(argv) == Some(script) {
         return true;
     }
     shell_words::split(script).is_ok_and(|words| words == argv)
@@ -692,16 +790,45 @@ pub struct Rollout {
     pub birth_ns: Option<i128>,
 }
 
-/// The held chats' rollouts as the app-server has them open: thread →
-/// rollout. A lock for a chat that has not yet written any rollout can be
-/// ignored: that chat cannot have recorded the tool call which started this
-/// command. A recorded chat without an open rollout is still unknown, as are
-/// two open rollouts that disagree.
-pub fn held_rollouts(
+/// One stable observation of every writer lock and its open rollout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldRollouts {
+    locks: BTreeSet<String>,
+    rollouts: BTreeMap<String, Rollout>,
+}
+
+impl HeldRollouts {
+    pub(crate) fn rollouts(&self) -> &BTreeMap<String, Rollout> {
+        &self.rollouts
+    }
+}
+
+/// Why the held rollouts could not be established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldRolloutsRefusal {
+    /// Two open files claimed to be the same chat's rollout.
+    ConflictingRollouts,
+    /// A held chat had no open rollout or durable record. Store absence does
+    /// not prove whether it was never written or was deleted after an
+    /// incomplete runtime shutdown.
+    AbsentWithoutShutdownProof,
+    /// A held chat was recorded but did not have its rollout open.
+    RecordedWithoutRollout,
+    /// A required Codex store could not be inspected.
+    UninspectableStore,
+}
+
+/// The held chats' rollouts as the app-server has them open: thread → rollout.
+/// Every writer lock needs its own rollout. Durable-store absence cannot tell
+/// a not-yet-persisted chat from a deleted chat whose shutdown timed out or
+/// could not be submitted, so it is not proof that the missing chat cannot own
+/// the caller. Recorded and unreadable stores are unknown too, as are two open
+/// rollouts that disagree.
+pub(crate) fn held_rollouts(
     locks: &BTreeSet<String>,
     open: &[crate::relay::process::OpenedFile],
-    unstarted: impl Fn(&BTreeSet<String>) -> bool,
-) -> Option<BTreeMap<String, Rollout>> {
+    history: impl Fn(&BTreeSet<String>) -> super::super::rollout::DurableHistory,
+) -> Result<HeldRollouts, HeldRolloutsRefusal> {
     let mut rollouts: BTreeMap<String, Rollout> = BTreeMap::new();
     for file in open {
         let Some(thread) = crate::relay::process::rollout_thread_of_path(&file.path) else {
@@ -715,7 +842,9 @@ pub fn held_rollouts(
             birth_ns: file.birth_ns,
         };
         match rollouts.get(&thread) {
-            Some(existing) if *existing != rollout => return None,
+            Some(existing) if *existing != rollout => {
+                return Err(HeldRolloutsRefusal::ConflictingRollouts);
+            }
             _ => {
                 rollouts.insert(thread, rollout);
             }
@@ -726,7 +855,23 @@ pub fn held_rollouts(
         .filter(|thread| !rollouts.contains_key(*thread))
         .cloned()
         .collect();
-    (missing.is_empty() || unstarted(&missing)).then_some(rollouts)
+    if !missing.is_empty() {
+        match history(&missing) {
+            super::super::rollout::DurableHistory::Absent => {
+                return Err(HeldRolloutsRefusal::AbsentWithoutShutdownProof);
+            }
+            super::super::rollout::DurableHistory::Recorded => {
+                return Err(HeldRolloutsRefusal::RecordedWithoutRollout);
+            }
+            super::super::rollout::DurableHistory::Uninspectable => {
+                return Err(HeldRolloutsRefusal::UninspectableStore);
+            }
+        }
+    }
+    Ok(HeldRollouts {
+        locks: locks.clone(),
+        rollouts,
+    })
 }
 
 /// Why the transcripts did not name the caller, for diagnostics (no command

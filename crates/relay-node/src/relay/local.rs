@@ -104,6 +104,9 @@ pub struct LocalConfig {
     /// The person's Hermes home and this core's state for it; `None` until
     /// `plugins_with` sets it, and while `AGENT_RELAY_ENABLE_HERMES=0`.
     pub hermes: Option<crate::relay::hermes::HermesConfig>,
+    /// Whether this core is an Agent Relay Dev build; used only for
+    /// backwards-compatible lookup of pre-upgrade `spawned-dev` runtimes.
+    pub(crate) development_build: bool,
 }
 
 impl LocalConfig {
@@ -149,6 +152,7 @@ impl LocalConfig {
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
         }
     }
 }
@@ -450,31 +454,49 @@ impl LocalSessions {
         if !locks.contains(thread) {
             return false;
         }
-        let unstarted = |threads: &BTreeSet<String>| {
+        let history = |threads: &BTreeSet<String>| {
             // The app-server may use a different CODEX_HOME or
             // CODEX_SQLITE_HOME from the relay. Only its own inspectable
-            // stores can prove that these locked chats have never written.
+            // stores can prove that these locked chats have no durable
+            // history requiring another pending-call check.
             let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server.pid, None)
             else {
-                return false;
+                return codex::rollout::DurableHistory::Uninspectable;
             };
             let Ok(sqlite_home) =
                 codex::stop_hook::trust::live::sqlite_home(table, app_server.pid, &home)
             else {
-                return false;
+                return codex::rollout::DurableHistory::Uninspectable;
             };
             let config = CodexConfig {
                 home,
                 sqlite_home,
                 ..self.config.codex.clone()
             };
-            codex::rollout::never_written(&config, threads)
+            codex::rollout::durable_history(&config, threads)
         };
-        let Some(rollouts) = transcript::held_rollouts(&locks, &open, unstarted) else {
-            crate::relay::diagnostics::write(format_args!(
-                "codex transcript witness: refused {thread}: a recorded held chat has no open rollout"
-            ));
-            return false;
+        let held = match transcript::held_rollouts(&locks, &open, history) {
+            Ok(held) => held,
+            Err(refusal) => {
+                let detail = match refusal {
+                    transcript::HeldRolloutsRefusal::ConflictingRollouts => {
+                        "the open rollouts disagree"
+                    }
+                    transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof => {
+                        "a held chat has no rollout and store absence cannot prove shutdown"
+                    }
+                    transcript::HeldRolloutsRefusal::RecordedWithoutRollout => {
+                        "a recorded held chat has no open rollout"
+                    }
+                    transcript::HeldRolloutsRefusal::UninspectableStore => {
+                        "a held chat has no rollout and its Codex stores cannot prove it empty"
+                    }
+                };
+                crate::relay::diagnostics::write(format_args!(
+                    "codex transcript witness: refused {thread}: {detail}"
+                ));
+                return false;
+            }
         };
         // Linux reads its boot time in whole seconds, so a process's start
         // there can show up to a second early or late.
@@ -483,15 +505,15 @@ impl LocalSessions {
             crate::relay::process::StartClock::Micros
             | crate::relay::process::StartClock::Windows => 50,
         };
-        let held = |open: &[crate::relay::process::OpenedFile]| {
+        let reread = |open: &[crate::relay::process::OpenedFile]| {
             let locks: std::collections::BTreeSet<String> = open
                 .iter()
                 .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
                 .collect();
-            transcript::held_rollouts(&locks, open, unstarted)
+            transcript::held_rollouts(&locks, open, history)
         };
         match transcript::vouch(
-            &rollouts,
+            held.rollouts(),
             thread,
             spawned,
             slack_ms,
@@ -499,7 +521,7 @@ impl LocalSessions {
         ) {
             // The chats the app-server holds must be the ones read: a chat
             // that opened meanwhile was never checked.
-            Ok(()) if held(&table.opened_files(app_server.pid)).as_ref() == Some(&rollouts) => true,
+            Ok(()) if reread(&table.opened_files(app_server.pid)).as_ref() == Ok(&held) => true,
             Ok(()) => {
                 crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: the held chats changed while reading"
@@ -2455,6 +2477,7 @@ mod tests {
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
         };
         World {
             sessions: LocalSessions::new(config, table.clone()),
@@ -3354,17 +3377,22 @@ mod tests {
             Err(CallerMiss::Unattributed)
         ));
 
-        // A different app-server CODEX_HOME cannot borrow the relay's
-        // empty-thread verdict. The alternate home has recorded this lock.
+        // A different app-server CODEX_HOME cannot borrow the relay's store
+        // verdict. Even once every durable record is absent, that does not
+        // prove whether this is a never-written chat or a delete whose
+        // runtime shutdown timed out or failed to submit.
         let ghost = "019a0000-0000-7000-8000-0000000000d3";
         let relay_db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
         relay_db
             .execute_batch("create table if not exists threads (id text primary key)")
             .unwrap();
-        assert!(codex::rollout::never_written(
-            &world.sessions.config.codex,
-            &BTreeSet::from([ghost.to_string()]),
-        ));
+        assert_eq!(
+            codex::rollout::durable_history(
+                &world.sessions.config.codex,
+                &BTreeSet::from([ghost.to_string()]),
+            ),
+            codex::rollout::DurableHistory::Absent
+        );
         let other_home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();
         let other_db =
@@ -3399,10 +3427,26 @@ mod tests {
             Err(CallerMiss::Unattributed)
         ));
         other_db.execute("delete from threads", []).unwrap();
-        assert_eq!(
-            world.sessions.caller(410).map(|row| row.target).ok(),
-            Some(codex(THREAD))
-        );
+        let archive = other_home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-25T16-29-28-{ghost}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archived).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archive).unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
         world
             .table
             .unreadable_environment

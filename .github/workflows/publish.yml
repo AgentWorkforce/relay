@@ -1173,7 +1173,7 @@ jobs:
           const [,, lastTag, newVersion, today] = process.argv;
 
           const log = execSync(
-            `git log ${lastTag}..HEAD --pretty=format:"%H|%s|%b%x00" --no-merges`,
+            `git log ${lastTag}..HEAD --pretty=format:"%s%x00" --no-merges`,
             { encoding: 'utf-8' }
           ).trim();
 
@@ -1181,25 +1181,6 @@ jobs:
             console.log('No commits since last tag, skipping changelog');
             process.exit(0);
           }
-
-          const commits = log.split('\0').filter(Boolean).map(record => {
-            const normalized = record.trimStart();
-            const idx = normalized.indexOf('|');
-            const idx2 = normalized.indexOf('|', idx + 1);
-            const hash = normalized.slice(0, 8);
-            const files = execSync(`git show --pretty=format: --name-only ${hash}`, {
-              encoding: 'utf-8',
-            })
-              .split('\n')
-              .map(file => file.trim())
-              .filter(Boolean);
-            return {
-              hash,
-              subject: normalized.slice(idx + 1, idx2).trim(),
-              body: normalized.slice(idx2 + 1).trim(),
-              files,
-            };
-          });
 
           function parseSubject(subject) {
             const conventional = subject.match(
@@ -1234,20 +1215,10 @@ jobs:
             return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
           }
 
-          function shouldSkip({ type, scope, title }, files) {
+          function shouldSkip({ type, scope, title }) {
             const text = title.toLowerCase();
             if (type === 'chore' && (scope === 'release' || scope === 'prerelease')) return true;
             if (scope === 'trajectories' || scope === 'comments') return true;
-            // relay-feature-guardian is an internal Slack feature-check agent, not a
-            // user-facing Relay surface — keep its changes out of the release changelog.
-            if (scope === 'feature-guardian' || scope === 'relay-feature-guardian') return true;
-            if (text.includes('relay-feature-guardian')) return true;
-            if (
-              files.length > 0 &&
-              files.every(file => file.startsWith('.agentworkforce/agents/relay-feature-guardian/'))
-            ) {
-              return true;
-            }
             if (text.includes('compact trajectories')) return true;
             if (text.includes('record ') && text.includes('trajectory')) return true;
             if (text.includes('address pr review')) return true;
@@ -1284,9 +1255,9 @@ jobs:
             ['Security', []],
           ]);
 
-          for (const c of commits) {
-            const parsed = parseSubject(c.subject);
-            if (shouldSkip(parsed, c.files)) continue;
+          for (const subject of log.split('\0').map(subject => subject.trim()).filter(Boolean)) {
+            const parsed = parseSubject(subject);
+            if (shouldSkip(parsed)) continue;
             const section = sectionFor(parsed);
             const entries = sections.get(section);
             if (!entries.includes(parsed.title)) entries.push(parsed.title);
