@@ -364,7 +364,7 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
         }),
     );
     let (queue, wake) = mpsc::channel(1);
-    let mut drain = std::pin::pin!(drain_wakes(&cloud, spool, wake));
+    let mut drain = Box::pin(drain_wakes(&cloud, spool, wake));
     let mut reconnect = false;
     let setup_required = loop {
         tokio::select! {
@@ -384,6 +384,9 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
             _ = interrupt.recv() => break false,
         }
     };
+    // Cancel any queue read waiting on the session mutex before joining the
+    // refresh, so an unpolled waiter cannot hold up receiver shutdown.
+    drop(drain);
     channel.stop().await;
     cloud.finish_refresh().await;
     if setup_required {
