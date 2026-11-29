@@ -123,19 +123,35 @@ pub fn fetch_hint(
 }
 
 pub(crate) fn curl_hint(parts: &[&str], kind: SessionKind) -> String {
+    let preserve_shell = cfg!(target_os = "linux") && kind == SessionKind::Codex;
+    let quote: fn(&str) -> String = if preserve_shell {
+        quote_eval_word
+    } else {
+        shell_quote
+    };
     let command = parts
         .iter()
-        .map(|part| shell_quote(part))
+        .map(|part| quote(part))
         .collect::<Vec<_>>()
         .join(" ");
-    if cfg!(target_os = "linux") && kind == SessionKind::Codex {
+    if preserve_shell {
         // Zsh can exec the final curl even after running earlier commands.
         // The eval builtin keeps that shell and its full script visible to
         // the shared Codex witness. It runs one generated command whose
         // arguments are already quoted, with curl's stdin, stdout and status.
-        return format!("eval {}", shell_quote(&command));
+        return format!("eval {}", quote(&command));
     }
     command
+}
+
+fn quote_eval_word(value: &str) -> String {
+    // Fish also escapes backslashes inside single quotes. Put them outside
+    // quoted segments so both shell parses preserve every literal backslash.
+    value
+        .split('\\')
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(r"\\")
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -143,7 +159,7 @@ pub(crate) fn curl_hint(parts: &[&str], kind: SessionKind) -> String {
 fn linux_codex_curl_hints_keep_stdio_status_and_argument_quoting() {
     use std::process::Command;
 
-    let argument = "literal 'quote' and $(printf surprise)";
+    let argument = r"literal 'quote', \\ and $(printf surprise)";
     let hint = curl_hint(&["curl", argument], SessionKind::Codex);
     let script = format!(
         "curl() {{ printf '%s\\n' \"$1\"; cat; return 7; }}\n{hint} <<'BODY'\nreply from stdin\nBODY\n"
