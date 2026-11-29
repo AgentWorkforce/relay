@@ -148,10 +148,9 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
         "Get-Item x",
         &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", wrapped])
     ));
-    assert!(script_runs("Get-Item x", &argv(&["pwsh", "-c", wrapped])));
     assert!(script_runs(
         "Get-Item x",
-        &argv(&["powershell.exe", "-NoLogo", "-NoProfile", "-c", wrapped,])
+        &argv(&["powershell.exe", "-Command", wrapped])
     ));
     assert!(argv_runs(
         &argv(&["pwsh", "-NoLogo", "-NoProfile", "-Command", "Get-Item x",]),
@@ -170,6 +169,15 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
         "Get-Item x",
         &argv(&["pwsh", "-Command", "Write-Output untrusted\nGet-Item x"])
     ));
+    // A script literal has no option sequence to compare. Accept only the two
+    // argv shapes Codex derives for it, not the shared parser's wider grammar.
+    for invocation in [
+        vec!["pwsh", "-c", wrapped],
+        vec!["pwsh", "-NoLogo", "-Command", wrapped],
+        vec!["pwsh", "-NoProfile", "-NoProfile", "-Command", wrapped],
+    ] {
+        assert!(!script_runs("Get-Item x", &argv(&invocation)));
+    }
     for option in ["-NonInteractive", "-ExecutionPolicy", "-EncodedCommand"] {
         assert!(!script_runs(
             "Get-Item x",
@@ -180,6 +188,34 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
             &argv(&["pwsh", "-NoProfile", "-Command", wrapped])
         ));
     }
+    // The argv form may use the shared parser's supported options, but the
+    // wrapper must preserve the complete announced prefix byte-for-byte.
+    let announced = argv(&["pwsh", "-NoLogo", "-NoProfile", "-Command", "Get-Item x"]);
+    for observed in [
+        vec!["pwsh", "-NoProfile", "-Command", wrapped],
+        vec!["pwsh", "-NoProfile", "-NoLogo", "-Command", wrapped],
+        vec!["pwsh", "-NoLogo", "-NoProfile", "-c", wrapped],
+        vec![
+            "pwsh",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            wrapped,
+        ],
+    ] {
+        assert!(!argv_runs(&announced, &argv(&observed)));
+    }
+    assert!(!argv_runs(
+        &argv(&[
+            "pwsh",
+            "-NoLogo",
+            "-NonInteractive",
+            "-Command",
+            "Get-Item x",
+        ]),
+        &argv(&["pwsh", "-NoLogo", "-NonInteractive", "-Command", wrapped,])
+    ));
     assert!(!script_runs(
         "Get-Item x",
         &argv(&["pwsh", "-Command", wrapped, "trailing"])
