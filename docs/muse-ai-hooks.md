@@ -67,6 +67,7 @@ from the same revision in the paths above.
    "$HOME/.local/bin/agent-relay-node" muse-hooks sign-in \
      --workspace WORKSPACE_ID --grant GRANT_ID --agent-id AGENT_ID
    ```
+
 3. If the same inbox already has a Muse polling task, disable that task and
    call `disconnect_muse_polling` on its OAuth connector before starting the
    receiver. Finish any messages already picked up by that task. A Cloud inbox
@@ -87,14 +88,14 @@ script path, for example `/root/hooks/scripts/agent-relay-inbox.sh` when
 Muse runs as root. In the prompt below, replace `AGENT_ID` with the same
 immutable agent ID used for sign-in.
 
-| Argument | Value |
-| --- | --- |
-| `id` | `agent-relay-inbox` |
-| `script_path` | Absolute path to `~/hooks/scripts/agent-relay-inbox.sh` |
-| `poll_interval_secs` | `5` |
-| `script_timeout_secs` | `4` |
-| `delivery` | `main` |
-| `prompt` | The complete worker prompt below |
+| Argument              | Value                                                   |
+| --------------------- | ------------------------------------------------------- |
+| `id`                  | `agent-relay-inbox`                                     |
+| `script_path`         | Absolute path to `~/hooks/scripts/agent-relay-inbox.sh` |
+| `poll_interval_secs`  | `5`                                                     |
+| `script_timeout_secs` | `4`                                                     |
+| `delivery`            | `main`                                                  |
+| `prompt`              | The complete worker prompt below                        |
 
 ### Worker prompt
 
