@@ -73,6 +73,10 @@ fn shell(pid: i32, script: &str) -> Spawned {
 /// The PowerShell process Codex starts on Windows, including its fixed UTF-8
 /// console-output wrapper that is absent from the recorded tool call.
 fn powershell(pid: i32, script: &str) -> Spawned {
+    // Keep this observed Codex argv text independent from the production
+    // matcher constant: changing the accepted prefix must break this fixture.
+    const CODEX_UTF8_OUTPUT_PREFIX: &str =
+        "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
     Spawned {
         pid,
         start: pid as u64 * 1_000,
@@ -81,7 +85,7 @@ fn powershell(pid: i32, script: &str) -> Spawned {
             r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
             "-NoProfile".into(),
             "-Command".into(),
-            format!("{POWERSHELL_UTF8_OUTPUT_PREFIX}{script}"),
+            format!("{CODEX_UTF8_OUTPUT_PREFIX}{script}"),
         ],
     }
 }
@@ -137,12 +141,13 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
         "Get-Item x",
         &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", "Get-Item x"])
     ));
-    let wrapped = format!("{POWERSHELL_UTF8_OUTPUT_PREFIX}Get-Item x");
+    let wrapped =
+        "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nGet-Item x";
     assert!(script_runs(
         "Get-Item x",
-        &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", &wrapped])
+        &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", wrapped])
     ));
-    assert!(script_runs("Get-Item x", &argv(&["pwsh", "-c", &wrapped])));
+    assert!(script_runs("Get-Item x", &argv(&["pwsh", "-c", wrapped])));
     // Not a shell, or not the same script.
     assert!(!script_runs(
         "echo hi",
