@@ -1259,7 +1259,17 @@ included. Otherwise the line keeps its limits: within the task, nothing
 destructive, and no such changes. Either line is only ever written by the
 core, on the second line of the message; a body that copies it is still the
 body. Who may answer the session's permission requests is separate
-(`spawn_requester_approvals`). Ids
+(`spawn_requester_approvals`). Who is sent a request's approval DM follows
+what each may answer. When the spawning agent may answer, an approvable
+request (a permission prompt it may `approve` or `deny`) goes to it alone:
+the signed-in person is not sent one, though they can still answer from the
+session, and an unanswered one expires as a refusal. A request that is not
+approvable (a choice, form, input, dialog or local verification, where
+`choose` or input is the owner's alone) keeps the owner's copy beside the
+spawning agent's. With no spawning agent, or one that may not answer, the DM
+goes to the signed-in person. A spawning agent whose saved name Relaycast now
+gives another id cannot answer, so the owner is sent it instead; a name
+lookup that fails is tried again. Ids
 are compared, never names. Release ownership and fork authorization accept
 either id too.
 
@@ -1394,7 +1404,7 @@ What the exclusions cover, and what they do not:
 
 With the setting on, each approvable request's approval DM also goes to
 every listed leader (not the session, nor the requester, which has its own
-copy, nor the signed-in person, who has the owner's) while Relaycast still
+copy, nor the signed-in person) while Relaycast still
 gives the leader's listed name its listed id, under the same per-recipient
 idempotency key. Each leader's copy is the owner's text, with the MCP
 server, tool and argument names where the owner's copy has them. The notice
