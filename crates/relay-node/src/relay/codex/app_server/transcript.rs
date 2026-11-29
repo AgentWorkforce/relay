@@ -740,9 +740,7 @@ pub struct Rollout {
     pub birth_ns: Option<i128>,
 }
 
-/// One stable observation of every writer lock and the open rollouts they
-/// vouch for. Locks for never-written chats remain in this value even though
-/// they have no rollout, so adding or removing one invalidates a caller proof.
+/// One stable observation of every writer lock and its open rollout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldRollouts {
     locks: BTreeSet<String>,
@@ -760,17 +758,22 @@ impl HeldRollouts {
 pub(crate) enum HeldRolloutsRefusal {
     /// Two open files claimed to be the same chat's rollout.
     ConflictingRollouts,
+    /// A held chat had no open rollout or durable record. Store absence does
+    /// not prove whether it was never written or was deleted after an
+    /// incomplete runtime shutdown.
+    AbsentWithoutShutdownProof,
     /// A held chat was recorded but did not have its rollout open.
     RecordedWithoutRollout,
     /// A required Codex store could not be inspected.
     UninspectableStore,
 }
 
-/// The held chats' rollouts as the app-server has them open: thread →
-/// rollout. A lock with no durable history needs no transcript: it belongs to
-/// either a not-yet-persisted chat or a supported hard delete after the chat's
-/// runtime and managed commands were stopped. A recorded chat without an open
-/// rollout is still unknown, as are two open rollouts that disagree.
+/// The held chats' rollouts as the app-server has them open: thread → rollout.
+/// Every writer lock needs its own rollout. Durable-store absence cannot tell
+/// a not-yet-persisted chat from a deleted chat whose shutdown timed out or
+/// could not be submitted, so it is not proof that the missing chat cannot own
+/// the caller. Recorded and unreadable stores are unknown too, as are two open
+/// rollouts that disagree.
 pub(crate) fn held_rollouts(
     locks: &BTreeSet<String>,
     open: &[crate::relay::process::OpenedFile],
@@ -804,7 +807,9 @@ pub(crate) fn held_rollouts(
         .collect();
     if !missing.is_empty() {
         match history(&missing) {
-            super::super::rollout::DurableHistory::Absent => {}
+            super::super::rollout::DurableHistory::Absent => {
+                return Err(HeldRolloutsRefusal::AbsentWithoutShutdownProof);
+            }
             super::super::rollout::DurableHistory::Recorded => {
                 return Err(HeldRolloutsRefusal::RecordedWithoutRollout);
             }
