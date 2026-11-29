@@ -324,7 +324,7 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
             .map(|(_, machine)| machine.to_owned()),
     };
     let (signals, mut watch) = mpsc::unbounded_channel();
-    let mut context = PushContext::new(
+    let context = PushContext::new(
         crate::VERSION.into(),
         "cloud".into(),
         PushTiming::default(),
@@ -334,28 +334,35 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
     .with_install_id(install_id);
     let mint = cloud.clone();
     let (invalid, mut invalidated) = mpsc::channel(1);
-    context.hosted_mint = Some(Arc::new(move || {
-        let mint = mint.clone();
-        let invalid = invalid.clone();
-        Box::pin(async move {
-            let value = mint.call("mint", &[]).await.map_err(|error| {
-                if cloud::needs_setup(&error) {
-                    let _ = invalid.try_send(());
-                }
-                if !cloud::transient(&error) {
-                    eprintln!("Muse receiver setup: {error}");
-                }
-                let status = match error {
-                    CloudError::Status { status, .. } => status,
-                    CloudError::Rejected => 401,
-                    _ => 503,
-                };
-                relaycast::RelayError::api("muse_node_token", "Muse node token unavailable", status)
-            })?;
-            Ok(serde_json::from_value(value)?)
-        })
-    }));
-    let channel = PushChannel::spawn(target, context);
+    let channel = PushChannel::spawn_with_hosted_mint(
+        target,
+        context,
+        Arc::new(move || {
+            let mint = mint.clone();
+            let invalid = invalid.clone();
+            Box::pin(async move {
+                let value = mint.call("mint", &[]).await.map_err(|error| {
+                    if cloud::needs_setup(&error) {
+                        let _ = invalid.try_send(());
+                    }
+                    if !cloud::transient(&error) {
+                        eprintln!("Muse receiver setup: {error}");
+                    }
+                    let status = match error {
+                        CloudError::Status { status, .. } => status,
+                        CloudError::Rejected => 401,
+                        _ => 503,
+                    };
+                    relaycast::RelayError::api(
+                        "muse_node_token",
+                        "Muse node token unavailable",
+                        status,
+                    )
+                })?;
+                Ok(serde_json::from_value(value)?)
+            })
+        }),
+    );
     let (queue, wake) = mpsc::channel(1);
     let mut drain = std::pin::pin!(drain_wakes(&cloud, spool, wake));
     let mut reconnect = false;

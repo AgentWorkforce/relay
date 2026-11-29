@@ -9,7 +9,7 @@
 //! gap between them, and a mint never starts while the workspace's writes
 //! are paused.
 
-use super::{PushContext, PushSignal, PushTarget};
+use super::{HostedMint, PushContext, PushSignal, PushTarget};
 use crate::relay::sdk_gaps;
 use relaycast::types::DirectNodeToken;
 use sha2::{Digest, Sha256};
@@ -52,6 +52,7 @@ impl NodeTokens {
         &self,
         target: &PushTarget,
         context: &PushContext,
+        hosted_mint: Option<&HostedMint>,
     ) -> Option<DirectNodeToken> {
         let key = key(target);
         if let Some(node) = self.held().get(&key) {
@@ -69,7 +70,10 @@ impl NodeTokens {
         if context.backoff.write_paused(&target.workspace) {
             return None;
         }
-        let minted = mint(target, context).await;
+        let minted = match hosted_mint {
+            Some(mint) => mint().await,
+            None => mint(target).await,
+        };
         *last_mint = Some(Instant::now());
         match minted {
             Ok(node) => {
@@ -104,11 +108,7 @@ impl NodeTokens {
     }
 }
 
-async fn mint(target: &PushTarget, context: &PushContext) -> relaycast::Result<DirectNodeToken> {
-    #[cfg(target_os = "linux")]
-    if let Some(mint) = &context.hosted_mint {
-        return mint().await;
-    }
+async fn mint(target: &PushTarget) -> relaycast::Result<DirectNodeToken> {
     let agent = crate::relay::client::agent_client(&target.base_url, &target.token)?;
     sdk_gaps::mint_node_token(&agent).await
 }
