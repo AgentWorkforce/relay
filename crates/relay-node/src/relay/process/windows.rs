@@ -1,7 +1,8 @@
 //! The process table on Windows.
 //!
 //! - **pid, parent, start**: the kernel (`K32EnumProcesses`,
-//!   `GetProcessTimes`) and sysinfo's parent pid. Windows never reparents:
+//!   `GetProcessTimes`, and `NtQueryInformationProcess`'s
+//!   `ProcessBasicInformation` for the parent). Windows never reparents:
 //!   a parent that exited leaves its pid free for reuse, so a "parent" that
 //!   started after its child is a stranger and is reported as no parent
 //!   (0), which ends every ancestry walk there.
@@ -10,8 +11,10 @@
 //!   process whose token cannot be read reports `u32::MAX`, which matches
 //!   no one.
 //! - **executable**: `QueryFullProcessImageNameW`, the kernel's image path.
-//! - **arguments, environment, folder**: sysinfo, which reads them from the
-//!   process's PEB (this user's processes only).
+//! - **arguments**: the kernel's `ProcessCommandLineInformation`, split by
+//!   `CommandLineToArgvW`, as sysinfo does it.
+//! - **environment, folder**: sysinfo, which reads them from the process's
+//!   PEB (this user's processes only).
 //! - **open files**: the system handle table, each of the process's handles
 //!   duplicated into this one; only disk files are named (`GetFileType`
 //!   first, so a pipe, whose name query can block, is never asked), and
@@ -20,15 +23,31 @@
 //!   and is abandoned after `OPEN_FILES_TIMEOUT`.
 //! - **TCP listeners**: `GetExtendedTcpTable`.
 //! - **terminal**: see `has_terminal`.
+//!
+//! Discovery asks about every process on the computer, many times a round,
+//! and a sender's identification asks about its ancestors meanwhile, so no
+//! fact about one process costs a read of every process. sysinfo cannot
+//! refresh one process without listing them all
+//! (`NtQuerySystemInformation(SystemProcessInformation)`, several
+//! milliseconds), so it is asked only for what the kernel gives no other
+//! way, each read with a `System` of its own rather than one shared behind
+//! a lock. The parent and start of a process this user cannot open come from
+//! one listing of every process, and handle values from one read of the
+//! handle table, each shared for a second (`Cache`).
 
 use super::*;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::{mpsc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE,
+    CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -44,6 +63,7 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 /// How long one walk of a process's open handles may take.
 const OPEN_FILES_TIMEOUT: Duration = Duration::from_secs(5);
@@ -57,13 +77,6 @@ const ERROR_INVALID_PARAMETER: i32 = windows_sys::Win32::Foundation::ERROR_INVAL
 /// 100-nanosecond intervals from 1601-01-01 (a `FILETIME`'s origin) to the
 /// Unix epoch.
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
-
-/// The sysinfo table, kept between reads so each read refreshes only the
-/// process it asks about.
-#[derive(Default)]
-pub struct Cache {
-    system: Mutex<Option<System>>,
-}
 
 /// A handle this module opened, closed on drop.
 struct Owned(HANDLE);
@@ -112,6 +125,124 @@ fn creation_micros(pid: u32) -> Option<u64> {
     filetime_ticks(&created)
         .checked_sub(FILETIME_UNIX_EPOCH)
         .map(|ticks| ticks / 10)
+}
+
+/// `PROCESS_BASIC_INFORMATION` as `NtQueryInformationProcess` writes it;
+/// only the parent pid is read.
+#[repr(C)]
+#[allow(dead_code)]
+struct BasicInformation {
+    exit_status: i32,
+    peb: *mut std::ffi::c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+/// The pid `pid` was started from, as the kernel recorded it (0 for none),
+/// read from that process alone; `None` when it cannot be opened.
+fn parent_pid(pid: u32) -> Option<u32> {
+    let process = Owned::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    // SAFETY: an all-zero `BasicInformation` is valid (integers and a null
+    // pointer).
+    let mut info: BasicInformation = unsafe { std::mem::zeroed() };
+    let mut written = 0u32;
+    // SAFETY: a live handle, and an out buffer of the size passed.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.0,
+            ProcessBasicInformation,
+            (&mut info as *mut BasicInformation).cast(),
+            std::mem::size_of::<BasicInformation>() as u32,
+            &mut written,
+        )
+    };
+    (status >= 0).then(|| u32::try_from(info.inherited_from_unique_process_id).unwrap_or(0))
+}
+
+/// `pid`'s argv, from the kernel's copy of its command line
+/// (`ProcessCommandLineInformation`, Windows 8.1 and later) split the way
+/// the C runtime splits it; `None` when the process cannot be opened or
+/// queried.
+fn command_line_arguments(pid: u32) -> Option<Vec<String>> {
+    let process = Owned::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let header = std::mem::size_of::<UNICODE_STRING>();
+    let mut needed = 0u32;
+    // SAFETY: a size query with a null buffer; its failure status is
+    // expected, and only `needed` is read.
+    unsafe {
+        NtQueryInformationProcess(
+            process.0,
+            ProcessCommandLineInformation,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if (needed as usize) < header {
+        return None;
+    }
+    // u64s keep the `UNICODE_STRING` at the start aligned.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+    let room = buffer.len() * 8;
+    // SAFETY: the buffer holds `room` bytes.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.0,
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            room as u32,
+            &mut needed,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    let start = buffer.as_ptr() as usize;
+    // SAFETY: the kernel wrote a `UNICODE_STRING` at the buffer's start; its
+    // text is read only where it lies wholly inside the buffer.
+    let text = unsafe {
+        let string = &*(buffer.as_ptr() as *const UNICODE_STRING);
+        let at = string.Buffer as usize;
+        let bytes = usize::from(string.Length) & !1;
+        if string.Buffer.is_null() || at < start + header || at + bytes > start + room {
+            return Some(Vec::new());
+        }
+        std::slice::from_raw_parts(string.Buffer, bytes / 2).to_vec()
+    };
+    Some(split_command_line(&text))
+}
+
+/// A Windows command line as argv (`CommandLineToArgvW`). An empty line is
+/// no arguments: `CommandLineToArgvW` would answer this program's own path.
+fn split_command_line(text: &[u16]) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let terminated: Vec<u16> = text.iter().copied().chain([0]).collect();
+    let mut count = 0i32;
+    // SAFETY: a NUL-terminated UTF-16 string and a valid out pointer.
+    let argv = unsafe { CommandLineToArgvW(terminated.as_ptr(), &mut count) };
+    if argv.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `count` NUL-terminated strings, freed once below with
+    // `LocalFree` as `CommandLineToArgvW` requires.
+    let arguments = unsafe {
+        let arguments = std::slice::from_raw_parts(argv, usize::try_from(count).unwrap_or(0))
+            .iter()
+            .map(|&argument| {
+                let length = (0..).take_while(|&at| *argument.add(at) != 0).count();
+                lossy(&OsString::from_wide(std::slice::from_raw_parts(
+                    argument, length,
+                )))
+            })
+            .collect();
+        LocalFree(argv.cast());
+        arguments
+    };
+    arguments
 }
 
 fn lossy<S: AsRef<OsStr> + ?Sized>(value: &S) -> String {
@@ -232,8 +363,44 @@ struct HandleTableHeader {
     reserved: usize,
 }
 
-/// The handle values `pid` holds, from the system handle table.
-fn handles_of(pid: u32) -> Vec<usize> {
+/// How long one read of the system handle table answers which handle values
+/// each process holds. The table lists every handle on the computer (about
+/// 200,000 on a busy desktop, tens of milliseconds), so discovery's open-file
+/// reads of many processes share one. A handle opened since is seen on the
+/// next read; one closed since fails to duplicate.
+const HANDLES_FOR: Duration = Duration::from_secs(1);
+
+/// The system handle table as one read gave it, by process.
+pub(super) struct HandleTable {
+    taken: Instant,
+    by_process: HashMap<usize, Vec<usize>>,
+}
+
+/// The handle values `pid` holds, from a read of the system handle table at
+/// most `HANDLES_FOR` old, or `RELIST_MISSING_AFTER` old when it lacks `pid`
+/// (every process holds handles, so that read predates it).
+fn handles_of(shared: &Mutex<Option<HandleTable>>, pid: u32) -> Vec<usize> {
+    let mut table = shared.lock().unwrap_or_else(|error| error.into_inner());
+    let stale = |table: &HandleTable| {
+        let age = table.taken.elapsed();
+        age >= HANDLES_FOR
+            || (!table.by_process.contains_key(&(pid as usize)) && age >= RELIST_MISSING_AFTER)
+    };
+    if table.as_ref().map_or(true, stale) {
+        // A failed read is not kept: the next one tries again.
+        *table = read_handle_table().map(|by_process| HandleTable {
+            taken: Instant::now(),
+            by_process,
+        });
+    }
+    table
+        .as_ref()
+        .and_then(|table| table.by_process.get(&(pid as usize)).cloned())
+        .unwrap_or_default()
+}
+
+/// Every process's handle values, from the system handle table.
+fn read_handle_table() -> Option<HashMap<usize, Vec<usize>>> {
     let mut size: usize = 4 << 20;
     loop {
         let mut buffer = vec![0u64; size / 8];
@@ -250,12 +417,12 @@ fn handles_of(pid: u32) -> Vec<usize> {
         if status == STATUS_INFO_LENGTH_MISMATCH {
             size = (size * 2).max(needed as usize + (1 << 20));
             if size > MAX_HANDLE_TABLE {
-                return Vec::new();
+                return None;
             }
             continue;
         }
         if status < 0 {
-            return Vec::new();
+            return None;
         }
         let header = std::mem::size_of::<HandleTableHeader>();
         let room = (buffer.len() * 8).saturating_sub(header) / std::mem::size_of::<HandleEntry>();
@@ -268,22 +435,25 @@ fn handles_of(pid: u32) -> Vec<usize> {
             let first = (buffer.as_ptr() as *const u8).add(header) as *const HandleEntry;
             std::slice::from_raw_parts(first, count)
         };
-        return entries
-            .iter()
-            .filter(|entry| entry.process == pid as usize)
-            .map(|entry| entry.handle)
-            .collect();
+        let mut by_process: HashMap<usize, Vec<usize>> = HashMap::new();
+        for entry in entries {
+            by_process
+                .entry(entry.process)
+                .or_default()
+                .push(entry.handle);
+        }
+        return Some(by_process);
     }
 }
 
 /// The disk files `pid` has open, with the creation time of each.
-fn open_disk_files(pid: u32) -> Vec<OpenedFile> {
+fn open_disk_files(handles: &Mutex<Option<HandleTable>>, pid: u32) -> Vec<OpenedFile> {
     let Some(process) = Owned::process(pid, PROCESS_DUP_HANDLE) else {
         return Vec::new();
     };
     // SAFETY: the pseudo-handle of this process needs no closing.
     let me = unsafe { GetCurrentProcess() };
-    handles_of(pid)
+    handles_of(handles, pid)
         .into_iter()
         .filter_map(|handle| {
             let mut copy: HANDLE = std::ptr::null_mut();
@@ -350,9 +520,11 @@ fn listener_table(family: u16) -> Option<Vec<u64>> {
 }
 
 impl SystemProcesses {
-    /// `read` of sysinfo's view of `pid`, its basic facts and `kind`
-    /// refreshed now (each read asks only for what it uses: the PEB reads
-    /// cost a handle and memory reads).
+    /// `read` of sysinfo's view of `pid`, its basic facts and `kind` read
+    /// now (each read asks only for what it uses: the PEB reads cost a
+    /// handle and memory reads). Each read lists every process on the
+    /// computer, so it is kept for what the kernel gives no other way, and
+    /// has a `System` of its own rather than waiting on another read's.
     fn with_info<T>(
         &self,
         pid: i32,
@@ -360,24 +532,98 @@ impl SystemProcesses {
         read: impl FnOnce(&sysinfo::Process) -> T,
     ) -> Option<T> {
         let pid = Pid::from_u32(u32::try_from(pid).ok().filter(|pid| *pid > 0)?);
-        let mut system = self
-            .windows
-            .system
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let system = system.get_or_insert_with(System::new);
+        let mut system = System::new();
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
         system.process(pid).map(read)
     }
 
     /// When `pid` started, in microseconds since the epoch: the kernel's
-    /// creation time, else sysinfo's whole seconds.
+    /// creation time, else the process list's whole seconds.
     fn start_micros(&self, pid: u32) -> Option<u64> {
         creation_micros(pid).or_else(|| {
-            self.with_info(pid as i32, ProcessRefreshKind::nothing(), |process| {
-                process.start_time().saturating_mul(1_000_000)
-            })
+            self.listed(pid)
+                .map(|listed| listed.start_secs.saturating_mul(1_000_000))
         })
+    }
+
+    /// `pid` as the shared listing of every process gave it, for a process
+    /// this user cannot open (a system service, a protected process). The
+    /// listing is taken again once it is `LISTING_FOR` old, or
+    /// `RELIST_MISSING_AFTER` old when it lacks `pid`.
+    fn listed(&self, pid: u32) -> Option<Listed> {
+        let mut listing = self
+            .windows
+            .listing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let stale = |listing: &Listing| {
+            let age = listing.taken.elapsed();
+            age >= LISTING_FOR
+                || (!listing.processes.contains_key(&pid) && age >= RELIST_MISSING_AFTER)
+        };
+        if listing.as_ref().map_or(true, stale) {
+            *listing = Some(Listing::take());
+        }
+        listing.as_ref()?.processes.get(&pid).copied()
+    }
+}
+
+/// Every process's parent and start, from one listing of the system's
+/// processes, for the processes this user cannot open: all one listing
+/// costs is what reading any one of them from it would. And the system
+/// handle table, shared by open-file reads the same way (`HANDLES_FOR`).
+#[derive(Default)]
+pub struct Cache {
+    listing: Mutex<Option<Listing>>,
+    handles: Arc<Mutex<Option<HandleTable>>>,
+}
+
+/// How long one listing of every process answers for the processes this
+/// user cannot open. Their parent never changes, and a process listed is
+/// only reported gone by `process_gone`, which asks the kernel.
+const LISTING_FOR: Duration = Duration::from_secs(1);
+
+/// How old a listing may be before a pid it lacks (a process started since)
+/// is listed again.
+const RELIST_MISSING_AFTER: Duration = Duration::from_millis(100);
+
+struct Listing {
+    taken: Instant,
+    processes: HashMap<u32, Listed>,
+}
+
+#[derive(Clone, Copy)]
+struct Listed {
+    parent: Option<u32>,
+    /// Whole seconds since the epoch; 0 for a process sysinfo cannot open.
+    start_secs: u64,
+}
+
+impl Listing {
+    fn take() -> Listing {
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let processes = system
+            .processes()
+            .iter()
+            .map(|(pid, process)| {
+                let listed = Listed {
+                    parent: process.parent().map(|parent| parent.as_u32()),
+                    start_secs: process.start_time(),
+                };
+                (pid.as_u32(), listed)
+            })
+            .collect();
+        // `system` closes its process handles here, so no exited process is
+        // kept a zombie by this listing.
+        Listing {
+            taken: Instant::now(),
+            processes,
+        }
     }
 }
 
@@ -385,11 +631,13 @@ impl ProcessTable for SystemProcesses {
     fn process(&self, pid: i32) -> Option<ProcessInfo> {
         let raw = u32::try_from(pid).ok().filter(|pid| *pid > 0)?;
         let start = self.start_micros(raw)?;
-        let parent = self
-            .with_info(pid, ProcessRefreshKind::nothing(), |process| {
-                process.parent().map(|parent| parent.as_u32())
-            })?
-            .unwrap_or(0);
+        // A process that cannot be opened for its basic information (the
+        // System process, a protected one) still has a parent in the
+        // system's process list.
+        let parent = match parent_pid(raw) {
+            Some(parent) => parent,
+            None => self.listed(raw)?.parent.unwrap_or(0),
+        };
         // A parent pid reused by a process that started later is not the
         // parent; neither is one whose start cannot be read.
         let parent = match parent {
@@ -511,11 +759,11 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn arguments(&self, pid: i32) -> Vec<String> {
-        let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
-        self.with_info(pid, kind, |process| {
-            process.cmd().iter().map(|arg| lossy(arg)).collect()
-        })
-        .unwrap_or_default()
+        u32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .and_then(command_line_arguments)
+            .unwrap_or_default()
     }
 
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
@@ -530,10 +778,11 @@ impl ProcessTable for SystemProcesses {
             return Vec::new();
         };
         let (send, receive) = mpsc::channel();
+        let handles = self.windows.handles.clone();
         let started = std::thread::Builder::new()
             .name("process-open-files".into())
             .spawn(move || {
-                let _ = send.send(open_disk_files(raw));
+                let _ = send.send(open_disk_files(&handles, raw));
             });
         if started.is_err() {
             return Vec::new();
@@ -787,6 +1036,187 @@ mod tests {
         assert!(table.has_terminal(me));
         // The System Idle Process's pid 0 is never a process here.
         assert!(table.process(0).is_none());
+    }
+
+    /// A child started with awkward arguments, still running, killed on drop.
+    struct Child(std::process::Child);
+
+    impl Child {
+        fn waiting(arguments: &[&str]) -> Child {
+            // `ping -n 30` runs about 30 s, then exits; the arguments after
+            // it are only there to be read back.
+            let child = std::process::Command::new("cmd.exe")
+                .args(["/C", "ping -n 30 127.0.0.1 >NUL &&"])
+                .args(arguments)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            Child(child)
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_childs_parent_and_arguments_are_read_from_the_child_alone() {
+        let child = Child::waiting(&["two words", r#"a"quote"#, "plain"]);
+        let pid = child.0.id() as i32;
+        let table = SystemProcesses::default();
+        let me = std::process::id();
+        assert_eq!(parent_pid(pid as u32), Some(me));
+        assert_eq!(table.process(pid).map(|info| info.parent), Some(me as i32));
+        let arguments = table.arguments(pid);
+        assert!(
+            arguments
+                .first()
+                .is_some_and(|program| program.to_lowercase().ends_with("cmd.exe")),
+            "{arguments:?}"
+        );
+        // The same argv sysinfo reads, word for word.
+        let sysinfo = table
+            .with_info(
+                pid,
+                ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+                |process| {
+                    process
+                        .cmd()
+                        .iter()
+                        .map(|arg| lossy(arg))
+                        .collect::<Vec<_>>()
+                },
+            )
+            .unwrap();
+        assert_eq!(arguments, sysinfo);
+        assert!(
+            arguments.iter().any(|arg| arg == "two words"),
+            "{arguments:?}"
+        );
+        // A pid no process has is no arguments, and no parent.
+        assert!(table.arguments(i32::MAX - 3).is_empty());
+        assert_eq!(parent_pid(u32::MAX - 3), None);
+    }
+
+    #[test]
+    fn command_lines_split_the_way_the_c_runtime_splits_them() {
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        assert!(split_command_line(&[]).is_empty());
+        assert_eq!(
+            split_command_line(&wide(r#""C:\Program Files\x.exe" -a "b c" d\"e"#)),
+            vec![r"C:\Program Files\x.exe", "-a", "b c", r#"d"e"#]
+        );
+    }
+
+    /// relay#2239 follow-up: one process's facts never list every process on
+    /// the computer (sysinfo's only way), which on a busy Windows machine
+    /// cost several milliseconds a read under one lock and kept the core's
+    /// sender identification waiting past its caller's timeout.
+    #[test]
+    fn reading_one_process_costs_far_less_than_listing_them_all() {
+        let child = Child::waiting(&["cost"]);
+        let pid = child.0.id() as i32;
+        let table = SystemProcesses::default();
+        let rounds = 40;
+        let timed = |read: &dyn Fn()| {
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                read();
+            }
+            started.elapsed()
+        };
+        let listing = timed(&|| {
+            table.with_info(pid, ProcessRefreshKind::nothing(), |process| {
+                process.parent()
+            });
+        });
+        let direct = timed(&|| {
+            assert!(table.process(pid).is_some());
+            assert!(!table.arguments(pid).is_empty());
+        });
+        assert!(
+            direct * 5 < listing,
+            "{rounds} direct reads took {direct:?}, {rounds} listings {listing:?}"
+        );
+    }
+
+    /// An ancestor that has exited while something still holds it (this
+    /// test's handle here; an MSYS2 shell's `exec` stub under a Git Bash
+    /// tool call) is still a process with its parent, as a Unix zombie is,
+    /// so a walk up from its child goes on past it. Read through sysinfo,
+    /// whose list has no exited process, it was no process: the walk stopped
+    /// there and a send from under it was "not a relay session".
+    #[test]
+    fn a_walk_up_passes_an_ancestor_that_has_exited() {
+        let mut launcher = std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "/B", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let launcher_pid = launcher.id() as i32;
+        launcher.wait().unwrap();
+        // `launcher` still holds its handle, so the exited cmd stays a zombie.
+        let table = SystemProcesses::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let grandchild = loop {
+            let found = table.all_pids().into_iter().find(|pid| {
+                table
+                    .process(*pid)
+                    .is_some_and(|info| info.parent == launcher_pid)
+            });
+            if let Some(pid) = found {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "ping never started");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let result = std::panic::catch_unwind(|| {
+            assert!(table.zombie(launcher_pid));
+            let info = table
+                .process(launcher_pid)
+                .expect("an exited ancestor held open is still a process");
+            assert_eq!(info.parent, std::process::id() as i32);
+        });
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &grandchild.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        drop(launcher);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The handle table is shared between reads, but a process started
+    /// after it was read is not missed: a pid it lacks is read again.
+    #[test]
+    fn a_process_started_after_the_handle_table_was_read_is_still_seen() {
+        let table = SystemProcesses::default();
+        let _ = table.open_files(std::process::id() as i32);
+        let scratch = tempfile::tempdir().unwrap();
+        let held = scratch.path().join("held.txt");
+        let output = std::fs::File::create(&held).unwrap();
+        let child = Child(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "ping -n 30 127.0.0.1"])
+                .stdout(output)
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(RELIST_MISSING_AFTER + Duration::from_millis(50));
+        let open = table.open_files(child.0.id() as i32);
+        let expected =
+            without_verbatim_prefix(lossy(std::fs::canonicalize(&held).unwrap().as_os_str()));
+        assert!(
+            open.iter().any(|path| path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&expected.to_string_lossy())),
+            "{open:?} has no {expected:?}"
+        );
     }
 
     #[test]
