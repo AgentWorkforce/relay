@@ -122,8 +122,10 @@
     "smol-toml": "^1.7.1",
     "tar": "^7.5.22",
     "@relayflows/sdk": {
+      "re2js": "2.8.7",
       "@agent-relay/sdk": "18.17.0",
       "@agent-relay/harness-driver": "17.2.1"
-    }
+    },
+    "minimatch@^10.0.3": "^11.0.9"
   }
 }
