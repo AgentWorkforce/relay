@@ -117,7 +117,7 @@ impl HarnessUsage {
             .map(|window| {
                 (
                     bounded(&window.window, MAX_LABEL),
-                    percent(window.used_percent),
+                    percent(current(window)),
                     window.resets_at,
                     window.window_minutes,
                 )
@@ -245,6 +245,9 @@ mod tests {
         assert_eq!(json["exhausted"], false);
         assert_eq!(json["limited_until"], Value::Null);
         assert_eq!(json["used_percent"], 40.0);
+        // The list agrees with the summary: the window starts over at 0.
+        assert_eq!(json["windows"][0]["used_percent"], 0.0);
+        assert_eq!(json["windows"][0]["resets_at"], "2026-11-30T09:00:00Z");
     }
 
     #[test]
