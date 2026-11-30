@@ -1,7 +1,8 @@
 //! Synthetic producer for response-policy-authority review. No runtime
 //! registration, credential loading, enrollment, or dispatch calls.
 
-use ring::hmac;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use ring::signature::{self, KeyPair};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Serialize)]
@@ -45,13 +46,40 @@ struct Claims<'a> {
     received_at: &'a str,
 }
 
+const FIXTURE_SEED: [u8; 32] = [0x42; 32];
+const FIXTURE_KID: &str = "fixture-ingress-ed25519";
+
+fn encode_jws(payload: &[u8], seed: &[u8; 32], kid: &str) -> String {
+    #[derive(Serialize)]
+    struct ProtectedHeader<'a> {
+        alg: &'static str,
+        typ: &'static str,
+        kid: &'a str,
+    }
+
+    let protected = serde_json::to_vec(&ProtectedHeader {
+        alg: "EdDSA",
+        typ: "relaycast-policy-ingress-v1+jws",
+        kid,
+    })
+    .unwrap();
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(protected),
+        URL_SAFE_NO_PAD.encode(payload)
+    );
+    let key = signature::Ed25519KeyPair::from_seed_unchecked(seed).unwrap();
+    let signature = key.sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()))
+}
+
 fn issue(
     captured: CapturedIngress<'_>,
     current_epoch: &str,
     proof_id: &str,
     issued_at: &str,
     expires_at: &str,
-) -> Option<(Vec<u8>, hmac::Tag)> {
+) -> Option<String> {
     if !captured.authenticated
         || captured.reply_required != Some(true)
         || captured.registration_epoch != current_epoch
@@ -83,10 +111,11 @@ fn issue(
         reply_required: true,
         received_at,
     };
-    let payload = serde_json::to_vec(&claims).unwrap();
-    let key = hmac::Key::new(hmac::HMAC_SHA256, b"synthetic-fixture-only-no-authority");
-    let tag = hmac::sign(&key, &payload);
-    Some((payload, tag))
+    Some(encode_jws(
+        &serde_json::to_vec(&claims).unwrap(),
+        &FIXTURE_SEED,
+        FIXTURE_KID,
+    ))
 }
 
 fn captured() -> CapturedIngress<'static> {
@@ -110,19 +139,30 @@ fn captured() -> CapturedIngress<'static> {
     }
 }
 
-fn mint(captured: CapturedIngress<'_>, epoch: &str) -> Option<(Vec<u8>, hmac::Tag)> {
+fn mint(captured: CapturedIngress<'_>, epoch: &str) -> Option<String> {
     issue(captured, epoch, "fixture-proof", "2026-11-30T20:04:00Z", "2026-11-30T20:05:00Z")
 }
 
 #[test]
 fn synthetic_ingress_issuer_preserves_original_time_and_scope_after_busy_wait() {
     let captured = captured();
-    let (payload, tag) = mint(captured, "fixture-epoch").unwrap();
-    let (retry, retry_tag) = mint(captured, "fixture-epoch").unwrap();
-    assert_eq!(payload, retry);
-    assert_eq!(tag.as_ref(), retry_tag.as_ref());
-
-    let claims: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    let token = mint(captured, "fixture-epoch").unwrap();
+    assert_eq!(token, mint(captured, "fixture-epoch").unwrap());
+    let (signing_input, signature) = token.rsplit_once('.').unwrap();
+    let (protected, payload) = signing_input.split_once('.').unwrap();
+    let key = signature::Ed25519KeyPair::from_seed_unchecked(&FIXTURE_SEED).unwrap();
+    signature::UnparsedPublicKey::new(&signature::ED25519, key.public_key().as_ref())
+        .verify(signing_input.as_bytes(), &URL_SAFE_NO_PAD.decode(signature).unwrap())
+        .unwrap();
+    let header: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(protected).unwrap()).unwrap();
+    assert_eq!(header, serde_json::json!({
+        "alg": "EdDSA",
+        "typ": "relaycast-policy-ingress-v1+jws",
+        "kid": FIXTURE_KID,
+    }));
+    let claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
     assert_eq!(claims["purpose"], "relay.ingress.v1");
     assert_eq!(claims["intended_verifier"], "fixture-policy-verifier");
     assert_eq!(claims["received_at"], "2026-11-30T20:00:00Z");
@@ -132,8 +172,7 @@ fn synthetic_ingress_issuer_preserves_original_time_and_scope_after_busy_wait() 
 
     let mut changed = captured;
     changed.scope.delivery_id = "another-delivery";
-    let (_, changed_tag) = mint(changed, "fixture-epoch").unwrap();
-    assert_ne!(tag.as_ref(), changed_tag.as_ref());
+    assert_ne!(token, mint(changed, "fixture-epoch").unwrap());
 }
 
 #[test]
