@@ -67,12 +67,16 @@ struct Native {
     receipts: AtomicBool,
     busy: AtomicBool,
     refuse: AtomicBool,
+    allowed_peer: Mutex<Option<String>>,
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
 }
 impl Injector for Native {
-    fn inject(&self, _: &Target, _: &str, _: &str) -> InjectOutcome {
+    fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
+        if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {
+            return InjectOutcome::Delivered;
+        }
         panic!("an owner-native delivery must not fall back to peer input")
     }
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
@@ -693,6 +697,20 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     for action in ["ack", "settle"] {
         assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
     }
+
+    let (later_id, later_message) = server.send_dm("owner", "native", "later message");
+    delivery.id = later_id.clone();
+    delivery.message_id = later_message.clone();
+    delivery.text = Some("later message".into());
+    if opt_out {
+        *native.allowed_peer.lock().unwrap() = Some(later_message);
+    } else {
+        native.refuse.store(false, Ordering::SeqCst);
+    }
+    core.handle_native_fixture(&delivery, &registration).await;
+    let expected = if opt_out { "acked" } else { "settled" };
+    assert_eq!(server.delivery_state(&later_id).unwrap().state, expected);
+
 }
 
 #[cfg(unix)]
