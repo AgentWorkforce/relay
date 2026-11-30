@@ -87,6 +87,8 @@ struct Native {
     ready: AtomicBool,
     receipts: AtomicBool,
     busy: AtomicBool,
+    receipt_entries: std::sync::atomic::AtomicUsize,
+    admit_denials: std::sync::atomic::AtomicUsize,
     refuse: AtomicBool,
     allowed_peer: Mutex<Option<String>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
@@ -133,6 +135,7 @@ impl Injector for Native {
         admit: &(dyn Fn() -> bool + Send + Sync),
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
+        self.receipt_entries.fetch_add(1, Ordering::SeqCst);
         if self.busy.load(Ordering::SeqCst) {
             if let Some(path) = self.busy_save_fault.lock().unwrap().take() {
                 *self.store_block.lock().unwrap() = Some(BlockFixtureStore::new(path));
@@ -160,6 +163,7 @@ impl Injector for Native {
     ) -> InjectOutcome {
         assert!(route.native);
         if !admit() {
+            self.admit_denials.fetch_add(1, Ordering::SeqCst);
             return InjectOutcome::Refused("authority changed".into());
         }
         if !self.ready.load(Ordering::SeqCst) {
@@ -881,4 +885,230 @@ async fn native_capability_refresh_is_background_bounded_and_single_flight() {
             ["mobile_native_continuation_enabled"],
         false
     );
+}
+
+fn joint_trace_can_reconcile(attempt: &crate::relay::store::PendingNativeSettlement) -> bool {
+    attempt.acceptance.is_some() && !attempt.ready_to_submit && !attempt.confirmed
+}
+
+#[test]
+fn joint_trace_rejects_accepted_evidence_marked_ready_to_submit() {
+    let mut attempt = crate::relay::store::PendingNativeSettlement {
+        delivery_id: "delivery".into(),
+        recipient_id: "recipient".into(),
+        base_url: "http://127.0.0.1:9000".into(),
+        session_id: "session".into(),
+        message_id: "message".into(),
+        acceptance: Some(crate::relay::sdk_gaps::NativeDeliveryAcceptance {
+            message_id: "message".into(),
+            evidence_id: "evidence".into(),
+            adapter: "codex".into(),
+            session_id: "session".into(),
+            turn_id: Some("turn-fixture".into()),
+            source_at: None,
+            source_authority: None,
+            observed_at: "2026-11-30T15:00:00Z".into(),
+        }),
+        confirmed: false,
+        ready_to_submit: true,
+    };
+    assert!(!joint_trace_can_reconcile(&attempt));
+    attempt.ready_to_submit = false;
+    assert!(joint_trace_can_reconcile(&attempt));
+    attempt.confirmed = true;
+    assert!(!joint_trace_can_reconcile(&attempt));
+}
+
+/// Process boundary for the joint loopback engine trace. Run the ignored
+/// test executable in a fresh process per phase, passing one JSON request
+/// on stdin. Both phases use the same private fixture directory.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the isolated joint-trace coordinator and loopback engine"]
+async fn native_settlement_joint_trace_child() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        home: std::path::PathBuf,
+        engine: String,
+        workspace_key: String,
+        recipient_token: String,
+        owner_id: String,
+        registration: Registration,
+        delivery: Value,
+        #[serde(default)]
+        reconcile_only: bool,
+        expected_evidence_fingerprint: Option<String>,
+    }
+
+    const MAX_INPUT: u64 = 64 * 1024;
+    let mut frame = Vec::new();
+    std::io::stdin().lock().take(MAX_INPUT + 1).read_to_end(&mut frame).unwrap();
+    assert!(frame.len() as u64 <= MAX_INPUT && frame.last() == Some(&b'\n'));
+    frame.pop();
+    assert!(!frame.contains(&b'\n'), "expected exactly one fixture frame");
+    let mut input: Input = serde_json::from_slice(&frame).expect("invalid joint-trace fixture input");
+    let config = config(&input.home);
+    // Real registrations have this field. Store::decode backfills it for
+    // older records, which would otherwise change our synthetic registration
+    // during the reservation save before the exact admission comparison.
+    let machine_prefix = crate::relay::machine::machine_prefix(&config.host_name);
+    assert!(input.registration.machine_prefix.as_ref().is_none_or(|value| value == &machine_prefix));
+    input.registration.machine_prefix = Some(machine_prefix);
+    let engine = url::Url::parse(&input.engine).expect("invalid isolated fixture origin");
+    assert_eq!(engine.scheme(), "http");
+    assert_eq!(engine.host_str(), Some("127.0.0.1"));
+    assert!(engine.port().is_some());
+    assert_eq!(engine.path(), "/");
+    assert!(engine.username().is_empty() && engine.password().is_none());
+    assert!(engine.query().is_none() && engine.fragment().is_none());
+    assert_eq!(input.engine, input.registration.base_url);
+    let home = std::fs::symlink_metadata(&input.home).expect("fixture home required");
+    assert!(home.is_dir());
+    assert_eq!(input.home.canonicalize().unwrap(), input.home);
+    assert!(crate::platform::fs::owned_by_current_user(&home));
+    assert!(crate::platform::fs::private_to_owner(&home, 0o077));
+    let marker = std::fs::symlink_metadata(input.home.join("joint-trace-fixture")).unwrap();
+    assert!(marker.is_file() && crate::platform::fs::owned_by_current_user(&marker));
+    let delivery = Delivery::from_queue_item(&input.delivery).expect("invalid fixture delivery");
+    assert_eq!(delivery.sender_id.as_deref(), Some(input.owner_id.as_str()));
+
+    let manifest = json!({
+        "version": 1,
+        "engine": input.engine,
+        "owner_id": input.owner_id,
+        "recipient_id": input.registration.agent_id,
+        "session_id": input.registration.target.id,
+        "delivery_id": delivery.id,
+        "message_id": delivery.message_id,
+    });
+    let manifest_path = input.home.join("joint-trace-manifest.json");
+    let app_data = input.home.join("app-data");
+    let fingerprint = |attempt: &crate::relay::store::PendingNativeSettlement| {
+        let evidence = attempt.acceptance.as_ref().expect("exact fixture evidence required");
+        assert_eq!(attempt.base_url, input.engine);
+        assert_eq!(attempt.recipient_id, input.registration.agent_id);
+        assert_eq!(attempt.delivery_id, delivery.id);
+        assert_eq!(attempt.session_id, input.registration.target.id);
+        assert_eq!(attempt.message_id, delivery.message_id);
+        assert_eq!(evidence.message_id, delivery.message_id);
+        assert_eq!(evidence.session_id, input.registration.target.id);
+        assert_eq!(evidence.adapter, "codex");
+        assert_eq!(evidence.turn_id.as_deref(), Some("turn-fixture"));
+        format!("{:x}", Sha256::digest(serde_json::to_vec(evidence).unwrap()))
+    };
+    if input.reconcile_only {
+        assert!(std::fs::symlink_metadata(&manifest_path).unwrap().is_file());
+        let prior: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(prior, manifest);
+        let app_metadata = std::fs::symlink_metadata(&app_data).unwrap();
+        assert!(app_metadata.is_dir() && crate::platform::fs::owned_by_current_user(&app_metadata));
+        for entry in std::fs::read_dir(&app_data).unwrap() {
+            let entry = entry.unwrap();
+            assert!(!entry.file_type().unwrap().is_symlink());
+        }
+        let store_path = app_data.join(crate::relay::app_store::STORE_FILE);
+        assert!(std::fs::symlink_metadata(&store_path).unwrap().is_file());
+        let store: crate::relay::store::Store =
+            serde_json::from_slice(&std::fs::read(store_path).unwrap()).unwrap();
+        assert!(store.registrations.as_slice() == std::slice::from_ref(&input.registration));
+        assert_eq!(store.tokens.len(), 1);
+        assert!(store.tokens.get(&input.registration.name).is_some_and(|token| {
+            token.expose() == input.recipient_token
+        }));
+        let saved_workspace = store.cloud.as_ref().expect("fixture workspace required");
+        assert_eq!(saved_workspace.base_url, input.engine);
+        assert!(saved_workspace.key.expose() == input.workspace_key);
+        let attempts = store.pending_native_settlements.as_deref().unwrap_or_default();
+        assert_eq!(attempts.len(), 1);
+        assert!(joint_trace_can_reconcile(&attempts[0]), "invalid pending fixture state");
+        assert_eq!(
+            input.expected_evidence_fingerprint.as_deref(),
+            Some(fingerprint(&attempts[0]).as_str())
+        );
+    } else {
+        assert!(input.expected_evidence_fingerprint.is_none());
+        assert!(std::fs::symlink_metadata(&app_data).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path).unwrap();
+        file.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    let native = Arc::new(Native::default());
+    native.ready.store(true, Ordering::SeqCst);
+    native.receipts.store(true, Ordering::SeqCst);
+    let cloud = Arc::new(SignedIn {
+        base: input.engine.clone(),
+        owner: input.owner_id.clone(),
+        user: Mutex::new(Some("joint-trace-person".into())),
+    });
+    let (core, _) = Core::with_plugins(
+        config,
+        Plugins {
+            cloud,
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    if !input.reconcile_only {
+        core.store
+            .update(|store| {
+                store.cloud = Some(CloudWorkspace {
+                    key: Secret::new(input.workspace_key.clone()),
+                    base_url: input.engine.clone(),
+                    ..Default::default()
+                });
+                store.mobile_native_continuation = Some(true);
+                store.add(input.registration.clone(), Secret::new(input.recipient_token.clone()));
+            })
+            .unwrap();
+        std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
+        core.hub.update(|status| status.spawn = None);
+        core.person_identity(false).await.expect("fixture identity unavailable");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while core.status().spawn.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture startup sync did not settle");
+        core.hub.update(|status| {
+            status.spawn = Some(crate::relay::state::SpawnStatus {
+                claim: Some(crate::relay::state::SpawnClaim {
+                    state: crate::relay::state::SpawnClaimState::Claimed,
+                    note: None,
+                }),
+                ..Default::default()
+            });
+        });
+        assert!(
+            core.native_continuation_owner_turn(&input.registration, &delivery).await,
+            "fixture owner-native route unavailable before delivery"
+        );
+    } else {
+        let reservation = core
+            .native_settlement_reservation(&input.registration, &delivery.id)
+            .expect("restart must reopen the exact persisted reservation");
+        assert!(reservation.acceptance.is_some());
+    }
+    core.handle_native_fixture(&delivery, &input.registration).await;
+
+    let reservation = core.native_settlement_reservation(&input.registration, &delivery.id);
+    let receipt = json!({
+        "process_id": std::process::id(),
+        "delivery_id": delivery.id,
+        "message_id": delivery.message_id,
+        "evidence_fingerprint": reservation.as_ref().filter(|attempt| attempt.acceptance.is_some()).map(fingerprint),
+        "receipt_entries": native.receipt_entries.load(Ordering::SeqCst),
+        "admit_denials": native.admit_denials.load(Ordering::SeqCst),
+        "owner_claim_present": core.require_native_continuation_claim().is_ok(),
+        "registered_binding_current": core.native_continuation_registration(&input.registration).is_some(),
+        "store_error_present": core.store.error().is_some(),
+        "dispatch_count": native.calls.lock().unwrap().len(),
+        "has_saved_evidence": reservation.as_ref().is_some_and(|attempt| attempt.acceptance.is_some()),
+        "confirmed": reservation.as_ref().is_some_and(|attempt| attempt.confirmed),
+    });
+    writeln!(std::io::stdout().lock(), "\nCORE_JOINT_TRACE {receipt}").unwrap();
 }
