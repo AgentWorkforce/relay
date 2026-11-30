@@ -47,7 +47,7 @@ pub const DEFAULTED: &str = "Managed by your organization.";
 /// The person-only settings the workspace policy names (its allowlist's
 /// person-only column): an operator value that widens one needs the
 /// computer's enrollment consent and a `consent` entry.
-pub const PERSON_ONLY: [&str; 10] = [
+pub const PERSON_ONLY: [&str; 11] = [
     "accept_spawns",
     crate::relay::delegation::SETTING,
     "spawn_allow_teammates",
@@ -58,6 +58,7 @@ pub const PERSON_ONLY: [&str; 10] = [
     "spawn_native_input",
     "spawn_repositories",
     "spawn_requester_approvals",
+    "spawn_share_usage",
 ];
 
 /// Turned on by an operator only on a managed computer; turned off on any.
