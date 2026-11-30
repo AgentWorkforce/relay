@@ -179,6 +179,16 @@ impl Core {
             );
         }
         let injector = self.plugins.injector.clone();
+        let pinned = self.native_settlement_reservation(registration, &delivery.id);
+        if let Some(saved) = &pinned {
+            if !saved.ready_to_submit
+                || saved.session_id != canonical.target.id
+                || saved.message_id != delivery.message_id
+                || !injector.native_turn_receipts(&canonical)
+            {
+                return InjectOutcome::Waiting("The pinned native settlement is unresolved.".into());
+            }
+        }
         let settlement = if injector.native_turn_receipts(&canonical) {
             let credential = self.store.read(|store| {
                 store.credential_for_agent_id(&registration.agent_id)
@@ -197,6 +207,9 @@ impl Core {
             let scope = self.relaycast_registration_scope(&registered, &token);
             self.observe_relaycast_result(&scope, &discovery);
             match discovery {
+                Ok(false) if pinned.is_some() => return InjectOutcome::Waiting(
+                    "Waiting for the pinned native settlement capability.".into(),
+                ),
                 Ok(supported) => supported,
                 Err(_) => return InjectOutcome::Waiting(
                     "Waiting to discover native settlement support.".into(),
@@ -248,6 +261,7 @@ impl Core {
                 session_id: canonical.target.id.clone(),
                 message_id: delivery.message_id.clone(),
                 confirmed: false,
+                ready_to_submit: false,
                 acceptance: None,
             };
             if !matches!(
@@ -289,11 +303,14 @@ impl Core {
                 && matches!(&outcome, InjectOutcome::Retry(_) | InjectOutcome::Waiting(_))
                 && core.store.update(|store| {
                     if let Some(pending) = store.pending_native_settlements.as_mut() {
-                        pending.retain(|attempt| attempt != &reservation);
+                        if let Some(attempt) = pending.iter_mut().find(|attempt| **attempt == reservation)
+                        {
+                            attempt.ready_to_submit = true;
+                        }
                     }
                 }).is_err()
             {
-                return InjectOutcome::InDoubt("Could not retire the native reservation.".into());
+                return InjectOutcome::InDoubt("Could not save the unsubmitted native reservation.".into());
             }
             if matches!(&outcome, InjectOutcome::Delivered | InjectOutcome::Refused(_))
                 && !saved.load(std::sync::atomic::Ordering::Relaxed)

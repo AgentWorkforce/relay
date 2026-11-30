@@ -576,7 +576,7 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
     core.store
         .update(|store| store.mobile_native_continuation = Some(true))
         .unwrap();
-    server.enable_native_settlement();
+    server.set_native_settlement(true);
     let (delivery_id, message_id) = server.send_dm("owner", "native", "original");
     delivery.id = delivery_id.clone();
     delivery.message_id = message_id;
@@ -587,7 +587,19 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
     assert!(native.calls.lock().unwrap().is_empty());
     assert_eq!(server.delivery_state(&delivery_id).unwrap().state, "queued");
 
+    let reservation = core.native_settlement_reservation(&registration, &delivery_id).unwrap();
+    assert!(reservation.ready_to_submit);
+    assert!(reservation.acceptance.is_none());
+    server.set_native_settlement(false);
     native.busy.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        core.native_settlement_reservation(&registration, &delivery_id),
+        Some(reservation)
+    );
+    server.set_native_settlement(true);
     tokio::time::timeout(Duration::from_secs(10), async {
         while server.delivery_state(&delivery_id).unwrap().state == "queued" {
             core.handle_native_fixture(&delivery, &registration).await;

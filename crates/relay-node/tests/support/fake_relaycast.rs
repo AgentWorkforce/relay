@@ -585,8 +585,8 @@ impl FakeRelaycast {
         (id, message.id)
     }
 
-    pub fn enable_native_settlement(&self) {
-        self.shared.lock().unwrap().world.native_settlement = true;
+    pub fn set_native_settlement(&self, enabled: bool) {
+        self.shared.lock().unwrap().world.native_settlement = enabled;
     }
 
     pub fn delivery_state(&self, id: &str) -> Option<QueuedDelivery> {

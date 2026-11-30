@@ -4,23 +4,32 @@ use crate::relay::sdk_gaps;
 use crate::relay::store::{PendingNativeSettlement, Registration};
 
 impl Core {
-    pub(super) fn has_pending_native_settlement(
+    pub(crate) fn native_settlement_reservation(
         &self,
         registration: &Registration,
         delivery_id: &str,
-    ) -> bool {
+    ) -> Option<PendingNativeSettlement> {
         self.store.read(|store| {
             store
                 .pending_native_settlements
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .any(|attempt| {
+                .find(|attempt| {
                     attempt.base_url == registration.base_url
                         && attempt.recipient_id == registration.agent_id
                         && attempt.delivery_id == delivery_id
                 })
+                .cloned()
         })
+    }
+
+    pub(super) fn has_pending_native_settlement(
+        &self,
+        registration: &Registration,
+        delivery_id: &str,
+    ) -> bool {
+        self.native_settlement_reservation(registration, delivery_id).is_some()
     }
 
     pub(super) async fn retry_native_settlements(&self) {
@@ -109,6 +118,7 @@ mod tests {
             recipient_id: "agent-1".into(),
             base_url: "https://relay.example".into(),
             confirmed: false,
+            ready_to_submit: false,
             session_id: "thread-1".into(),
             message_id: "message-1".into(),
             acceptance: Some(sdk_gaps::NativeDeliveryAcceptance {

@@ -1462,7 +1462,9 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
-        if self.has_pending_native_settlement(registration, &delivery.id) {
+        if self.native_settlement_reservation(registration, &delivery.id)
+            .is_some_and(|attempt| !attempt.ready_to_submit)
+        {
             // The independent settlement lane owns this attempt even if
             // Relaycast still offers the row in its active queue.
             return;

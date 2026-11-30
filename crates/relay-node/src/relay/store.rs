@@ -1143,6 +1143,8 @@ pub struct PendingNativeSettlement {
     pub acceptance: Option<crate::relay::sdk_gaps::NativeDeliveryAcceptance>,
     #[serde(default)]
     pub confirmed: bool,
+    #[serde(default)]
+    pub ready_to_submit: bool,
 }
 
 impl fmt::Debug for Store {
@@ -1341,6 +1343,10 @@ impl Store {
         }) {
             if existing.session_id != attempt.session_id || existing.message_id != attempt.message_id {
                 return false;
+            }
+            if existing.ready_to_submit && attempt.acceptance.is_none() {
+                existing.ready_to_submit = false;
+                return true;
             }
             if existing.acceptance.is_none() && attempt.acceptance.is_some() {
                 existing.acceptance = attempt.acceptance;

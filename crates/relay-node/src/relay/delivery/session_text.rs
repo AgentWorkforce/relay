@@ -130,6 +130,12 @@ impl Core {
         if self.organization_now_holds(registration, delivery) {
             return InjectOutcome::Waiting(HELD_SINCE.into());
         }
+        if self.native_settlement_reservation(registration, &delivery.id).is_some() {
+            if source != InputSource::Owner {
+                return InjectOutcome::Waiting("Waiting for the pinned native owner route.".into());
+            }
+            return self.deliver_native_continuation(registration, delivery, text).await;
+        }
         if let Some(outcome) = self
             .previous_mobile_delivery(registration, delivery, source.mobile_turn())
             .await
