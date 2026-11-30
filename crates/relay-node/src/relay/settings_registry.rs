@@ -44,7 +44,7 @@ pub const RECORDS: [&str; 3] = [
 /// spawned here, as approvals from the owner's delegates let theirs; `connect_detected_tools` turns on the routes into the tools found here).
 /// An agent may turn them off. A setting whose
 /// value is `"on"`/`"off"` rather than a boolean counts `"on"` as on.
-pub const PERSON_TURNS_ON: [&str; 31] = [
+pub const PERSON_TURNS_ON: [&str; 32] = [
     "accept_spawns",
     "allow_self_registration",
     crate::relay::antigravity::DIRECT_DELIVERY_SETTING,
@@ -74,6 +74,7 @@ pub const PERSON_TURNS_ON: [&str; 31] = [
     "spawn_leader_approvals",
     "spawn_native_input",
     "spawn_requester_approvals",
+    "spawn_share_usage",
     "teammate_native_input",
     crate::relay::trusted::MEMBERS_SETTING,
 ];

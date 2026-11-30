@@ -84,6 +84,13 @@ pub struct SettingsValues {
     /// install, where it cannot work and turning it on is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_leader_approvals: Option<bool>,
+    /// Whether this computer's spawn node advertises how much of each
+    /// harness's subscription its login has left (percent used per limit
+    /// window and when each resets), so agents can spawn where a plan has
+    /// room. On unless turned off; an agent may turn it off, only the
+    /// person turns it on. Absent in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_share_usage: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -538,6 +545,13 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub spawn_leader_approvals: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_share_usage: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each

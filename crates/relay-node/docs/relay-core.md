@@ -1221,6 +1221,24 @@ agent-relay-node call spawn.targets --json
 agent-relay-node call spawn.status --params '{"caller_name":"my-local-agent","action":"spawn","invocation_id":"invocation_id_from_receipt"}' --json
 ```
 
+### Subscription usage on spawn advertisements
+
+A spawn node can tell requesters how much of each harness's subscription
+this computer's login has left, so an agent can spawn where a Claude or
+Codex plan still has room. The core reads no credential and calls no
+vendor: the host's `Plugins::subscription_usage` (`spawn::usage`) keeps a
+snapshot per harness, refreshed on its own schedule, and each heartbeat
+reads it from memory and sends it under `metadata.live.usage` of that
+harness's `spawn:<harness>` capability: per limit window the percent used,
+reset time and length, then the fullest window (`used_percent`), whether one
+is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque
+account id (never an email address), `observed_at`, `source`, and `error`
+when the reading failed. A window whose reset has passed counts as unused. A
+harness with no reading carries no `usage`. **Share subscription usage**
+(`spawn_share_usage`, on unless turned off; an agent may turn it off, only
+the person turns it on) turns it off: no reading is asked for or sent, and
+the change goes out in a heartbeat at once.
+
 ### Who asked for a spawn
 
 At a spawn the core reads the invocation back from Relaycast

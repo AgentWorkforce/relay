@@ -341,7 +341,12 @@ impl Core {
                 resources: resources::sample(),
                 agents,
                 reclaimed,
-                usage: self.subscription_usage(harnesses, now),
+                // `spawn_share_usage` off: no reading is asked for or sent.
+                usage: if settings.share_usage {
+                    self.subscription_usage(harnesses, now)
+                } else {
+                    Default::default()
+                },
             },
         }
     }
