@@ -685,6 +685,39 @@ export function normalizeMessagingEvent(input: unknown): RelayMessagingEvent {
   const sourceType = str(record, 'type');
 
   switch (sourceType) {
+    case 'delivery.delivered':
+    case 'delivery.acked':
+    case 'delivery.replied': {
+      const receipt = isRecord(record.data) ? record.data : record;
+      const deliveryId = str(receipt, 'delivery_id');
+      const messageId = str(receipt, 'message_id');
+      const recipientId = str(receipt, 'agent_id');
+      const recipientName = str(receipt, 'agent_name');
+      const at = str(receipt, 'at');
+      const status = str(receipt, 'status');
+      if (
+        deliveryId &&
+        messageId &&
+        recipientId &&
+        recipientName &&
+        at &&
+        (status === 'delivered' || status === 'acked' || status === 'replied') &&
+        sourceType === `delivery.${status}`
+      ) {
+        return compact({
+          type: 'sentDelivery' as const,
+          status,
+          deliveryId,
+          messageId,
+          recipientId,
+          recipientName,
+          at,
+          accepted: bool(receipt, 'accepted'),
+          replyMessageId: opt(str(receipt, 'reply_message_id')),
+        });
+      }
+      return { type: 'unknown', sourceType, raw: input };
+    }
     case 'message.created':
     case 'message.updated': {
       const channel = normalizeOptionalChannelName(str(record, 'channel')) ?? '';

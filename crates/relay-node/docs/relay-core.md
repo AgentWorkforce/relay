@@ -1714,6 +1714,10 @@ session socket's `GET /messages?sent_message_id=MESSAGE_ID`. Core forwards
 the query as the authenticated native session's registered agent. Relaycast
 restricts the snapshot to messages that agent sent in its workspace. In the
 TypeScript SDK, the corresponding method is `agent.messages.sentDeliveries`.
+The SDK also surfaces sender-scoped `delivery.delivered`, `delivery.acked` and
+`delivery.replied` as typed listener events. Fetch the snapshot when a receipt
+arrives or after reconnect so missed, duplicated or reordered events do not
+overwrite the persisted state.
 
 | Ingress | Current evidence | Explicit read capability |
 | --- | --- | --- |

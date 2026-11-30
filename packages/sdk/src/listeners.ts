@@ -10,6 +10,7 @@ import type {
   RelayMessagingEvent,
   RelayMessagingEventsSurface,
   RelayReactionEvent,
+  RelaySentDeliveryEvent,
 } from './messaging/index.js';
 import type {
   AgentActivity,
@@ -536,8 +537,17 @@ export type RelayCanonicalSessionEventMap = {
   [TType in CanonicalSessionSelector]: RelaySessionEvent<TType>;
 };
 
+/** Sender-scoped notification that a persisted delivery may have changed. */
+export type RelaySentDeliveryEventPublic<
+  Status extends RelaySentDeliveryEvent['status'] = RelaySentDeliveryEvent['status'],
+> = Omit<RelaySentDeliveryEvent, 'type' | 'status'> & {
+  type: `delivery.${Status}`;
+  status: Status;
+};
+
 /** The discriminated event object delivered to every `addListener` handler. */
 export type RelayEvent =
+  | RelaySentDeliveryEventPublic
   | RelayMessageEvent
   | RelayMessageReadEventPublic
   | RelayMessageReactedEvent
@@ -558,6 +568,9 @@ export interface RelayEventMap extends RelayCanonicalSessionEventMap {
   'dm.received': RelayMessageEvent<'dm.received'>;
   'group_dm.received': RelayMessageEvent<'group_dm.received'>;
   'message.read': RelayMessageReadEventPublic;
+  'delivery.delivered': RelaySentDeliveryEventPublic<'delivered'>;
+  'delivery.acked': RelaySentDeliveryEventPublic<'acked'>;
+  'delivery.replied': RelaySentDeliveryEventPublic<'replied'>;
   'message.reacted': RelayMessageReactedEvent;
   'action.invoked': RelayActionEvent<'action.invoked'>;
   'action.completed': RelayActionEvent<'action.completed'>;
@@ -596,6 +609,9 @@ export function toPublicMessagingEvent(raw: RelayMessagingEvent): RelayEvent | u
   if (messageType && 'message' in raw) {
     const channelName = 'channel' in raw && typeof raw.channel === 'string' ? raw.channel : undefined;
     return { type: messageType, message: raw.message, envelope: buildEnvelope(raw.message, channelName) };
+  }
+  if (raw.type === 'sentDelivery') {
+    return { ...raw, type: `delivery.${raw.status}` };
   }
   if (raw.type === 'messageRead') {
     return {

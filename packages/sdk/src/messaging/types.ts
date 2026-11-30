@@ -1019,6 +1019,19 @@ export interface RelayMessageReadEvent {
   readAt?: wire.MessageReadEvent['read_at'];
 }
 
+/** A sender receipt is a snapshot invalidation hint. Query the persisted row for current state. */
+export interface RelaySentDeliveryEvent {
+  type: 'sentDelivery';
+  status: 'delivered' | 'acked' | 'replied';
+  deliveryId: string;
+  messageId: string;
+  recipientId: string;
+  recipientName: string;
+  at: string;
+  accepted?: boolean;
+  replyMessageId?: string;
+}
+
 export interface RelayReactionEvent {
   type: 'reactionAdded' | 'reactionRemoved';
   messageId: wire.MessageReactedEvent['message_id'];
@@ -1061,6 +1074,7 @@ export type RelayMessagingEvent =
   | RelayChannelArchivedEvent
   | RelayChannelMembershipEvent
   | RelayMessageReadEvent
+  | RelaySentDeliveryEvent
   | RelayReactionEvent
   | RelayActionInvokedEvent
   | RelayConnectionEvent
