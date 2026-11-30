@@ -869,7 +869,15 @@ async fn native_settlement_joint_trace_child() {
             })
             .unwrap();
         std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
-        core.person_identity(false).await.unwrap();
+        core.hub.update(|status| status.spawn = None);
+        core.person_identity(false).await.expect("fixture identity unavailable");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while core.status().spawn.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture startup sync did not settle");
         core.hub.update(|status| {
             status.spawn = Some(crate::relay::state::SpawnStatus {
                 claim: Some(crate::relay::state::SpawnClaim {
@@ -879,6 +887,10 @@ async fn native_settlement_joint_trace_child() {
                 ..Default::default()
             });
         });
+        assert!(
+            core.native_continuation_owner_turn(&input.registration, &delivery).await,
+            "fixture owner-native route unavailable before delivery"
+        );
     } else {
         let reservation = core
             .native_settlement_reservation(&input.registration, &delivery.id)
