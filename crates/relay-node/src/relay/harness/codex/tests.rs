@@ -426,11 +426,11 @@ fn watched(alive: bool) -> Watched {
     }
 }
 
-fn write_rollout(home: &Path, lines: &str) {
+fn write_rollout(home: &Path, thread: &str, lines: &str) {
     let day = home.join("codex/sessions/2026/10/14");
     std::fs::create_dir_all(&day).unwrap();
     std::fs::write(
-        day.join(format!("rollout-2026-10-14T10-00-00-{THREAD}.jsonl")),
+        day.join(format!("rollout-2026-10-14T10-00-00-{thread}.jsonl")),
         lines,
     )
     .unwrap();
@@ -475,6 +475,7 @@ fn codex_liveness_follows_the_app_server_and_work_the_rollout() {
     // A turn had started when Codex stopped.
     write_rollout(
         home.path(),
+        THREAD,
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t1\"}}\n",
     );
     assert_eq!(
@@ -531,7 +532,7 @@ fn a_follow_up_waits_while_the_rollout_cannot_be_read() {
     let home = tempfile::tempdir().unwrap();
     let mut codex = config(home.path());
     codex.home = home.path().join("codex");
-    write_rollout(home.path(), "{}\n");
+    write_rollout(home.path(), THREAD, "{}\n");
     let day = home.path().join("codex/sessions/2026/10/14");
     let file = day.join(format!("rollout-2026-10-14T10-00-00-{THREAD}.jsonl"));
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -563,15 +564,17 @@ fn a_follow_up_waits_while_the_rollout_cannot_be_read() {
 /// message would go to a CLI that cannot reach the thread's daemon.
 #[test]
 fn a_follow_up_proxies_with_the_managed_package_not_a_terminal_codex() {
+    // Delivery claims are process-wide, even when the test homes differ.
+    let thread = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7c";
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
     let mut codex = config(home);
     codex.home = home.join("codex");
     codex.sqlite_home = home.join("codex");
-    write_rollout(home, "{}\n");
+    write_rollout(home, thread, "{}\n");
     let db = rusqlite::Connection::open(home.join("codex/state_5.sqlite")).unwrap();
     db.execute_batch(&format!(
-        "create table threads (id text, archived integer); insert into threads values ('{THREAD}', 0);"
+        "create table threads (id text, archived integer); insert into threads values ('{thread}', 0);"
     ))
     .unwrap();
     drop(db);
@@ -613,6 +616,6 @@ fn a_follow_up_proxies_with_the_managed_package_not_a_terminal_codex() {
         text: "follow-up",
         native: false,
     };
-    let _ = adapter.deliver(&Target::new(SessionKind::Codex, THREAD), &message);
+    let _ = adapter.deliver(&Target::new(SessionKind::Codex, thread), &message);
     assert_eq!(runner.proxies.lock().unwrap().as_slice(), &[package]);
 }
