@@ -704,8 +704,8 @@ export function normalizeMessagingEvent(input: unknown): RelayMessagingEvent {
         (status === 'delivered' || status === 'acked' || status === 'replied') &&
         sourceType === `delivery.${status}`
       ) {
-        return compact({
-          type: 'sentDelivery' as const,
+        return compact<Extract<RelayMessagingEvent, { type: 'sentDelivery' }>>({
+          type: 'sentDelivery',
           status,
           deliveryId,
           messageId,
