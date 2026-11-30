@@ -1406,6 +1406,8 @@ impl Outbound {
                 "to": endpoint.value(),
                 "message_id": sent.message_id,
                 "conversation_id": sent.conversation_id,
+                "recipients": sent.recipients,
+                "delivery": sent.delivery,
             }),
             _ => unreachable!("one send destination is required"),
         };

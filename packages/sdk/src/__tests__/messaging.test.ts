@@ -277,6 +277,23 @@ function createAgentClient() {
 }
 
 describe('RelaycastMessagingClient', () => {
+  it('reconciles sent delivery evidence using the sender agent client', async () => {
+    const snapshot = {
+      message_id: 'msg_1',
+      deliveries: [{ id: 'delivery_1', agent_id: 'recipient_1', state: 'queued' }],
+    };
+    const get = vi.fn().mockResolvedValue(snapshot);
+    const messaging = new RelaycastMessagingClient({
+      relaycast: createWorkspace(),
+      agentClient: { client: { get } } as never,
+    });
+
+    await expect(messaging.messages.sentDeliveries('msg_1')).resolves.toEqual(snapshot);
+    expect(get).toHaveBeenCalledWith('/v1/messages/msg_1/deliveries');
+    await expect(messaging.messages.sentDeliveries('..')).rejects.toThrow('sent message ID');
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
   it('normalizes inherited replay ids and preserves an explicit message session reference', () => {
     expect(resolveReplaySessionRef('  session-current  ')).toBe('session-current');
     expect(resolveReplaySessionRef('x'.repeat(256))).toBeUndefined();

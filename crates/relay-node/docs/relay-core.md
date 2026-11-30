@@ -1703,3 +1703,27 @@ message. An unconfirmed webhook is journaled and deleted immediately; events
 received during setup stay queued until its result is committed. Pending, failed or
 rejected filtered subscriptions cannot authorize delivery on the shared event
 channel.
+
+### Sender delivery snapshots
+
+The session socket's direct `POST /send` result includes Relaycast's
+`delivery` disposition and `recipients` identifiers when available. Keep
+the returned `message_id` to query the current persisted state after
+reconnecting. Use `agent-relay-probe sent-deliveries MESSAGE_ID` or the
+session socket's `GET /messages?sent_message_id=MESSAGE_ID`. Core forwards
+the query as the authenticated native session's registered agent. Relaycast
+restricts the snapshot to messages that agent sent in its workspace. In the
+TypeScript SDK, the corresponding method is `agent.messages.sentDeliveries`.
+
+| Ingress | Current evidence | Explicit read capability |
+| --- | --- | --- |
+| Codex app-server | A successful `thread/inject_items` confirms the host stored an item. A `turn/start` response with a turn ID supports a pinned thread and turn receipt. | Unknown from either response. |
+| Claude Code mobile handoff | The plugin's reported outcome describes its own handoff. | Unknown from handoff alone. |
+| Other native adapters | The adapter's local handoff outcome is specific to its provider and route. | Unknown from handoff alone. |
+
+Legacy Core paths automatically ACK after handoff. Relaycast also writes a read
+marker for that ACK, so `acked_at` and `read_at` in legacy snapshots can reflect
+software settlement. Neither is a semantic response. Use the persisted linked
+`reply_message_id` to identify a recorded reply. The snapshot exposes engine
+evidence as received. Independent native acceptance, explicit consumption and
+trusted SLA enrollment require separately scoped ingress and settlement seams.

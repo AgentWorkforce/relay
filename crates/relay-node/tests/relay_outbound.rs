@@ -2338,6 +2338,32 @@ async fn malformed_sends_are_refused_before_relaycast() {
 }
 
 #[tokio::test]
+async fn sent_deliveries_query_uses_the_calling_sessions_agent_token() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "sender"})).await;
+    let sender = h.fake.agent("sender").unwrap();
+    let upstream = "/v1/messages/missing/deliveries";
+
+    let bad = h
+        .call(IN_CODEX, "GET", "/messages?sent_message_id=..", Value::Null)
+        .await;
+    assert_eq!(code(bad), (400, "invalid_message_id".into()));
+    assert!(h.fake.calls("GET", upstream).is_empty());
+
+    let unknown = h
+        .call(IN_CODEX, "GET", "/messages?sent_message_id=missing", Value::Null)
+        .await;
+    assert_eq!(code(unknown).0, 404);
+    let requests = h.fake.calls("GET", upstream);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some(format!("Bearer {}", sender.token).as_str())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn only_this_users_registered_sessions_may_send() {
     let h = Harness::start().await;
     let send = json!({"to": "alice", "text": "hi"});

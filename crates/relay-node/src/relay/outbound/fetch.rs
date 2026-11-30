@@ -80,6 +80,21 @@ impl Outbound {
         query: &[(String, String)],
     ) -> Result<Value, OutboundError> {
         let (session, registration, token) = self.authorize(pid, uid).await?;
+        if let Some((_, message_id)) = query.iter().find(|(key, _)| key == "sent_message_id") {
+            if !crate::relay::delivery::policy::is_plain_id(message_id) {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_message_id",
+                    "Use a sent message ID.",
+                ));
+            }
+            let http = crate::relay::sdk_gaps::http(&registration.base_url, &token)
+                .map_err(|error| OutboundError::relaycast(&error))?;
+            return http
+                .get(&format!("/v1/messages/{message_id}/deliveries"), None, None)
+                .await
+                .map_err(|error| OutboundError::relaycast(&error));
+        }
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir);
         let record = message_pointer::lookup(&kept, &session.target.key(), query, now_ms())
             .map_err(|(status, code, message)| OutboundError::new(status, code, message))?;
