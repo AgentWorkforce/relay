@@ -4850,8 +4850,8 @@ async fn a_session_creates_a_missing_channel_and_creating_it_again_joins_it() {
 }
 
 #[tokio::test]
-async fn the_mcp_a_session_declares_picks_its_reply_instructions() {
-    use agent_relay_node::relay::hosted_mcp::McpAccess;
+async fn codex_without_a_socket_hint_keeps_its_existing_reply_routes() {
+    use agent_relay_node::relay::hosted_mcp::{McpAccess, ROUTE_LINE};
     let h = Harness::start().await;
     let error = h
         .call(
@@ -4864,7 +4864,7 @@ async fn the_mcp_a_session_declares_picks_its_reply_instructions() {
         .unwrap_err();
     assert_eq!((error.status, error.code.as_str()), (400, "invalid_mcp"));
 
-    // No word: both forms.
+    // No word and no socket: leave the ordinary automatic reply path in place.
     let plain = h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     let target = Target::new(SessionKind::Codex, plain["session_id"].as_str().unwrap());
     assert_eq!(h.core.relay_mcp_access(&target), McpAccess::Unknown);
@@ -4873,8 +4873,12 @@ async fn the_mcp_a_session_declares_picks_its_reply_instructions() {
         .await
         .unwrap();
     assert!(whoami["mcp"].is_null());
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, _) = h.fake.send_dm("alice", "codex-api", "Unknown");
+    eventually("delivered to unknown", || acked(&h, &delivery)).await;
+    assert!(!h.injector.injected()[0].text.contains("[reply:"));
 
-    // The session says it has the tools: they alone.
+    // The session says it has the tools, and no local hint exists.
     let declared = h
         .register(
             IN_CODEX,
@@ -4888,25 +4892,122 @@ async fn the_mcp_a_session_declares_picks_its_reply_instructions() {
         .unwrap();
     assert_eq!(whoami["mcp"], "agent-relay-sessions");
     assert_eq!(h.core.relay_mcp_access(&target), McpAccess::Declared);
-    h.fake.seed_agent("alice", "agent", json!({}));
-    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
-    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "ping");
-    eventually("delivered", || {
-        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
-    })
-    .await;
-    let text = &h.injector.injected()[0].text;
+    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "Declared");
+    eventually("delivered to declared", || acked(&h, &delivery)).await;
+    let text = &h.injector.injected()[1].text;
     assert!(
         text.contains("[reply: send_relay_message to=\"alice"),
         "{text}"
     );
     assert!(!text.contains("curl"), "{text}");
+    assert!(!text.contains("[without those tools:"), "{text}");
+    assert!(text.contains(ROUTE_LINE), "{text}");
     assert!(h.core.reply_parents("codex-api").contains(&message));
 
-    // And that it has none: the socket alone.
+    // A socket-only session gets no command if its socket hint is unavailable.
     h.register(IN_CODEX, json!({"name": "codex-api", "mcp": "none"}))
         .await;
     assert_eq!(h.core.relay_mcp_access(&target), McpAccess::SocketOnly);
+    let (delivery, _) = h.fake.send_dm("alice", "codex-api", "Socket only");
+    eventually("delivered to socket-only", || acked(&h, &delivery)).await;
+    assert!(!h.injector.injected()[2].text.contains("[reply:"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn codex_native_replies_use_the_registered_sessions_socket_once() {
+    use agent_relay_node::relay::{
+        delivery::policy::MessageRef, hosted_mcp::McpAccess, outbound::reply_hint,
+    };
+
+    let h = Harness::start().await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    h.register(IN_CLAUDE, json!({"name": "other-chat"})).await;
+    *h.injector.reply_socket.lock().unwrap() = Some(h.relay_socket.clone());
+    let target = Target::new(SessionKind::Codex, CODEX);
+    for (i, (registration, access)) in [
+        (json!({"name": "codex-api"}), McpAccess::Unknown),
+        (
+            json!({"name": "codex-api", "mcp": "agent-relay-sessions"}),
+            McpAccess::Declared,
+        ),
+        (
+            json!({"name": "codex-api", "mcp": "none"}),
+            McpAccess::SocketOnly,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.register(IN_CODEX, registration).await;
+        assert_eq!(h.core.relay_mcp_access(&target), access);
+        let (delivery, parent) = h.fake.send_dm("alice", "codex-api", "One reply, please.");
+        eventually("delivered to codex", || acked(&h, &delivery)).await;
+        let injected = h.injector.injected();
+        assert_eq!(injected.len(), i + 1);
+        assert_eq!(injected[i].target, target);
+        assert_eq!(injected[i].message_id, parent);
+        let hint = reply_hint(
+            &h.relay_socket,
+            None,
+            Some(&alice.address),
+            &parent,
+            SessionKind::Codex,
+            false,
+        )
+        .unwrap();
+        let text = &injected[i].text;
+        assert!(text.contains(&hint), "{text}");
+        assert!(!text.contains("send_relay_message"), "{text}");
+        assert!(!text.contains("[without those tools:"), "{text}");
+        assert!(
+            text.contains("the outcome is uncertain, report that and stop"),
+            "{text}"
+        );
+        assert!(text.contains("Never retry through another Agent Relay route."));
+
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("address", &alice.address)
+            .append_pair("reply_to", &parent)
+            .finish();
+        let path = format!("/send?{query}");
+        assert_eq!(
+            code(h.call_text(IN_CLAUDE, "POST", &path, "Wrong actor").await),
+            (403, "reply_target_not_allowed".into())
+        );
+        let sent = h
+            .call_text(IN_CODEX, "POST", &path, "One reply from the Codex chat.")
+            .await
+            .unwrap();
+        assert_eq!(sent["from"], "codex-api");
+        assert_eq!(sent["to"], alice.address);
+        let calls = h
+            .fake
+            .calls("POST", &format!("/v1/messages/{parent}/replies"));
+        assert_eq!(calls.len(), 1);
+        let token = h.fake.agent("codex-api").unwrap().token;
+        assert_eq!(calls[0].authorization, Some(format!("Bearer {token}")));
+        assert_eq!(calls[0].body["text"], "One reply from the Codex chat.");
+        let messages = h.fake.messages();
+        let reply = messages
+            .iter()
+            .find(|message| sent["message_id"] == message.id)
+            .unwrap();
+        assert_eq!(reply.sender, "codex-api");
+        assert_eq!(reply.recipient, "alice");
+        h.injector.answers.lock().unwrap().insert(
+            MessageRef::of(&parent).to_string(),
+            "Duplicate answer.".into(),
+        );
+        h.core.check_replies().await;
+        assert_eq!(
+            h.fake
+                .calls("POST", &format!("/v1/messages/{parent}/replies"))
+                .len(),
+            1
+        );
+    }
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
     h.stop().await;
 }
 

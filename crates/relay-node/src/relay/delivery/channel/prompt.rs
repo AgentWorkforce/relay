@@ -151,6 +151,18 @@ impl Core {
         .await
         .ok()
         .flatten();
+        // A generated socket reply runs as this Codex chat. A declared or
+        // linked MCP describes tool access and does not choose the actor
+        // for this delivery's reply.
+        if let Some(command) = socket
+            .as_deref()
+            .filter(|_| registration.target.kind == SessionKind::Codex)
+        {
+            return Some(format!(
+                "{command}\n{}",
+                hosted_mcp::CODEX_SOCKET_ROUTE_LINE
+            ));
+        }
         // A headless spawned session answers through the socket only: that
         // sends as the session and claims its automatic answer, where a
         // hosted MCP reply would go unseen here and be answered twice.
