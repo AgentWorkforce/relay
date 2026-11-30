@@ -226,4 +226,100 @@ mod tests {
             event_id: "another-event".into(), delivery_id: "another-delivery".into(), ..event
         }), RecordResult::Unavailable);
     }
+
+    fn fixture_records(workspace: &str, session: &str, delivery: &str) -> (Incarnation, Acceptance) {
+        let scope = RuntimeScope {
+            workspace_id: workspace.into(),
+            producer_id: "fixture-producer".into(),
+            session_id: session.into(),
+        };
+        let incarnation = Incarnation {
+            scope: scope.clone(),
+            epoch: "fixture-epoch".into(),
+            issued_at: "2026-11-30T23:00:00Z".into(),
+        };
+        let acceptance = Acceptance {
+            scope,
+            epoch: incarnation.epoch.clone(),
+            event_id: "fixture-event".into(),
+            message_id: "fixture-message".into(),
+            delivery_id: delivery.into(),
+            sender_id: "fixture-sender".into(),
+            recipient_id: "fixture-recipient".into(),
+            owner_id: "fixture-owner".into(),
+            intent_id: "fixture-intent".into(),
+            received_at: "2026-11-30T23:01:00Z".into(),
+        };
+        (incarnation, acceptance)
+    }
+
+    #[test]
+    fn ingress_records_legacy_none_cannot_remove_history_in_either_merge_shortcut() {
+        use crate::relay::store::Store;
+
+        let (incarnation, acceptance) = fixture_records("workspace", "session", "delivery");
+        let mut journal = IngressRecords::default();
+        assert_eq!(journal.issue(incarnation), RecordResult::Appended);
+        assert_eq!(journal.accept(acceptance.clone()), RecordResult::Appended);
+        let base = Store {
+            ingress_records: Some(journal),
+            ..Store::default()
+        };
+        let mut legacy = base.clone();
+        legacy.ingress_records = None;
+        for snapshot in [
+            Store::merged(&base, &base, &legacy),
+            Store::merged(&base, &legacy, &base),
+        ] {
+            let mut retained = snapshot.ingress_records.expect("append-only history");
+            assert_eq!(retained.accept(acceptance.clone()), RecordResult::Recorded);
+        }
+    }
+
+    #[test]
+    fn ingress_records_concurrent_attribution_conflict_survives_real_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fixture-store.json");
+        let writer = StoreHandle::open(path.clone(), "fixture");
+        let (incarnation, original) = fixture_records("workspace", "session", "delivery");
+        assert_eq!(
+            writer.update(|store| {
+                store.ingress_records.get_or_insert_with(IngressRecords::default).issue(incarnation)
+            }).unwrap(),
+            RecordResult::Appended,
+        );
+        let other_writer = StoreHandle::open(path.clone(), "fixture");
+        assert_eq!(
+            writer.update(|store| store.ingress_records.as_mut().unwrap().accept(original.clone())).unwrap(),
+            RecordResult::Appended,
+        );
+        let conflicting = Acceptance {
+            received_at: "2026-11-30T23:01:01Z".into(),
+            ..original.clone()
+        };
+        // Both writers saw the issued epoch before either event was written.
+        other_writer.update(|store| {
+            assert_eq!(
+                store.ingress_records.as_mut().unwrap().accept(conflicting),
+                RecordResult::Appended,
+            );
+        }).unwrap();
+        drop(writer);
+        drop(other_writer);
+
+        let reopened = StoreHandle::open(path, "fixture");
+        reopened.update(|store| {
+            let records = store.ingress_records.as_mut().unwrap();
+            assert_eq!(records.acceptances.len(), 2);
+            let mut another_event = original.clone();
+            another_event.event_id = "another-event".into();
+            assert_eq!(records.accept(original), RecordResult::Conflict);
+            assert_eq!(records.accept(another_event), RecordResult::Conflict);
+            let (separate_epoch, separate_event) =
+                fixture_records("other-workspace", "other-session", "other-delivery");
+            assert_eq!(records.issue(separate_epoch), RecordResult::Appended);
+            assert_eq!(records.accept(separate_event), RecordResult::Appended);
+        }).unwrap();
+    }
+
 }
