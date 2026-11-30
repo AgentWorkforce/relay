@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `agent-relay-node`: a spawn node can advertise how much of each harness's subscription this computer's login has left, so an agent choosing where to spawn can pass over a computer whose Claude or Codex plan is used up and pick one with room. The host supplies the readings through a new plugin, `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`); the core reads no credential and calls no vendor. Each heartbeat puts the harness's latest reading under `metadata.live.usage` of its `spawn:<harness>` capability: each limit window's percent used and reset time, the fullest window (`used_percent`), whether one window is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque account id (never an email address) and when it was read. A window whose reset has passed counts as unused. A failed reading says so in `error`, and a harness with no reading carries no `usage`, so unknown is never advertised as unused. Readings are bounded (six windows, short labels) to keep heartbeats small. A new spawn setting, `spawn_share_usage` (on unless turned off; an agent may turn it off, only the person turns it on), stops it: with it off no reading is asked for or sent. Without the plugin nothing changes.
+- `agent-relay-node`: spawn hosts can publish fresh subscription measurements through `Plugins::subscription_usage`. Usage appears alongside a harness's workspace capability while `spawn_share_usage` is enabled. Sharing defaults to on. A person or agent can turn it off, and only the person can turn it back on. Turning sharing off revokes demand. Missing, stale, failed and expired readings are omitted from advertisements.
 
 ### Fixed
 

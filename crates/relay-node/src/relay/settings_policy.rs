@@ -439,6 +439,9 @@ impl Core {
         // (`relock`), which must be this policy's, not the one it replaces.
         self.store
             .update(|store| {
+                if policy.locked.contains_key("spawn_share_usage") {
+                    self.clear_subscription_usage();
+                }
                 store.organization_policy = Some(Stored {
                     policy: Some(policy.clone()),
                     applied_defaults: applied.clone(),

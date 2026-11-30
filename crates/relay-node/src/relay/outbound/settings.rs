@@ -1000,6 +1000,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn subscription_usage_requires_person_consent_and_respects_a_managed_lock() {
+        use crate::relay::settings_policy::{SettingsPolicy, LOCKED};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let on = map(json!({"spawn_share_usage": true}));
+        let off = map(json!({"spawn_share_usage": false}));
+        assert_eq!(core.settings()["spawn_share_usage"], true);
+        apply(&core, &off, "agent").unwrap().1.unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        assert_eq!(
+            apply(&core, &on, "agent").unwrap_err().code,
+            "person_only_setting"
+        );
+        let no_consent: SettingsPolicy = serde_json::from_value(json!({
+            "managed": true,
+            "locked": {"spawn_share_usage": true},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(no_consent)).unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        core.apply_settings_policy(None).unwrap();
+        core.set_settings(&on).unwrap();
+        apply(&core, &off, "agent").unwrap().1.unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        assert_eq!(
+            apply(&core, &on, "agent").unwrap_err().code,
+            "person_only_setting"
+        );
+        core.set_settings(&on).unwrap();
+        let policy: SettingsPolicy = serde_json::from_value(json!({
+            "managed": true,
+            "locked": {"spawn_share_usage": false},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(policy)).unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        assert_eq!(core.set_settings(&on).unwrap_err().message, LOCKED);
+    }
+
     /// The organization's locks are written once and refused to the app
     /// and to agents alike; its defaults stay the person's to change.
     #[tokio::test]
