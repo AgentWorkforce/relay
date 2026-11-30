@@ -295,7 +295,7 @@ impl Core {
             {
                 return InjectOutcome::InDoubt("Could not retire the native reservation.".into());
             }
-            if outcome == InjectOutcome::Delivered
+            if matches!(&outcome, InjectOutcome::Delivered | InjectOutcome::Refused(_))
                 && !saved.load(std::sync::atomic::Ordering::Relaxed)
             {
                 return InjectOutcome::InDoubt(
