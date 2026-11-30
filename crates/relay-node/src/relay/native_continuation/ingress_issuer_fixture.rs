@@ -205,3 +205,49 @@ fn synthetic_ingress_public_vector_matches_rust_signing_input() {
     let rust_token = mint(captured(), "fixture-epoch").unwrap();
     assert_eq!(rust_token.rsplit_once('.').unwrap().0, signed);
 }
+
+/// Fixture-only binding between verified ingress claims and the separately
+/// selected immutable work item. This is not the admission request hash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DispatchBinding<'a> {
+    admission_id: &'a str,
+    task_id: &'a str,
+    task_digest: &'a str,
+    intake_path: &'a str,
+    session_id: &'a str,
+    registration_epoch: &'a str,
+}
+
+fn fixture_reservation_current(
+    submitted: DispatchBinding<'_>,
+    current: DispatchBinding<'_>,
+    already_submitted: bool,
+) -> bool {
+    !already_submitted && submitted == current
+}
+
+#[test]
+fn synthetic_ingress_dispatch_binding_fences_changed_work_after_busy_wait() {
+    let verified = captured();
+    for path in ["layered_task", "direct_native"] {
+        let original = DispatchBinding {
+            admission_id: "fixture-admission",
+            task_id: "fixture-task",
+            task_digest: "fixture-immutable-content-digest",
+            intake_path: path,
+            session_id: verified.scope.session_id,
+            registration_epoch: verified.registration_epoch,
+        };
+        assert!(fixture_reservation_current(original, original, false));
+        assert!(!fixture_reservation_current(original, original, true));
+        for changed in [
+            DispatchBinding { task_id: "another-task", ..original },
+            DispatchBinding { task_digest: "changed-content-digest", ..original },
+            DispatchBinding { session_id: "replacement-session", ..original },
+            DispatchBinding { registration_epoch: "replacement-epoch", ..original },
+            DispatchBinding { admission_id: "another-admission", ..original },
+        ] {
+            assert!(!fixture_reservation_current(original, changed, false));
+        }
+    }
+}
