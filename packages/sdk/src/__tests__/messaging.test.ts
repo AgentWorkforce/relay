@@ -308,22 +308,58 @@ describe('RelaycastMessagingClient', () => {
   });
 
   it('reconciles sent delivery evidence using the sender agent client', async () => {
-    const snapshot = {
-      message_id: 'msg_1',
-      deliveries: [
-        { id: 'delivery_1', agent_id: 'recipient_1', state: 'replied', reply_message_id: 'reply_1' },
-      ],
+    const evidence = {
+      messageId: 'msg_1',
+      deliveryId: 'delivery_1',
+      recipientAgentId: 'recipient_1',
+      evidenceId: 'event_1',
+      adapter: 'codex',
+      sessionId: 'session_1',
+      turnId: 'turn_1',
+      kind: 'native_accepted',
+      sourceAt: null,
+      sourceAuthority: null,
+      observedAt: '2026-11-30T05:00:00Z',
+      recordedAt: '2026-11-30T05:00:01Z',
     };
     const get = vi.fn().mockResolvedValue({
       messageId: 'msg_1',
-      deliveries: [{ id: 'delivery_1', agentId: 'recipient_1', state: 'replied', replyMessageId: 'reply_1' }],
+      deliveries: [
+        {
+          id: 'delivery_1',
+          agentId: 'recipient_1',
+          state: 'replied',
+          replyMessageId: 'reply_1',
+          settlement: evidence,
+          explicitConsume: null,
+        },
+      ],
     });
     const messaging = new RelaycastMessagingClient({
       relaycast: createWorkspace(),
       agentClient: { client: { get } } as never,
     });
 
-    await expect(messaging.messages.sentDeliveries('msg_1')).resolves.toEqual(snapshot);
+    const snapshot = await messaging.messages.sentDeliveries('msg_1');
+    expect(snapshot).toMatchObject({
+      message_id: 'msg_1',
+      deliveries: [
+        {
+          id: 'delivery_1',
+          agent_id: 'recipient_1',
+          state: 'replied',
+          reply_message_id: 'reply_1',
+          settlement: {
+            kind: 'native_accepted',
+            evidence_id: 'event_1',
+            session_id: 'session_1',
+            turn_id: 'turn_1',
+            recorded_at: evidence.recordedAt,
+          },
+          explicit_consume: null,
+        },
+      ],
+    });
     expect(get).toHaveBeenCalledWith('/v1/messages/msg_1/deliveries');
     await expect(messaging.messages.sentDeliveries('..')).rejects.toThrow('sent message ID');
     expect(get).toHaveBeenCalledTimes(1);
