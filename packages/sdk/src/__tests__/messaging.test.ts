@@ -310,9 +310,14 @@ describe('RelaycastMessagingClient', () => {
   it('reconciles sent delivery evidence using the sender agent client', async () => {
     const snapshot = {
       message_id: 'msg_1',
-      deliveries: [{ id: 'delivery_1', agent_id: 'recipient_1', state: 'queued' }],
+      deliveries: [
+        { id: 'delivery_1', agent_id: 'recipient_1', state: 'replied', reply_message_id: 'reply_1' },
+      ],
     };
-    const get = vi.fn().mockResolvedValue(snapshot);
+    const get = vi.fn().mockResolvedValue({
+      messageId: 'msg_1',
+      deliveries: [{ id: 'delivery_1', agentId: 'recipient_1', state: 'replied', replyMessageId: 'reply_1' }],
+    });
     const messaging = new RelaycastMessagingClient({
       relaycast: createWorkspace(),
       agentClient: { client: { get } } as never,

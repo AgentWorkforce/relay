@@ -2364,6 +2364,48 @@ async fn sent_deliveries_query_uses_the_calling_sessions_agent_token() {
 }
 
 #[tokio::test]
+async fn sent_deliveries_survive_renames_and_reconnect_without_foreign_access() {
+    let mut h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "original"})).await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let (original_delivery, original) = h.fake.send_dm("original", "peer", "before rename");
+    h.register(IN_CODEX, json!({"name": "first-alias"})).await;
+    let (retired_delivery, retired) = h.fake.send_dm("first-alias", "peer", "before next rename");
+    h.register(IN_CODEX, json!({"name": "current"})).await;
+    let (current_delivery, current) = h.fake.send_dm("current", "peer", "after rename");
+    let (_, foreign) = h.fake.send_dm("peer", "current", "different author");
+
+    h.restart_after(|_| {}).await;
+    for (delivery, id) in [
+        (original_delivery, original),
+        (retired_delivery, retired),
+        (current_delivery, current),
+    ] {
+        let result = h
+            .call(
+                IN_CODEX,
+                "GET",
+                &format!("/messages?sent_message_id={id}"),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["message_id"], id);
+        assert_eq!(result["deliveries"][0]["id"], delivery);
+    }
+    let result = h
+        .call(
+            IN_CODEX,
+            "GET",
+            &format!("/messages?sent_message_id={foreign}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(code(result), (404, "message_not_found".into()));
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn only_this_users_registered_sessions_may_send() {
     let h = Harness::start().await;
     let send = json!({"to": "alice", "text": "hi"});

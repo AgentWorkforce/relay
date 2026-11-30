@@ -48,6 +48,7 @@ import type {
   RelayMessageReaction,
   RelayMessageSender,
   RelayMessagingEvent,
+  RelaySentDeliverySnapshot,
   RelayReadReceipt,
   RelaySearchResult,
   RelayThread,
@@ -81,6 +82,11 @@ const PASSTHROUGH_KEYS = new Set([
 
 function toSnakeKey(key: string): string {
   return key.replace(/[A-Z]/g, (char, index: number) => (index > 0 ? '_' : '') + char.toLowerCase());
+}
+
+/** The pinned Relaycast HTTP client camelizes both snapshot and delivery rows. */
+export function normalizeSentDeliverySnapshot(value: unknown): RelaySentDeliverySnapshot {
+  return toWire(value) as RelaySentDeliverySnapshot;
 }
 
 function toWire(value: unknown): unknown {

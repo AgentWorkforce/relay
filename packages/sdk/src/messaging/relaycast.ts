@@ -44,6 +44,7 @@ import {
   normalizeInbox,
   normalizeInboxItem,
   normalizeMessage,
+  normalizeSentDeliverySnapshot,
   normalizeMessagingEvent,
   normalizeReaction,
   normalizeReadReceipt,
@@ -415,14 +416,16 @@ export class RelaycastMessagingClient implements RelayMessagingClient {
         throw new Error('messages.sentDeliveries requires a sent message ID.');
       }
       const agent = this.requireAgentClient('messages.sentDeliveries') as RelaycastAgentLike & {
-        client?: { get?: (path: string) => Promise<RelaySentDeliverySnapshot> };
+        client?: { get?: (path: string) => Promise<unknown> };
       };
       if (!agent.client?.get) {
         throw new Error(
           'RelaycastMessagingClient.messages.sentDeliveries requires a relaycast agent client.'
         );
       }
-      return agent.client.get(`/v1/messages/${encodeURIComponent(messageId)}/deliveries`);
+      return normalizeSentDeliverySnapshot(
+        await agent.client.get(`/v1/messages/${encodeURIComponent(messageId)}/deliveries`)
+      );
     },
     reply: async (input: RelayReplyMessageInput): Promise<RelayMessage> => {
       const message = await this.requireAgentClient('messages.reply').reply(
