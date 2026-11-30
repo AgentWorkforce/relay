@@ -66,6 +66,8 @@ struct Native {
     ready: AtomicBool,
     receipts: AtomicBool,
     busy: AtomicBool,
+    receipt_entries: std::sync::atomic::AtomicUsize,
+    admit_denials: std::sync::atomic::AtomicUsize,
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -105,6 +107,7 @@ impl Injector for Native {
         admit: &(dyn Fn() -> bool + Send + Sync),
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
+        self.receipt_entries.fetch_add(1, Ordering::SeqCst);
         if self.busy.load(Ordering::SeqCst) {
             return InjectOutcome::Waiting("busy before submission".into());
         }
@@ -126,6 +129,7 @@ impl Injector for Native {
     ) -> InjectOutcome {
         assert!(route.native);
         if !admit() {
+            self.admit_denials.fetch_add(1, Ordering::SeqCst);
             return InjectOutcome::Refused("authority changed".into());
         }
         if !self.ready.load(Ordering::SeqCst) {
@@ -905,6 +909,11 @@ async fn native_settlement_joint_trace_child() {
         "delivery_id": delivery.id,
         "message_id": delivery.message_id,
         "evidence_fingerprint": reservation.as_ref().filter(|attempt| attempt.acceptance.is_some()).map(fingerprint),
+        "receipt_entries": native.receipt_entries.load(Ordering::SeqCst),
+        "admit_denials": native.admit_denials.load(Ordering::SeqCst),
+        "owner_claim_present": core.require_native_continuation_claim().is_ok(),
+        "registered_binding_current": core.native_continuation_registration(&input.registration).is_some(),
+        "store_error_present": core.store.error().is_some(),
         "dispatch_count": native.calls.lock().unwrap().len(),
         "has_saved_evidence": reservation.as_ref().is_some_and(|attempt| attempt.acceptance.is_some()),
         "confirmed": reservation.as_ref().is_some_and(|attempt| attempt.confirmed),
