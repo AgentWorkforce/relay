@@ -310,12 +310,20 @@ impl Core {
                     }
                 }).is_err()
             {
-                return InjectOutcome::InDoubt("Could not save the unsubmitted native reservation.".into());
+                return InjectOutcome::Waiting("Waiting to save the unsubmitted native reservation.".into());
             }
             if matches!(&outcome, InjectOutcome::Refused(_))
                 && !saved.load(std::sync::atomic::Ordering::Relaxed)
                 && !core.remove_unsubmitted_native_reservation(&reservation)
             {
+                let _ = core.store.remember(|store| {
+                    if let Some(pending) = store.pending_native_settlements.as_mut() {
+                        if let Some(attempt) = pending.iter_mut().find(|attempt| **attempt == reservation)
+                        {
+                            attempt.ready_to_submit = true;
+                        }
+                    }
+                });
                 return InjectOutcome::Waiting("Waiting to save the native refusal.".into());
             }
             if outcome == InjectOutcome::Delivered
