@@ -1,0 +1,90 @@
+//! Retry an already confirmed native handoff independently of queue replay.
+use crate::relay::daemon::Core;
+use crate::relay::sdk_gaps;
+use crate::relay::store::{PendingNativeSettlement, Registration};
+
+impl Core {
+    pub(super) fn has_pending_native_settlement(
+        &self,
+        registration: &Registration,
+        delivery_id: &str,
+    ) -> bool {
+        self.store.read(|store| {
+            store
+                .pending_native_settlements
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|attempt| {
+                    attempt.base_url == registration.base_url
+                        && attempt.recipient_id == registration.agent_id
+                        && attempt.delivery_id == delivery_id
+                })
+        })
+    }
+
+    pub(super) async fn retry_native_settlements(&self) {
+        let pending = self.store.read(|store| {
+            store.pending_native_settlements.clone().unwrap_or_default()
+        });
+        for attempt in pending {
+            if self.stopping() {
+                return;
+            }
+            let credential = self.store.read(|store| {
+                store.credential_for_agent_id(&attempt.recipient_id)
+            });
+            let Some((registration, token)) = credential else {
+                continue;
+            };
+            if registration.base_url != attempt.base_url
+                || registration.target.id != attempt.acceptance.session_id
+            {
+                continue;
+            }
+            let lock = self.agent_locks.get(&registration.name);
+            let _agent = lock.lock().await;
+            if !self.has_pending_native_settlement(&registration, &attempt.delivery_id)
+                || self.store.flush().is_err()
+            {
+                continue;
+            }
+            let scope = self.relaycast_registration_scope(&registration, &token);
+            let lock = self.agent_locks.get(&format!("settlements:{}", scope.key()));
+            let _settlement = lock.lock().await;
+            if !self.relaycast_write_allowed(&scope) {
+                continue;
+            }
+            let Ok(http) = sdk_gaps::http(&attempt.base_url, &token) else {
+                continue;
+            };
+            let discovery = sdk_gaps::supports_delivery_settlement(&http).await;
+            self.observe_relaycast_result(&scope, &discovery);
+            if !matches!(discovery, Ok(true)) {
+                continue;
+            }
+            let result =
+                sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, &attempt.acceptance)
+                    .await;
+            self.observe_relaycast_write_result(&scope, &result);
+            if result.is_ok_and(|record| confirms_attempt(&record, &attempt)) {
+                let _ = self.store.remember(|store| {
+                    if let Some(pending) = store.pending_native_settlements.as_mut() {
+                        pending.retain(|current| current != &attempt);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn confirms_attempt(record: &serde_json::Value, attempt: &PendingNativeSettlement) -> bool {
+    let Ok(serde_json::Value::Object(expected)) = serde_json::to_value(&attempt.acceptance) else {
+        return false;
+    };
+    record["kind"] == "native_accepted"
+        && record["delivery_id"] == attempt.delivery_id
+        && record["recipient_agent_id"] == attempt.recipient_id
+        && record["recorded_at"].as_str().is_some_and(|at| !at.is_empty())
+        && expected.iter().all(|(key, value)| record.get(key) == Some(value))
+}
