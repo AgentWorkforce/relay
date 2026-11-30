@@ -28,6 +28,9 @@ impl Core {
             store.pending_native_settlements.clone().unwrap_or_default()
         });
         for attempt in pending.into_iter().filter(|attempt| !attempt.confirmed) {
+            let Some(acceptance) = attempt.acceptance.as_ref() else {
+                continue;
+            };
             if self.stopping() {
                 return;
             }
@@ -38,7 +41,7 @@ impl Core {
                 continue;
             };
             if registration.base_url != attempt.base_url
-                || registration.target.id != attempt.acceptance.session_id
+                || registration.target.id != attempt.session_id
             {
                 continue;
             }
@@ -64,7 +67,7 @@ impl Core {
                 continue;
             }
             let result =
-                sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, &attempt.acceptance)
+                sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, acceptance)
                     .await;
             self.observe_relaycast_write_result(&scope, &result);
             if result.is_ok_and(|record| confirms_attempt(&record, &attempt)) {
@@ -88,7 +91,9 @@ fn confirms_attempt(record: &serde_json::Value, attempt: &PendingNativeSettlemen
     record["kind"] == "native_accepted"
         && record["delivery_id"] == attempt.delivery_id
         && record["recipient_agent_id"] == attempt.recipient_id
-        && record["recorded_at"].as_str().is_some_and(|at| !at.is_empty())
+        && record["recorded_at"].as_str().is_some_and(|at| {
+            at.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(at).is_ok()
+        })
         && expected.iter().all(|(key, value)| record.get(key) == Some(value))
 }
 
@@ -104,7 +109,9 @@ mod tests {
             recipient_id: "agent-1".into(),
             base_url: "https://relay.example".into(),
             confirmed: false,
-            acceptance: sdk_gaps::NativeDeliveryAcceptance {
+            session_id: "thread-1".into(),
+            message_id: "message-1".into(),
+            acceptance: Some(sdk_gaps::NativeDeliveryAcceptance {
                 message_id: "message-1".into(),
                 evidence_id: "evidence-1".into(),
                 adapter: "codex".into(),
@@ -113,7 +120,7 @@ mod tests {
                 source_at: None,
                 source_authority: None,
                 observed_at: "2026-11-30T10:00:00Z".into(),
-            },
+            }),
         }
     }
 
@@ -126,9 +133,23 @@ mod tests {
         assert!(reloaded.was_handled("delivery-1"));
         assert!(reloaded.record_native_settlement(attempt()));
         let mut changed = attempt();
-        changed.acceptance.observed_at = "2026-11-30T10:01:00Z".into();
+        changed.acceptance.as_mut().unwrap().observed_at = "2026-11-30T10:01:00Z".into();
         assert!(!reloaded.record_native_settlement(changed));
         assert_eq!(reloaded.pending_native_settlements, Some(vec![attempt()]));
+    }
+
+    #[test]
+    fn native_settlement_retains_negotiated_mode_without_a_turn_after_reload() {
+        let mut store = Store::default();
+        let mut reservation = attempt();
+        reservation.acceptance = None;
+        assert!(store.record_native_settlement(reservation.clone()));
+        let mut reloaded: Store =
+            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(reloaded.pending_native_settlements, Some(vec![reservation]));
+        assert!(!reloaded.was_handled("delivery-1"));
+        assert!(reloaded.record_native_settlement(attempt()));
+        assert!(reloaded.was_handled("delivery-1"));
     }
 
     #[test]
@@ -140,6 +161,9 @@ mod tests {
         record["recipient_agent_id"] = json!(attempt.recipient_id);
         record["recorded_at"] = json!("2026-11-30T10:00:01Z");
         assert!(confirms_attempt(&record, &attempt));
+        record["recorded_at"] = json!("invalid");
+        assert!(!confirms_attempt(&record, &attempt));
+        record["recorded_at"] = json!("2026-11-30T10:00:01Z");
         record["turn_id"] = json!("other-turn");
         assert!(!confirms_attempt(&record, &attempt));
     }

@@ -241,6 +241,21 @@ impl Core {
             if !settlement {
                 return injector.inject_native(&canonical, &route, &text, &admit);
             }
+            let reservation = crate::relay::store::PendingNativeSettlement {
+                delivery_id: delivery.id.clone(),
+                recipient_id,
+                base_url,
+                session_id: canonical.target.id.clone(),
+                message_id: delivery.message_id.clone(),
+                confirmed: false,
+                acceptance: None,
+            };
+            if !matches!(
+                core.store.remember(|store| store.record_native_settlement(reservation.clone())),
+                Ok(true)
+            ) {
+                return InjectOutcome::Waiting("Waiting to save the native settlement mode.".into());
+            }
             let saved = std::sync::atomic::AtomicBool::new(false);
             let accepted = |receipt: crate::relay::codex::TurnReceipt| {
                 if receipt.thread_id != canonical.target.id
@@ -249,23 +264,18 @@ impl Core {
                 {
                     return;
                 }
-                let attempt = crate::relay::store::PendingNativeSettlement {
-                    delivery_id: delivery.id.clone(),
-                    recipient_id: recipient_id.clone(),
-                    base_url: base_url.clone(),
-                    confirmed: false,
-                    acceptance: crate::relay::sdk_gaps::NativeDeliveryAcceptance {
-                        message_id: receipt.client_message_id,
-                        evidence_id: crate::relay::store::random_uuid(),
-                        adapter: "codex".into(),
-                        session_id: receipt.thread_id,
-                        turn_id: Some(receipt.turn_id),
-                        source_at: None,
-                        source_authority: None,
-                        observed_at: chrono::Utc::now()
-                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    },
-                };
+                let mut attempt = reservation.clone();
+                attempt.acceptance = Some(crate::relay::sdk_gaps::NativeDeliveryAcceptance {
+                    message_id: receipt.client_message_id,
+                    evidence_id: crate::relay::store::random_uuid(),
+                    adapter: "codex".into(),
+                    session_id: receipt.thread_id,
+                    turn_id: Some(receipt.turn_id),
+                    source_at: None,
+                    source_authority: None,
+                    observed_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                });
                 if matches!(
                     core.store.remember(|store| store.record_native_settlement(attempt)),
                     Ok(true)
@@ -275,6 +285,16 @@ impl Core {
             };
             let outcome =
                 injector.inject_native_with_receipt(&canonical, &route, &text, &admit, &accepted);
+            if !saved.load(std::sync::atomic::Ordering::Relaxed)
+                && matches!(&outcome, InjectOutcome::Retry(_) | InjectOutcome::Waiting(_))
+                && core.store.update(|store| {
+                    if let Some(pending) = store.pending_native_settlements.as_mut() {
+                        pending.retain(|attempt| attempt != &reservation);
+                    }
+                }).is_err()
+            {
+                return InjectOutcome::InDoubt("Could not retire the native reservation.".into());
+            }
             if outcome == InjectOutcome::Delivered
                 && !saved.load(std::sync::atomic::Ordering::Relaxed)
             {

@@ -1138,7 +1138,9 @@ pub struct PendingNativeSettlement {
     pub delivery_id: String,
     pub recipient_id: String,
     pub base_url: String,
-    pub acceptance: crate::relay::sdk_gaps::NativeDeliveryAcceptance,
+    pub session_id: String,
+    pub message_id: String,
+    pub acceptance: Option<crate::relay::sdk_gaps::NativeDeliveryAcceptance>,
     #[serde(default)]
     pub confirmed: bool,
 }
@@ -1332,16 +1334,27 @@ impl Store {
     /// Persist the exact attempt and the no-reinjection marker together.
     pub fn record_native_settlement(&mut self, attempt: PendingNativeSettlement) -> bool {
         let pending = self.pending_native_settlements.get_or_insert_with(Vec::new);
-        if let Some(existing) = pending.iter().find(|existing| {
+        if let Some(existing) = pending.iter_mut().find(|existing| {
             existing.delivery_id == attempt.delivery_id
                 && existing.recipient_id == attempt.recipient_id
                 && existing.base_url == attempt.base_url
         }) {
+            if existing.session_id != attempt.session_id || existing.message_id != attempt.message_id {
+                return false;
+            }
+            if existing.acceptance.is_none() && attempt.acceptance.is_some() {
+                existing.acceptance = attempt.acceptance;
+                self.record_injected(&attempt.delivery_id);
+                return true;
+            }
             return existing == &attempt;
         }
         let delivery_id = attempt.delivery_id.clone();
+        let accepted = attempt.acceptance.is_some();
         pending.push(attempt);
-        self.record_injected(&delivery_id);
+        if accepted {
+            self.record_injected(&delivery_id);
+        }
         true
     }
 
