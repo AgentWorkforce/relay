@@ -74,6 +74,7 @@ mod session_routes;
 mod settings;
 mod socket_path;
 use connect_send::ConnectSendKey;
+pub(crate) use hints::probe_reply_hint;
 pub use hints::shell_quote;
 pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 pub(crate) use hints::{

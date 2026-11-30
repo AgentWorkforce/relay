@@ -55,22 +55,7 @@ pub fn reply_hint_with_token(
         request_path.push_str(&format!("&{}={token}", crate::relay::session_tokens::QUERY));
     }
     if probe_client(needs_probe) || prefers_probe_client(kind) {
-        let probe = (|| {
-            let recipient = match key {
-                "to" => Recipient::To(recipient.to_string()),
-                _ => Recipient::Address(recipient.to_string()),
-            };
-            let reply = SessionCommand::Send {
-                recipient,
-                reply_to: Some(reply_to.to_string()),
-                thread: None,
-                owner_approval: None,
-                session_token: session_token.map(str::to_string),
-            };
-            let send = probe_session_command(socket, &reply, Some("your reply"))?;
-            let agents = probe_session_command(socket, &SessionCommand::Agents, None)?;
-            Some(format!("[reply: {send}]\n[agents: {agents}]"))
-        })();
+        let probe = probe_reply_hint(socket, to, address, reply_to, session_token);
         // Only where curl cannot reach the socket is there no fallback.
         if probe.is_some() || probe_client(needs_probe) {
             return probe;
@@ -99,6 +84,34 @@ pub fn reply_hint_with_token(
         quoted(&send),
         quoted(&agents)
     ))
+}
+
+/// A reply and roster hint using the typed session commands that Codex's
+/// sandbox rules allow on this core's socket.
+pub(crate) fn probe_reply_hint(
+    socket: &Path,
+    to: Option<&str>,
+    address: Option<&str>,
+    reply_to: &str,
+    session_token: Option<&str>,
+) -> Option<String> {
+    let recipient = match (to, address) {
+        (Some(to), None) => Recipient::To(to.to_string()),
+        (None, Some(address)) => Recipient::Address(address.to_string()),
+        _ => return None,
+    };
+    let reply = SessionCommand::Send {
+        recipient,
+        reply_to: Some(reply_to.to_string()),
+        thread: None,
+        owner_approval: None,
+        session_token: session_token
+            .filter(|token| crate::relay::session_tokens::well_formed(token))
+            .map(str::to_string),
+    };
+    let send = probe_session_command(socket, &reply, Some("your reply"))?;
+    let agents = probe_session_command(socket, &SessionCommand::Agents, None)?;
+    Some(format!("[reply: {send}]\n[agents: {agents}]"))
 }
 
 /// The command a session runs to fetch an attachment it could not get in
