@@ -143,6 +143,20 @@ impl CodexRouter {
         }
     }
 
+    pub fn inject_native_existing_guarded_with_receipt(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, false, Some(accepted)) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
     /// The same native-window receipt and owner checks with a per-turn fast
     /// tier. No production caller exists until exact Cloud attestation lands.
     #[allow(dead_code)]
@@ -345,6 +359,9 @@ impl CodexRouter {
                     .routes
                     .native_window_fast(thread, text, id, owner, admit),
             }
+        } else if accepted.is_some() {
+            self.routes
+                .native_window_with_receipt(thread, text, id, owner, admit, &capture)
         } else {
             self.routes.native_window(thread, text, id, owner, admit)
         };

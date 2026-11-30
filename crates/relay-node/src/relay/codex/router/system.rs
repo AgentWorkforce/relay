@@ -46,6 +46,26 @@ impl CodexRoutes for SystemCodexRoutes {
             admit,
         )
     }
+    fn native_window_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        hosts::window_native_turn_with_receipt(
+            &self.config.ipc_socket,
+            &self.spelled(thread),
+            text,
+            message_id,
+            owner,
+            admit,
+            accepted,
+        )
+    }
+
     fn native_window_fast(
         &self,
         thread: &str,

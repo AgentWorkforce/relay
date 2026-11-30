@@ -81,6 +81,17 @@ pub trait CodexRoutes: Send + Sync {
     ) -> Result<bool, TurnError> {
         Ok(false)
     }
+    fn native_window_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        _accepted: &(dyn Fn(super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        self.native_window(thread, text, message_id, owner, admit)
+    }
     /// Reserved for an exact Cloud-attested owner voice delivery. Implementers
     /// must not infer authorization from the message text or Relaycast data.
     #[allow(dead_code)]
