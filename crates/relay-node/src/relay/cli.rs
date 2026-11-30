@@ -711,8 +711,8 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
     let payload = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
     let mut stdout = std::io::stdout();
     let mut answered = false;
-    if let Ok(home) = paths::home() {
-        let config = CursorConfig::from_env(&|key| std::env::var(key).ok(), &home);
+    if let Some(target) = crate::relay::session_socket::provider_hook_target(development) {
+        let config = CursorConfig::from_env(&|key| target.env(key), &target.home);
         let table = crate::relay::process::SystemProcesses::default();
         // From this process, so its own environment is checked too.
         let pid = std::process::id() as i32;
@@ -720,7 +720,8 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
             &config,
             CursorSettings::command_for(&std::env::current_exe().unwrap_or_default()),
         );
-        let legacy_dev_inbox = home
+        let legacy_dev_inbox = target
+            .home
             .join(".agentworkforce")
             .join("desktop")
             .join("cursor")
@@ -779,16 +780,12 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
             // The build's turn-end advisory, asked of the core only once
             // `run_hook_with` has proved this hook runs under the conversation's
             // holder and its turn completed.
-            let socket = std::cell::OnceCell::new();
-            let socket = || {
-                socket
-                    .get_or_init(|| session_hook_socket(None, &hook_build(development)))
-                    .clone()
+            let take = |session: &str| {
+                turn_end_take(target.socket.as_deref()?, SessionKind::CursorCli, session)
             };
-            let take = |session: &str| turn_end_take(&socket()?, SessionKind::CursorCli, session);
             let shown = |session: &str, ids: &[String]| {
-                if let Some(socket) = socket() {
-                    turn_end_shown(&socket, SessionKind::CursorCli, session, ids);
+                if let Some(socket) = target.socket.as_deref() {
+                    turn_end_shown(socket, SessionKind::CursorCli, session, ids);
                 }
             };
             let turn_end = crate::relay::cursor_cli::TurnEnd {

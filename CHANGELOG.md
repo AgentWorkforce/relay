@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: Copilot and Cursor hooks installed by Agent Relay Desktop Dev now use the Dev core's session socket and private provider configuration. They stay disconnected when that core is unavailable.
 - `agent-relay-node`: a Code chat in Claude's desktop app now gets the SessionStart hook's Agent Relay guidance, as a terminal session does: when it is not on the relay, Claude is told how it could join, or that automatic activation will add it, and asks the person before registering. Before, the hook took the app's `stream-json` run for automation and said nothing, so such a chat started with no relay context and no way to join short of registering by hand. Chats in Conductor, T3 Code and top-level Paseo chats get the same guidance. The hook recognizes these chats the way the core already does, from the chat's own Claude Code session record and the app above it, so a `claude -p` or SDK run a chat starts from its tools still gets nothing. The hook only reads that record; it changes nothing in Claude's settings.
 - `agent-relay-node`: GitHub Copilot desktop 1.5.0 chats can connect to Agent Relay's MCP tools again. Copilot moved its signed runtime to a new versioned cache folder and now wraps a single pre-tool call in `toolCalls`; Relay recognizes both while still verifying the live runtime, app signature, parent process, held chat and exact tool arguments.
 - Updated the relay node’s TLS library to address four rustls security advisories.
