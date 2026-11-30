@@ -97,16 +97,22 @@ impl CodexRoutes for SystemCodexRoutes {
         admit: &(dyn Fn() -> bool + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
+        let spelled = self.spelled(thread);
         hosts::window_native_turn_fast_with_receipt(
             &self.config.ipc_socket,
-            &self.spelled(thread),
+            &spelled,
             text,
             message_id,
             owner,
             admit,
-            accepted,
+            &|receipt| {
+                if let Some(receipt) = canonical_native_receipt(receipt, &spelled, thread) {
+                    accepted(receipt);
+                }
+            },
         )
     }
+
     fn recorded(&self, thread: &str, message_ref: &str) -> bool {
         rollout::recorded(&self.config, thread, message_ref)
     }
