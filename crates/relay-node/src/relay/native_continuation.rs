@@ -390,3 +390,6 @@ impl Core {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ingress_issuer_fixture;
