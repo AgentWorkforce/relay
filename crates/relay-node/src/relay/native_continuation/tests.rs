@@ -698,6 +698,38 @@ async fn native_capability_refresh_is_background_bounded_and_single_flight() {
     );
 }
 
+fn joint_trace_can_reconcile(attempt: &crate::relay::store::PendingNativeSettlement) -> bool {
+    attempt.acceptance.is_some() && !attempt.ready_to_submit && !attempt.confirmed
+}
+
+#[test]
+fn joint_trace_rejects_accepted_evidence_marked_ready_to_submit() {
+    let mut attempt = crate::relay::store::PendingNativeSettlement {
+        delivery_id: "delivery".into(),
+        recipient_id: "recipient".into(),
+        base_url: "http://127.0.0.1:9000".into(),
+        session_id: "session".into(),
+        message_id: "message".into(),
+        acceptance: Some(crate::relay::sdk_gaps::NativeDeliveryAcceptance {
+            message_id: "message".into(),
+            evidence_id: "evidence".into(),
+            adapter: "codex".into(),
+            session_id: "session".into(),
+            turn_id: Some("turn-fixture".into()),
+            source_at: None,
+            source_authority: None,
+            observed_at: "2026-11-30T15:00:00Z".into(),
+        }),
+        confirmed: false,
+        ready_to_submit: true,
+    };
+    assert!(!joint_trace_can_reconcile(&attempt));
+    attempt.ready_to_submit = false;
+    assert!(joint_trace_can_reconcile(&attempt));
+    attempt.confirmed = true;
+    assert!(!joint_trace_can_reconcile(&attempt));
+}
+
 /// Process boundary for the joint loopback engine trace. Run the ignored
 /// test executable in a fresh process per phase, passing one JSON request
 /// on stdin. Both phases use the same private fixture directory.
@@ -796,6 +828,7 @@ async fn native_settlement_joint_trace_child() {
         assert!(saved_workspace.key.expose() == input.workspace_key);
         let attempts = store.pending_native_settlements.as_deref().unwrap_or_default();
         assert_eq!(attempts.len(), 1);
+        assert!(joint_trace_can_reconcile(&attempts[0]), "invalid pending fixture state");
         assert_eq!(
             input.expected_evidence_fingerprint.as_deref(),
             Some(fingerprint(&attempts[0]).as_str())
