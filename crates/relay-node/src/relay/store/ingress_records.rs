@@ -277,6 +277,43 @@ mod tests {
     }
 
     #[test]
+    fn ingress_records_distinct_event_aliases_conflict_across_sessions_after_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fixture-store.json");
+        let writer = StoreHandle::open(path.clone(), "fixture");
+        let (first_epoch, first) = fixture_records("workspace", "first-session", "delivery");
+        let (second_epoch, mut second) = fixture_records("workspace", "second-session", "delivery");
+        second.event_id = "second-event".into();
+        writer.update(|store| {
+            let records = store.ingress_records.get_or_insert_with(IngressRecords::default);
+            assert_eq!(records.issue(first_epoch), RecordResult::Appended);
+            assert_eq!(records.issue(second_epoch), RecordResult::Appended);
+        }).unwrap();
+
+        let other_writer = StoreHandle::open(path.clone(), "fixture");
+        writer.update(|store| {
+            assert_eq!(store.ingress_records.as_mut().unwrap().accept(first.clone()), RecordResult::Appended);
+        }).unwrap();
+        other_writer.update(|store| {
+            assert_eq!(store.ingress_records.as_mut().unwrap().accept(second.clone()), RecordResult::Appended);
+        }).unwrap();
+        drop(writer);
+        drop(other_writer);
+
+        let reopened = StoreHandle::open(path, "fixture");
+        reopened.update(|store| {
+            let records = store.ingress_records.as_mut().unwrap();
+            assert_eq!(records.acceptances.len(), 2);
+            assert_eq!(records.accept(first), RecordResult::Conflict);
+            assert_eq!(records.accept(second), RecordResult::Conflict);
+            let (independent_epoch, independent) =
+                fixture_records("workspace", "independent-session", "independent-delivery");
+            assert_eq!(records.issue(independent_epoch), RecordResult::Appended);
+            assert_eq!(records.accept(independent), RecordResult::Appended);
+        }).unwrap();
+    }
+
+    #[test]
     fn ingress_records_concurrent_attribution_conflict_survives_real_reopen() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("fixture-store.json");
