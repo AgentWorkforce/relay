@@ -590,10 +590,29 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
     let reservation = core.native_settlement_reservation(&registration, &delivery_id).unwrap();
     assert!(reservation.ready_to_submit);
     assert!(reservation.acceptance.is_none());
+    let mut file = crate::relay::store::StoreFile::new(
+        core.config.app_data_dir.join(crate::relay::app_store::STORE_FILE),
+        &core.machine_prefix,
+    );
+    let (reopened, error) = file.load();
+    assert!(error.is_none());
+    assert_eq!(
+        reopened.pending_native_settlements.as_deref(),
+        Some(std::slice::from_ref(&reservation))
+    );
+
+    let discovery_path = "/v1/deliveries/capabilities";
+    let discoveries = server.calls("GET", discovery_path).len();
     server.set_native_settlement(false);
     native.busy.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    core.handle_native_fixture(&delivery, &registration).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.calls("GET", discovery_path).len() == discoveries {
+            core.handle_native_fixture(&delivery, &registration).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(native.calls.lock().unwrap().is_empty());
     assert_eq!(
         core.native_settlement_reservation(&registration, &delivery_id),
