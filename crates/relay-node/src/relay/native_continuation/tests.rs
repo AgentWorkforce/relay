@@ -765,7 +765,14 @@ async fn native_settlement_joint_trace_child() {
     assert!(frame.len() as u64 <= MAX_INPUT && frame.last() == Some(&b'\n'));
     frame.pop();
     assert!(!frame.contains(&b'\n'), "expected exactly one fixture frame");
-    let input: Input = serde_json::from_slice(&frame).expect("invalid joint-trace fixture input");
+    let mut input: Input = serde_json::from_slice(&frame).expect("invalid joint-trace fixture input");
+    let config = config(&input.home);
+    // Real registrations have this field. Store::decode backfills it for
+    // older records, which would otherwise change our synthetic registration
+    // during the reservation save before the exact admission comparison.
+    let machine_prefix = crate::relay::machine::machine_prefix(&config.host_name);
+    assert!(input.registration.machine_prefix.as_ref().is_none_or(|value| value == &machine_prefix));
+    input.registration.machine_prefix = Some(machine_prefix);
     let engine = url::Url::parse(&input.engine).expect("invalid isolated fixture origin");
     assert_eq!(engine.scheme(), "http");
     assert_eq!(engine.host_str(), Some("127.0.0.1"));
@@ -853,7 +860,7 @@ async fn native_settlement_joint_trace_child() {
         user: Mutex::new(Some("joint-trace-person".into())),
     });
     let (core, _) = Core::with_plugins(
-        config(&input.home),
+        config,
         Plugins {
             cloud,
             injector: native.clone(),
