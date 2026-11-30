@@ -1697,9 +1697,11 @@ impl Core {
                 // injection is on disk; otherwise the next pass retries the
                 // save and the acknowledgement, never the injection.
                 if recorded.is_ok() {
-                    let _ = self
-                        .relaycast_ack(&workspace, base, token, &delivery.id)
-                        .await;
+                    if !self.has_pending_native_settlement(registration, &delivery.id) {
+                        let _ = self
+                            .relaycast_ack(&workspace, base, token, &delivery.id)
+                            .await;
+                    }
                     clean_terminal(self, registration, terminal);
                     self.claude_delivery.finish(&delivery.id);
                 }
@@ -1723,7 +1725,9 @@ impl Core {
                     record_reply(store, delivery, registration, manual, &prefix);
                     mark_terminal(store, registration, terminal.as_ref());
                 });
-                if recorded.is_ok() {
+                if recorded.is_ok()
+                    && !self.has_pending_native_settlement(registration, &delivery.id)
+                {
                     let _ = self
                         .relaycast_fail(
                             &workspace,

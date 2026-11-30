@@ -179,6 +179,34 @@ impl Core {
             );
         }
         let injector = self.plugins.injector.clone();
+        let settlement = if injector.native_turn_receipts(&canonical) {
+            let credential = self.store.read(|store| {
+                store.credential_for_agent_id(&registration.agent_id)
+            });
+            let Some((registered, token)) = credential else {
+                return InjectOutcome::Waiting("Waiting for the recipient credential.".into());
+            };
+            if registered.base_url != registration.base_url || registered.target != canonical.target {
+                return InjectOutcome::Waiting("The recipient binding changed.".into());
+            }
+            let discovery = async {
+                let http = crate::relay::sdk_gaps::http(&registered.base_url, &token)?;
+                crate::relay::sdk_gaps::supports_delivery_settlement(&http).await
+            }
+            .await;
+            let scope = self.relaycast_registration_scope(&registered, &token);
+            self.observe_relaycast_result(&scope, &discovery);
+            match discovery {
+                Ok(supported) => supported,
+                Err(_) => return InjectOutcome::Waiting(
+                    "Waiting to discover native settlement support.".into(),
+                ),
+            }
+        } else {
+            false
+        };
+        let recipient_id = registration.agent_id.clone();
+        let base_url = registration.base_url.clone();
         let delivery = delivery.clone();
         let Some(core) = self.arc() else {
             return InjectOutcome::Refused("Native continuation is stopping.".into());
@@ -204,17 +232,57 @@ impl Core {
             }
             // Adapter revalidates its pinned runtime and durable receipt. It
             // must never fall back to a different route or peer submission.
-            injector.inject_native(
-                &canonical,
-                &DeliveryRoute::of(&delivery).native(true),
-                &text,
-                &|| {
-                    core.native_managed_binding_current(&canonical)
-                        && core.native_account_current(&account)
-                        && core.native_continuation_registration(&canonical).as_ref()
-                            == Some(&canonical)
-                },
-            )
+            let route = DeliveryRoute::of(&delivery).native(true);
+            let admit = || {
+                core.native_managed_binding_current(&canonical)
+                    && core.native_account_current(&account)
+                    && core.native_continuation_registration(&canonical).as_ref() == Some(&canonical)
+            };
+            if !settlement {
+                return injector.inject_native(&canonical, &route, &text, &admit);
+            }
+            let saved = std::sync::atomic::AtomicBool::new(false);
+            let accepted = |receipt: crate::relay::codex::TurnReceipt| {
+                if receipt.thread_id != canonical.target.id
+                    || receipt.client_message_id != delivery.message_id
+                    || receipt.turn_id.is_empty()
+                {
+                    return;
+                }
+                let attempt = crate::relay::store::PendingNativeSettlement {
+                    delivery_id: delivery.id.clone(),
+                    recipient_id: recipient_id.clone(),
+                    base_url: base_url.clone(),
+                    confirmed: false,
+                    acceptance: crate::relay::sdk_gaps::NativeDeliveryAcceptance {
+                        message_id: receipt.client_message_id,
+                        evidence_id: crate::relay::store::random_uuid(),
+                        adapter: "codex".into(),
+                        session_id: receipt.thread_id,
+                        turn_id: Some(receipt.turn_id),
+                        source_at: None,
+                        source_authority: None,
+                        observed_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    },
+                };
+                if matches!(
+                    core.store.remember(|store| store.record_native_settlement(attempt)),
+                    Ok(true)
+                ) {
+                    saved.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            let outcome =
+                injector.inject_native_with_receipt(&canonical, &route, &text, &admit, &accepted);
+            if outcome == InjectOutcome::Delivered
+                && !saved.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return InjectOutcome::InDoubt(
+                    "Codex did not provide a durable exact-turn receipt.".into(),
+                );
+            }
+            outcome
         })
         .await
         .unwrap_or_else(|_| {

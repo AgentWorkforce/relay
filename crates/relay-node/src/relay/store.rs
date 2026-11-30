@@ -1139,6 +1139,8 @@ pub struct PendingNativeSettlement {
     pub recipient_id: String,
     pub base_url: String,
     pub acceptance: crate::relay::sdk_gaps::NativeDeliveryAcceptance,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 impl fmt::Debug for Store {

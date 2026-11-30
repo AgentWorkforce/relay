@@ -27,7 +27,7 @@ impl Core {
         let pending = self.store.read(|store| {
             store.pending_native_settlements.clone().unwrap_or_default()
         });
-        for attempt in pending {
+        for attempt in pending.into_iter().filter(|attempt| !attempt.confirmed) {
             if self.stopping() {
                 return;
             }
@@ -70,7 +70,10 @@ impl Core {
             if result.is_ok_and(|record| confirms_attempt(&record, &attempt)) {
                 let _ = self.store.remember(|store| {
                     if let Some(pending) = store.pending_native_settlements.as_mut() {
-                        pending.retain(|current| current != &attempt);
+                        if let Some(current) = pending.iter_mut().find(|current| **current == attempt)
+                        {
+                            current.confirmed = true;
+                        }
                     }
                 });
             }
@@ -100,6 +103,7 @@ mod tests {
             delivery_id: "delivery-1".into(),
             recipient_id: "agent-1".into(),
             base_url: "https://relay.example".into(),
+            confirmed: false,
             acceptance: sdk_gaps::NativeDeliveryAcceptance {
                 message_id: "message-1".into(),
                 evidence_id: "evidence-1".into(),
