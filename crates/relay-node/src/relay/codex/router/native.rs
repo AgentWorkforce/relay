@@ -250,7 +250,13 @@ impl CodexRouter {
             return Ok(outcome);
         }
         if !self.routes.idle(thread) {
-            return Ok(InjectOutcome::WaitingForTurn(BEHIND_TURN.into()));
+            // This check precedes submit_native. The normal receipt caller
+            // can release its pre-dispatch reservation and retry safely.
+            return Ok(if !fast && accepted.is_some() {
+                InjectOutcome::Waiting(BEHIND_TURN.into())
+            } else {
+                InjectOutcome::WaitingForTurn(BEHIND_TURN.into())
+            });
         }
         if !self.routes.hidden_refs(thread).is_empty() {
             return Ok(InjectOutcome::Waiting(BEHIND_HIDDEN.into()));
