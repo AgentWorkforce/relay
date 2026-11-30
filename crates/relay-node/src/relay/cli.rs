@@ -371,7 +371,9 @@ const SESSION_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
 /// is told to ask the person first, and how to `POST /register` if they say
 /// yes, when that is allowed, and otherwise which setting
 /// is off. A session with no person to answer (`claude -p`, the Agent SDK,
-/// a structured pipe) is not told that. A session already on the relay gets
+/// a structured pipe) is not told that, but a person's chat that an app runs
+/// as a structured pipe (Claude's desktop app, Conductor, T3 Code, Paseo)
+/// is, as in a terminal. A session already on the relay gets
 /// the preamble (`hosted_mcp::preamble`). This command never registers it.
 /// Any failure prints `{}`, so the session still starts.
 pub fn claude_session_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
@@ -384,10 +386,13 @@ pub fn claude_session_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     // no Claude Code process owns says nothing, even when a Claude session
     // further up started that agent.
     let claude = crate::relay::claude::session_hook::claude_ancestor(&table, parent);
-    let interactive = crate::relay::claude::session_hook::has_person(&table, parent);
     let output = match session_hook_socket(socket, build).filter(|_| claude.is_some()) {
         Some(socket) => {
             let (registered, probe) = session_registered(&socket);
+            // Read after the status: that read already waits for Claude to
+            // write the session file an app-hosted chat is recognized by.
+            let interactive = crate::relay::claude::session_hook::has_person(&table, parent)
+                || claude.is_some_and(|claude| hosted_chat(&table, claude));
             // The core names its rules' probe; an older one does not, and
             // this probe is the one it runs.
             let probe = probe.or_else(crate::relay::outbound::fetch::probe_executable);
@@ -404,6 +409,25 @@ pub fn claude_session_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     stdout.write_all(&serde_json::to_vec(&output)?)?;
     stdout.write_all(b"\n")?;
     Ok(())
+}
+
+/// Whether the Claude Code process `claude` running this hook is a chat an
+/// app hosts (Claude's desktop app, Conductor, T3 Code, Paseo), read from
+/// the Claude login this hook runs under (`CLAUDE_CONFIG_DIR`, else
+/// `~/.claude`) without changing anything there.
+fn hosted_chat(table: &crate::relay::process::SystemProcesses, claude: i32) -> bool {
+    let Ok(home) = paths::home() else {
+        return false;
+    };
+    let config =
+        crate::relay::claude::ClaudeConfig::from_env(&|key| std::env::var(key).ok(), &home);
+    let registry = crate::relay::claude::read_registry(&config, table);
+    crate::relay::claude::session_hook::is_hosted_chat(
+        table,
+        claude,
+        &registry,
+        crate::relay::peer::current_uid(),
+    )
 }
 
 /// This hook process's parent.
