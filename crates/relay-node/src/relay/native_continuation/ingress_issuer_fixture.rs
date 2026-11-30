@@ -189,3 +189,19 @@ fn synthetic_ingress_issuer_refuses_unqualified_intent_epoch_and_time() {
         assert!(mint(unqualified, "fixture-epoch").is_none());
     }
 }
+
+#[test]
+fn synthetic_ingress_public_vector_matches_rust_signing_input() {
+    // Published in Relaycast #732, issue comment 7292763302.
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("synthetic_ingress_public_vector.json")).unwrap();
+    let token = vector["token"].as_str().unwrap();
+    let (signed, proof) = token.rsplit_once('.').unwrap();
+    let public = URL_SAFE_NO_PAD.decode(vector["public_key"].as_str().unwrap()).unwrap();
+    signature::UnparsedPublicKey::new(&signature::ED25519, public)
+        .verify(signed.as_bytes(), &URL_SAFE_NO_PAD.decode(proof).unwrap())
+        .unwrap();
+
+    let rust_token = mint(captured(), "fixture-epoch").unwrap();
+    assert_eq!(rust_token.rsplit_once('.').unwrap().0, signed);
+}
