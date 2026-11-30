@@ -73,7 +73,13 @@ impl IngressRecords {
         let acceptances = self.acceptances.iter().filter(|row| &row.scope == scope);
         !repeated(incarnations.clone().map(|row| row.epoch.as_str()))
             && !repeated(retirements.map(|row| row.epoch.as_str()))
-            && !repeated(acceptances.map(|row| row.event_id.as_str()))
+            && !repeated(acceptances.clone().map(|row| row.event_id.as_str()))
+            && acceptances.clone().all(|row| {
+                self.acceptances.iter().filter(|other| {
+                    other.scope.workspace_id == row.scope.workspace_id
+                        && other.delivery_id == row.delivery_id
+                }).take(2).count() == 1
+            })
             && incarnations.filter(|row| self.active(scope, &row.epoch)).take(2).count() < 2
     }
 
@@ -116,7 +122,9 @@ impl IngressRecords {
             return RecordResult::Conflict;
         }
         if let Some(existing) = self.acceptances.iter().find(|row| {
-            row.scope == record.scope && row.event_id == record.event_id
+            (row.scope == record.scope && row.event_id == record.event_id)
+                || (row.scope.workspace_id == record.scope.workspace_id
+                    && row.delivery_id == record.delivery_id)
         }) {
             return if existing == &record { RecordResult::Recorded } else { RecordResult::Conflict };
         }
@@ -190,6 +198,19 @@ mod tests {
         store.update(|store| {
             let records = store.ingress_records.as_mut().unwrap();
             assert_eq!(records.accept(event.clone()), RecordResult::Appended);
+            assert_eq!(records.accept(event.clone()), RecordResult::Recorded);
+            assert_eq!(records.accept(Acceptance {
+                event_id: "another-event".into(),
+                sender_id: "another-sender".into(),
+                owner_id: "another-owner".into(),
+                received_at: "2026-11-30T23:01:01Z".into(),
+                ..event.clone()
+            }), RecordResult::Conflict);
+            assert_eq!(records.accept(Acceptance {
+                scope: RuntimeScope { session_id: "other-session".into(), ..event.scope.clone() },
+                event_id: "another-event".into(),
+                ..event.clone()
+            }), RecordResult::Conflict);
             assert_eq!(records.retire(Retirement {
                 scope, epoch: epoch.epoch, retired_at: "2026-11-30T23:02:00Z".into(),
             }), RecordResult::Appended);
@@ -202,7 +223,7 @@ mod tests {
             received_at: "2026-11-30T23:03:00Z".into(), ..event.clone()
         }), RecordResult::Conflict);
         assert_eq!(reopened.accept(Acceptance {
-            event_id: "another-event".into(), ..event
+            event_id: "another-event".into(), delivery_id: "another-delivery".into(), ..event
         }), RecordResult::Unavailable);
     }
 }
