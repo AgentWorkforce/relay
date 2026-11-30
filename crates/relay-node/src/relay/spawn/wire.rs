@@ -23,7 +23,8 @@
 //! repositories, whether teammates may spawn here; privacy-gated recent
 //! folders; and what the node is: `node_kind` `desktop` on `machine`) and
 //! `metadata.live` (measured for this frame: places and resources, stamped
-//! `observed_at`). `release` carries the agents it can release with their
+//! `observed_at`, and the harness's subscription usage when the host
+//! measured it, `usage`). `release` carries the agents it can release with their
 //! lifecycle, and the places reclaimed from agents that ended unreleased.
 //! Relaycast's heartbeat and inventory frames are strict, so capability
 //! metadata is the one place for these.
@@ -34,6 +35,7 @@ use crate::relay::state::{ProcessEvidence, SpawnSlots, UnfinishedWork, WorkEvide
 use crate::relay::workspace::Secret;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod action;
@@ -198,6 +200,10 @@ pub struct Live {
     pub resources: Resources,
     pub agents: Vec<LiveAgent>,
     pub reclaimed: Vec<Reclaimed>,
+    /// Each offered harness's subscription usage, already in its bounded
+    /// wire form (`usage::HarnessUsage::to_json`), by harness id. A harness
+    /// missing here advertises no `usage`.
+    pub usage: BTreeMap<&'static str, Value>,
 }
 
 /// Everything the node says about itself in one frame.
@@ -229,9 +235,9 @@ impl Advertisement {
         configured
     }
 
-    fn live_node(&self) -> Value {
+    fn live_node(&self, harness: HarnessId) -> Value {
         let (slots, work) = (&self.live.slots, &self.live.work);
-        json!({
+        let mut live = json!({
             "observed_at": self.live.observed_at,
             "slots": {
                 "max": slots.max,
@@ -244,7 +250,11 @@ impl Advertisement {
                 "unknown": work.unknown,
             },
             "resources": self.live.resources.to_json(),
-        })
+        });
+        if let Some(usage) = self.live.usage.get(harness.name()) {
+            live["usage"] = usage.clone();
+        }
+        live
     }
 
     fn live_agents(&self) -> Value {
@@ -281,7 +291,7 @@ impl Advertisement {
                     "kind": "capacity",
                     "metadata": {
                         "configured": self.configured_for(harness),
-                        "live": self.live_node(),
+                        "live": self.live_node(harness.harness),
                     },
                 })
             })
@@ -806,8 +816,31 @@ mod tests {
                         pending_deliveries: Some(2),
                     },
                 }],
+                usage: BTreeMap::new(),
             },
         }
+    }
+
+    #[test]
+    fn each_harness_carries_only_its_own_subscription_usage() {
+        let mut advertisement = advertisement(&harness::ids(), 0);
+        let usage = json!({"source": "claude-oauth-usage", "used_percent": 100.0,
+            "exhausted": true, "limited_until": "2026-12-02T02:00:00Z", "windows": []});
+        advertisement.live.usage.insert("claude", usage.clone());
+        let frame = identity().heartbeat(&advertisement);
+        let live = |name: &str| {
+            frame["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap()["metadata"]["live"]
+                .clone()
+        };
+        assert_eq!(live("spawn:claude")["usage"], usage);
+        assert_eq!(live("spawn:claude")["slots"]["max"], 8);
+        // Unknown is never advertised as unused: no reading, no `usage`.
+        assert!(live("spawn:codex").get("usage").is_none());
     }
 
     #[test]

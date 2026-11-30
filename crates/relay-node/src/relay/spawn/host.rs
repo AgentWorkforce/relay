@@ -246,6 +246,28 @@ impl Core {
         });
     }
 
+    /// Each offered harness's subscription usage from the host's snapshot
+    /// (`spawn::usage`), in its bounded wire form. Read from memory, so it
+    /// never holds a heartbeat up; a harness the host has nothing for is
+    /// left out rather than reported as unused.
+    fn subscription_usage(
+        &self,
+        harnesses: &[HarnessId],
+        now: chrono::DateTime<Utc>,
+    ) -> std::collections::BTreeMap<&'static str, Value> {
+        let Some(source) = &self.plugins.subscription_usage else {
+            return Default::default();
+        };
+        harnesses
+            .iter()
+            .filter_map(|harness| {
+                source
+                    .usage(*harness)
+                    .map(|usage| (harness.name(), usage.to_json(now)))
+            })
+            .collect()
+    }
+
     /// What the node says about itself now: the configured facts, and the
     /// live ones measured for this frame.
     pub(super) fn spawn_advertisement(
@@ -319,6 +341,12 @@ impl Core {
                 resources: resources::sample(),
                 agents,
                 reclaimed,
+                // `spawn_share_usage` off: no reading is asked for or sent.
+                usage: if settings.share_usage {
+                    self.subscription_usage(harnesses, now)
+                } else {
+                    Default::default()
+                },
             },
         }
     }
@@ -451,6 +479,7 @@ impl NodeHost for CoreHost {
                     resources: resources::Resources::default(),
                     agents: Vec::new(),
                     reclaimed: Vec::new(),
+                    usage: Default::default(),
                 },
             },
         }
