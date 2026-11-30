@@ -363,10 +363,12 @@ export interface RelaySentDelivery {
   /** Attested native acceptance with exact-row settlement. */
   settlement?: (RelayRecordedDeliveryEvidence & { kind: 'native_accepted' }) | null;
   /** Independently attested consumption, possibly in a later turn of the same session. */
-  explicit_consume?: (RelayRecordedDeliveryEvidence & {
-    kind: 'explicit_consume';
-    consume_turn_id?: string;
-  }) | null;
+  explicit_consume?:
+    | (RelayRecordedDeliveryEvidence & {
+        kind: 'explicit_consume';
+        consume_turn_id?: string;
+      })
+    | null;
   replied_at: string | null;
   reply_message_id: string | null;
   dead_lettered_at: string | null;
