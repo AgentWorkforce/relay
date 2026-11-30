@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -143,13 +143,11 @@ async fn until(mut predicate: impl FnMut() -> bool) {
     panic!("receiver did not reach the expected state");
 }
 
-async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>>, state: PathBuf) {
-    let mut stream = BufReader::new(stream);
+async fn read_request(stream: &mut BufReader<TcpStream>) -> Option<(String, Value)> {
     let mut request_line = String::new();
     if stream.read_line(&mut request_line).await.unwrap() == 0 {
-        return;
+        return None;
     }
-    assert!(request_line.starts_with("POST /cloud/api/v1/muse-hooks "));
     let mut length = 0usize;
     loop {
         let mut line = String::new();
@@ -163,14 +161,26 @@ async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>
     }
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    Some((request_line, serde_json::from_slice(&bytes).unwrap()))
+}
+
+async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>>, state: PathBuf) {
+    let mut stream = BufReader::new(stream);
+    let Some((request_line, body)) = read_request(&mut stream).await else {
+        return;
+    };
+    assert!(request_line.starts_with("POST /cloud/api/v1/muse-hooks "));
     assert_eq!(body["identity"]["agent_id"], "123");
     assert_eq!(body["receiver_id"], INSTALLATION_ID);
     let mut status = "200 OK";
     let response = match body["operation"].as_str().unwrap() {
-        "describe" => json!({ "agent_id": "123", "name": "test-muse", "address": "test-muse@cloud-123",
-            "relay_workspace_id": "fixture", "base_url": relay }),
-        "mint" => json!({ "node_id": "node_direct_123", "node_name": "direct-test", "token": RECEIVER_TOKEN }),
+        "describe" => {
+            json!({ "agent_id": "123", "name": "test-muse", "address": "test-muse@cloud-123",
+            "relay_workspace_id": "fixture", "base_url": relay })
+        }
+        "mint" => {
+            json!({ "node_id": "node_direct_123", "node_name": "direct-test", "token": RECEIVER_TOKEN })
+        }
         "queue" => {
             let mut queue = queue.lock().unwrap();
             queue.reads += 1;
@@ -184,17 +194,33 @@ async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>
         "ack" => {
             // The receiver has already committed a whole message locally.
             assert!(["pending", "in-flight", "handled"].iter().any(|directory| {
-                std::fs::read_dir(state.join("inbox").join(directory)).unwrap().any(|entry| {
-                    entry.unwrap().path().extension().is_some_and(|suffix| suffix == "json")
-                })
+                std::fs::read_dir(state.join("inbox").join(directory))
+                    .unwrap()
+                    .any(|entry| {
+                        entry
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|suffix| suffix == "json")
+                    })
             }));
             let mut queue = queue.lock().unwrap();
-            queue.messages.retain(|message| !body["delivery_ids"].as_array().unwrap().contains(&message["delivery_id"]));
+            queue.messages.retain(|message| {
+                !body["delivery_ids"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&message["delivery_id"])
+            });
             queue.acks += 1;
             json!({ "acknowledged": true })
         }
         operation => panic!("Unexpected Cloud operation: {operation}"),
-    }.to_string();
+    };
+    respond(&mut stream, status, response).await;
+}
+
+async fn respond(stream: &mut BufReader<TcpStream>, status: &str, response: Value) {
+    let response = response.to_string();
     let headers = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
     stream
         .get_mut()
@@ -206,6 +232,52 @@ async fn cloud_request(stream: TcpStream, relay: String, queue: Arc<Mutex<Queue>
         .write_all(response.as_bytes())
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn sigterm_waits_for_a_rotated_cloud_device_session_to_be_saved() {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let installed = Install::new(format!("http://{}", http.local_addr().unwrap()));
+    let device = installed.state.join("device.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&device).unwrap()).unwrap();
+    config["session"]["accessTokenExpiresAt"] = json!("2000-01-01T00:00:00Z");
+    config["session"]["refreshToken"] = json!("expired-session-refresh-fixture");
+    std::fs::write(&device, config.to_string()).unwrap();
+
+    let (requested, refresh_arrived) = oneshot::channel();
+    let (release, respond_to_refresh) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = http.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let (request_line, body) = read_request(&mut stream).await.unwrap();
+        assert!(request_line.starts_with("POST /cloud/api/v1/auth/token/refresh "));
+        assert_eq!(body["refreshToken"], "expired-session-refresh-fixture");
+        requested.send(()).unwrap();
+        respond_to_refresh.await.unwrap();
+        respond(
+            &mut stream,
+            "200 OK",
+            json!({
+                "accessToken": "new-access-fixture", "refreshToken": "rotated-refresh-fixture"
+            }),
+        )
+        .await;
+    });
+
+    assert_eq!(installed.tick(), SILENT);
+    tokio::time::timeout(Duration::from_secs(5), refresh_arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    installed.stop();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(installed.status()["running"], true);
+    release.send(()).unwrap();
+    server.await.unwrap();
+    until(|| installed.status()["running"] == false).await;
+    let saved: Value = serde_json::from_slice(&std::fs::read(&device).unwrap()).unwrap();
+    assert_eq!(saved["session"]["accessToken"], "new-access-fixture");
+    assert_eq!(saved["session"]["refreshToken"], "rotated-refresh-fixture");
 }
 
 async fn socket(stream: TcpStream, mut pushes: broadcast::Receiver<()>) {
