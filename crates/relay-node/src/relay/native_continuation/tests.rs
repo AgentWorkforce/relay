@@ -697,3 +697,96 @@ async fn native_capability_refresh_is_background_bounded_and_single_flight() {
         false
     );
 }
+
+/// Process boundary for the joint loopback engine trace. Run the ignored
+/// test executable in a fresh process per phase, passing one JSON request
+/// on stdin. Both phases use the same private fixture directory.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the isolated joint-trace coordinator and loopback engine"]
+async fn native_settlement_joint_trace_child() {
+    use std::io::{BufRead, Write};
+
+    #[derive(serde::Deserialize)]
+    struct Input {
+        home: std::path::PathBuf,
+        engine: String,
+        workspace_key: String,
+        recipient_token: String,
+        owner_id: String,
+        registration: Registration,
+        delivery: Value,
+        #[serde(default)]
+        reconcile_only: bool,
+    }
+
+    let line = std::io::stdin().lock().lines().next().unwrap().unwrap();
+    let input: Input = serde_json::from_str(&line).expect("invalid joint-trace fixture input");
+    let engine = url::Url::parse(&input.engine).expect("invalid isolated fixture origin");
+    assert_eq!(engine.scheme(), "http");
+    assert_eq!(engine.host_str(), Some("127.0.0.1"));
+    assert!(engine.port().is_some());
+    assert_eq!(engine.path(), "/");
+    assert!(engine.username().is_empty() && engine.password().is_none());
+    assert!(engine.query().is_none() && engine.fragment().is_none());
+    assert_eq!(input.engine, input.registration.base_url);
+    assert!(input.home.join("joint-trace-fixture").is_file());
+    let delivery = Delivery::from_queue_item(&input.delivery).expect("invalid fixture delivery");
+    assert_eq!(delivery.sender_id.as_deref(), Some(input.owner_id.as_str()));
+
+    let native = Arc::new(Native::default());
+    native.ready.store(true, Ordering::SeqCst);
+    native.receipts.store(true, Ordering::SeqCst);
+    let cloud = Arc::new(SignedIn {
+        base: input.engine.clone(),
+        owner: input.owner_id,
+        user: Mutex::new(Some("joint-trace-person".into())),
+    });
+    let (core, _) = Core::with_plugins(
+        config(&input.home),
+        Plugins {
+            cloud,
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    if !input.reconcile_only {
+        core.store
+            .update(|store| {
+                store.cloud = Some(CloudWorkspace {
+                    key: Secret::new(input.workspace_key),
+                    base_url: input.engine,
+                    ..Default::default()
+                });
+                store.mobile_native_continuation = Some(true);
+                store.add(input.registration.clone(), Secret::new(input.recipient_token));
+            })
+            .unwrap();
+        std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
+        core.person_identity(false).await.unwrap();
+        core.hub.update(|status| {
+            status.spawn = Some(crate::relay::state::SpawnStatus {
+                claim: Some(crate::relay::state::SpawnClaim {
+                    state: crate::relay::state::SpawnClaimState::Claimed,
+                    note: None,
+                }),
+                ..Default::default()
+            });
+        });
+    } else {
+        let reservation = core
+            .native_settlement_reservation(&input.registration, &delivery.id)
+            .expect("restart must reopen the exact persisted reservation");
+        assert!(reservation.acceptance.is_some());
+    }
+    core.handle_native_fixture(&delivery, &input.registration).await;
+
+    let reservation = core.native_settlement_reservation(&input.registration, &delivery.id);
+    let receipt = json!({
+        "process_id": std::process::id(),
+        "dispatch_count": native.calls.lock().unwrap().len(),
+        "has_saved_evidence": reservation.as_ref().is_some_and(|attempt| attempt.acceptance.is_some()),
+        "confirmed": reservation.as_ref().is_some_and(|attempt| attempt.confirmed),
+    });
+    writeln!(std::io::stdout().lock(), "CORE_JOINT_TRACE {receipt}").unwrap();
+}
