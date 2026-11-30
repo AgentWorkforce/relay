@@ -96,15 +96,79 @@ pub struct DeviceLogin {
     pub expires_at_ms: i64,
     /// Seconds between polls.
     pub interval: u64,
+    /// Whether Cloud accepted the start with a web session named in it, so a
+    /// Claude Code on the web session with that id may approve this code
+    /// itself (`approve_relay_device`).
+    web_session_bound: bool,
 }
 
-fn device_start_body(desktop: Option<(&str, &Secret)>) -> Value {
-    match desktop {
+/// What a device sign-in may name when it starts, beyond the client: the
+/// Claude Code on the web session it runs in (`CLAUDE_CODE_REMOTE_SESSION_ID`,
+/// `cse_...`), so that session may approve its own code, and the workspace it
+/// wants. Neither grants anything by itself. A value that is not well formed
+/// is left out of the request rather than refused, so a stray environment
+/// value never stops a sign-in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceStartBinding {
+    pub web_session_id: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+impl DeviceStartBinding {
+    /// The fields a start sends: only the well-formed ones.
+    fn fields(&self) -> (Option<String>, Option<String>) {
+        (
+            self.web_session_id
+                .as_deref()
+                .and_then(valid_web_session_id),
+            self.workspace_id.as_deref().and_then(valid_workspace_id),
+        )
+    }
+
+    /// Whether a start would name a web session.
+    pub fn names_web_session(&self) -> bool {
+        self.fields().0.is_some()
+    }
+}
+
+/// A Claude Code on the web session id as Cloud accepts it:
+/// `^cse_[A-Za-z0-9]{8,64}$`, after trimming.
+pub fn valid_web_session_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    let rest = value.strip_prefix("cse_")?;
+    ((8..=64).contains(&rest.len()) && rest.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| value.to_string())
+}
+
+/// A workspace id as Cloud accepts it: a UUID in its 8-4-4-4-12 hex form.
+pub fn valid_workspace_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    let groups: Vec<&str> = value.split('-').collect();
+    (groups.len() == 5
+        && groups.iter().zip([8, 4, 4, 4, 12]).all(|(group, length)| {
+            group.len() == length && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }))
+    .then(|| value.to_string())
+}
+
+fn device_start_body(
+    desktop: Option<(&str, &Secret)>,
+    web_session_id: Option<&str>,
+    workspace_id: Option<&str>,
+) -> Value {
+    let mut body = match desktop {
         Some((host_name, verifier)) => json!({ "client_name": client_name(),
             "desktop_code_challenge": base64_url(&Sha256::digest(verifier.expose().as_bytes())),
             "desktop_code_challenge_method": "S256", "desktop_host_name": host_name }),
         None => json!({ "client_name": client_name() }),
+    };
+    if let Some(id) = web_session_id {
+        body["web_session_id"] = json!(id);
     }
+    if let Some(id) = workspace_id {
+        body["workspace_id"] = json!(id);
+    }
+    body
 }
 
 fn device_poll_body(device_code: &Secret, verifier: Option<&Secret>) -> Value {
@@ -125,6 +189,19 @@ impl DeviceLogin {
         site_url: &str,
         desktop_host: Option<&str>,
     ) -> Result<DeviceLogin, LoginError> {
+        Self::begin_with(site_url, desktop_host, &DeviceStartBinding::default()).await
+    }
+
+    /// `begin`, naming `binding`'s well-formed fields in the start. Cloud
+    /// that does not know them ignores them. One that refuses the start
+    /// because of them (400) gets the same start again without them, so the
+    /// binding can only add to a sign-in, never break it;
+    /// `web_session_bound` tells which happened.
+    pub async fn begin_with(
+        site_url: &str,
+        desktop_host: Option<&str>,
+        binding: &DeviceStartBinding,
+    ) -> Result<DeviceLogin, LoginError> {
         let site = validated_base_url(site_url).ok_or_else(|| {
             LoginError::error("The Agent Relay site is not a trusted https origin.")
         })?;
@@ -139,17 +216,29 @@ impl DeviceLogin {
             None => None,
         };
         let desktop_host = desktop_host.as_deref();
-        let answer = cloud_http::send(
-            "POST",
-            format!("{}/auth/device/start", api_base(&site)),
-            None,
-            Some(device_start_body(
-                desktop_host.map(|host| (host, &verifier)),
-            )),
-            Duration::from_secs(30),
-        )
-        .await
-        .map_err(|_| LoginError::error("Could not reach Agent Relay Cloud."))?;
+        let (web_session_id, workspace_id) = binding.fields();
+        let bound = web_session_id.is_some() || workspace_id.is_some();
+        let start = |bind: bool| {
+            cloud_http::send(
+                "POST",
+                format!("{}/auth/device/start", api_base(&site)),
+                None,
+                Some(device_start_body(
+                    desktop_host.map(|host| (host, &verifier)),
+                    web_session_id.as_deref().filter(|_| bind),
+                    workspace_id.as_deref().filter(|_| bind),
+                )),
+                Duration::from_secs(30),
+            )
+        };
+        let unreachable =
+            |_: cloud_http::Unreachable| LoginError::error("Could not reach Agent Relay Cloud.");
+        let mut answer = start(bound).await.map_err(unreachable)?;
+        let mut web_session_bound = web_session_id.is_some();
+        if bound && answer.status == 400 {
+            answer = start(false).await.map_err(unreachable)?;
+            web_session_bound = false;
+        }
         let grant = inner(&answer.body);
         let unsafe_start =
             || LoginError::error("Agent Relay Cloud did not start a safe device login.");
@@ -179,7 +268,16 @@ impl DeviceLogin {
             user_code: text(grant, "user_code"),
             expires_at_ms: crate::relay::state::now_ms() + seconds * 1000,
             interval: grant["interval"].as_u64().unwrap_or(5).clamp(1, 60),
+            web_session_bound,
         })
+    }
+
+    /// Whether this sign-in's start named a web session and Cloud took it:
+    /// that session may then approve the code itself. Cloud that predates
+    /// the binding takes the start and ignores the name, so this says what
+    /// was sent and accepted, not that approval from the session will work.
+    pub fn web_session_bound(&self) -> bool {
+        self.web_session_bound
     }
 
     /// What the person needs to approve this computer.
@@ -190,6 +288,7 @@ impl DeviceLogin {
             user_code: self.user_code.clone(),
             expires_at: Some(iso(self.expires_at_ms)),
             interval: Some(self.interval),
+            web_session_bound: self.web_session_bound,
         }
     }
 
@@ -291,7 +390,7 @@ mod tests {
     #[test]
     fn device_proof_keeps_the_verifier_local_until_poll() {
         let verifier = Secret::new(base64_url(&[7u8; 32]));
-        let start = device_start_body(Some(("test-mini", &verifier)));
+        let start = device_start_body(Some(("test-mini", &verifier)), None, None);
         assert_eq!(start["desktop_code_challenge_method"], "S256");
         assert_eq!(start["desktop_host_name"], "test-mini");
         assert_eq!(
@@ -309,11 +408,210 @@ mod tests {
 
     #[test]
     fn a_sign_in_that_is_not_the_desktop_carries_no_desktop_proof() {
-        let start = device_start_body(None);
+        let start = device_start_body(None, None, None);
         assert!(start.get("desktop_code_challenge").is_none());
         assert!(start.get("desktop_host_name").is_none());
         let poll = device_poll_body(&Secret::new(String::from("synthetic-device-code")), None);
         assert!(poll.get("desktop_code_verifier").is_none());
+    }
+
+    const SESSION: &str = "cse_01ABCDEFghijkl";
+    const WORKSPACE: &str = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+    #[test]
+    fn web_session_ids_are_checked_as_cloud_checks_them() {
+        assert_eq!(valid_web_session_id(SESSION).as_deref(), Some(SESSION));
+        assert_eq!(
+            valid_web_session_id(&format!(" {SESSION}\n")).as_deref(),
+            Some(SESSION)
+        );
+        assert!(valid_web_session_id("cse_1234567").is_none());
+        assert!(valid_web_session_id(&format!("cse_{}", "a".repeat(64))).is_some());
+        assert!(valid_web_session_id(&format!("cse_{}", "a".repeat(65))).is_none());
+        assert!(valid_web_session_id("session_01ABCDEFghijkl").is_none());
+        assert!(valid_web_session_id("cse_01ABCDEF-ghijkl").is_none());
+        assert!(valid_web_session_id("cse_01ABCDEFghijklé").is_none());
+        assert!(valid_web_session_id("").is_none());
+        assert_eq!(valid_workspace_id(WORKSPACE).as_deref(), Some(WORKSPACE));
+        assert!(valid_workspace_id(&WORKSPACE.to_uppercase()).is_some());
+        assert!(valid_workspace_id("6f1c2a3b4d5e4f608a7b9c0d1e2f3a4b").is_none());
+        assert!(valid_workspace_id("6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4").is_none());
+        assert!(valid_workspace_id("6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4g").is_none());
+    }
+
+    #[test]
+    fn a_start_names_only_well_formed_binding_fields() {
+        let binding = DeviceStartBinding {
+            web_session_id: Some(SESSION.into()),
+            workspace_id: Some(WORKSPACE.into()),
+        };
+        assert!(binding.names_web_session());
+        let (session, workspace) = binding.fields();
+        let start = device_start_body(None, session.as_deref(), workspace.as_deref());
+        assert_eq!(start["web_session_id"], SESSION);
+        assert_eq!(start["workspace_id"], WORKSPACE);
+        assert_eq!(start["client_name"], client_name());
+
+        let malformed = DeviceStartBinding {
+            web_session_id: Some("session_123".into()),
+            workspace_id: Some("not-a-workspace".into()),
+        };
+        assert!(!malformed.names_web_session());
+        assert_eq!(malformed.fields(), (None, None));
+        assert!(!DeviceStartBinding::default().names_web_session());
+    }
+
+    #[test]
+    fn an_unbound_start_is_the_body_older_cloud_always_got() {
+        let verifier = Secret::new(base64_url(&[7u8; 32]));
+        for desktop in [None, Some(("test-mini", &verifier))] {
+            let start = device_start_body(desktop, None, None);
+            assert!(start.get("web_session_id").is_none());
+            assert!(start.get("workspace_id").is_none());
+        }
+        assert_eq!(
+            device_start_body(None, None, None),
+            json!({ "client_name": client_name() })
+        );
+    }
+
+    /// A Cloud on loopback answering each device start with `statuses` in
+    /// turn; it hands back the start bodies it read.
+    fn cloud(statuses: Vec<u16>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        let link = format!("{site}/cloud/device");
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for status in statuses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut length = 0;
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                assert!(line.starts_with("POST /cloud/api/v1/auth/device/start "));
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                bodies.push(serde_json::from_slice::<Value>(&body).unwrap());
+                drop(reader);
+                let reply = if status == 201 {
+                    json!({ "device_code": "synthetic-device-code", "user_code": "ABCD-EFGH",
+                        "verification_uri": link,
+                        "verification_uri_complete": format!("{link}?user_code=ABCD-EFGH"),
+                        "expires_in": 600, "interval": 5 })
+                } else {
+                    json!({ "error": "invalid_request" })
+                }
+                .to_string();
+                let reason = if status == 201 {
+                    "Created"
+                } else {
+                    "Bad Request"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            bodies
+        });
+        (site, server)
+    }
+
+    #[tokio::test]
+    async fn a_bound_start_names_the_web_session_and_workspace() {
+        let (site, server) = cloud(vec![201]);
+        let login = DeviceLogin::begin_with(
+            &site,
+            Some("test-mini"),
+            &DeviceStartBinding {
+                web_session_id: Some(SESSION.into()),
+                workspace_id: Some(WORKSPACE.into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(login.web_session_bound());
+        assert_eq!(login.user_code.as_deref(), Some("ABCD-EFGH"));
+        let link = serde_json::to_value(login.public()).unwrap();
+        assert_eq!(link["web_session_bound"], true);
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["web_session_id"], SESSION);
+        assert_eq!(bodies[0]["workspace_id"], WORKSPACE);
+        assert_eq!(bodies[0]["desktop_host_name"], "test-mini");
+    }
+
+    #[tokio::test]
+    async fn begin_sends_no_binding() {
+        let (site, server) = cloud(vec![201]);
+        let login = DeviceLogin::begin(&site, None).await.unwrap();
+        assert!(!login.web_session_bound());
+        // The link reads as it always did: no new key for an unbound sign-in.
+        let link = serde_json::to_value(login.public()).unwrap();
+        assert!(link.get("web_session_bound").is_none());
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies, vec![json!({ "client_name": client_name() })]);
+    }
+
+    #[tokio::test]
+    async fn a_cloud_that_refuses_the_binding_gets_the_start_without_it() {
+        let (site, server) = cloud(vec![400, 201]);
+        let login = DeviceLogin::begin_with(
+            &site,
+            None,
+            &DeviceStartBinding {
+                web_session_id: Some(SESSION.into()),
+                workspace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!login.web_session_bound());
+        assert_eq!(login.user_code.as_deref(), Some("ABCD-EFGH"));
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["web_session_id"], SESSION);
+        assert_eq!(bodies[1], json!({ "client_name": client_name() }));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_web_session_is_left_out_not_refused() {
+        let (site, server) = cloud(vec![201]);
+        let login = DeviceLogin::begin_with(
+            &site,
+            None,
+            &DeviceStartBinding {
+                web_session_id: Some("session_not_cse".into()),
+                workspace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!login.web_session_bound());
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies, vec![json!({ "client_name": client_name() })]);
+    }
+
+    #[tokio::test]
+    async fn an_unbound_start_refused_is_not_retried() {
+        let (site, server) = cloud(vec![400]);
+        assert!(DeviceLogin::begin(&site, None).await.is_err());
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[test]
