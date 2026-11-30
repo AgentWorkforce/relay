@@ -4916,9 +4916,7 @@ async fn codex_without_a_socket_hint_keeps_its_existing_reply_routes() {
 
 #[tokio::test]
 async fn codex_native_replies_use_the_registered_sessions_socket_once() {
-    use agent_relay_node::relay::{
-        delivery::policy::MessageRef, hosted_mcp::McpAccess, outbound::reply_hint,
-    };
+    use agent_relay_node::relay::{delivery::policy::MessageRef, hosted_mcp::McpAccess};
 
     let h = Harness::start().await;
     let alice = h.fake.seed_agent("alice", "agent", json!({}));
@@ -4941,23 +4939,39 @@ async fn codex_native_replies_use_the_registered_sessions_socket_once() {
     {
         h.register(IN_CODEX, registration).await;
         assert_eq!(h.core.relay_mcp_access(&target), access);
+        h.core
+            .set_reply_setting("codex-api", Some(true))
+            .await
+            .unwrap();
         let (delivery, parent) = h.fake.send_dm("alice", "codex-api", "One reply, please.");
         eventually("delivered to codex", || acked(&h, &delivery)).await;
         let injected = h.injector.injected();
         assert_eq!(injected.len(), i + 1);
         assert_eq!(injected[i].target, target);
         assert_eq!(injected[i].message_id, parent);
-        let hint = reply_hint(
-            &h.relay_socket,
-            None,
-            Some(&alice.address),
-            &parent,
-            SessionKind::Codex,
-            false,
-        )
-        .unwrap();
         let text = &injected[i].text;
-        assert!(text.contains(&hint), "{text}");
+        // The injector reports needs_probe=false, as for a resumed Codex
+        // chat. The reply must still use the existing sandbox-allowed client.
+        let command = text
+            .lines()
+            .find_map(|line| line.strip_prefix("[reply: ")?.strip_suffix(']'))
+            .unwrap();
+        let args = shell_words::split(command).unwrap();
+        assert_eq!(
+            args[1..],
+            [
+                "send",
+                "--socket",
+                h.relay_socket.to_str().unwrap(),
+                "--address",
+                &alice.address,
+                "--reply-to",
+                &parent,
+                "--body",
+                "your reply",
+            ],
+            "{text}"
+        );
         assert!(!text.contains("send_relay_message"), "{text}");
         assert!(!text.contains("[without those tools:"), "{text}");
         assert!(
@@ -4966,6 +4980,22 @@ async fn codex_native_replies_use_the_registered_sessions_socket_once() {
         );
         assert!(text.contains("Never retry through another Agent Relay route."));
 
+        let codex = h.fake.agent("codex-api").unwrap();
+        let automatic_claim = || {
+            h.core.store.read(|store| {
+                store
+                    .replies
+                    .iter()
+                    .flatten()
+                    .find(|reply| reply.agent_id == codex.id && reply.message_id == parent)
+                    .map(|reply| reply.claimed == Some(true))
+            })
+        };
+        assert_eq!(
+            automatic_claim(),
+            Some(false),
+            "the automatic answer is queued"
+        );
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("address", &alice.address)
             .append_pair("reply_to", &parent)
@@ -4985,8 +5015,15 @@ async fn codex_native_replies_use_the_registered_sessions_socket_once() {
             .fake
             .calls("POST", &format!("/v1/messages/{parent}/replies"));
         assert_eq!(calls.len(), 1);
-        let token = h.fake.agent("codex-api").unwrap().token;
-        assert_eq!(calls[0].authorization, Some(format!("Bearer {token}")));
+        assert_eq!(
+            calls[0].authorization,
+            Some(format!("Bearer {}", codex.token))
+        );
+        assert_eq!(
+            automatic_claim(),
+            Some(true),
+            "the manual reply claimed the answer"
+        );
         assert_eq!(calls[0].body["text"], "One reply from the Codex chat.");
         let messages = h.fake.messages();
         let reply = messages
