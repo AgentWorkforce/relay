@@ -83,10 +83,36 @@ pub struct HarnessUsage {
 impl HarnessUsage {
     /// The bounded wire form, judged against `now`.
     pub fn to_json(&self, now: DateTime<Utc>) -> Value {
-        let windows: Vec<BoundedWindow> = self
+        // Every readable window counts towards the summary; only the list
+        // sent is bounded.
+        let valid: Vec<&UsageWindow> = self
             .windows
             .iter()
             .filter(|window| window.used_percent.is_finite() && !window.window.trim().is_empty())
+            .collect();
+        // A window whose reset has passed since the reading starts over: it
+        // limits nothing and counts as unused until the next reading. Judged
+        // on the reading itself, never on the rounded number sent.
+        let current = |window: &UsageWindow| match window.resets_at {
+            Some(at) if at <= now => 0.0,
+            _ => window.used_percent.clamp(0.0, 100.0),
+        };
+        let limiting = |window: &UsageWindow| current(window) >= 100.0;
+        let used_percent = valid
+            .iter()
+            .map(|window| current(window))
+            .fold(None, |max: Option<f64>, used| {
+                Some(max.map_or(used, |m: f64| m.max(used)))
+            })
+            .map(percent);
+        let exhausted = valid.iter().any(|window| limiting(window));
+        let limited_until = valid
+            .iter()
+            .filter(|window| limiting(window))
+            .filter_map(|window| window.resets_at)
+            .max();
+        let windows: Vec<BoundedWindow> = valid
+            .iter()
             .take(MAX_WINDOWS)
             .map(|window| {
                 (
@@ -97,28 +123,6 @@ impl HarnessUsage {
                 )
             })
             .collect();
-        // A window whose reset has passed since the reading starts over: it
-        // limits nothing and counts as unused until the next reading.
-        let current = |used: f64, resets_at: Option<DateTime<Utc>>| match resets_at {
-            Some(at) if at <= now => 0.0,
-            _ => used,
-        };
-        let limiting =
-            |used: f64, resets_at: Option<DateTime<Utc>>| current(used, resets_at) >= 100.0;
-        let used_percent = windows
-            .iter()
-            .map(|(_, used, resets_at, _)| current(*used, *resets_at))
-            .fold(None, |max: Option<f64>, used| {
-                Some(max.map_or(used, |m: f64| m.max(used)))
-            });
-        let exhausted = windows
-            .iter()
-            .any(|(_, used, resets_at, _)| limiting(*used, *resets_at));
-        let limited_until = windows
-            .iter()
-            .filter(|(_, used, resets_at, _)| limiting(*used, *resets_at))
-            .filter_map(|(_, _, resets_at, _)| *resets_at)
-            .max();
         let mut out = Map::new();
         out.insert("observed_at".into(), json!(self.observed_at.map(iso)));
         out.insert("source".into(), json!(bounded(&self.source, MAX_LABEL)));
@@ -163,9 +167,16 @@ fn iso(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// 0 to 100, to one decimal place.
+/// 0 to 100, to one decimal place. Only a window that is used up reads
+/// 100: anything short of it stays at most 99.9 once rounded.
 fn percent(used: f64) -> f64 {
-    (used.clamp(0.0, 100.0) * 10.0).round() / 10.0
+    let used = used.clamp(0.0, 100.0);
+    let rounded = (used * 10.0).round() / 10.0;
+    if used < 100.0 {
+        rounded.min(99.9)
+    } else {
+        rounded
+    }
 }
 
 fn bounded(text: &str, max: usize) -> String {
@@ -234,6 +245,31 @@ mod tests {
         assert_eq!(json["exhausted"], false);
         assert_eq!(json["limited_until"], Value::Null);
         assert_eq!(json["used_percent"], 40.0);
+    }
+
+    #[test]
+    fn nearly_full_is_not_used_up_and_a_seventh_window_still_counts() {
+        let nearly = HarnessUsage {
+            windows: vec![window("weekly", 99.96, Some(at(20)))],
+            ..HarnessUsage::default()
+        }
+        .to_json(at(10));
+        assert_eq!(nearly["exhausted"], false);
+        assert_eq!(nearly["limited_until"], Value::Null);
+        assert_eq!(nearly["used_percent"], 99.9);
+        assert_eq!(nearly["windows"][0]["used_percent"], 99.9);
+        let seventh = HarnessUsage {
+            windows: (0..MAX_WINDOWS)
+                .map(|i| window(&format!("w{i}"), 10.0, Some(at(20))))
+                .chain([window("weekly_opus", 100.0, Some(at(22)))])
+                .collect(),
+            ..HarnessUsage::default()
+        }
+        .to_json(at(10));
+        assert_eq!(seventh["windows"].as_array().unwrap().len(), MAX_WINDOWS);
+        assert_eq!(seventh["exhausted"], true);
+        assert_eq!(seventh["used_percent"], 100.0);
+        assert_eq!(seventh["limited_until"], "2026-11-30T22:00:00Z");
     }
 
     #[test]
