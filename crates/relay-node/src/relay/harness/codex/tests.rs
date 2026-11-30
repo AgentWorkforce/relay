@@ -565,7 +565,7 @@ fn a_follow_up_waits_while_the_rollout_cannot_be_read() {
 #[test]
 fn a_follow_up_proxies_with_the_managed_package_not_a_terminal_codex() {
     // Delivery claims are process-wide, even when the test homes differ.
-    let thread = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7c";
+    let thread = "c3190443-1e47-4778-b902-81ef4a16e450";
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
     let mut codex = config(home);
