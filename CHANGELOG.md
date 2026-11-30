@@ -5,7 +5,11 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Patch]
+## [Unreleased - Minor]
+
+### Added
+
+- `agent-relay-node`: a spawn node can advertise how much of each harness's subscription this computer's login has left, so an agent choosing where to spawn can pass over a computer whose Claude or Codex plan is used up and pick one with room. The host supplies the readings through a new plugin, `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`); the core reads no credential and calls no vendor. Each heartbeat puts the harness's latest reading under `metadata.live.usage` of its `spawn:<harness>` capability: each limit window's percent used and reset time, the fullest window (`used_percent`), whether one window is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque account id (never an email address) and when it was read. A window whose reset has passed counts as unused. A failed reading says so in `error`, and a harness with no reading carries no `usage`, so unknown is never advertised as unused. Readings are bounded (six windows, short labels) to keep heartbeats small. Without the plugin nothing changes.
 
 ### Fixed
 
