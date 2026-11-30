@@ -1036,6 +1036,9 @@ pub struct Store {
     /// None means an older store writer omitted the journal.
     #[serde(rename = "pendingNativeSettlements", default, skip_serializing_if = "Option::is_none")]
     pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
+    /// Append-only host observations. Legacy store writers can omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_records: Option<ingress_records::IngressRecords>,
     /// The organization's workspace policy for this computer's settings,
     /// as the account last gave it, and the defaults it already applied
     /// (`relay::settings_policy`). Kept so a locked setting stays locked
@@ -1105,6 +1108,7 @@ pub use activation_failures::{ActivationFailure, PublishedJournal, AUTO_ACTIVATI
 mod activation_failures;
 mod archives;
 mod merge_helpers;
+pub mod ingress_records;
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
 /// superseded key, the origin it was found at, and the workspace id the
@@ -2611,5 +2615,3 @@ pub mod session_refresh;
 
 #[cfg(test)]
 mod tests;
-
-pub mod ingress_records;
