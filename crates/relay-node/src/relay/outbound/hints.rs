@@ -135,7 +135,7 @@ pub(crate) fn curl_hint(parts: &[&str], kind: SessionKind) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     if preserve_shell {
-        // Zsh can exec the final curl even after running earlier commands.
+        // Bash and zsh can exec the final curl after running earlier commands.
         // The eval builtin keeps that shell and its full script visible to
         // the shared Codex witness. It runs one generated command whose
         // arguments are already quoted, with curl's stdin, stdout and status.
@@ -168,6 +168,44 @@ fn linux_codex_curl_hints_keep_stdio_status_and_argument_quoting() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!("{argument}\nreply from stdin\n")
+    );
+    assert_eq!(output.status.code(), Some(7));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_codex_curl_hint_keeps_bash_script_after_command_substitution() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let curl = dir.path().join("curl");
+    fs::write(
+        &curl,
+        r#"#!/usr/bin/env bash
+readarray -d '' -t parent_argv < "/proc/$PPID/cmdline"
+printf '%s\0' "${parent_argv[-1]}" "$@"
+exit 7
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&curl, Permissions::from_mode(0o700)).unwrap();
+    let body = "patch line one\npatch line two";
+    let hint = curl_hint(
+        &[curl.to_str().unwrap(), "--data-binary", body],
+        SessionKind::Codex,
+    );
+    let script =
+        format!("prepared=$(printf '%s' ready)\n[[ $prepared == ready ]] || exit 3\n{hint}");
+    let output = Command::new("bash")
+        .args(["--noprofile", "--norc", "-c", &script])
+        .env_remove("BASH_ENV")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{script}\0--data-binary\0{body}\0")
     );
     assert_eq!(output.status.code(), Some(7));
 }
