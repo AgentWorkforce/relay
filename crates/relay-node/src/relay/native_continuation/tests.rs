@@ -66,6 +66,7 @@ struct Native {
     ready: AtomicBool,
     receipts: AtomicBool,
     busy: AtomicBool,
+    refuse: AtomicBool,
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -107,6 +108,9 @@ impl Injector for Native {
     ) -> InjectOutcome {
         if self.busy.load(Ordering::SeqCst) {
             return InjectOutcome::Waiting("busy before submission".into());
+        }
+        if self.refuse.load(Ordering::SeqCst) {
+            return InjectOutcome::Refused("original window changed before submission".into());
         }
         let outcome = self.inject_native(registration, route, text, admit);
         if outcome == InjectOutcome::Delivered {
@@ -637,6 +641,58 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
     let writes = server.calls("POST", &format!("/v1/deliveries/{delivery_id}/settle"));
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].body["turn_id"], "turn-fixture");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_settlement_definite_refusal_reaches_terminal_failure_without_ack() {
+    native_settlement_terminal_before_submission(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_settlement_opt_out_cancels_a_proven_busy_request_without_ack() {
+    native_settlement_terminal_before_submission(true).await;
+}
+
+#[cfg(unix)]
+async fn native_settlement_terminal_before_submission(opt_out: bool) {
+    let (_home, server, core, native, registration, mut delivery, _cloud) = fixture().await;
+    core.store
+        .update(|store| store.mobile_native_continuation = Some(true))
+        .unwrap();
+    server.set_native_settlement(true);
+    let (id, message_id) = server.send_dm("owner", "native", "original");
+    delivery.id = id.clone();
+    delivery.message_id = message_id;
+    native.receipts.store(true, Ordering::SeqCst);
+    native.busy.store(true, Ordering::SeqCst);
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert!(core.native_settlement_reservation(&registration, &id).unwrap().ready_to_submit);
+
+    if opt_out {
+        core.store
+            .update(|store| store.mobile_native_continuation = Some(false))
+            .unwrap();
+    } else {
+        native.refuse.store(true, Ordering::SeqCst);
+    }
+    native.busy.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.delivery_state(&id).unwrap().state == "queued" {
+            core.handle_native_fixture(&delivery, &registration).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert_eq!(server.delivery_state(&id).unwrap().state, "failed");
+    assert!(core.native_settlement_reservation(&registration, &id).is_none());
+    for action in ["ack", "settle"] {
+        assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
+    }
 }
 
 #[cfg(unix)]

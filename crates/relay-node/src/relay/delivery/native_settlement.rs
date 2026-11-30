@@ -180,6 +180,41 @@ mod tests {
     }
 
     #[test]
+    fn native_settlement_pre_submit_and_safe_wait_save_failures_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture-store.json");
+        let handle = crate::relay::store::StoreHandle::open(path.clone(), "fixture");
+        let mut reservation = attempt();
+        reservation.acceptance = None;
+
+        // A directory at the file path makes atomic publication fail without
+        // changing permissions or requiring a non-root test process.
+        std::fs::create_dir(&path).unwrap();
+        assert!(handle.update(|store| store.record_native_settlement(reservation.clone())).is_err());
+        assert!(handle.read(|store| store.pending_native_settlements.is_none()));
+        std::fs::remove_dir(&path).unwrap();
+        assert!(handle.update(|store| store.record_native_settlement(reservation.clone())).unwrap());
+
+        let backup = dir.path().join("fixture-store.saved");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(handle.remember(|store| {
+            store.pending_native_settlements.as_mut().unwrap()[0].ready_to_submit = true;
+        }).is_err());
+        assert!(handle.read(|store| {
+            store.pending_native_settlements.as_ref().unwrap()[0].ready_to_submit
+        }));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, &path).unwrap();
+
+        assert!(handle.update(|store| store.record_native_settlement(reservation.clone())).unwrap());
+        let mut file = crate::relay::store::StoreFile::new(path, "fixture");
+        let (reopened, error) = file.load();
+        assert!(error.is_none());
+        assert_eq!(reopened.pending_native_settlements, Some(vec![reservation]));
+    }
+
+    #[test]
     fn native_settlement_requires_canonical_confirmation() {
         let attempt = attempt();
         let mut record = serde_json::to_value(&attempt.acceptance).unwrap();
