@@ -763,10 +763,25 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     let (id, message_id) = server.send_dm("owner", "native", "original");
     delivery.id = id.clone();
     delivery.message_id = message_id;
+    delivery.created_at_ms = Some(1_796_040_000_000);
     native.receipts.store(true, Ordering::SeqCst);
     native.busy.store(true, Ordering::SeqCst);
     core.handle_native_fixture(&delivery, &registration).await;
     assert!(core.native_settlement_reservation(&registration, &id).unwrap().ready_to_submit);
+
+    let (later_id, later_message) = server.send_dm("owner", "native", "later message");
+    let mut later = delivery.clone();
+    later.id = later_id.clone();
+    later.message_id = later_message.clone();
+    later.text = Some("later message".into());
+    later.created_at_ms = Some(1_796_040_001_000);
+    native.busy.store(false, Ordering::SeqCst);
+    core.handle_native_fixture(&later, &registration).await;
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert_eq!(server.delivery_state(&later_id).unwrap().state, "queued");
+    for action in ["ack", "fail", "settle"] {
+        assert!(server.calls("POST", &format!("/v1/deliveries/{later_id}/{action}")).is_empty());
+    }
 
     if opt_out {
         core.store
@@ -792,19 +807,21 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
         assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
     }
 
-    let (later_id, later_message) = server.send_dm("owner", "native", "later message");
-    delivery.id = later_id.clone();
-    delivery.message_id = later_message.clone();
-    delivery.text = Some("later message".into());
     if opt_out {
         *native.allowed_peer.lock().unwrap() = Some(later_message);
     } else {
         native.refuse.store(false, Ordering::SeqCst);
     }
-    core.handle_native_fixture(&delivery, &registration).await;
     let expected = if opt_out { "acked" } else { "settled" };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.delivery_state(&later_id).unwrap().state == "queued" {
+            core.handle_native_fixture(&later, &registration).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(server.delivery_state(&later_id).unwrap().state, expected);
-
 }
 
 #[cfg(unix)]
