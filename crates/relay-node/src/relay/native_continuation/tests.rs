@@ -705,9 +705,11 @@ async fn native_capability_refresh_is_background_bounded_and_single_flight() {
 #[tokio::test]
 #[ignore = "requires the isolated joint-trace coordinator and loopback engine"]
 async fn native_settlement_joint_trace_child() {
-    use std::io::{BufRead, Write};
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
 
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Input {
         home: std::path::PathBuf,
         engine: String,
@@ -718,10 +720,16 @@ async fn native_settlement_joint_trace_child() {
         delivery: Value,
         #[serde(default)]
         reconcile_only: bool,
+        expected_evidence_fingerprint: Option<String>,
     }
 
-    let line = std::io::stdin().lock().lines().next().unwrap().unwrap();
-    let input: Input = serde_json::from_str(&line).expect("invalid joint-trace fixture input");
+    const MAX_INPUT: u64 = 64 * 1024;
+    let mut frame = Vec::new();
+    std::io::stdin().lock().take(MAX_INPUT + 1).read_to_end(&mut frame).unwrap();
+    assert!(frame.len() as u64 <= MAX_INPUT && frame.last() == Some(&b'\n'));
+    frame.pop();
+    assert!(!frame.contains(&b'\n'), "expected exactly one fixture frame");
+    let input: Input = serde_json::from_slice(&frame).expect("invalid joint-trace fixture input");
     let engine = url::Url::parse(&input.engine).expect("invalid isolated fixture origin");
     assert_eq!(engine.scheme(), "http");
     assert_eq!(engine.host_str(), Some("127.0.0.1"));
@@ -730,16 +738,81 @@ async fn native_settlement_joint_trace_child() {
     assert!(engine.username().is_empty() && engine.password().is_none());
     assert!(engine.query().is_none() && engine.fragment().is_none());
     assert_eq!(input.engine, input.registration.base_url);
-    assert!(input.home.join("joint-trace-fixture").is_file());
+    let home = std::fs::symlink_metadata(&input.home).expect("fixture home required");
+    assert!(home.is_dir());
+    assert_eq!(input.home.canonicalize().unwrap(), input.home);
+    assert!(crate::platform::fs::owned_by_current_user(&home));
+    assert!(crate::platform::fs::private_to_owner(&home, 0o077));
+    let marker = std::fs::symlink_metadata(input.home.join("joint-trace-fixture")).unwrap();
+    assert!(marker.is_file() && crate::platform::fs::owned_by_current_user(&marker));
     let delivery = Delivery::from_queue_item(&input.delivery).expect("invalid fixture delivery");
     assert_eq!(delivery.sender_id.as_deref(), Some(input.owner_id.as_str()));
+
+    let manifest = json!({
+        "version": 1,
+        "engine": input.engine,
+        "owner_id": input.owner_id,
+        "recipient_id": input.registration.agent_id,
+        "session_id": input.registration.target.id,
+        "delivery_id": delivery.id,
+        "message_id": delivery.message_id,
+    });
+    let manifest_path = input.home.join("joint-trace-manifest.json");
+    let app_data = input.home.join("app-data");
+    let fingerprint = |attempt: &crate::relay::store::PendingNativeSettlement| {
+        let evidence = attempt.acceptance.as_ref().expect("exact fixture evidence required");
+        assert_eq!(attempt.base_url, input.engine);
+        assert_eq!(attempt.recipient_id, input.registration.agent_id);
+        assert_eq!(attempt.delivery_id, delivery.id);
+        assert_eq!(attempt.session_id, input.registration.target.id);
+        assert_eq!(attempt.message_id, delivery.message_id);
+        assert_eq!(evidence.message_id, delivery.message_id);
+        assert_eq!(evidence.session_id, input.registration.target.id);
+        assert_eq!(evidence.adapter, "codex");
+        assert_eq!(evidence.turn_id.as_deref(), Some("turn-fixture"));
+        format!("{:x}", Sha256::digest(serde_json::to_vec(evidence).unwrap()))
+    };
+    if input.reconcile_only {
+        assert!(std::fs::symlink_metadata(&manifest_path).unwrap().is_file());
+        let prior: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(prior, manifest);
+        let app_metadata = std::fs::symlink_metadata(&app_data).unwrap();
+        assert!(app_metadata.is_dir() && crate::platform::fs::owned_by_current_user(&app_metadata));
+        for entry in std::fs::read_dir(&app_data).unwrap() {
+            let entry = entry.unwrap();
+            assert!(!entry.file_type().unwrap().is_symlink());
+        }
+        let store_path = app_data.join(crate::relay::app_store::STORE_FILE);
+        assert!(std::fs::symlink_metadata(&store_path).unwrap().is_file());
+        let store: crate::relay::store::Store =
+            serde_json::from_slice(&std::fs::read(store_path).unwrap()).unwrap();
+        assert!(store.registrations.as_slice() == std::slice::from_ref(&input.registration));
+        assert_eq!(store.tokens.len(), 1);
+        assert!(store.tokens.get(&input.registration.name).is_some_and(|token| {
+            token.expose() == input.recipient_token
+        }));
+        let saved_workspace = store.cloud.as_ref().expect("fixture workspace required");
+        assert_eq!(saved_workspace.base_url, input.engine);
+        assert!(saved_workspace.key.expose() == input.workspace_key);
+        let attempts = store.pending_native_settlements.as_deref().unwrap_or_default();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            input.expected_evidence_fingerprint.as_deref(),
+            Some(fingerprint(&attempts[0]).as_str())
+        );
+    } else {
+        assert!(input.expected_evidence_fingerprint.is_none());
+        assert!(std::fs::symlink_metadata(&app_data).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path).unwrap();
+        file.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
 
     let native = Arc::new(Native::default());
     native.ready.store(true, Ordering::SeqCst);
     native.receipts.store(true, Ordering::SeqCst);
     let cloud = Arc::new(SignedIn {
         base: input.engine.clone(),
-        owner: input.owner_id,
+        owner: input.owner_id.clone(),
         user: Mutex::new(Some("joint-trace-person".into())),
     });
     let (core, _) = Core::with_plugins(
@@ -754,12 +827,12 @@ async fn native_settlement_joint_trace_child() {
         core.store
             .update(|store| {
                 store.cloud = Some(CloudWorkspace {
-                    key: Secret::new(input.workspace_key),
-                    base_url: input.engine,
+                    key: Secret::new(input.workspace_key.clone()),
+                    base_url: input.engine.clone(),
                     ..Default::default()
                 });
                 store.mobile_native_continuation = Some(true);
-                store.add(input.registration.clone(), Secret::new(input.recipient_token));
+                store.add(input.registration.clone(), Secret::new(input.recipient_token.clone()));
             })
             .unwrap();
         std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
@@ -784,9 +857,12 @@ async fn native_settlement_joint_trace_child() {
     let reservation = core.native_settlement_reservation(&input.registration, &delivery.id);
     let receipt = json!({
         "process_id": std::process::id(),
+        "delivery_id": delivery.id,
+        "message_id": delivery.message_id,
+        "evidence_fingerprint": reservation.as_ref().filter(|attempt| attempt.acceptance.is_some()).map(fingerprint),
         "dispatch_count": native.calls.lock().unwrap().len(),
         "has_saved_evidence": reservation.as_ref().is_some_and(|attempt| attempt.acceptance.is_some()),
         "confirmed": reservation.as_ref().is_some_and(|attempt| attempt.confirmed),
     });
-    writeln!(std::io::stdout().lock(), "CORE_JOINT_TRACE {receipt}").unwrap();
+    writeln!(std::io::stdout().lock(), "\nCORE_JOINT_TRACE {receipt}").unwrap();
 }
