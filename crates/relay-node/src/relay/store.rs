@@ -2611,3 +2611,5 @@ pub mod session_refresh;
 
 #[cfg(test)]
 mod tests;
+
+pub mod ingress_records;
