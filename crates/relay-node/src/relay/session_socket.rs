@@ -113,7 +113,6 @@ fn private_hook_home(probe: &Path) -> Option<PathBuf> {
     let home = PathBuf::from(value["provider_home"].as_str()?);
     let relative = home.strip_prefix(data).ok()?;
     if !data.is_absolute()
-        || !probe.starts_with(data)
         || Build::of(data) != Build::Development
         || relative.as_os_str().is_empty()
         || !relative
@@ -124,6 +123,10 @@ fn private_hook_home(probe: &Path) -> Option<PathBuf> {
         return None;
     }
     let resolved_data = std::fs::canonicalize(data).ok()?;
+    let resolved_probe_directory = std::fs::canonicalize(probe.parent()?).ok()?;
+    if !resolved_probe_directory.starts_with(&resolved_data) {
+        return None;
+    }
     let resolved_home = std::fs::canonicalize(&home).ok()?;
     (resolved_home != resolved_data && resolved_home.starts_with(resolved_data)).then_some(home)
 }
@@ -507,6 +510,15 @@ mod tests {
         let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
         assert_eq!(target.home, clients);
         assert_eq!(target.socket.as_deref(), Some(dev.as_path()));
+        #[cfg(unix)]
+        {
+            let alias = fixture.root.path().join("alias");
+            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            let invoked = alias.join(probe.strip_prefix(&data).unwrap());
+            let target = provider_hook_target_at(&home, Some(&invoked), false).unwrap();
+            assert_eq!(target.home, clients);
+            assert_eq!(target.socket.as_deref(), Some(dev.as_path()));
+        }
         let production =
             provider_hook_target_at(&home, Some(&fixture.loose_probe()), false).unwrap();
         assert_eq!(production.home, home);
