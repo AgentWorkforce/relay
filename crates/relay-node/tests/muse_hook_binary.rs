@@ -291,7 +291,7 @@ async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
     assert_eq!(queue.lock().unwrap().reads, 1);
 
     let message = json!({
-        "id": "message-123", "delivery_id": "del_fixture", "from": "peer", "sender_id": "456",
+        "id": "message-123", "delivery_id": "del_fixture", "from": "peer", "sender_id": "456", "sender_proof": "fixture-proof",
         "text": "hello\nthere", "reason": "dm", "channel_id": null, "channel_name": null, "thread_id": null
     });
     queue.lock().unwrap().messages.push(message.clone());
@@ -303,6 +303,7 @@ async fn installed_hook_spools_on_push_and_restarts_without_replaying() {
     let record: Value = serde_json::from_slice(&taken.stdout).unwrap();
     assert_eq!(record["id"], "message-123");
     assert_eq!(record["text"], "hello\nthere");
+    assert_eq!(record["sender_proof"], "fixture-proof");
     assert_eq!(record["ref"].as_str().unwrap().len(), 12);
     assert_eq!(installed.tick(), SILENT);
     assert!(installed
