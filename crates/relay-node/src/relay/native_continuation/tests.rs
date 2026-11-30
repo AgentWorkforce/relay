@@ -61,6 +61,27 @@ impl Drop for ReleaseProbe {
     }
 }
 
+struct BlockFixtureStore {
+    path: std::path::PathBuf,
+    backup: std::path::PathBuf,
+}
+
+impl BlockFixtureStore {
+    fn new(path: std::path::PathBuf) -> Self {
+        let backup = path.with_extension("fixture-backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        Self { path, backup }
+    }
+}
+
+impl Drop for BlockFixtureStore {
+    fn drop(&mut self) {
+        std::fs::remove_dir(&self.path).expect("restore fixture store path");
+        std::fs::rename(&self.backup, &self.path).expect("restore fixture store file");
+    }
+}
+
 #[derive(Default)]
 struct Native {
     ready: AtomicBool,
@@ -68,6 +89,8 @@ struct Native {
     busy: AtomicBool,
     refuse: AtomicBool,
     allowed_peer: Mutex<Option<String>>,
+    busy_save_fault: Mutex<Option<std::path::PathBuf>>,
+    store_block: Mutex<Option<BlockFixtureStore>>,
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -111,6 +134,9 @@ impl Injector for Native {
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         if self.busy.load(Ordering::SeqCst) {
+            if let Some(path) = self.busy_save_fault.lock().unwrap().take() {
+                *self.store_block.lock().unwrap() = Some(BlockFixtureStore::new(path));
+            }
             return InjectOutcome::Waiting("busy before submission".into());
         }
         if self.refuse.load(Ordering::SeqCst) {
@@ -645,6 +671,74 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
     let writes = server.calls("POST", &format!("/v1/deliveries/{delivery_id}/settle"));
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].body["turn_id"], "turn-fixture");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_settlement_core_recovers_initial_reservation_save_failure() {
+    native_settlement_core_save_fault(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_settlement_core_recovers_busy_ready_state_save_failure() {
+    native_settlement_core_save_fault(true).await;
+}
+
+#[cfg(unix)]
+async fn native_settlement_core_save_fault(fail_ready_state: bool) {
+    let (_home, server, core, native, registration, mut delivery, _cloud) = fixture().await;
+    core.store
+        .update(|store| store.mobile_native_continuation = Some(true))
+        .unwrap();
+    server.set_native_settlement(true);
+    let (id, message_id) = server.send_dm("owner", "native", "original");
+    delivery.id = id.clone();
+    delivery.message_id = message_id;
+    native.receipts.store(true, Ordering::SeqCst);
+    let store_path = core.config.app_data_dir.join(crate::relay::app_store::STORE_FILE);
+
+    let initial_block = if fail_ready_state {
+        native.busy.store(true, Ordering::SeqCst);
+        *native.busy_save_fault.lock().unwrap() = Some(store_path);
+        None
+    } else {
+        Some(BlockFixtureStore::new(store_path))
+    };
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert!(core.store.error().is_some());
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert_eq!(server.delivery_state(&id).unwrap().state, "queued");
+    for action in ["ack", "fail", "settle"] {
+        assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
+    }
+    let saved = core.native_settlement_reservation(&registration, &id);
+    if fail_ready_state {
+        let saved = saved.expect("proven-unsent mode must survive the failed ready-state save");
+        assert!(saved.ready_to_submit && saved.acceptance.is_none());
+    } else {
+        assert!(saved.is_none(), "failed pre-dispatch reservation must roll back");
+    }
+
+    drop(initial_block);
+    drop(native.store_block.lock().unwrap().take());
+    native.busy.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.delivery_state(&id).unwrap().state == "queued" {
+            core.handle_native_fixture(&delivery, &registration).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    core.handle_native_fixture(&delivery, &registration).await;
+
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+    assert_eq!(server.delivery_state(&id).unwrap().state, "settled");
+    assert_eq!(server.calls("POST", &format!("/v1/deliveries/{id}/settle")).len(), 1);
+    for action in ["ack", "fail"] {
+        assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
+    }
 }
 
 #[cfg(unix)]
