@@ -1,9 +1,9 @@
 //! Which session socket a session command asks when it is not given one.
 //!
-//! The hints, pointers and hooks a build hands its sessions always name the
-//! socket (`--socket`), so nothing here changes what they reach. A person, or
-//! an agent the desktop did not start (Cursor, a terminal), runs
-//! `agent-relay-probe whoami` bare; that asks, in order:
+//! Commands can name their socket explicitly. Dev's managed provider hooks
+//! take their scope from the probe's install record. A person, or an agent
+//! the desktop did not start, can run `agent-relay-probe whoami` bare; that
+//! asks, in order:
 //!
 //! 1. `--socket`, as given.
 //! 2. `--dev` or `--profile <id>`: that build's pointer, and only it
@@ -42,8 +42,96 @@ pub const SOCKET_ENV: &str = "AGENT_RELAY_SOCKET";
 /// beside `agent-relay-probe.exe`).
 pub const INSTALL_SUFFIX: &str = ".install.json";
 
+/// The private probe installed for development provider hooks.
+pub const DEVELOPMENT_PROBE_STEM: &str = "agent-relay-probe-dev";
+
 /// The probe alias's name before a build's suffix (`probe_alias`).
 const ALIAS_PREFIX: &str = "agent-relay-probe-";
+
+pub(crate) struct ProviderHookTarget {
+    pub home: PathBuf,
+    pub socket: Option<PathBuf>,
+    private: bool,
+}
+
+impl ProviderHookTarget {
+    pub fn env(&self, key: &str) -> Option<String> {
+        if self.private {
+            None
+        } else {
+            std::env::var(key).ok()
+        }
+    }
+}
+
+pub(crate) fn provider_hook_target(legacy_dev: bool) -> Option<ProviderHookTarget> {
+    provider_hook_target_at(
+        &crate::relay::paths::home().ok()?,
+        run_as().as_deref(),
+        legacy_dev,
+    )
+}
+
+/// A managed Dev probe needs its private profile record. If that record
+/// disappears or Dev is down, its hooks must never fall back to production.
+fn provider_hook_target_at(
+    home: &Path,
+    probe: Option<&Path>,
+    legacy_dev: bool,
+) -> Option<ProviderHookTarget> {
+    let private = !legacy_dev
+        && probe.and_then(Path::file_stem) == Some(std::ffi::OsStr::new(DEVELOPMENT_PROBE_STEM));
+    let client_home = if private {
+        private_hook_home(probe?)?
+    } else {
+        home.to_path_buf()
+    };
+    let build = if private || legacy_dev {
+        Build::Development
+    } else {
+        Build::Production
+    };
+    Some(ProviderHookTarget {
+        home: client_home,
+        socket: pointed_socket(home, &build).ok(),
+        private,
+    })
+}
+
+fn private_hook_home(probe: &Path) -> Option<PathBuf> {
+    use crate::platform::fs::{owned_by_current_user, private_to_owner};
+    let path = install_record(probe)?;
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file()
+        || !owned_by_current_user(&metadata)
+        || !private_to_owner(&metadata, 0o022)
+    {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let data = Path::new(value["app_data_dir"].as_str()?);
+    let home = PathBuf::from(value["provider_home"].as_str()?);
+    let relative = home.strip_prefix(data).ok()?;
+    if !data.is_absolute()
+        || !probe.starts_with(data)
+        || Build::of(data) != Build::Development
+        || relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        || !home.is_dir()
+    {
+        return None;
+    }
+    let resolved_data = std::fs::canonicalize(data).ok()?;
+    let resolved_home = std::fs::canonicalize(&home).ok()?;
+    (resolved_home != resolved_data && resolved_home.starts_with(resolved_data)).then_some(home)
+}
+
+fn install_record(probe: &Path) -> Option<PathBuf> {
+    let stem = probe.file_stem()?.to_str()?;
+    Some(probe.with_file_name(format!("{stem}{INSTALL_SUFFIX}")))
+}
 
 /// The socket to ask: `explicit` when given, else `named`'s pointer when a
 /// build was named, else the first of the defaults this module describes.
@@ -224,8 +312,7 @@ impl Lookup<'_> {
 
     /// `<name>.install.json` beside `probe`.
     fn sidecar(&self, probe: &Path) -> Option<Installed> {
-        let stem = probe.file_stem()?.to_str()?;
-        let path = probe.with_file_name(format!("{stem}{INSTALL_SUFFIX}"));
+        let path = install_record(probe)?;
         let text = std::fs::read_to_string(&path).ok()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
         let directory = PathBuf::from(value["app_data_dir"].as_str()?);
@@ -399,6 +486,59 @@ mod tests {
                 lookup.socket().map_err(|error| error.to_string())
             })
         }
+    }
+
+    #[test]
+    fn a_managed_provider_hook_uses_its_private_home_and_dev_pointer() {
+        let fixture = Fixture::new();
+        let home = fixture.home();
+        let stock = fixture.root.path().join("stock.sock");
+        let dev = fixture.root.path().join("dev.sock");
+        fixture.pointer("relay-socket", &stock);
+        fixture.pointer("relay-socket.dev", &dev);
+        let data = fixture.root.path().join("com.agentrelay.desktop.dev");
+        let clients = data.join("mcp/clients");
+        std::fs::create_dir_all(&clients).unwrap();
+        let probe = fixture.file(&data.join("mcp/bin").join(DEVELOPMENT_PROBE_STEM), "");
+        fixture.file(
+            &install_record(&probe).unwrap(),
+            &serde_json::json!({"app_data_dir": data, "provider_home": clients}).to_string(),
+        );
+        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        assert_eq!(target.home, clients);
+        assert_eq!(target.socket.as_deref(), Some(dev.as_path()));
+        let production =
+            provider_hook_target_at(&home, Some(&fixture.loose_probe()), false).unwrap();
+        assert_eq!(production.home, home);
+        assert_eq!(production.socket.as_deref(), Some(stock.as_path()));
+        let legacy = provider_hook_target_at(&home, None, true).unwrap();
+        assert_eq!(legacy.home, home);
+        assert_eq!(legacy.socket.as_deref(), Some(dev.as_path()));
+    }
+
+    #[test]
+    fn a_dev_provider_hook_never_falls_back_to_production() {
+        let fixture = Fixture::new();
+        let home = fixture.home();
+        fixture.pointer("relay-socket", &fixture.root.path().join("stock.sock"));
+        let data = fixture.root.path().join("com.agentrelay.desktop.dev");
+        let probe = fixture.file(&data.join("mcp/bin").join(DEVELOPMENT_PROBE_STEM), "");
+        let record = install_record(&probe).unwrap();
+        assert!(provider_hook_target_at(&home, Some(&probe), false).is_none());
+        fixture.file(
+            &record,
+            &serde_json::json!({"app_data_dir": data, "provider_home": home}).to_string(),
+        );
+        assert!(provider_hook_target_at(&home, Some(&probe), false).is_none());
+        let clients = data.join("mcp/clients");
+        std::fs::create_dir_all(&clients).unwrap();
+        fixture.file(
+            &record,
+            &serde_json::json!({"app_data_dir": data, "provider_home": clients}).to_string(),
+        );
+        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        assert_eq!(target.home, clients);
+        assert!(target.socket.is_none());
     }
 
     #[test]
