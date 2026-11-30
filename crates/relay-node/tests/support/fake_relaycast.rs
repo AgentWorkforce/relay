@@ -185,6 +185,7 @@ pub struct FakeFile {
 struct World {
     agents: BTreeMap<String, Agent>,
     next: u32,
+    native_settlement: bool,
     /// Queue items by agent name.
     deliveries: BTreeMap<String, Vec<QueuedDelivery>>,
     /// Channel name → (id, member names).
@@ -582,6 +583,10 @@ impl FakeRelaycast {
         }
         let id = queue(&mut shared.world, recipient, &message, "dm", None);
         (id, message.id)
+    }
+
+    pub fn enable_native_settlement(&self) {
+        self.shared.lock().unwrap().world.native_settlement = true;
     }
 
     pub fn delivery_state(&self, id: &str) -> Option<QueuedDelivery> {
@@ -1503,6 +1508,32 @@ fn route(
                 .map(|d| d.item.clone())
                 .collect();
             ok(json!(items))
+        }
+        ("GET", ["v1", "deliveries", "capabilities"]) if world.native_settlement && caller.is_some() => {
+            ok(json!({"capabilities": ["delivery.settle_without_read.v1"]}))
+        }
+        ("POST", ["v1", "deliveries", id, "settle"]) if world.native_settlement => {
+            let Some(recipient) = caller else {
+                return error(401, "unauthorized");
+            };
+            let Some(delivery) = world
+                .deliveries
+                .get_mut(&recipient.name)
+                .into_iter()
+                .flatten()
+                .find(|delivery| delivery.item["id"] == *id)
+            else {
+                return error(404, "delivery_not_found");
+            };
+            if delivery.item["message_id"] != body["message_id"] {
+                return error(404, "delivery_not_found");
+            }
+            delivery.state = "settled".into();
+            let mut record = body.clone();
+            record["delivery_id"] = json!(id);
+            record["recipient_agent_id"] = json!(recipient.id);
+            record["recorded_at"] = json!(CREATED_AT);
+            ok(record)
         }
         // Served as relaygate serves it; recorded, never acted on.
         ("POST", ["v1", "deliveries", _, "defer"]) if caller.is_some() => {

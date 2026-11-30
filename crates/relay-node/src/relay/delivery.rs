@@ -2072,6 +2072,16 @@ impl Core {
         self.retry_native_settlements().await;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn handle_native_fixture(
+        self: &Arc<Self>,
+        delivery: &Delivery,
+        registration: &Registration,
+    ) {
+        self.handle(delivery, registration, true).await;
+        self.retry_native_settlements().await;
+    }
+
     /// Retry terminal refusals even for absent/archived registrations. Never
     /// read their queue or make them present merely to settle a refusal.
     async fn retry_refused_settlements(&self) {

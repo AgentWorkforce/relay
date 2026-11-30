@@ -64,6 +64,8 @@ impl Drop for ReleaseProbe {
 #[derive(Default)]
 struct Native {
     ready: AtomicBool,
+    receipts: AtomicBool,
+    busy: AtomicBool,
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
@@ -91,6 +93,30 @@ impl Injector for Native {
     fn native_continuation_reserved(&self, _: &Registration, route: &DeliveryRoute<'_>) -> bool {
         route.message_id == "m-native" && self.reserved.load(Ordering::SeqCst)
     }
+    fn native_turn_receipts(&self, _: &Registration) -> bool {
+        self.receipts.load(Ordering::SeqCst)
+    }
+
+    fn inject_native_with_receipt(
+        &self,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        if self.busy.load(Ordering::SeqCst) {
+            return InjectOutcome::Waiting("busy before submission".into());
+        }
+        let outcome = self.inject_native(registration, route, text, admit);
+        if outcome == InjectOutcome::Delivered {
+            accepted(crate::relay::codex::TurnReceipt::new(
+                &registration.target.id, "turn-fixture", route.message_id,
+            ).unwrap());
+        }
+        outcome
+    }
+
     fn inject_native(
         &self,
         _: &Registration,
@@ -541,6 +567,45 @@ async fn native_reserved_delivery_waits_through_capability_loss_without_peer_dow
             .native_continuation_owner_turn(&registration, &delivery)
             .await
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) = fixture().await;
+    core.store
+        .update(|store| store.mobile_native_continuation = Some(true))
+        .unwrap();
+    server.enable_native_settlement();
+    let (delivery_id, message_id) = server.send_dm("owner", "native", "original");
+    delivery.id = delivery_id.clone();
+    delivery.message_id = message_id;
+    native.receipts.store(true, Ordering::SeqCst);
+    native.busy.store(true, Ordering::SeqCst);
+
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert_eq!(server.delivery_state(&delivery_id).unwrap().state, "queued");
+
+    native.busy.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.delivery_state(&delivery_id).unwrap().state == "queued" {
+            core.handle_native_fixture(&delivery, &registration).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    core.handle_native_fixture(&delivery, &registration).await;
+
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+    assert_eq!(server.delivery_state(&delivery_id).unwrap().state, "settled");
+    for action in ["ack", "fail"] {
+        assert!(server.calls("POST", &format!("/v1/deliveries/{delivery_id}/{action}")).is_empty());
+    }
+    let writes = server.calls("POST", &format!("/v1/deliveries/{delivery_id}/settle"));
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].body["turn_id"], "turn-fixture");
 }
 
 #[cfg(unix)]
