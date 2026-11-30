@@ -265,7 +265,7 @@ impl Core {
                 acceptance: None,
             };
             if !matches!(
-                core.store.remember(|store| store.record_native_settlement(reservation.clone())),
+                core.store.update(|store| store.record_native_settlement(reservation.clone())),
                 Ok(true)
             ) {
                 return InjectOutcome::Waiting("Waiting to save the native settlement mode.".into());
@@ -301,7 +301,7 @@ impl Core {
                 injector.inject_native_with_receipt(&canonical, &route, &text, &admit, &accepted);
             if !saved.load(std::sync::atomic::Ordering::Relaxed)
                 && matches!(&outcome, InjectOutcome::Retry(_) | InjectOutcome::Waiting(_))
-                && core.store.update(|store| {
+                && core.store.remember(|store| {
                     if let Some(pending) = store.pending_native_settlements.as_mut() {
                         if let Some(attempt) = pending.iter_mut().find(|attempt| **attempt == reservation)
                         {
@@ -312,7 +312,13 @@ impl Core {
             {
                 return InjectOutcome::InDoubt("Could not save the unsubmitted native reservation.".into());
             }
-            if matches!(&outcome, InjectOutcome::Delivered | InjectOutcome::Refused(_))
+            if matches!(&outcome, InjectOutcome::Refused(_))
+                && !saved.load(std::sync::atomic::Ordering::Relaxed)
+                && !core.remove_unsubmitted_native_reservation(&reservation)
+            {
+                return InjectOutcome::Waiting("Waiting to save the native refusal.".into());
+            }
+            if outcome == InjectOutcome::Delivered
                 && !saved.load(std::sync::atomic::Ordering::Relaxed)
             {
                 return InjectOutcome::InDoubt(

@@ -32,6 +32,23 @@ impl Core {
         self.native_settlement_reservation(registration, delivery_id).is_some()
     }
 
+    pub(crate) fn remove_unsubmitted_native_reservation(
+        &self,
+        reservation: &PendingNativeSettlement,
+    ) -> bool {
+        matches!(
+            self.store.update(|store| {
+                let Some(pending) = store.pending_native_settlements.as_mut() else {
+                    return false;
+                };
+                let before = pending.len();
+                pending.retain(|attempt| attempt != reservation || attempt.acceptance.is_some());
+                pending.len() != before
+            }),
+            Ok(true)
+        )
+    }
+
     pub(super) async fn retry_native_settlements(&self) {
         let pending = self.store.read(|store| {
             store.pending_native_settlements.clone().unwrap_or_default()

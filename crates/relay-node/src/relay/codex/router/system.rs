@@ -55,14 +55,20 @@ impl CodexRoutes for SystemCodexRoutes {
         admit: &(dyn Fn() -> bool + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
+        let spelled = self.spelled(thread);
         hosts::window_native_turn_with_receipt(
             &self.config.ipc_socket,
-            &self.spelled(thread),
+            &spelled,
             text,
             message_id,
             owner,
             admit,
-            accepted,
+            &|mut receipt| {
+                if receipt.thread_id == spelled {
+                    receipt.thread_id = thread.to_owned();
+                    accepted(receipt);
+                }
+            },
         )
     }
 
