@@ -17,9 +17,9 @@
     }
   },
   "composition": {
-    "path": "/Volumes/T7/agent-handoffs/relaygate-engine-op-composition-final-20261201.json",
+    "path": "relaygate-engine-op-composition-final-20261201.json",
     "sha256": "34dba17837baa7cb606b5875847ae57449a75f0c4cfed26e9b7ed2bfa261efbc",
-    "harness": "/Volumes/T7/agent-handoffs/relaygate-engine-op-composition-final-20261201.mjs",
+    "harness": "relaygate-engine-op-composition-final-20261201.mjs",
     "harness_sha256": "e69269c6160a537b46dd0ea6bddbb414c132bc5d46be422319babdd2b8a39630",
     "result": "PASS via aw-heavy; exact clean tracked source guards before/after",
     "network": "none; in-process Hono Request/Response only",
@@ -823,5 +823,5 @@
     }
   ],
   "source_manifest_sha256": "2038595cb09e4cf162beac4662c9c9286c50a568b4c5027a67eff163123d8b94",
-  "archived_source_derived_fallback": "/Volumes/T7/agent-handoffs/op-sender-v3-http-envelope-fixtures-source-derived-20261201.json"
+  "archived_source_derived_fallback": "op-sender-v3-http-envelope-fixtures-source-derived-20261201.json"
 }
