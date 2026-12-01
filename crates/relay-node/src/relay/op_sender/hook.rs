@@ -133,6 +133,55 @@ pub fn admit_with_sync(
     decide(states.lock(agent).map_err(lock_error)?)
 }
 
+/// relaygate binds an incarnation to the exact bearer it was enrolled or
+/// renewed with, and refuses a protected send on any other. Before a Gate
+/// agent's protected send with `bearer`, one not recorded as bound is bound
+/// by renewing the current incarnation with it: the same runtime key and
+/// incarnation, with relaygate checking Control's current approval. Never a
+/// new key or incarnation, and an ordinary Gate registration is never taken
+/// as approval. Returns whether a renewal ran; an actor that is not opted in
+/// and enrolled is left to the ordinary admission.
+pub fn rebind(
+    private_dir: &Path,
+    agent: &str,
+    base_url: &str,
+    bearer: &str,
+) -> Result<bool, SendError> {
+    use super::enrollment::{run, Operation};
+    let states = SenderStates::new(private_dir);
+    let state = {
+        let _shared = states.lock_shared(agent).map_err(lock_error)?;
+        states.settle().map_err(|_| SendError::Storage)?;
+        states.load(agent).map_err(|_| SendError::Storage)?
+    };
+    if state.approved_enrollment_ref.is_none() || state.incarnation.is_none() {
+        return Ok(false);
+    }
+    let digest = super::sha256_hex(bearer.as_bytes());
+    match &state.pending {
+        None if state.bound_bearer_sha256.as_deref() == Some(digest.as_str()) => return Ok(false),
+        None => {}
+        // An unfinished renewal is resumed with this bearer.
+        Some(pending) if pending.operation == Operation::Renew => {}
+        Some(_) => return Err(SendError::LifecyclePending),
+    }
+    let client = Client::new(base_url, bearer).map_err(|_| SendError::Unconfigured)?;
+    match run(
+        &states,
+        &KeyStore::new(private_dir),
+        agent,
+        Operation::Renew,
+        &client,
+    ) {
+        Ok(_) => Ok(true),
+        Err(EnrollError::Busy) => Err(SendError::Busy),
+        Err(EnrollError::Unconfigured | EnrollError::NotApplicable) => Err(SendError::Unconfigured),
+        // The renewal stays pending (or another operation is): no protected
+        // send until it completes.
+        Err(_) => Err(SendError::LifecyclePending),
+    }
+}
+
 /// A protected operation prepared under its admission's exclusive lock:
 /// durable as Pending (or already answered) before any claim or network.
 pub struct ProtectedOp {

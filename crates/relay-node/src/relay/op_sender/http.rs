@@ -192,7 +192,8 @@ fn refusal(status: u16, value: &Value) -> TransportError {
         "sender_original_unavailable" => TransportError::Refused(Refusal::OriginalUnavailable),
         "rate_limited" => TransportError::Refused(Refusal::RateLimited),
         _ if status == 410 => TransportError::Refused(Refusal::OriginalUnavailable),
-        _ if status == 401 || status == 403 => TransportError::Refused(Refusal::Unauthorized),
+        _ if status == 401 => TransportError::Refused(Refusal::Unauthorized),
+        _ if status == 403 => TransportError::Refused(Refusal::Forbidden),
         // An unexpected success may have committed; a redirect or server
         // error says nothing either way: all are no usable answer.
         _ if (200..400).contains(&status) || status >= 500 => TransportError::Unavailable,
@@ -240,6 +241,10 @@ fn receipt_id(receipt: &serde_json::Map<String, Value>) -> Option<String> {
 }
 
 impl EnrollmentTransport for Client {
+    fn bearer_sha256(&self) -> Option<String> {
+        Some(super::sha256_hex(self.bearer.as_bytes()))
+    }
+
     fn challenge(&self, request: &ChallengeRequest) -> Result<Challenge, TransportError> {
         let data = self.post_json("/v1/agent/sender-incarnation/challenge", request, &[200])?;
         Ok(Challenge {
@@ -321,6 +326,10 @@ pub enum SendError {
     InDoubt,
     /// The original was accepted and later deleted.
     OriginalUnavailable,
+    /// The outcome lookup itself was refused (a bearer refused or forbidden,
+    /// rate limited, …). That says nothing of whether the original was
+    /// accepted: the operation stays pending and in doubt.
+    OutcomeRefused(Refusal),
     /// An enroll, renew or retire is pending for this actor: no protected
     /// send until it finishes.
     LifecyclePending,
@@ -455,7 +464,7 @@ impl ProtectedSend {
             Err(TransportError::Refused(Refusal::OriginalUnavailable)) => {
                 Err(SendError::OriginalUnavailable)
             }
-            Err(TransportError::Refused(refusal)) => Err(SendError::Refused(refusal)),
+            Err(TransportError::Refused(refusal)) => Err(SendError::OutcomeRefused(refusal)),
             Err(_) => Err(SendError::InDoubt),
         }
     }

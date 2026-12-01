@@ -429,13 +429,39 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
 }
 
 /// A protected-send failure as a `/send` answer. `dispatched` says whether
-/// the request may have reached Relaycast: before that, storage failures
-/// mean nothing was sent; after, only "in doubt" is truthful.
+/// the request may have reached Relaycast: before that, a failure means
+/// nothing was sent; after, only a definite refusal is reported as one, and
+/// anything that leaves the operation pending is in doubt.
 fn op_send_error(
     error: crate::relay::op_sender::http::SendError,
     dispatched: bool,
 ) -> OutboundError {
     use crate::relay::op_sender::http::SendError;
+    use crate::relay::op_sender::Refusal;
+    const IN_DOUBT: (u16, &str, &str) = (504, "send_in_doubt", "The protected send may have been accepted; retry with the same Idempotency-Key to recover it.");
+    if dispatched {
+        let (status, code, message) = match error {
+            SendError::Refused(refusal)
+                if !matches!(
+                    refusal,
+                    Refusal::Unauthorized | Refusal::Forbidden | Refusal::RateLimited
+                ) =>
+            {
+                (
+                    409,
+                    "sender_proof_refused",
+                    "Relaycast refused the protected send.",
+                )
+            }
+            SendError::OriginalUnavailable => (
+                410,
+                "sender_original_unavailable",
+                "The original message is no longer available.",
+            ),
+            _ => IN_DOUBT,
+        };
+        return OutboundError::new(status, code, message);
+    }
     let (status, code, message) = match error {
         SendError::Unconfigured => (409, "sender_proof_unconfigured", "This agent is opted in to protected sending but has no usable enrollment, so nothing was sent."),
         SendError::LifecyclePending => (409, "sender_proof_pending", "An enrollment operation for this agent is pending, so nothing was sent."),
@@ -443,8 +469,8 @@ fn op_send_error(
         SendError::Proof(_) => (400, "sender_proof_unsupported", "This message cannot be sent as a protected request, so nothing was sent."),
         SendError::Refused(_) => (409, "sender_proof_refused", "Relaycast refused the protected send."),
         SendError::OriginalUnavailable => (410, "sender_original_unavailable", "The original message is no longer available."),
-        SendError::Storage if !dispatched => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
-        SendError::NotAccepted | SendError::InDoubt | SendError::Storage => (504, "send_in_doubt", "The protected send may have been accepted; retry with the same Idempotency-Key to recover it."),
+        SendError::Storage => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
+        SendError::NotAccepted | SendError::InDoubt | SendError::OutcomeRefused(_) => IN_DOUBT,
     };
     OutboundError::new(status, code, message)
 }
@@ -527,6 +553,33 @@ impl Outbound {
         })
         .await
         .map_err(|_| OutboundError::new(500, "send_failed", "The protected send stopped."))?
+    }
+
+    /// A Gate agent's protected sends need `token` bound to its runtime
+    /// incarnation at relaygate ([`hook::rebind`](crate::relay::op_sender::hook::rebind)),
+    /// off the async runtime. Not a Gate agent: nothing to bind.
+    async fn rebind_op_sender(
+        &self,
+        registration: &Registration,
+        token: &crate::relay::workspace::Secret,
+    ) -> Result<bool, crate::relay::op_sender::http::SendError> {
+        use crate::relay::op_sender::http::SendError;
+        if registration.gate.is_none() {
+            return Ok(false);
+        }
+        let Some(dir) = self.core.store.path().parent().map(Path::to_path_buf) else {
+            return Ok(false);
+        };
+        let (agent, base, bearer) = (
+            registration.agent_id.clone(),
+            registration.base_url.clone(),
+            token.expose().to_string(),
+        );
+        tokio::task::spawn_blocking(move || {
+            crate::relay::op_sender::hook::rebind(&dir, &agent, &base, &bearer)
+        })
+        .await
+        .unwrap_or(Err(SendError::Busy))
     }
 
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
@@ -1385,6 +1438,12 @@ impl Outbound {
             Some(_) => gate_token()?,
             None => token,
         };
+        // A Gate agent's current token must be bound to its runtime
+        // incarnation before it carries a protected send (relaygate binds the
+        // exact token); nothing has been sent yet.
+        self.rebind_op_sender(&registration, &token)
+            .await
+            .map_err(|error| op_send_error(error, false))?;
         // OP#106 admission, before any upload, claim or send: the actor's
         // settled mode under its lock. Ordinary sends hold the lock shared
         // until they finish; a protected one is prepared durably here (every
@@ -1485,35 +1544,46 @@ impl Outbound {
         send_trace::mark(send_trace::Stage::Writing);
         let mut first = match protected_op {
             Some(op) => {
+                use crate::relay::op_sender::http::SendError;
+                use crate::relay::op_sender::Refusal;
+                // From here the request may have reached Relaycast: any
+                // failure that is not a definite answer is in doubt, and the
+                // same key recovers it.
+                let in_doubt = || op_send_error(SendError::InDoubt, true);
                 let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| async move {
                     tokio::task::spawn_blocking(move || op.dispatch())
                         .await
-                        .map_err(|_| {
-                            OutboundError::new(500, "send_failed", "The protected send stopped.")
-                        })
+                        .map_err(|_| in_doubt())
                 };
                 let mut result = dispatch(op).await?;
-                // relaygate refused the gate agent's bearer: nothing was
-                // accepted and the journal entry stays pending, so renew
-                // once (under the lock held above) and send the identical
-                // frozen request again with the new bearer.
+                // relaygate refused the gate agent's bearer (401, on the send
+                // or the outcome lookup; not a 403). The journal entry stays
+                // pending. Renew the registration once (under the lock held
+                // above), bind the new token to the same runtime incarnation,
+                // and send the identical frozen request with it. If either
+                // step fails, the operation stays pending and in doubt.
                 if registration.gate.is_some()
                     && matches!(
                         result,
-                        Err(crate::relay::op_sender::http::SendError::Refused(
-                            crate::relay::op_sender::Refusal::Unauthorized
-                        ))
+                        Err(SendError::Refused(Refusal::Unauthorized)
+                            | SendError::OutcomeRefused(Refusal::Unauthorized))
                     )
-                    && self
+                {
+                    if self
                         .core
                         .renew_gate_locked(&registration.name, Some(&token))
                         .await
-                        == crate::relay::agents::Renewal::Renewed
-                {
-                    token = gate_token()?;
+                        != crate::relay::agents::Renewal::Renewed
+                    {
+                        return Err(in_doubt());
+                    }
+                    token = gate_token().map_err(|_| in_doubt())?;
+                    self.rebind_op_sender(registration, &token)
+                        .await
+                        .map_err(|_| in_doubt())?;
                     let (again, _) = self
                         .admit_op_sender(
-                            &registration,
+                            registration,
                             &token,
                             None,
                             endpoint.as_ref(),
@@ -1523,10 +1593,12 @@ impl Outbound {
                             false,
                             idempotency_key.as_deref(),
                         )
-                        .await?;
-                    if let Some(again) = again {
-                        result = dispatch(again).await?;
-                    }
+                        .await
+                        .map_err(|_| in_doubt())?;
+                    let Some(again) = again else {
+                        return Err(in_doubt());
+                    };
+                    result = dispatch(again).await?;
                 }
                 match result {
                     Ok(receipt) => Ok(client::Sent {

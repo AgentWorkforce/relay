@@ -84,6 +84,12 @@ pub struct SenderState {
     pub approved_enrollment_ref: Option<String>,
     pub incarnation: Option<Incarnation>,
     pub pending: Option<Pending>,
+    /// SHA-256 (hex) of the bearer the current incarnation was last enrolled
+    /// or renewed with. relaygate binds an incarnation to that exact token,
+    /// so a reissued Gate token must be renewed (same key, same incarnation)
+    /// before it carries a protected send. Never the token itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_bearer_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -125,7 +131,10 @@ pub enum Refusal {
     EnrollmentConflict,
     IdempotencyReused,
     OriginalUnavailable,
+    /// 401: the bearer was not accepted (it may be renewed).
     Unauthorized,
+    /// 403 without a documented code: forbidden, not a renewable bearer.
+    Forbidden,
     /// Rate limited: nothing was accepted; the same request may be retried later.
     RateLimited,
     Other,
@@ -136,6 +145,11 @@ pub enum Refusal {
 pub trait EnrollmentTransport {
     fn challenge(&self, request: &ChallengeRequest) -> Result<Challenge, TransportError>;
     fn enroll(&self, request: &EnrollRequest) -> Result<Incarnation, TransportError>;
+    /// SHA-256 (hex) of the bearer this transport authenticates with, when
+    /// it has one: recorded as the incarnation's bound bearer.
+    fn bearer_sha256(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -450,6 +464,7 @@ pub fn run(
     }
     state.pending = None;
     state.incarnation = Some(issued.clone());
+    state.bound_bearer_sha256 = transport.bearer_sha256();
     states.save(agent, &state, &owner)?;
     Ok(Some(issued))
 }
@@ -467,6 +482,7 @@ fn finish_retirement(
     keys.remove(agent)?;
     state.pending = None;
     state.incarnation = None;
+    state.bound_bearer_sha256 = None;
     states.save(agent, &state, owner)?;
     Ok(None)
 }

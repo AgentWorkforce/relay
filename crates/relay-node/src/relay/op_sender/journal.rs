@@ -73,6 +73,7 @@ fn refusal_name(refusal: Refusal) -> &'static str {
         Refusal::IdempotencyReused => "idempotency_reused",
         Refusal::OriginalUnavailable => "original_unavailable",
         Refusal::Unauthorized => "unauthorized",
+        Refusal::Forbidden => "forbidden",
         Refusal::RateLimited => "rate_limited",
         Refusal::Other => "other",
     }
@@ -86,6 +87,7 @@ fn refusal_from(name: &str) -> Refusal {
         "idempotency_reused" => Refusal::IdempotencyReused,
         "original_unavailable" => Refusal::OriginalUnavailable,
         "unauthorized" => Refusal::Unauthorized,
+        "forbidden" => Refusal::Forbidden,
         "rate_limited" => Refusal::RateLimited,
         _ => Refusal::Other,
     }
@@ -340,11 +342,12 @@ impl Outbox {
                 self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                 Ok(receipt)
             }
-            // Rate limited, or the bearer refused (it may be renewed): nothing
-            // was accepted; stay pending for an exact retry.
-            Err(SendError::Refused(refusal @ (Refusal::RateLimited | Refusal::Unauthorized))) => {
-                Err(SendError::Refused(refusal))
-            }
+            // Rate limited, or the bearer refused or forbidden: this attempt
+            // was not accepted, but that says nothing of an earlier one, so
+            // stay pending for an exact retry (a 401 bearer may be renewed).
+            Err(SendError::Refused(
+                refusal @ (Refusal::RateLimited | Refusal::Unauthorized | Refusal::Forbidden),
+            )) => Err(SendError::Refused(refusal)),
             Err(SendError::Refused(refusal)) => {
                 entry.status = Status::Refused {
                     refusal: refusal_name(refusal).into(),
@@ -891,5 +894,83 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].body, sent[1].body, "the identical frozen request");
         assert_eq!(sent[1].header("Authorization"), Some("Bearer at_renewed"));
+    }
+
+    #[test]
+    fn an_enrollment_records_its_bearer_digest_never_the_bearer() {
+        let (url, _seen) = fake_engine(Box::new(enrollment_answer));
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let state = states.load("local-1").unwrap();
+        assert_eq!(
+            state.bound_bearer_sha256,
+            Some(super::super::sha256_hex(b"at_test"))
+        );
+        let saved =
+            std::fs::read_to_string(folder.path().join("op-sender-state/local-1.json")).unwrap();
+        assert!(!saved.contains("at_test"));
+    }
+
+    #[test]
+    fn a_plain_403_is_forbidden_not_unauthorized_and_stays_pending() {
+        let forbid = Arc::new(Mutex::new(true));
+        let f = forbid.clone();
+        let (url, _seen) = fake_engine(Box::new(move |req| match req.path.as_str() {
+            "/v1/dm" if *f.lock().unwrap() => fail(403, "forbidden"),
+            "/v1/dm" => Some((
+                201,
+                serde_json::json!({"ok": true, "data": {"id": "92"}}).to_string(),
+            )),
+            _ => enrollment_answer(req),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-15", &client),
+            Err(SendError::Refused(Refusal::Forbidden))
+        );
+        *forbid.lock().unwrap() = false;
+        assert_eq!(
+            outbox
+                .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-15", &client)
+                .unwrap()
+                .message_id,
+            "92"
+        );
+    }
+
+    #[test]
+    fn a_refused_outcome_lookup_after_a_lost_answer_stays_pending_and_in_doubt() {
+        // Accepted, the answer lost; the outcome lookup is refused (401).
+        let accepted = Arc::new(Mutex::new(false));
+        let (a, b) = (accepted.clone(), accepted.clone());
+        let (url, _seen) = fake_engine(Box::new(move |req| match req.path.as_str() {
+            "/v1/dm" if !*a.lock().unwrap() => {
+                *a.lock().unwrap() = true;
+                None
+            }
+            "/v1/dm" => Some((
+                201,
+                serde_json::json!({"ok": true, "data": {"id": "93"}}).to_string(),
+            )),
+            "/v1/agent/sender-incarnation/outcome" if *b.lock().unwrap() => {
+                fail(401, "unauthorized")
+            }
+            _ => enrollment_answer(req),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-16", &client),
+            Err(SendError::OutcomeRefused(Refusal::Unauthorized))
+        );
+        // Not terminal: the same key goes again (the Engine answers the
+        // original by its idempotency key).
+        assert_eq!(
+            outbox
+                .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-16", &client)
+                .unwrap()
+                .message_id,
+            "93"
+        );
     }
 }

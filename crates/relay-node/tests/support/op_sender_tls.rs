@@ -152,3 +152,143 @@ pub fn enrollment(request: &Seen) -> Option<(u16, String)> {
         _ => None,
     }
 }
+
+/// relaygate's OP sender behaviour that matters to Core, after relaygate
+/// 51a41b02 `src/op-sender.ts`, in front of an Engine with idempotent sends:
+///
+/// - only a currently valid Gate token is accepted (401 otherwise);
+///   `POST /v1/register` issues a new token for the same agent;
+/// - an enroll or renew binds the incarnation to the exact token it came
+///   with (after Control's approval, here `control_up`); a renewal must
+///   name the current incarnation and keep the runtime key, and the
+///   incarnation is preserved;
+/// - a protected send needs its bearer bound to the proof's incarnation
+///   (403 `sender_incarnation_invalid` otherwise) and asks the outcome
+///   first: an accepted original is answered again, never sent twice;
+/// - the outcome route needs a valid token only.
+#[derive(Default)]
+pub struct GateModel {
+    pub state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+pub struct GateState {
+    pub agent_id: String,
+    /// Tokens relaygate currently accepts.
+    pub valid: std::collections::HashSet<String>,
+    /// Token → the incarnation it is bound to.
+    pub bindings: std::collections::HashMap<String, String>,
+    pub epoch: Option<String>,
+    pub runtime_key: Option<String>,
+    /// Idempotency key → accepted message id (each acceptance is one message).
+    pub accepted: std::collections::HashMap<String, String>,
+    pub registers: usize,
+    pub register_down: bool,
+    pub control_down: bool,
+    /// A renewal answers with a different incarnation (never adopted).
+    pub renew_changes_epoch: bool,
+    /// Keys whose acceptance answer is lost.
+    pub drop_answer: std::collections::HashSet<String>,
+    /// Expire the bearer right after accepting (before the lost answer).
+    pub expire_on_accept: bool,
+    /// Keys refused with a plain 403 (no documented code).
+    pub forbid: std::collections::HashSet<String>,
+    /// Run when a registration is issued (fault injection).
+    pub on_register: Option<Box<dyn FnMut() + Send>>,
+}
+
+impl GateModel {
+    pub fn answer(&self, r: &Seen) -> Option<(u16, String)> {
+        let mut g = self.state.lock().unwrap();
+        let bearer = r
+            .header("Authorization")
+            .and_then(|a| a.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_string();
+        let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
+        let key = r.header("Idempotency-Key").unwrap_or_default().to_string();
+        match r.path.as_str() {
+            "/v1/register" => {
+                if g.register_down {
+                    return fail(503, "unavailable");
+                }
+                g.registers += 1;
+                let token = format!("rg_codex-api_renewed_{}", g.registers);
+                g.valid.insert(token.clone());
+                if let Some(hook) = g.on_register.as_mut() {
+                    hook();
+                }
+                ok(serde_json::json!({
+                    "token": token, "expires_at": "2099-01-01T00:00:00Z", "gid": 4201,
+                    "agent_id": g.agent_id, "user_id": "user_fake",
+                }))
+            }
+            _ if !g.valid.contains(&bearer) => fail(401, "unauthorized"),
+            "/v1/agent/sender-incarnation/challenge" => enrollment(r),
+            "/v1/agent/sender-incarnation/enroll" => {
+                if g.control_down {
+                    return fail(503, "sender_incarnation_unavailable");
+                }
+                let renew = body["operation"] == "renew";
+                let public_key = body["runtime_public_key"].as_str().map(str::to_string);
+                if renew
+                    && (body["expected_current_id"].as_str() != g.epoch.as_deref()
+                        || public_key != g.runtime_key
+                        || g.bindings
+                            .get(&bearer)
+                            .is_some_and(|e| Some(e) != g.epoch.as_ref()))
+                {
+                    return fail(409, "sender_enrollment_conflict");
+                }
+                let epoch = if renew && g.renew_changes_epoch {
+                    "si_tls_2".to_string()
+                } else {
+                    g.epoch.clone().unwrap_or_else(|| "si_tls_1".into())
+                };
+                if !g.renew_changes_epoch || !renew {
+                    g.epoch = Some(epoch.clone());
+                    g.runtime_key = public_key;
+                    g.bindings.insert(bearer, epoch.clone());
+                }
+                ok(serde_json::json!({"sender_incarnation": {
+                    "id": epoch, "issued_at": "2026-12-01T09:00:00.000Z",
+                    "workspace_id": "4242", "agent_id": "300000000000000001",
+                    "approved_enrollment_ref": body["approved_enrollment_ref"],
+                    "runtime_public_key": body["runtime_public_key"],
+                }}))
+            }
+            "/v1/agent/sender-incarnation/outcome" => {
+                let key = body["request_key"].as_str().unwrap_or_default();
+                match g.accepted.get(key) {
+                    Some(id) => ok(serde_json::json!({
+                        "status": "accepted", "message_id": id, "outcome": {"id": id},
+                    })),
+                    None => ok(serde_json::json!({"status": "missing"})),
+                }
+            }
+            path if path == "/v1/dm" || path.ends_with("/replies") => {
+                if g.forbid.contains(&key) {
+                    return fail(403, "forbidden");
+                }
+                let incarnation = r.header("Relay-Sender-Incarnation").unwrap_or_default();
+                if g.bindings.get(&bearer).map(String::as_str) != Some(incarnation) {
+                    return fail(403, "sender_incarnation_invalid");
+                }
+                let next = format!("5000000000000000{:02}", g.accepted.len() + 1);
+                let id = g.accepted.entry(key.clone()).or_insert(next).clone();
+                if g.drop_answer.remove(&key) {
+                    if g.expire_on_accept {
+                        g.valid.remove(&bearer);
+                    }
+                    return None;
+                }
+                Some((
+                    201,
+                    serde_json::json!({"ok": true, "data": {"id": id, "message": {"id": id}}})
+                        .to_string(),
+                ))
+            }
+            _ => None,
+        }
+    }
+}

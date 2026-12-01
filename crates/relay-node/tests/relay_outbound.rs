@@ -3472,51 +3472,106 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
     h.stop().await;
 }
 
-/// relaygate's register for the renewal of `agent`: a new `rg_` token for
-/// the same agent, or 503 while `down`.
-fn gate_renewal(
-    agent: Arc<Mutex<String>>,
-    down: bool,
-) -> impl Fn(&support::op_sender_tls::Seen) -> Option<(u16, String)> {
-    move |_| {
-        if down {
-            return support::op_sender_tls::fail(503, "unavailable");
-        }
-        support::op_sender_tls::ok(json!({
-            "token": "rg_codex-api_renewed", "expires_at": "2099-01-01T00:00:00Z",
-            "gid": 4201, "agent_id": agent.lock().unwrap().clone(), "user_id": "user_fake",
-        }))
+/// A Gate agent opted in over HTTPS against [`GateModel`] (relaygate's
+/// token binding), enrolled with a separate test bearer, then one warm-up
+/// protected DM ("warm", message ...01), which binds the agent's own Gate
+/// token by a same-key renewal first.
+async fn gate_over_https() -> (
+    Harness,
+    Arc<support::op_sender_tls::GateModel>,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    String,
+) {
+    let model = Arc::new(support::op_sender_tls::GateModel::default());
+    model.state.lock().unwrap().valid.insert("at_enroll".into());
+    let answer = model.clone();
+    let (h, agent_id, private, seen) =
+        opted_in_over_https(true, Box::new(move |r| answer.answer(r))).await;
+    let token = gate_token_of(&h);
+    {
+        let mut g = model.state.lock().unwrap();
+        g.agent_id = agent_id.clone();
+        g.valid.insert(token);
     }
+    let warm = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "warm"}),
+            "warm",
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm["message_id"], "500000000000000001");
+    (h, model, private, seen, agent_id)
 }
 
-// relaygate refuses a gate agent's protected send with 401: the agent
-// registers again once, and the identical frozen request (same bytes, key,
-// incarnation and proof) goes again with the renewed bearer. Nothing is
-// claimed twice and nothing is sent unsigned.
-#[tokio::test]
-async fn a_gate_agent_protected_send_renews_once_and_resends_the_frozen_request() {
-    use support::op_sender_tls as tls;
-    let agent = Arc::new(Mutex::new(String::new()));
-    let renew = gate_renewal(agent.clone(), false);
-    let sends = engine_sends();
-    let (h, agent_id, _, seen) = opted_in_over_https(
-        true,
-        Box::new(move |r| match r.path.as_str() {
-            "/v1/register" => renew(r),
-            "/v1/dm" if r.header("Authorization") != Some("Bearer rg_codex-api_renewed") => {
-                tls::fail(401, "relaygate_unauthenticated")
-            }
-            "/v1/dm" => sends(r),
-            _ => tls::enrollment(r),
-        }),
-    )
-    .await;
-    *agent.lock().unwrap() = agent_id;
-    let stale = h
-        .core
+fn gate_token_of(h: &Harness) -> String {
+    h.core
         .store
         .read(|s| s.tokens.get("codex-api").cloned())
-        .unwrap();
+        .unwrap()
+        .expose()
+        .to_string()
+}
+
+fn sender_state(
+    private: &std::path::Path,
+    agent: &str,
+) -> agent_relay_node::relay::op_sender::SenderState {
+    agent_relay_node::relay::op_sender::SenderStates::new(private)
+        .load(agent)
+        .unwrap()
+}
+
+fn requests(
+    seen: &Mutex<Vec<support::op_sender_tls::Seen>>,
+    path: &str,
+    key: Option<&str>,
+) -> Vec<support::op_sender_tls::Seen> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == path && (key.is_none() || r.header("Idempotency-Key") == key))
+        .cloned()
+        .collect()
+}
+
+const ENROLL: &str = "/v1/agent/sender-incarnation/enroll";
+
+fn sha256_hex(text: &str) -> String {
+    agent_relay_node::relay::op_sender::sha256_hex(text.as_bytes())
+}
+
+// relaygate binds an incarnation to the exact token it was enrolled or
+// renewed with. The agent's own Gate token is bound (a same-key renewal)
+// before its first protected send; a 401 later renews the registration
+// once, binds the new token the same way, preserving the incarnation and
+// runtime key, and sends the identical frozen request: one message.
+#[tokio::test]
+async fn a_gate_agent_binds_each_token_by_renewal_and_resends_the_frozen_request_once() {
+    let (h, model, private, seen, agent) = gate_over_https().await;
+    let before = sender_state(&private, &agent);
+    let first = gate_token_of(&h);
+    let renewals = requests(&seen, ENROLL, None);
+    assert_eq!(
+        renewals.len(),
+        2,
+        "the test enrollment, then the binding renewal"
+    );
+    let bind: Value = serde_json::from_slice(&renewals[1].body).unwrap();
+    assert_eq!(bind["operation"], "renew");
+    assert_eq!(bind["expected_current_id"], "si_tls_1");
+    assert_eq!(
+        renewals[1].header("Authorization"),
+        Some(format!("Bearer {first}").as_str())
+    );
+    assert_eq!(before.bound_bearer_sha256, Some(sha256_hex(&first)));
+
+    // The token expires.
+    model.state.lock().unwrap().valid.remove(&first);
     let sent = h
         .call_with_key(
             IN_CODEX,
@@ -3527,98 +3582,267 @@ async fn a_gate_agent_protected_send_renews_once_and_resends_the_frozen_request(
         )
         .await
         .unwrap();
-    assert_eq!(sent["message_id"], "500000000000000001");
-    let log = seen.lock().unwrap().clone();
-    let dms: Vec<_> = log.iter().filter(|r| r.path == "/v1/dm").collect();
+    assert_eq!(sent["message_id"], "500000000000000002");
+    let renewed = gate_token_of(&h);
+    assert_eq!(renewed, "rg_codex-api_renewed_1");
+    assert_eq!(model.state.lock().unwrap().registers, 1);
+    let renewals = requests(&seen, ENROLL, None);
+    assert_eq!(renewals.len(), 3);
+    let bind: Value = serde_json::from_slice(&renewals[2].body).unwrap();
+    assert_eq!(
+        (
+            bind["operation"].as_str(),
+            bind["expected_current_id"].as_str()
+        ),
+        (Some("renew"), Some("si_tls_1"))
+    );
+    assert_eq!(
+        renewals[2].header("Authorization"),
+        Some(format!("Bearer {renewed}").as_str())
+    );
+    let dms = requests(&seen, "/v1/dm", Some("gate-dm"));
     assert_eq!(dms.len(), 2, "one refused send and one resend");
-    assert_eq!(log.iter().filter(|r| r.path == "/v1/register").count(), 1);
     assert_eq!(
         dms[0].header("Authorization"),
-        Some(format!("Bearer {}", stale.expose()).as_str())
+        Some(format!("Bearer {first}").as_str())
     );
     assert_eq!(
         dms[1].header("Authorization"),
-        Some("Bearer rg_codex-api_renewed")
+        Some(format!("Bearer {renewed}").as_str())
     );
-    for name in [
-        "Idempotency-Key",
-        "Relay-Sender-Incarnation",
-        "Relay-Sender-Proof",
-    ] {
-        assert!(dms[0].header(name).is_some(), "{name}");
+    for name in ["Relay-Sender-Incarnation", "Relay-Sender-Proof"] {
         assert_eq!(dms[0].header(name), dms[1].header(name), "{name}");
     }
     assert_eq!(dms[0].body, dms[1].body, "the identical frozen request");
+    let after = sender_state(&private, &agent);
     assert_eq!(
-        h.core
-            .store
-            .read(|s| s.tokens.get("codex-api").cloned())
-            .unwrap()
-            .expose(),
-        "rg_codex-api_renewed"
+        after.incarnation, before.incarnation,
+        "the same incarnation"
     );
-    // Nothing reached the ordinary Relaycast send path unsigned.
-    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    assert_eq!(after.bound_bearer_sha256, Some(sha256_hex(&renewed)));
+    assert_eq!(
+        model.state.lock().unwrap().accepted.len(),
+        2,
+        "warm and gate-dm, once each"
+    );
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty(), "never unsigned");
     h.stop().await;
 }
 
-// The renewal fails: the protected send is refused (nothing was accepted),
-// with one send and one renewal attempt, and its journal entry stays
-// pending, so the same key later sends the identical frozen request.
+// Accepted, its answer lost, and the outcome lookup refused (401): in doubt
+// until renewal, then the original message is answered, never sent again.
 #[tokio::test]
-async fn a_gate_agent_protected_send_whose_renewal_fails_stays_recoverable() {
-    use support::op_sender_tls as tls;
-    let agent = Arc::new(Mutex::new(String::new()));
-    let renew = gate_renewal(agent.clone(), true);
-    let sends = engine_sends();
-    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let refusing = refuse.clone();
-    let (h, agent_id, _, seen) = opted_in_over_https(
-        true,
-        Box::new(move |r| match r.path.as_str() {
-            "/v1/register" => renew(r),
-            "/v1/dm" if refusing.load(std::sync::atomic::Ordering::SeqCst) => {
-                tls::fail(401, "relaygate_unauthenticated")
-            }
-            "/v1/dm" => sends(r),
-            _ => tls::enrollment(r),
-        }),
-    )
-    .await;
-    *agent.lock().unwrap() = agent_id;
-    let body = json!({"to": "alice", "text": "renewal down"});
-    assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "gate-down")
-                .await
-        ),
-        (409, "sender_proof_refused".into())
-    );
-    let count = |path: &str| {
-        seen.lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.path == path)
-            .count()
-    };
-    assert_eq!(count("/v1/dm"), 1, "no resend without a renewed bearer");
-    assert_eq!(count("/v1/register"), 1, "one renewal attempt");
-    assert!(h.fake.calls("POST", "/v1/dm").is_empty(), "never unsigned");
-    // The bearer is accepted again: the same key sends the same request.
-    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+async fn a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal() {
+    let (h, model, _, seen, _) = gate_over_https().await;
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("lost".into());
+        g.expire_on_accept = true;
+    }
     let sent = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "gate-down")
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "lost"}),
+            "lost",
+        )
         .await
         .unwrap();
-    assert_eq!(sent["message_id"], "500000000000000001");
-    let log = seen.lock().unwrap().clone();
-    let dms: Vec<_> = log.iter().filter(|r| r.path == "/v1/dm").collect();
+    assert_eq!(sent["message_id"], "500000000000000002");
+    assert_eq!(
+        requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
+        1
+    );
+    assert_eq!(model.state.lock().unwrap().registers, 1);
+    assert_eq!(
+        model.state.lock().unwrap().accepted.len(),
+        2,
+        "one message for 'lost'"
+    );
+    h.stop().await;
+}
+
+// The same, but the renewal fails: in doubt with the same-key instruction,
+// never "refused" or "nothing was sent"; the key later recovers the
+// original once the bearer works again.
+#[tokio::test]
+async fn a_lost_acceptance_whose_renewal_fails_stays_in_doubt_and_recovers() {
+    let (h, model, _, _, _) = gate_over_https().await;
+    let token = gate_token_of(&h);
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("lost".into());
+        g.expire_on_accept = true;
+        g.register_down = true;
+    }
+    let body = json!({"to": "alice", "text": "lost"});
+    let doubt = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        doubt.message.contains("same Idempotency-Key"),
+        "{}",
+        doubt.message
+    );
+    assert_eq!(model.state.lock().unwrap().registers, 0);
+    // relaygate accepts the bearer again.
+    model.state.lock().unwrap().valid.insert(token);
+    let recovered = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "lost")
+        .await
+        .unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000002");
+    assert_eq!(
+        model.state.lock().unwrap().accepted.len(),
+        2,
+        "one message for 'lost'"
+    );
+    h.stop().await;
+}
+
+// The registration renews but the new token cannot be bound (Control is
+// unavailable): no unbound resend, in doubt; the pending renewal completes
+// on the same key's retry, which then sends once.
+#[tokio::test]
+async fn a_renewed_token_that_cannot_be_bound_is_never_used_to_resend() {
+    let (h, model, private, seen, agent) = gate_over_https().await;
+    let first = gate_token_of(&h);
+    {
+        let mut g = model.state.lock().unwrap();
+        g.valid.remove(&first);
+        g.control_down = true;
+    }
+    let body = json!({"to": "alice", "text": "unbound"});
+    let doubt = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "unbound")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(
+        requests(&seen, "/v1/dm", Some("unbound")).len(),
+        1,
+        "no unbound resend"
+    );
+    assert!(
+        sender_state(&private, &agent).pending.is_some(),
+        "the renewal stays pending"
+    );
+    model.state.lock().unwrap().control_down = false;
+    let sent = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "unbound")
+        .await
+        .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000002");
+    let state = sender_state(&private, &agent);
+    assert!(state.pending.is_none());
+    assert_eq!(state.incarnation.unwrap().id, "si_tls_1");
+    assert_eq!(
+        state.bound_bearer_sha256,
+        Some(sha256_hex("rg_codex-api_renewed_1"))
+    );
+    assert_eq!(model.state.lock().unwrap().registers, 1);
+    let dms = requests(&seen, "/v1/dm", Some("unbound"));
     assert_eq!(dms.len(), 2);
     assert_eq!(dms[0].body, dms[1].body);
+    h.stop().await;
+}
+
+// A renewal answered with a different incarnation is not adopted, and
+// nothing is resent under it.
+#[tokio::test]
+async fn a_renewal_that_changes_the_incarnation_is_never_adopted() {
+    let (h, model, private, seen, agent) = gate_over_https().await;
+    let first = gate_token_of(&h);
+    {
+        let mut g = model.state.lock().unwrap();
+        g.valid.remove(&first);
+        g.renew_changes_epoch = true;
+    }
+    let doubt = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "epoch"}),
+            "epoch",
+        )
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(requests(&seen, "/v1/dm", Some("epoch")).len(), 1);
+    let state = sender_state(&private, &agent);
+    assert_eq!(state.incarnation.unwrap().id, "si_tls_1");
+    assert!(state.pending.is_some());
+    h.stop().await;
+}
+
+// After renewal and binding, the second admission cannot read the journal:
+// the original may have been accepted (its answer was lost), so in doubt,
+// and the same key recovers it once storage works: one message.
+#[tokio::test]
+async fn a_storage_fault_after_renewal_keeps_the_operation_in_doubt() {
+    let (h, model, private, _, _) = gate_over_https().await;
+    let dir = private.join("op-sender-outbox");
+    let jammed = dir.clone();
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("jam".into());
+        g.expire_on_accept = true;
+        g.on_register = Some(Box::new(move || {
+            std::fs::rename(&jammed, jammed.with_extension("aside")).unwrap();
+            std::fs::write(&jammed, b"not a directory").unwrap();
+        }));
+    }
+    let body = json!({"to": "alice", "text": "jam"});
+    let doubt = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "jam")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(!doubt.message.contains("nothing was sent"));
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(dir.with_extension("aside"), &dir).unwrap();
+    let recovered = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "jam")
+        .await
+        .unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000002");
+    assert_eq!(model.state.lock().unwrap().accepted.len(), 2);
+    h.stop().await;
+}
+
+// A plain 403 is not a renewable bearer: no re-registration, the operation
+// stays pending (in doubt), and the same key sends it later.
+#[tokio::test]
+async fn a_forbidden_protected_send_does_not_renew_and_stays_recoverable() {
+    let (h, model, _, seen, _) = gate_over_https().await;
+    model
+        .state
+        .lock()
+        .unwrap()
+        .forbid
+        .insert("forbidden".into());
+    let body = json!({"to": "alice", "text": "forbidden"});
+    let doubt = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "forbidden")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
     assert_eq!(
-        dms[0].header("Relay-Sender-Proof"),
-        dms[1].header("Relay-Sender-Proof")
+        model.state.lock().unwrap().registers,
+        0,
+        "no re-registration"
     );
+    assert_eq!(requests(&seen, ENROLL, None).len(), 2, "no renewal either");
+    model.state.lock().unwrap().forbid.clear();
+    let sent = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "forbidden")
+        .await
+        .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000002");
     h.stop().await;
 }
 
