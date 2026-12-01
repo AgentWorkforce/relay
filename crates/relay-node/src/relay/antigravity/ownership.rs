@@ -2,6 +2,7 @@
 use crate::relay::cloud_session::segment;
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::Delivery;
+use crate::relay::inject::InjectOutcome;
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
 use serde_json::{json, Value};
@@ -16,7 +17,32 @@ fn same_owner(answer: &Value, sender: &str, owner: &str) -> bool {
         && answer["authorizing_human_id"].as_str() == Some(owner)
 }
 
+pub(crate) fn has_ownership_inputs(delivery: &Delivery) -> bool {
+    !delivery.message_id.trim().is_empty()
+        && delivery
+            .sender_id
+            .as_ref()
+            .is_some_and(|id| !id.trim().is_empty())
+}
+
 impl Core {
+    pub(crate) async fn withdraw_antigravity(
+        &self,
+        registration: &Registration,
+        message_id: &str,
+    ) -> InjectOutcome {
+        let injector = self.plugins.injector.clone();
+        let target = registration.target.clone();
+        let message_id = message_id.to_owned();
+        tokio::task::spawn_blocking(move || injector.withdraw_antigravity(&target, &message_id))
+            .await
+            .unwrap_or_else(|_| {
+                InjectOutcome::WaitingForTurn(
+                    "Could not confirm withdrawal of the Antigravity delivery offer.".into(),
+                )
+            })
+    }
+
     pub(crate) async fn antigravity_owner_verified(
         &self,
         registration: &Registration,
@@ -37,7 +63,7 @@ impl Core {
         };
         if workspace.base_url != registration.base_url
             || self.key_for(registration).as_ref() != Some(&workspace.key)
-            || delivery.message_id.is_empty()
+            || !has_ownership_inputs(delivery)
         {
             return false;
         }

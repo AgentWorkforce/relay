@@ -231,6 +231,12 @@ pub trait Injector: Send + Sync + 'static {
         }
     }
 
+    /// Withdraws unclaimed Antigravity text, or returns the existing receipt.
+    /// This must never submit text.
+    fn withdraw_antigravity(&self, _target: &Target, _message_id: &str) -> InjectOutcome {
+        InjectOutcome::Refused(crate::relay::antigravity::ownership::REFUSAL.into())
+    }
+
     /// Cancels a session-side handoff that has not yet become a turn. Most
     /// routes deliver immediately and have nothing to cancel; Codex's
     /// terminal queue removes the relay-owned item with this message id.
