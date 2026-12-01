@@ -377,6 +377,17 @@ pub fn run_locked(
     transport: &dyn EnrollmentTransport,
     owner: &ActorLock,
 ) -> Result<Option<Incarnation>, EnrollError> {
+    // A retry may yet succeed (or already have): before it can reach the
+    // network again, it loses the permission to be abandoned, durably.
+    let mut state = states.load(agent)?;
+    if let Some(pending) = state
+        .pending
+        .as_mut()
+        .filter(|p| p.operation == operation && p.terminal)
+    {
+        pending.terminal = false;
+        states.save(agent, &state, owner)?;
+    }
     let result = run_steps(states, keys, agent, operation, transport, owner);
     if result.as_ref().is_err_and(definitive) {
         // Best effort: an unmarked failure only means no abandonment.
@@ -1029,6 +1040,16 @@ mod tests {
         );
         // ... until an operator abandons it; the incarnation is untouched.
         let before = states.load(AGENT).unwrap().incarnation;
+        // A retry of the terminal renewal whose answer is lost may have
+        // succeeded: it is no longer abandonable.
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(
+            states.abandon_pending(AGENT),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Other));
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
         let calls = engine.enrolls.borrow().len();
         assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
         assert_eq!(engine.enrolls.borrow().len(), calls, "nothing sent");
