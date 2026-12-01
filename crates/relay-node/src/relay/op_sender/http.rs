@@ -19,9 +19,12 @@ use serde_json::Value;
 use std::io::Read as _;
 use std::time::Duration;
 
-/// The most of any answer read: enrollment records and message receipts
-/// are small. A larger body is refused without buffering the rest.
-const MAX_BODY: u64 = 64 * 1024;
+/// The most of any answer read, the same bound relaygate puts on the
+/// Engine answers it relays (`readOpBytes(…, 1_000_000)`): a receipt repeats
+/// the message text (`data.text` and `data.message.text`), escaped, so a
+/// smaller cap could hide an accepted long message. A larger body is refused
+/// without buffering the rest.
+const MAX_BODY: u64 = 1_000_000;
 
 /// One actor's authenticated path to the Engine (or the Gate in front of it).
 pub struct Client {
@@ -102,14 +105,22 @@ impl Client {
             Err(ureq::Error::Status(status, response)) => (status, response),
             Err(ureq::Error::Transport(_)) => return Err(TransportError::Unavailable),
         };
-        let value = read_capped(response).ok_or(TransportError::Unavailable)?;
+        let value = read_capped(response);
         if expected.contains(&status) {
-            return match (value.get("ok"), value.get("data")) {
-                (Some(Value::Bool(true)), Some(Value::Object(data))) => Ok(data.clone()),
+            return match value.as_ref().map(|v| (v.get("ok"), v.get("data"))) {
+                Some((Some(Value::Bool(true)), Some(Value::Object(data)))) => Ok(data.clone()),
                 _ => Err(TransportError::Unavailable),
             };
         }
-        Err(refusal(status, &value))
+        // The status alone classifies a refused bearer, a rate limit and a
+        // server error, whatever the body (a proxy's may not be JSON). Any
+        // other answer needs the documented code in a JSON envelope; without
+        // one it says nothing definite.
+        match (status, value) {
+            (401 | 403 | 429, None) => Err(refusal(status, &Value::Null)),
+            (_, Some(value)) => Err(refusal(status, &value)),
+            (_, None) => Err(TransportError::Unavailable),
+        }
     }
 
     fn post_json(
@@ -159,7 +170,10 @@ fn refusal(status: u16, value: &Value) -> TransportError {
         "idempotency_key_reused" => TransportError::Refused(Refusal::IdempotencyReused),
         "sender_original_unavailable" => TransportError::Refused(Refusal::OriginalUnavailable),
         "rate_limited" => TransportError::Refused(Refusal::RateLimited),
-        _ if status == 410 => TransportError::Refused(Refusal::OriginalUnavailable),
+        _ if status == 429 => TransportError::Refused(Refusal::RateLimited),
+        // A 410 without the documented code does not establish a deleted
+        // original: no definite answer.
+        _ if status == 410 => TransportError::Unavailable,
         _ if status == 401 || status == 403 => TransportError::Refused(Refusal::Unauthorized),
         // An unexpected success may have committed; a redirect or server
         // error says nothing either way: all are no usable answer.
@@ -249,6 +263,8 @@ pub(crate) fn lock_actor(
 ) -> Result<super::ActorLock, SendError> {
     states.lock(agent).map_err(|error| match error {
         super::EnrollError::Busy => SendError::Busy,
+        // An invalid actor id is not a storage failure.
+        super::EnrollError::Proof(error) => SendError::Proof(error),
         _ => SendError::Storage,
     })
 }
@@ -266,9 +282,9 @@ pub struct Receipt {
 /// under a newer incarnation.
 #[derive(Clone, Debug)]
 pub struct ProtectedSend {
-    pub path: String,
-    pub body: Vec<u8>,
-    pub intent: Intent,
+    pub(crate) path: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) intent: Intent,
     pub(crate) incarnation_header: String,
     pub(crate) proof_header: String,
 }
@@ -368,7 +384,7 @@ impl ProtectedSend {
         })
     }
 
-    /// Sends the frozen request. A created message must carry its numeric
+    /// Sends the frozen request. A created message must carry its opaque
     /// id. After a lost or unusable answer it asks for the original's
     /// outcome (same incarnation and digest) instead of guessing.
     pub fn send(&self, client: &Client) -> Result<Receipt, SendError> {
@@ -394,7 +410,7 @@ impl ProtectedSend {
     }
 
     /// `POST /v1/agent/sender-incarnation/outcome` for this frozen request.
-    /// Accepted means a numeric message id that the returned receipt repeats.
+    /// Accepted means an opaque message id that the returned receipt repeats.
     pub fn outcome(&self, client: &Client) -> Result<Receipt, SendError> {
         let lookup = serde_json::json!({
             "request_key": self.intent.request_key,
@@ -603,13 +619,18 @@ pub(crate) mod tests {
                 fixture("retire_confirmation")
             }
             "/v1/agent/sender-incarnation/enroll" => fixture("enroll"),
+            // The error captures were taken on POST /v1/dm: served there.
+            "/v1/dm" if req.header("Idempotency-Key") == Some("fx-3a") => {
+                fixture("invalid_local_proof_gate")
+            }
+            "/v1/dm" if req.header("Idempotency-Key") == Some("fx-3b") => {
+                fixture("invalid_translation_engine")
+            }
             // The Gate's lost-response answer, then recovery via outcome.
             "/v1/dm" if *l.lock().unwrap() => fixture("qualified_dm_gate_lost_response"),
             "/v1/dm" => fixture("qualified_dm_fresh_engine"),
             "/v1/messages/253483973287120896/replies" => fixture("dm_reply_fresh_gate"),
             "/v1/agent/sender-incarnation/outcome" => fixture("outcome_accepted_gate"),
-            "/v1/messages/1/replies" => fixture("invalid_local_proof_gate"),
-            "/v1/messages/2/replies" => fixture("invalid_translation_engine"),
             _ => None,
         }));
         let folder = tempfile::tempdir().unwrap();
@@ -658,21 +679,14 @@ pub(crate) mod tests {
         // Gate lost-response 503, recovered from the accepted outcome.
         *lose.lock().unwrap() = true;
         assert_eq!(send.send(&client).unwrap().message_id, "253483973287120896");
-        // Invalid local proof (Gate) and invalid translation (Engine).
-        for path in ["/v1/messages/1/replies", "/v1/messages/2/replies"] {
-            let r = ProtectedSend::build(
-                &states,
-                &keys,
-                "local-1",
-                path,
-                &serde_json::json!({"text": "x"}),
-                "fx-3",
-            )
-            .unwrap();
+        // Invalid local proof (Gate) and invalid translation (Engine), on
+        // the route they were captured for.
+        for key in ["fx-3a", "fx-3b"] {
+            let r = ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), key).unwrap();
             assert_eq!(
                 r.send(&client),
                 Err(SendError::Refused(Refusal::Invalid)),
-                "{path}"
+                "{key}"
             );
         }
         // A 201 renewal answer is not a confirmed lifecycle result.
@@ -863,7 +877,7 @@ pub(crate) mod tests {
                 201,
                 format!(
                     r#"{{"ok":true,"data":{{"id":"5","pad":"{}"}}}}"#,
-                    "x".repeat(70 * 1024)
+                    "x".repeat(1_100_000)
                 ),
             )),
             // An accepted outcome whose receipt names another message.
@@ -911,6 +925,71 @@ pub(crate) mod tests {
         for error in [format!("{stale:?}"), format!("{other:?}")] {
             assert!(!error.contains(SENTINEL), "{error}");
         }
+    }
+
+    #[test]
+    fn a_long_escaped_receipt_is_accepted_on_send_and_on_outcome() {
+        // A 40 KiB message repeated in `text` and `message.text`, escaped
+        // (every character a \uXXXX escape: six bytes each).
+        let text: String = "\u{1F600}é\u{0007}".repeat(40 * 1024 / 8);
+        let receipt = serde_json::json!({
+            "id": "500000000000000077", "text": text,
+            "message": {"id": "500000000000000077", "text": text},
+        });
+        let escaped = serde_json::to_string(&serde_json::json!({"ok": true, "data": receipt}))
+            .unwrap()
+            .replace('é', "\\u00e9");
+        assert!(escaped.len() > 80 * 1024, "{}", escaped.len());
+        let (body, again) = (escaped.clone(), escaped);
+        let lost = Arc::new(Mutex::new(false));
+        let l = lost.clone();
+        let (url, _seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" if *l.lock().unwrap() => None,
+            "/v1/dm" => Some((201, body.clone())),
+            "/v1/agent/sender-incarnation/outcome" => {
+                let data: Value = serde_json::from_str(&again).unwrap();
+                ok(serde_json::json!({
+                    "status": "accepted", "message_id": "500000000000000077",
+                    "outcome": data["data"],
+                }))
+            }
+            _ => enrollment_answer(r),
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        let send =
+            ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "long-1").unwrap();
+        assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+        *lost.lock().unwrap() = true;
+        assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+    }
+
+    #[test]
+    fn statuses_classify_refusals_whatever_the_body() {
+        let (url, _seen) = fake_engine(Box::new(|r| {
+            let plain = |status: u16| Some((status, "<html>proxy</html>".to_string()));
+            match (r.path.as_str(), r.header("Idempotency-Key")) {
+                ("/v1/dm", Some("p401")) => plain(401),
+                ("/v1/dm", Some("p429")) => plain(429),
+                ("/v1/dm", Some("p410")) | ("/v1/agent/sender-incarnation/outcome", _) => {
+                    fail(410, "something_else")
+                }
+                ("/v1/dm", Some("p400")) => plain(400),
+                _ => enrollment_answer(r),
+            }
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        let send = |key: &str| {
+            ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), key)
+                .unwrap()
+                .send(&client)
+        };
+        assert_eq!(send("p401"), Err(SendError::Refused(Refusal::Unauthorized)));
+        assert_eq!(send("p429"), Err(SendError::Refused(Refusal::RateLimited)));
+        // A 410 without the documented code is no deleted original: the
+        // outcome is asked, and its own unknown 410 leaves it in doubt.
+        assert_eq!(send("p410"), Err(SendError::InDoubt));
+        // Another non-JSON refusal says nothing definite.
+        assert_eq!(send("p400"), Err(SendError::InDoubt));
     }
 
     #[test]

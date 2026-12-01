@@ -45,6 +45,16 @@ pub enum ProofError {
     Key(&'static str),
 }
 
+impl std::fmt::Display for ProofError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProofError::InvalidField(field) => write!(f, "invalid {field}"),
+            ProofError::UnsupportedPath => f.write_str("unsupported path"),
+            ProofError::Key(what) => f.write_str(what),
+        }
+    }
+}
+
 /// Visible ASCII, 1 to 255 bytes, as the wire bounds ids and request keys.
 pub(crate) fn bounded(value: &str, field: &'static str) -> Result<(), ProofError> {
     let ok = (1..=255).contains(&value.len()) && value.bytes().all(|b| (0x21..=0x7e).contains(&b));
@@ -81,18 +91,64 @@ fn transcript(parts: &[&str]) -> String {
 
 /// What one protected send signs. Built once per operation and frozen:
 /// a retry reuses it unchanged, and a newer incarnation never replaces it.
+/// Only [`Intent::new`] (or a journal entry that passes the same checks)
+/// makes one, and nothing outside this crate can change it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(try_from = "IntentFields")]
 pub struct Intent {
     /// The Engine's opaque workspace id and actor id, as enrollment
     /// returned them (never the Gate-local agent id).
-    pub workspace_id: String,
-    pub agent_id: String,
-    pub incarnation_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) incarnation_id: String,
     /// The send's Idempotency-Key.
-    pub request_key: String,
-    pub path: String,
+    pub(crate) request_key: String,
+    pub(crate) path: String,
     /// SHA-256 of the exact body bytes sent.
-    pub body_sha256: String,
+    pub(crate) body_sha256: String,
+}
+
+/// A stored intent as read, before [`Intent`]'s checks.
+#[derive(serde::Deserialize)]
+struct IntentFields {
+    workspace_id: String,
+    agent_id: String,
+    incarnation_id: String,
+    request_key: String,
+    path: String,
+    body_sha256: String,
+}
+
+impl TryFrom<IntentFields> for Intent {
+    type Error = ProofError;
+
+    fn try_from(f: IntentFields) -> Result<Intent, ProofError> {
+        for (value, field) in [
+            (&f.workspace_id, "workspace_id"),
+            (&f.agent_id, "agent_id"),
+            (&f.incarnation_id, "incarnation_id"),
+            (&f.request_key, "request_key"),
+        ] {
+            bounded(value, field)?;
+        }
+        check_path(&f.path)?;
+        if f.body_sha256.len() != 64
+            || !f
+                .body_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ProofError::InvalidField("body_sha256"));
+        }
+        Ok(Intent {
+            workspace_id: f.workspace_id,
+            agent_id: f.agent_id,
+            incarnation_id: f.incarnation_id,
+            request_key: f.request_key,
+            path: f.path,
+            body_sha256: f.body_sha256,
+        })
+    }
 }
 
 impl Intent {
@@ -331,11 +387,28 @@ impl KeyStore {
     /// A fresh key for an explicit enrollment or replacement, durable (file
     /// and directory entry) before it is returned. An existing key is never
     /// overwritten here: replacement retires it first (`remove`).
+    ///
+    /// The key is written and synced under a temporary name, then published
+    /// with a hard link, which never replaces an existing file. A failed or
+    /// interrupted write therefore never leaves a partial key under the
+    /// actor's name.
     pub fn create(&self, agent_id: &str) -> Result<RuntimeKey, ProofError> {
         let path = self.path(agent_id)?;
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| ProofError::Key("runtime key could not be created"))?;
-        write_private(&self.dir, &path, pkcs8.as_ref(), self.sync)?;
+        let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
+        if let Err(error) = write_private(&self.dir, &temp, pkcs8.as_ref(), self.sync) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        let published = std::fs::hard_link(&temp, &path);
+        let _ = std::fs::remove_file(&temp);
+        published.map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => ProofError::Key("runtime key already exists"),
+            _ => ProofError::Key("runtime key could not be saved"),
+        })?;
+        (self.sync)(&self.dir)
+            .map_err(|_| ProofError::Key("runtime key could not be made durable"))?;
         RuntimeKey::from_pkcs8(pkcs8.as_ref())
     }
 
@@ -360,7 +433,24 @@ impl KeyStore {
 /// previous creation whose parent sync failed is visible but not durable,
 /// and a retry must repair it rather than trust that it exists.
 pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
+    // Never through a symlink (which would redirect the writes and the
+    // mode change to its target), and never over a non-directory.
+    let refuse = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the private directory is not a plain directory",
+        )
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_dir() => return Err(refuse()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     std::fs::create_dir_all(dir)?;
+    if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+        return Err(refuse());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -375,8 +465,12 @@ pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
 /// Makes `dir`'s visible entries, and its own entry in its parent, durable.
 /// Nothing to do when `dir` does not exist.
 pub(crate) fn settle_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
-    if !dir.exists() {
-        return Ok(());
+    // Only a directory that is positively absent has nothing to settle; one
+    // whose metadata cannot be read is an error, never taken as absent.
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     }
     sync(dir)?;
     match dir.parent() {
@@ -406,9 +500,16 @@ pub(crate) fn write_private(
     let mut file = options
         .open(path)
         .map_err(|_| ProofError::Key("runtime key already exists or could not be saved"))?;
-    file.write_all(bytes)
+    if file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|_| ProofError::Key("runtime key could not be saved"))?;
+        .is_err()
+    {
+        // Only the file this call created: never leave partial bytes behind.
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(ProofError::Key("runtime key could not be saved"));
+    }
     sync(dir).map_err(|_| ProofError::Key("runtime key could not be made durable"))
 }
 
@@ -422,6 +523,67 @@ mod tests {
     /// (op-sender-v3-vectors-20261201.json, SHA-256 11256ff5…).
     fn vectors() -> serde_json::Value {
         serde_json::from_str(include_str!("op_sender/v3-vectors.json")).unwrap()
+    }
+
+    /// A key directory that is a symlink is refused: nothing is written
+    /// through it, and its target's mode is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_key_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, folder.path().join("op-sender-keys")).unwrap();
+        assert!(KeyStore::new(folder.path()).create("local-1").is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    /// The vectors' Gate translation attestation is HMAC-SHA256 under the
+    /// shared test translation key (base64url), not Ed25519 like the proof
+    /// and enrollment signatures. Its transcript is relaygate 51a's
+    /// `relaycast.op-sender.translation.v3` array over the claims and the
+    /// proof's actor fields; Core never makes one, but checks the vector.
+    #[test]
+    fn the_translation_vector_is_hmac_sha256_over_its_transcript() {
+        let v = vectors();
+        let (t, p) = (&v["translation"], &v["proof"]);
+        let s = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+        let transcript = serde_json::to_string(&[
+            "relaycast.op-sender.translation.v3".to_string(),
+            s(&t["translator_id"]),
+            s(&t["key_id"]),
+            s(&t["audience"]),
+            s(&t["purpose"]),
+            s(&t["issued_at"]),
+            s(&t["expires_at"]),
+            s(&p["workspace_id"]),
+            s(&p["agent_id"]),
+            s(&p["incarnation_id"]),
+            s(&p["request_key"]),
+            s(&t["original_proof_sha256"]),
+            "POST".to_string(),
+            s(&t["final_path"]),
+            s(&t["final_body_sha256"]),
+            s(&t["target_kind"]),
+            s(&t["target_id"]),
+            s(&t["mapping_revision"]),
+        ])
+        .unwrap();
+        assert_eq!(transcript, s(&v["translation_transcript"]));
+        let key = URL_SAFE_NO_PAD.decode(s(&v["translation_key"])).unwrap();
+        let tag = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key),
+            transcript.as_bytes(),
+        );
+        assert_eq!(URL_SAFE_NO_PAD.encode(tag.as_ref()), s(&t["signature"]));
+        assert_eq!(
+            s(&t["original_proof_sha256"]),
+            s(&v["original_proof_sha256"])
+        );
     }
 
     fn test_key(v: &serde_json::Value) -> RuntimeKey {

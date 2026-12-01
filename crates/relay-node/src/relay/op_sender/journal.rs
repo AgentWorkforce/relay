@@ -132,7 +132,11 @@ impl Outbox {
     fn save(&self, path: &Path, entry: &Entry) -> Result<(), SendError> {
         let bytes = serde_json::to_vec(entry).expect("entry always serializes");
         let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
-        write_private(&self.dir, &temp, &bytes, self.sync).map_err(|_| SendError::Storage)?;
+        if write_private(&self.dir, &temp, &bytes, self.sync).is_err() {
+            // The temporary copy holds the exact body: never left behind.
+            let _ = std::fs::remove_file(&temp);
+            return Err(SendError::Storage);
+        }
         std::fs::rename(&temp, path).map_err(|_| {
             let _ = std::fs::remove_file(&temp);
             SendError::Storage
@@ -163,6 +167,11 @@ impl Outbox {
         let body_bytes = serde_json::to_vec(body).expect("body always serializes");
         let mut entry = match self.load(&file)? {
             Some(entry) => {
+                // A corrupted entry is a storage failure, never mistaken
+                // for another request under the same key.
+                if !entry.consistent() {
+                    return Err(SendError::Storage);
+                }
                 // Same key, different request: never sent under that key.
                 if entry.path != path || STANDARD.decode(&entry.body).ok() != Some(body_bytes) {
                     return Err(SendError::Refused(Refusal::IdempotencyReused));
@@ -171,9 +180,6 @@ impl Outbox {
                     // Frozen for another origin or actor: never sent here,
                     // nor asked about here.
                     return Err(SendError::Unconfigured);
-                }
-                if !entry.consistent() {
-                    return Err(SendError::Storage);
                 }
                 // The actor's current (settled) Engine workspace and actor
                 // must be the ones this was frozen with. A known difference
@@ -761,14 +767,26 @@ mod tests {
             .map(|e| e.unwrap().path())
             .find(|p| p.extension().is_some_and(|x| x == "json"))
             .unwrap();
-        let mut entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        entry["incarnation_header"] = "si_other".into();
-        std::fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let original = entry.clone();
         let before = seen.lock().unwrap().len();
-        assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client),
-            Err(SendError::Storage)
-        );
+        let corruptions: [&dyn Fn(&mut Value); 3] = [
+            &|e| e["incarnation_header"] = "si_other".into(),
+            // Stored bytes that no longer match their digest: a storage
+            // failure, not "another request under this key".
+            &|e| e["body"] = STANDARD.encode(b"{\"to\":\"worker\"}").into(),
+            // A stored intent that fails Intent's own checks never loads.
+            &|e| e["intent"]["path"] = "/v1/channels/x/messages".into(),
+        ];
+        for corrupt in corruptions {
+            let mut entry = original.clone();
+            corrupt(&mut entry);
+            std::fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
+            assert_eq!(
+                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client),
+                Err(SendError::Storage)
+            );
+        }
         assert_eq!(seen.lock().unwrap().len(), before);
     }
 }
