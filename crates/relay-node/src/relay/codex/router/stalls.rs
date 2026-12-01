@@ -47,7 +47,21 @@ impl CodexRouter {
         text: &str,
         spawned: bool,
     ) -> InjectOutcome {
+        self.wait_for_turn_with(thread, message_id, text, spawned, true)
+    }
+
+    pub(crate) fn wait_for_turn_with(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        spawned: bool,
+        allow_recovery: bool,
+    ) -> InjectOutcome {
         let waiting = || InjectOutcome::Waiting(BUSY.into());
+        if !allow_recovery {
+            return waiting();
+        }
         let progress = self.routes.progress(thread);
         let now = (self.now)();
         let (turn, interrupt) = {

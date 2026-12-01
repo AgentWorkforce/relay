@@ -380,7 +380,7 @@ impl CodexRouter {
     /// Relay Connect observes an accepted handoff only through the queue
     /// and the rollout (`observe`). Blocking.
     pub fn inject(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, false, false)
+        self.inject_using(thread, message_id, text, &|| None, (false, false, true))
     }
 
     /// `inject` for a registered agent, which a running turn's hook may
@@ -395,16 +395,16 @@ impl CodexRouter {
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
     ) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, pointer, false, true)
+        self.inject_using(thread, message_id, text, pointer, (false, true, true))
     }
 
     /// Only the registered native-spawn path grants permission to resume.
     pub fn inject_spawned(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, true, true)
+        self.inject_using(thread, message_id, text, &|| None, (true, true, true))
     }
 
-    /// Queues `text` for `thread`'s next turn boundary without letting a
-    /// running turn's hook drain it mid-turn.
+    /// Queues `text` for `thread`'s next turn boundary without mid-turn hooks,
+    /// steering, or stall interrupts.
     pub fn inject_queued(
         &self,
         thread: &str,
@@ -413,7 +413,7 @@ impl CodexRouter {
         pointer: &dyn Fn() -> Option<String>,
         spawned: bool,
     ) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, pointer, spawned, false)
+        self.inject_using(thread, message_id, text, pointer, (spawned, false, false))
     }
 
     fn inject_using(
@@ -422,8 +422,7 @@ impl CodexRouter {
         message_id: &str,
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
-        spawned: bool,
-        hooks: bool,
+        (spawned, hooks, allow_recovery): (bool, bool, bool),
     ) -> InjectOutcome {
         if !queue::is_thread_id(thread) {
             return InjectOutcome::Refused("not a Codex thread id".into());
@@ -498,7 +497,9 @@ impl CodexRouter {
             CodexRoutes::app_server
         };
         for route in [app_server, CodexRoutes::window] {
-            if let Some(outcome) = self.host_turn(route, thread, message_id, text, spawned) {
+            if let Some(outcome) =
+                self.host_turn(route, thread, message_id, text, (spawned, allow_recovery))
+            {
                 return outcome;
             }
         }
@@ -513,17 +514,23 @@ impl CodexRouter {
 
     /// A turn through one host while the thread is idle, claimed first for
     /// a route other than the hook; `None` when the host does not have it.
-    /// A busy thread waits for its turn (`wait_for_turn`).
+    /// A busy thread waits for its turn (`wait_for_turn_with`).
     fn host_turn(
         &self,
         route: fn(&(dyn CodexRoutes + 'static), &str, &str, &str) -> Result<bool, TurnError>,
         thread: &str,
         message_id: &str,
         text: &str,
-        spawned: bool,
+        (spawned, allow_recovery): (bool, bool),
     ) -> Option<InjectOutcome> {
         if !self.routes.idle(thread) {
-            return Some(self.wait_for_turn(thread, message_id, text, spawned));
+            return Some(self.wait_for_turn_with(
+                thread,
+                message_id,
+                text,
+                spawned,
+                allow_recovery,
+            ));
         }
         let claim = match self.claim_host_probe(message_id) {
             Ok(claim) => claim,
