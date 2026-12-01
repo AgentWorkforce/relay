@@ -21,6 +21,36 @@ use std::time::{Duration, Instant};
 /// that cannot say.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(45);
 
+/// The deadline for a send under `key`: [`DEADLINE`], except that a
+/// `cfg(test)` test may shorten it for its own keys only.
+pub(crate) fn deadline_for(key: Option<&str>) -> Duration {
+    #[cfg(test)]
+    if let Some(deadline) = key.and_then(|key| {
+        TEST_DEADLINES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .copied()
+    }) {
+        return deadline;
+    }
+    let _ = key;
+    DEADLINE
+}
+
+#[cfg(test)]
+static TEST_DEADLINES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Duration>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// Tests only: sends under `key` run out of time after `deadline`.
+#[cfg(test)]
+pub(crate) fn set_test_deadline(key: &str, deadline: Duration) {
+    TEST_DEADLINES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.to_string(), deadline);
+}
+
 /// Where a send is, in order. A send that never got further than
 /// `Accepting` or `Uploading` sent nothing; one that reached `Writing` may
 /// have been sent.

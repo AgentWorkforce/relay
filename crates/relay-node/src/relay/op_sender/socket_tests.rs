@@ -1160,8 +1160,9 @@ async fn one_send_renews_the_gate_registration_at_most_once() {
 }
 
 // A journaled protected retry whose automatic-answer claim cannot be saved:
-// its earlier attempt may have been accepted, so in doubt with same-key
-// recovery, never "nothing was sent".
+// its earlier attempt was accepted (answer lost, outcome unknown), so in
+// doubt with same-key recovery, never "nothing was sent"; then the same key
+// recovers the original message.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
@@ -1171,11 +1172,33 @@ async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
     if nix::unistd::geteuid().is_root() {
         return; // A read-only directory does not stop root.
     }
-    // The reply's answer is lost and its outcome unknown: it stays pending.
+    // The Engine accepts the reply once (one id per key), but the first
+    // answer is lost and the outcome stays unknown until `known`.
+    let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted: Arc<Mutex<Option<String>>> = Arc::default();
+    let (k, acc) = (known.clone(), accepted.clone());
     let (h, agent_id, private, seen, _fake) = opted_in_over_https(
         false,
-        Box::new(|r| match r.path.as_str() {
-            "/v1/messages/888/replies" => None,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/messages/888/replies" => {
+                let mut acc = acc.lock().unwrap();
+                match acc.as_ref() {
+                    None => {
+                        *acc = Some("500000000000000042".into());
+                        None // accepted, answer lost
+                    }
+                    Some(id) => Some((
+                        201,
+                        json!({"ok": true, "data": {"id": id, "message": {"id": id}}}).to_string(),
+                    )),
+                }
+            }
+            "/v1/agent/sender-incarnation/outcome"
+                if k.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                let id = acc.lock().unwrap().clone().unwrap();
+                tls::ok(json!({"status": "accepted", "message_id": id, "outcome": {"id": id}}))
+            }
             "/v1/agent/sender-incarnation/outcome" => tls::fail(503, "unavailable"),
             _ => tls::enrollment(r),
         }),
@@ -1208,12 +1231,16 @@ async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
         code(socket_send(&h, body.clone(), "pending-reply").await),
         (504, "send_in_doubt".into())
     );
+    assert!(
+        accepted.lock().unwrap().is_some(),
+        "the first attempt was accepted"
+    );
     // Retry: the eligible answer is unclaimed again, and the store cannot
     // be saved (its directory read-only; the OP journal is its own).
     seed();
     let attempts = requests(&seen, "/v1/messages/888/replies", None).len();
     std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let doubt = socket_send(&h, body, "pending-reply").await;
+    let doubt = socket_send(&h, body.clone(), "pending-reply").await;
     std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
     let doubt = doubt.expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
@@ -1222,11 +1249,69 @@ async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
         "{}",
         doubt.message
     );
+    assert!(
+        doubt.message.contains("same Idempotency-Key"),
+        "{}",
+        doubt.message
+    );
     assert_eq!(
         requests(&seen, "/v1/messages/888/replies", None).len(),
         attempts,
         "nothing sent after the failed claim"
     );
+    // The outcome becomes known: the same key recovers the original id.
+    known.store(true, std::sync::atomic::Ordering::SeqCst);
+    let recovered = socket_send(&h, body, "pending-reply").await.unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000042");
+    h.stop().await;
+}
+
+// A pending retry (its earlier attempt accepted, answer lost) that runs out
+// of time while it still waits for the Gate lock, before writing anything:
+// in doubt with the same-key instruction, never "nothing was sent"; then
+// the same key recovers the original message.
+#[tokio::test]
+async fn a_pending_retry_that_times_out_before_writing_stays_in_doubt() {
+    let (h, model, _, seen, _, _fake) = gate_over_https().await;
+    let token = gate_token_of(&h);
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("slow".into());
+        g.expire_on_accept = true;
+        g.register_down = true;
+    }
+    let body = json!({"to": "alice", "text": "slow"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "slow").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(
+        model.state.lock().unwrap().accepted.len(),
+        2,
+        "accepted once"
+    );
+    // Another holder keeps the Gate lock past this retry's deadline.
+    crate::relay::outbound::send_trace::set_test_deadline("slow", Duration::from_millis(300));
+    let held = h.core.gate_locks.get("codex-api").lock_owned().await;
+    let before = requests(&seen, "/v1/dm", Some("slow")).len();
+    let doubt = socket_send(&h, body.clone(), "slow")
+        .await
+        .expect_err("in doubt");
+    drop(held);
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        !doubt.message.contains("nothing was sent"),
+        "{}",
+        doubt.message
+    );
+    assert!(doubt.message.contains("same key"), "{}", doubt.message);
+    assert_eq!(requests(&seen, "/v1/dm", Some("slow")).len(), before);
+    // The bearer works again: the same key recovers the original id.
+    crate::relay::outbound::send_trace::set_test_deadline("slow", Duration::from_secs(45));
+    model.state.lock().unwrap().valid.insert(token);
+    let recovered = socket_send(&h, body, "slow").await.unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000002");
+    assert_eq!(model.state.lock().unwrap().accepted.len(), 2, "one message");
     h.stop().await;
 }
 

@@ -181,7 +181,7 @@ impl Outbound {
         let key = request.header("idempotency-key");
         super::send_trace::Trace::start(key)
             .run(
-                super::send_trace::DEADLINE,
+                super::send_trace::deadline_for(key),
                 self.traced_send(pid, uid, request),
             )
             .await
