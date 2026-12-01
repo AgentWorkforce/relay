@@ -1159,6 +1159,77 @@ async fn one_send_renews_the_gate_registration_at_most_once() {
     h.stop().await;
 }
 
+// A journaled protected retry whose automatic-answer claim cannot be saved:
+// its earlier attempt may have been accepted, so in doubt with same-key
+// recovery, never "nothing was sent".
+#[cfg(unix)]
+#[tokio::test]
+async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
+    use crate::relay::store::{Destination, Reply};
+    use std::os::unix::fs::PermissionsExt as _;
+    use support::op_sender_tls as tls;
+    if nix::unistd::geteuid().is_root() {
+        return; // A read-only directory does not stop root.
+    }
+    // The reply's answer is lost and its outcome unknown: it stays pending.
+    let (h, agent_id, private, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| match r.path.as_str() {
+            "/v1/messages/888/replies" => None,
+            "/v1/agent/sender-incarnation/outcome" => tls::fail(503, "unavailable"),
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    let seed = || {
+        let agent = agent_id.clone();
+        h.core
+            .store
+            .update(move |s| {
+                s.record_reply_route(&agent, "888");
+                let replies = s.replies.get_or_insert_with(Vec::new);
+                replies.retain(|x| x.message_id != "888");
+                replies.push(Reply {
+                    agent_id: agent.clone(),
+                    message_id: "888".into(),
+                    destination: Destination::thread("888"),
+                    claimed: None,
+                    sender_name: Some("alice".into()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                });
+            })
+            .unwrap();
+    };
+    seed();
+    let body = json!({"to": "alice", "text": "reply", "reply_to": "888"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "pending-reply").await),
+        (504, "send_in_doubt".into())
+    );
+    // Retry: the eligible answer is unclaimed again, and the store cannot
+    // be saved (its directory read-only; the OP journal is its own).
+    seed();
+    let attempts = requests(&seen, "/v1/messages/888/replies", None).len();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let doubt = socket_send(&h, body, "pending-reply").await;
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let doubt = doubt.expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        !doubt.message.contains("nothing was sent"),
+        "{}",
+        doubt.message
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/888/replies", None).len(),
+        attempts,
+        "nothing sent after the failed claim"
+    );
+    h.stop().await;
+}
+
 // MARK: Actual relaygate + Engine through an external sidecar (manual)
 
 /// The sidecar's manifest (`OP_ACTUAL_GATE_MANIFEST`): a loopback HTTPS

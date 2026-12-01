@@ -47,6 +47,10 @@ struct Marks {
     /// Relaycast's refusal of the write, known before the send went on to
     /// explain it (`refused`).
     refused: Option<OutboundError>,
+    /// An earlier attempt under this `Idempotency-Key` may already have been
+    /// accepted (`earlier_attempt`): running out of time before writing
+    /// says nothing about that one.
+    earlier_attempt: bool,
 }
 
 /// A send being traced. Cheap to clone: the clones share their marks.
@@ -111,6 +115,15 @@ impl Trace {
             return refused;
         }
         let seconds = deadline.as_secs();
+        if self.stage() < Stage::Writing && self.marks().earlier_attempt {
+            return OutboundError::new(
+                504,
+                "send_in_doubt",
+                format!(
+                    "Agent Relay could not finish within {seconds} seconds. An earlier attempt with this Idempotency-Key may already have been sent: retry with the same key to recover it, never with a new one."
+                ),
+            );
+        }
         if self.stage() >= Stage::Writing {
             OutboundError::new(
                 504,
@@ -236,6 +249,13 @@ pub(crate) fn recipient(recipient: &str) {
     let _ = TRACE.try_with(|trace| trace.marks().recipient = Some(recipient.to_string()));
 }
 
+/// Whether an earlier attempt of the send under way, under the same
+/// `Idempotency-Key`, may already have been accepted (a keyed request until
+/// its admission rules that out; a journaled protected operation).
+pub(crate) fn earlier_attempt(possible: bool) {
+    let _ = TRACE.try_with(|trace| trace.marks().earlier_attempt = possible);
+}
+
 /// The send under way was retried with `key`, which it generated.
 pub(crate) fn retry_key(key: &str) {
     let _ = TRACE.try_with(|trace| trace.marks().retry_key = Some(key.to_string()));
@@ -310,6 +330,13 @@ mod tests {
     fn running_out_of_time_says_whether_the_message_may_have_been_sent() {
         let (before, _) = trace_at(&[(Stage::Uploading, 5)]);
         assert_eq!(before.timed_out(DEADLINE).code, "send_timed_out");
+        // Before writing, but an earlier attempt under the same key may
+        // already have been accepted: never "nothing was sent".
+        before.marks().earlier_attempt = true;
+        let error = before.timed_out(DEADLINE);
+        assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+        assert!(!error.message.contains("nothing was sent"));
+        assert!(error.message.contains("same key"));
         let (during, _) = trace_at(&[(Stage::Uploading, 5), (Stage::Writing, 9)]);
         let error = during.timed_out(DEADLINE);
         assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));

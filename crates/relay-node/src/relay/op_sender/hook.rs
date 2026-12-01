@@ -147,6 +147,8 @@ pub struct ProtectedOp {
     /// Set when the operation is outcome-only only because the actor's own
     /// same-family binding renewal is unfinished (see `dispatch`).
     resume: Option<Resume>,
+    /// The key named an operation already journaled before this call.
+    journaled: bool,
     lock: ActorLock,
 }
 
@@ -242,6 +244,7 @@ pub fn prepare_with(
         client,
         prepared,
         resume,
+        journaled: admission.journaled,
         lock: admission.lock,
     })
 }
@@ -289,6 +292,13 @@ fn bind_locked(
 }
 
 impl ProtectedOp {
+    /// The caller's key named an operation journaled before this call: an
+    /// earlier attempt may already have been accepted, so no failure of
+    /// this call may promise that nothing was sent.
+    pub fn journaled(&self) -> bool {
+        self.journaled
+    }
+
     /// Already answered from the journal (a recorded acceptance or
     /// refusal): the caller must take no side effect (such as an
     /// automatic-answer claim) before returning it.

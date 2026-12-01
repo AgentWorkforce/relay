@@ -1437,6 +1437,11 @@ impl Outbound {
         // through the uploads and the send: a renewal revokes the token it
         // replaces, and a send refused with that one would leave a claimed
         // automatic answer unsent. A workspace-key agent takes no lock.
+        // Until admission says otherwise (an ordinary send, or a fresh
+        // protected one), a keyed request may retry an operation an earlier
+        // attempt already sent: waiting for the Gate lock, storage or
+        // binding included.
+        send_trace::earlier_attempt(idempotency_key.is_some());
         let _renewals = match &registration.gate {
             Some(_) => Some(
                 self.core
@@ -1523,10 +1528,22 @@ impl Outbound {
         // A protected send already answered from the journal takes no new
         // side effect: no automatic-answer claim.
         let answered = protected_op.as_ref().is_some_and(|op| op.completed());
+        // A journaled protected operation keeps its uncertainty; anything
+        // else (ordinary, or a fresh protected operation) sent nothing yet.
+        let journaled = protected_op
+            .as_ref()
+            .is_some_and(crate::relay::op_sender::hook::ProtectedOp::journaled);
+        send_trace::earlier_attempt(journaled);
         if let (Some(endpoint), false) = (&endpoint, answered) {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
+                .map_err(|error| {
+                    if journaled {
+                        op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
+                    } else {
+                        OutboundError::from_rpc(&error, "save_failed")
+                    }
+                })?;
         }
         let base = &registration.base_url;
         let (channel, endpoint, reply_to, attachments, registration) =
