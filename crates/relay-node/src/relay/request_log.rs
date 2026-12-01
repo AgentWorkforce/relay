@@ -161,6 +161,10 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                                 | "quote"
                                 | "owner_approval"
                                 | "attestation"
+                                // The Claude Code on the web session a device
+                                // sign-in names: it is what lets that session
+                                // approve the code, so it is not kept in full.
+                                | "web_session_id"
                         );
                     (
                         key.clone(),
@@ -458,6 +462,18 @@ mod tests {
             assert!(!rendered.contains(private), "{rendered}");
         }
         assert!(rendered.contains("apv_1"), "{rendered}");
+    }
+
+    #[test]
+    fn a_device_start_keeps_its_web_session_out_of_the_log() {
+        let rendered = body(
+            &json!({"client_name": "Agent Relay for Linux", "web_session_id": "cse_01ABCDEFghijkl",
+                "workspace_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"}),
+            "",
+        );
+        assert!(!rendered.contains("cse_01ABCDEFghijkl"), "{rendered}");
+        assert!(rendered.contains("Agent Relay for Linux"), "{rendered}");
+        assert!(rendered.contains("6f1c2a3b-4d5e"), "{rendered}");
     }
 
     #[test]
