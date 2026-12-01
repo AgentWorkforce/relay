@@ -1934,6 +1934,18 @@ impl Injector for LocalInjector {
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         if route.native && self.native_turn_receipts(registration) {
+            if let Some(deadline) = route.voice_fast_until {
+                return self
+                    .codex
+                    .inject_native_existing_fast_guarded_until_with_receipt(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                        deadline,
+                        accepted,
+                    );
+            }
             return self.codex.inject_native_existing_guarded_with_receipt(
                 &registration.target.id,
                 route.message_id,
