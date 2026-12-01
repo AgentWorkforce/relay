@@ -1951,6 +1951,62 @@ impl Store {
 
     /// Marks an automatic answer that is already queued. False when there
     /// is nothing queued for this send.
+    /// The automatic answer a socket send by `agent_id` to `endpoint` (or
+    /// beneath `reply_to`) would claim now: for a reply, its parent; for a
+    /// direct message, the latest queued answer to that endpoint, if still
+    /// unclaimed. A protected operation records it at its first attempt so
+    /// every later attempt claims exactly this one, never a newer answer.
+    pub fn socket_reply_target(
+        &self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+    ) -> Option<String> {
+        if let Some(parent) = reply_to {
+            return Some(parent.to_string());
+        }
+        let replies = self.replies.as_ref()?;
+        let index = replies.iter().rposition(|r| {
+            r.agent_id == agent_id
+                && match endpoint {
+                    Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
+                    Endpoint::Address(address) => r.sender_address.as_deref() == Some(address.as_str()),
+                }
+        })?;
+        (replies[index].claimed != Some(true)).then(|| replies[index].message_id.clone())
+    }
+
+    /// Claims exactly `target` (`socket_reply_target` at the operation's
+    /// first attempt; None: no answer was eligible then). A reply claims its
+    /// parent as `claim_socket_reply` does. Claiming an already claimed
+    /// answer changes nothing, so a retry may repeat it safely.
+    pub fn claim_socket_reply_target(
+        &mut self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        target: Option<&str>,
+    ) -> bool {
+        if reply_to.is_some() {
+            return self.claim_socket_reply(agent_id, endpoint, reply_to);
+        }
+        let Some(target) = target else {
+            return false;
+        };
+        match self
+            .replies
+            .iter_mut()
+            .flatten()
+            .find(|r| r.agent_id == agent_id && r.message_id == target)
+        {
+            Some(reply) if reply.claimed != Some(true) => {
+                reply.claimed = Some(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn claim_queued_socket_reply(
         &mut self,
         agent_id: &str,

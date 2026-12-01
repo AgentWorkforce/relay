@@ -1300,6 +1300,54 @@ impl Core {
             })
     }
 
+    /// [`crate::relay::store::Store::socket_reply_target`] for `agent`.
+    pub fn socket_reply_target(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+    ) -> Option<String> {
+        let (registration, _) = self.agent_credential(agent)?;
+        self.store.read(|store| {
+            let owner = store.reply_owner(&registration).agent_id.clone();
+            store.socket_reply_target(&owner, endpoint, reply_to)
+        })
+    }
+
+    /// Claims exactly `target` for `agent`
+    /// ([`crate::relay::store::Store::claim_socket_reply_target`]), durably:
+    /// an error means it is not saved, and nothing may be sent.
+    pub fn claim_socket_reply_target(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let Some((registration, _)) = self.agent_credential(agent) else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if claim_save_failures::armed(&self.store.path()) {
+            return Err(RpcError::new(
+                crate::relay::protocol::ErrorKind::StoreFailed,
+                "Could not save reply state, so nothing was sent. (injected)",
+            ));
+        }
+        self.store
+            .update(|store| {
+                let owner = store.reply_owner(&registration).agent_id.clone();
+                store.claim_socket_reply_target(&owner, endpoint, reply_to, target)
+            })
+            .map(drop)
+            .map_err(|error| {
+                RpcError::new(
+                    crate::relay::protocol::ErrorKind::StoreFailed,
+                    format!("Could not save reply state, so nothing was sent. {error}"),
+                )
+            })
+    }
+
     /// The messages a session was shown a reply command for: the parents
     /// its socket send may answer beneath.
     pub fn reply_parents(&self, agent: &str) -> HashSet<String> {

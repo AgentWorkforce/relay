@@ -62,6 +62,9 @@ pub struct Admission {
     /// the lock): a failure from here on cannot promise that nothing of it
     /// was ever sent.
     pub journaled: bool,
+    /// The answer claim a new operation records (`Store::socket_reply_target`
+    /// at this first attempt); an existing operation keeps its own.
+    pub answer: Option<super::journal::AnswerPlan>,
     private_dir: PathBuf,
     agent: String,
     lock: ActorLock,
@@ -132,6 +135,7 @@ pub fn admit_with_sync(
         Ok(Admission {
             mode,
             journaled,
+            answer: None,
             private_dir: private_dir.to_path_buf(),
             agent: agent.to_string(),
             lock,
@@ -153,9 +157,11 @@ pub struct ProtectedOp {
     outbox: Outbox,
     client: Client,
     prepared: Prepared,
-    /// Set when the operation is outcome-only only because the actor's own
-    /// same-family binding renewal is unfinished (see `dispatch`).
-    resume: Option<Resume>,
+    /// Outcome-only only because the actor's own same-family binding renewal
+    /// is unfinished, and allowed to finish it and send (see `dispatch`).
+    resumable: bool,
+    /// The request as prepared, to prepare it again under the same lock.
+    source: Resume,
     /// The key named an operation already journaled before this call.
     journaled: bool,
     /// Outcome-only only because its own same-family renewal is unfinished.
@@ -211,7 +217,7 @@ pub fn prepare_with(
     }
     // The keyed operation is selected and checked first (origin, actor,
     // cached answer, original or changed authority) ...
-    let prepared = outbox.prepare_locked(
+    let prepared = outbox.prepare_locked_with(
         &states,
         &keys,
         &admission.agent,
@@ -220,6 +226,7 @@ pub fn prepare_with(
         request_key,
         &client,
         &admission.lock,
+        admission.answer.clone(),
     )?;
     // ... and only a resend by the still-current incarnation needs its
     // bearer bound. A cached answer or an outcome-only lookup (which
@@ -242,18 +249,19 @@ pub fn prepare_with(
                 .load(&admission.agent)
                 .map_err(|_| SendError::Storage)?,
         );
-    let resume = (gate && awaits_renewal).then(|| Resume {
+    let source = Resume {
         private_dir: dir.clone(),
         agent: admission.agent.clone(),
         path,
         body,
         request_key: request_key.to_string(),
-    });
+    };
     Ok(ProtectedOp {
         outbox,
         client,
         prepared,
-        resume,
+        resumable: gate && awaits_renewal,
+        source,
         journaled: admission.journaled,
         awaits_renewal,
         lock: admission.lock,
@@ -321,8 +329,58 @@ impl ProtectedOp {
         if let Prepared::Ready { still_bound, .. } = &mut self.prepared {
             *still_bound = false;
         }
-        self.resume = None;
+        self.resumable = false;
         Some(self)
+    }
+
+    /// The automatic answer this operation claims before an actual send:
+    /// `Some(target)` when its journal entry fixed one.
+    pub fn answer_target(&self) -> Option<Option<String>> {
+        self.prepared.answer_target()
+    }
+
+    /// An operation awaiting its own same-family renewal first learns its
+    /// original outcome, under this lock: an accepted original (or a
+    /// definite deleted one) is then answered from the journal with no
+    /// destination check, renewal or claim. Otherwise it is prepared again,
+    /// still awaiting, for the normal path (current checks, renewal, send).
+    pub fn reconcile_awaiting(mut self) -> ProtectedOp {
+        if !self.awaits_renewal {
+            return self;
+        }
+        let prepared =
+            std::mem::replace(&mut self.prepared, Prepared::Done(Err(SendError::InDoubt)));
+        match self.outbox.dispatch(prepared, &self.client) {
+            Ok(receipt) => {
+                self.prepared = Prepared::Done(Ok(receipt));
+                self.awaits_renewal = false;
+            }
+            Err(SendError::OriginalUnavailable) => {
+                self.prepared = Prepared::Done(Err(SendError::OriginalUnavailable));
+                self.awaits_renewal = false;
+            }
+            Err(_) => {
+                let source = &self.source;
+                let dir = &source.private_dir;
+                match self.outbox.prepare_locked(
+                    &SenderStates::new(dir),
+                    &KeyStore::new(dir),
+                    &source.agent,
+                    &source.path,
+                    &source.body,
+                    &source.request_key,
+                    &self.client,
+                    &self.lock,
+                ) {
+                    Ok(again) => self.prepared = again,
+                    Err(error) => {
+                        self.prepared = Prepared::Done(Err(error));
+                        self.awaits_renewal = false;
+                    }
+                }
+            }
+        }
+        self
     }
 
     /// Answered without sending anything: from the journal, or by the
@@ -356,9 +414,23 @@ impl ProtectedOp {
     /// approval, still under this lock) and the frozen request sent, after
     /// it has been prepared and checked again.
     pub fn dispatch(self) -> Result<Receipt, SendError> {
-        let Some(resume) = self.resume else {
-            return self.outbox.dispatch(self.prepared, &self.client);
-        };
+        self.dispatch_with(&mut || Ok(()))
+    }
+
+    /// [`ProtectedOp::dispatch`], running `before_send` (the operation's
+    /// answer claim) immediately before an actual send (a first send, a
+    /// resend, a resumed send), never before a cached answer or an
+    /// outcome lookup. Its failure sends nothing.
+    pub fn dispatch_with(
+        self,
+        before_send: &mut dyn FnMut() -> Result<(), SendError>,
+    ) -> Result<Receipt, SendError> {
+        if !self.resumable {
+            return self
+                .outbox
+                .dispatch_with(self.prepared, &self.client, before_send);
+        }
+        let resume = &self.source;
         match self.outbox.dispatch(self.prepared, &self.client) {
             // The outcome-only lookup found no accepted original.
             Err(SendError::Unconfigured) => {
@@ -384,7 +456,7 @@ impl ProtectedOp {
                 ) {
                     return Err(SendError::Unconfigured);
                 }
-                self.outbox.dispatch(again, &self.client)
+                self.outbox.dispatch_with(again, &self.client, before_send)
             }
             other => other,
         }

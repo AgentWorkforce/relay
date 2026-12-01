@@ -1309,93 +1309,151 @@ async fn one_send_renews_the_gate_registration_at_most_once() {
     h.stop().await;
 }
 
-// A journaled protected retry never claims an automatic answer (its first
-// attempt did; claiming again could take a newer one), so even a failing
-// claim store cannot touch it: the retry recovers the original message by
-// its key, and the eligible answer stays as it is.
+// The first attempt's claim of its automatic answer cannot be saved: it
+// sends nothing, but its operation is journaled with the answer it fixed. A
+// retry while claims still fail sends nothing either. Once claims are saved
+// again, the retry claims exactly its own answer and then sends, once.
 #[tokio::test]
-async fn a_journaled_retry_never_claims_even_when_claims_cannot_be_saved() {
+async fn a_journaled_operation_that_never_claimed_claims_its_own_answer_before_sending() {
     use crate::relay::delivery::claim_save_failures;
-    use crate::relay::store::{Destination, Reply};
     use support::op_sender_tls as tls;
-    // The Engine accepts the reply once (one id per key), but the first
-    // answer is lost and the outcome stays unknown until `known`.
-    let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let accepted: Arc<Mutex<Option<String>>> = Arc::default();
-    let (k, acc) = (known.clone(), accepted.clone());
-    let (h, agent_id, _private, _seen, _fake) = opted_in_over_https(
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
-        Box::new(move |r| match r.path.as_str() {
-            "/v1/messages/888/replies" => {
-                let mut acc = acc.lock().unwrap();
-                match acc.as_ref() {
-                    None => {
-                        *acc = Some("500000000000000042".into());
-                        None // accepted, answer lost
-                    }
-                    Some(id) => Some((
-                        201,
-                        json!({"ok": true, "data": {"id": id, "message": {"id": id}}}).to_string(),
-                    )),
-                }
-            }
-            "/v1/agent/sender-incarnation/outcome"
-                if k.load(std::sync::atomic::Ordering::SeqCst) =>
-            {
-                let id = acc.lock().unwrap().clone().unwrap();
-                tls::ok(json!({"status": "accepted", "message_id": id, "outcome": {"id": id}}))
-            }
-            "/v1/agent/sender-incarnation/outcome" => tls::fail(503, "unavailable"),
+        Box::new(|r| match r.path.as_str() {
+            "/v1/messages/888/replies" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000042", "message": {"id": "500000000000000042"}}})
+                    .to_string(),
+            )),
             _ => tls::enrollment(r),
         }),
     )
     .await;
-    let seed = || {
-        let agent = agent_id.clone();
-        h.core
-            .store
-            .update(move |s| {
-                record_private_dm_route(s, &agent, "888");
-                let replies = s.replies.get_or_insert_with(Vec::new);
-                replies.retain(|x| x.message_id != "888");
-                replies.push(Reply {
-                    agent_id: agent.clone(),
-                    message_id: "888".into(),
-                    destination: Destination::thread("888"),
-                    claimed: None,
-                    sender_name: Some("alice".into()),
-                    sender_address: None,
-                    channel_id: None,
-                    routing_version: Some(1),
-                });
-            })
-            .unwrap();
-    };
-    seed();
+    let route_agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "888"))
+        .unwrap();
+    seed_unclaimed(&h, &agent_id, "888");
     let body = json!({"to": "alice", "text": "reply", "reply_to": "888"});
+    let sends = || requests(&seen, "/v1/messages/888/replies", None).len();
+    claim_save_failures::arm(&h.core.store.path(), true);
     assert_eq!(
-        code(socket_send(&h, body.clone(), "pending-reply").await),
+        code(socket_send(&h, body.clone(), "unclaimed").await),
+        (503, "save_failed".into()),
+        "nothing was sent"
+    );
+    assert_eq!(sends(), 0);
+    // Journaled now; still unable to claim: still nothing sent.
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "unclaimed").await),
         (504, "send_in_doubt".into())
     );
-    assert!(
-        accepted.lock().unwrap().is_some(),
-        "the first attempt was accepted"
-    );
-    // Retry with the answer unclaimed again and this core's claim saves
-    // failing (a test hook, deterministic for any user, root included). The
-    // outcome is known now.
-    seed();
-    known.store(true, std::sync::atomic::Ordering::SeqCst);
-    claim_save_failures::arm(&h.core.store.path(), true);
-    let recovered = socket_send(&h, body, "pending-reply").await;
+    assert_eq!(sends(), 0);
     claim_save_failures::arm(&h.core.store.path(), false);
-    let recovered = recovered.expect("recovered, no claim attempted");
-    assert_eq!(recovered["message_id"], "500000000000000042");
+    assert_eq!(claim_of(&h, "888"), None);
+    let sent = socket_send(&h, body, "unclaimed").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000042");
+    assert_eq!(sends(), 1, "one send");
+    assert_eq!(claim_of(&h, "888"), Some(true), "its own answer claimed");
+    h.stop().await;
+}
+
+// A direct message whose first claim was not saved fixes the answer it was
+// to claim; a newer answer from the same peer that arrives meanwhile is
+// never taken by the retry, which claims the original and sends once.
+#[tokio::test]
+async fn a_journaled_dm_claims_the_answer_it_fixed_not_a_newer_one() {
+    use crate::relay::delivery::claim_save_failures;
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000043", "message": {"id": "500000000000000043"}}})
+                    .to_string(),
+            )),
+            _ => support::op_sender_tls::enrollment(r),
+        }),
+    )
+    .await;
+    seed_unclaimed(&h, &agent_id, "4001");
+    let body = json!({"to": "alice", "text": "dm"});
+    claim_save_failures::arm(&h.core.store.path(), true);
     assert_eq!(
-        claim_of(&h, "888"),
-        None,
-        "the eligible answer is untouched"
+        code(socket_send(&h, body.clone(), "fixed").await),
+        (503, "save_failed".into())
     );
+    claim_save_failures::arm(&h.core.store.path(), false);
+    seed_unclaimed(&h, &agent_id, "4002");
+    let sent = socket_send(&h, body, "fixed").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000043");
+    assert_eq!(requests(&seen, "/v1/dm", Some("fixed")).len(), 1);
+    assert_eq!(claim_of(&h, "4001"), Some(true), "the answer it fixed");
+    assert_eq!(claim_of(&h, "4002"), None, "never the newer one");
+    h.stop().await;
+}
+
+// An accepted reply (its answer lost) left awaiting its own same-family
+// renewal: the same key learns the original outcome first, under the
+// lock, before any destination check. It returns the original receipt with
+// no conversation lookup, no renewal, no second send and no claim.
+#[tokio::test]
+async fn an_accepted_reply_awaiting_renewal_is_recovered_before_destination_checks() {
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "778"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "778");
+    {
+        // Accepted, the answer lost and the bearer expired with it; the
+        // renewal's binding is refused (Control down).
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("accepted-awaiting".into());
+        g.expire_on_accept = true;
+        g.control_down_on_register = true;
+    }
+    let body = json!({"to": "alice", "text": "accepted", "reply_to": "778"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "accepted-awaiting").await),
+        (504, "send_in_doubt".into())
+    );
+    // It is awaiting its own same-family renewal now.
+    assert_eq!(
+        sender_state(&private, &agent).pending.map(|p| p.operation),
+        Some(crate::relay::op_sender::Operation::Renew)
+    );
+    let original = model
+        .state
+        .lock()
+        .unwrap()
+        .accepted
+        .get("accepted-awaiting")
+        .cloned()
+        .expect("accepted");
+    // Control stays down: the destination and renewal would both fail now.
+    let (checks, sends, enrolls, claimed) = (
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        requests(&seen, "/v1/messages/778/replies", None).len(),
+        requests(&seen, ENROLL, None).len(),
+        claim_of(&h, "778"),
+    );
+    let recovered = socket_send(&h, body, "accepted-awaiting").await.unwrap();
+    assert_eq!(recovered["message_id"], original.as_str());
+    assert_eq!(
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        checks,
+        "no destination check"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/778/replies", None).len(),
+        sends,
+        "no second send"
+    );
+    assert_eq!(requests(&seen, ENROLL, None).len(), enrolls, "no renewal");
+    assert_eq!(claim_of(&h, "778"), claimed, "no claim");
     h.stop().await;
 }
 
@@ -2060,10 +2118,7 @@ async fn a_reply_awaiting_its_own_renewal_resumes_after_control_recovers() {
 async fn a_wrong_journal_hint_never_journals_a_fresh_operation() {
     let (h, _, private, seen, _fake) =
         opted_in_over_https(false, Box::new(support::op_sender_tls::enrollment)).await;
-    crate::relay::outbound::FORCED_JOURNAL_HINTS
-        .lock()
-        .unwrap()
-        .push("phantom".into());
+    let _hint = crate::relay::outbound::ForcedJournalHint::new("phantom");
     let refused = socket_send(
         &h,
         json!({"to": "alice", "text": "x", "reply_to": "999"}),

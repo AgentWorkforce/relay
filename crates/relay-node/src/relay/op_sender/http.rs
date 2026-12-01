@@ -326,6 +326,9 @@ pub enum SendError {
     InDoubt,
     /// The original was accepted and later deleted.
     OriginalUnavailable,
+    /// The operation's automatic-answer claim could not be saved, so its
+    /// send was not made (this attempt sent nothing).
+    ClaimNotSaved,
     /// The outcome lookup itself was refused (a bearer refused or forbidden,
     /// rate limited, …). That says nothing of whether the original was
     /// accepted: the operation stays pending and in doubt.

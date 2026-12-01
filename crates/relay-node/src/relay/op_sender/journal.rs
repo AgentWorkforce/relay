@@ -49,8 +49,20 @@ pub struct Entry {
     intent: Intent,
     incarnation_header: String,
     proof_header: String,
+    /// The automatic answer this operation claims before any actual send,
+    /// chosen at its first attempt (`target` None: none was eligible). Every
+    /// attempt claims exactly this one, never a newer answer. Absent on an
+    /// entry made without one: nothing is claimed for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer: Option<AnswerPlan>,
     #[serde(flatten)]
     status: Status,
+}
+
+/// An operation's automatic-answer claim, fixed at its first attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerPlan {
+    pub target: Option<String>,
 }
 
 impl Entry {
@@ -94,6 +106,14 @@ fn refusal_from(name: &str) -> Refusal {
 }
 
 impl Prepared {
+    /// The answer claim of the operation this prepares, when it has one.
+    pub(super) fn answer_target(&self) -> Option<Option<String>> {
+        match self {
+            Prepared::Ready { entry, .. } => entry.answer.as_ref().map(|a| a.target.clone()),
+            Prepared::Done(_) => None,
+        }
+    }
+
     /// An outcome-only operation whose only obstacle to a resend is the
     /// actor's own unfinished renewal of exactly the incarnation, approval
     /// and runtime key this was frozen with (a Gate bearer binding): the
@@ -243,6 +263,34 @@ impl Outbox {
         client: &Client,
         owner: &super::ActorLock,
     ) -> Result<Prepared, SendError> {
+        self.prepare_locked_with(
+            states,
+            keys,
+            agent,
+            path,
+            body,
+            request_key,
+            client,
+            owner,
+            None,
+        )
+    }
+
+    /// [`Outbox::prepare_locked`], recording `answer` on a new entry (an
+    /// existing entry keeps the one it was made with).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_locked_with(
+        &self,
+        states: &SenderStates,
+        keys: &KeyStore,
+        agent: &str,
+        path: &str,
+        body: &Value,
+        request_key: &str,
+        client: &Client,
+        owner: &super::ActorLock,
+        answer: Option<AnswerPlan>,
+    ) -> Result<Prepared, SendError> {
         // Everything read below must be durable, not merely visible: the
         // journal, the actor's state and its keys.
         settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
@@ -310,6 +358,7 @@ impl Outbox {
                     intent: frozen.intent.clone(),
                     incarnation_header: frozen.incarnation_header.clone(),
                     proof_header: frozen.proof_header.clone(),
+                    answer,
                     status: Status::Pending,
                 };
                 // Durable before the first network call.
@@ -352,6 +401,18 @@ impl Outbox {
     /// Once the request may have reached the Engine, a failure to record an
     /// acceptance is reported as in doubt, never as "nothing was sent".
     pub fn dispatch(&self, prepared: Prepared, client: &Client) -> Result<Receipt, SendError> {
+        self.dispatch_with(prepared, client, &mut || Ok(()))
+    }
+
+    /// [`Outbox::dispatch`], running `before_send` (the operation's answer
+    /// claim) immediately before an actual send, never before a cached
+    /// answer or an outcome-only lookup. Its failure sends nothing.
+    pub fn dispatch_with(
+        &self,
+        prepared: Prepared,
+        client: &Client,
+        before_send: &mut dyn FnMut() -> Result<(), SendError>,
+    ) -> Result<Receipt, SendError> {
         let (file, mut entry, frozen, still_bound) = match prepared {
             Prepared::Done(result) => return result,
             Prepared::Ready {
@@ -362,6 +423,7 @@ impl Outbox {
             } => (file, entry, frozen, still_bound),
         };
         let result = if still_bound {
+            before_send()?;
             frozen.send(client)
         } else {
             match frozen.outcome(client) {

@@ -432,7 +432,30 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
 /// Tests only: keys whose pre-lock journal hint says "journaled" whatever the
 /// journal holds.
 #[cfg(test)]
-pub(crate) static FORCED_JOURNAL_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FORCED_JOURNAL_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Tests only: forces the hint for `key` until dropped (panic included).
+#[cfg(test)]
+#[must_use]
+pub(crate) struct ForcedJournalHint(String);
+
+#[cfg(test)]
+impl ForcedJournalHint {
+    pub(crate) fn new(key: &str) -> ForcedJournalHint {
+        FORCED_JOURNAL_HINTS.lock().unwrap().push(key.to_string());
+        ForcedJournalHint(key.to_string())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedJournalHint {
+    fn drop(&mut self) {
+        FORCED_JOURNAL_HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|k| k != &self.0);
+    }
+}
 
 /// A Gate sender's renewal lock, held for one `/send` and shared with the
 /// blocking work it starts (None for a workspace-key agent).
@@ -505,7 +528,7 @@ fn op_send_error(
         SendError::Proof(_) => (400, "sender_proof_unsupported", "This message cannot be sent as a protected request, so nothing was sent."),
         SendError::Refused(_) => (409, "sender_proof_refused", "Relaycast refused the protected send."),
         SendError::OriginalUnavailable => (410, "sender_original_unavailable", "The original message is no longer available."),
-        SendError::Storage => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
+        SendError::Storage | SendError::ClaimNotSaved => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
         SendError::NotAccepted | SendError::InDoubt | SendError::OutcomeRefused(_) => IN_DOUBT,
     };
     OutboundError::new(status, code, message)
@@ -534,6 +557,7 @@ impl Outbound {
         idempotency_key: Option<&str>,
         mode: Admit,
         renewals: &RenewalGuard,
+        answer_target: Option<String>,
     ) -> Result<
         (
             Option<crate::relay::op_sender::hook::ProtectedOp>,
@@ -621,6 +645,11 @@ impl Outbound {
             // Only a positively fresh operation may promise nothing was
             // sent; a journaled one keeps its uncertainty.
             let journaled = admission.journaled;
+            // A new operation fixes the automatic answer it will claim.
+            let mut admission = admission;
+            admission.answer = Some(crate::relay::op_sender::journal::AnswerPlan {
+                target: answer_target,
+            });
             let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key, gate)
                 .map_err(|error| {
                     let refused = matches!(error, SendError::Refused(Refusal::Unauthorized));
@@ -637,10 +666,16 @@ impl Outbound {
                 // Kept only when it answers without sending; otherwise the
                 // lock is released and the normal checks run, knowing an
                 // earlier attempt exists.
-                Admit::Peek if op.answers_without_sending() => {
-                    Ok((op.recovery_only(), None, true))
+                // One awaiting its own renewal first learns its original
+                // outcome here, before any destination check.
+                Admit::Peek => {
+                    let op = op.reconcile_awaiting();
+                    if op.answers_without_sending() {
+                        Ok((op.recovery_only(), None, true))
+                    } else {
+                        Ok((None, None, true))
+                    }
                 }
-                Admit::Peek => Ok((None, None, true)),
             }
         })
         .await
@@ -1592,6 +1627,7 @@ impl Outbound {
                         idempotency_key.as_deref(),
                         Admit::Peek,
                         &renewals,
+                        None,
                     )
                     .await
                     .map_err(|(error, _)| error)?;
@@ -1794,6 +1830,12 @@ impl Outbound {
             _ => None,
         };
         let reply_to = reply_to.map(|(parent, _)| parent);
+        // The automatic answer a new protected operation fixes as its own
+        // (claimed only before an actual send, never a newer one on retry).
+        let answer_target = endpoint.as_ref().and_then(|e| {
+            self.core
+                .socket_reply_target(&registration.name, e, reply_to.as_deref())
+        });
         // Checked above and allowed as a thread reply, but not confirmed
         // private to the recipient: never a protected reply.
         let non_direct_reply = reply_binding
@@ -1806,6 +1848,7 @@ impl Outbound {
         // recoverable operation, never a local refusal.
         let admit = |token: Secret| {
             let renewals = &renewals;
+            let answer_target = &answer_target;
             let (registration, channel, endpoint, reply_to) =
                 (&registration, &channel, &endpoint, &reply_to);
             let (paths, owner_approval, idempotency_key) =
@@ -1828,6 +1871,7 @@ impl Outbound {
                         Admit::New
                     },
                     renewals,
+                    answer_target.clone(),
                 )
                 .await
             }
@@ -1874,19 +1918,14 @@ impl Outbound {
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
         // A protected send already answered from the journal takes no new
         // side effect: no automatic-answer claim.
-        let answered = protected_op.as_ref().is_some_and(|op| op.completed());
-        // Only a fresh operation claims: a journaled one's earlier attempt
-        // already did, and claiming again could take a newer answer.
-        if let (Some(endpoint), false) = (&endpoint, answered || recovery_only || journaled) {
+        // An ordinary send claims its automatic answer here. A protected one
+        // claims inside its dispatch, exactly the answer its journal fixed,
+        // and only immediately before an actual send: never for a cached
+        // answer or an outcome lookup, never a newer answer on a retry.
+        if let (Some(endpoint), None) = (&endpoint, &protected_op) {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| {
-                    if journaled {
-                        op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
-                    } else {
-                        OutboundError::from_rpc(&error, "save_failed")
-                    }
-                })?;
+                .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
         }
         let base = &registration.base_url;
         let (channel, endpoint, reply_to, attachments, registration) =
@@ -1963,10 +2002,27 @@ impl Outbound {
                 let in_doubt = || op_send_error(SendError::InDoubt, true);
                 let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| {
                     let renewals = renewals.clone();
+                    let core = self.core.clone();
+                    let (name, endpoint, reply_to) = (
+                        registration.name.clone(),
+                        endpoint.clone(),
+                        reply_to.clone(),
+                    );
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let _renewals = renewals;
-                            op.dispatch()
+                            let target = op.answer_target();
+                            op.dispatch_with(&mut || match (&endpoint, &target) {
+                                (Some(endpoint), Some(target)) => core
+                                    .claim_socket_reply_target(
+                                        &name,
+                                        endpoint,
+                                        reply_to.as_deref(),
+                                        target.as_deref(),
+                                    )
+                                    .map_err(|_| SendError::ClaimNotSaved),
+                                _ => Ok(()),
+                            })
                         })
                         .await
                         .map_err(|_| in_doubt())
@@ -2016,6 +2072,7 @@ impl Outbound {
                                 Admit::New
                             },
                             &renewals,
+                            None,
                         )
                         .await
                         .map_err(|_| in_doubt())?;
@@ -2044,6 +2101,11 @@ impl Outbound {
                         message_id: Some(receipt.message_id),
                         to: None,
                     }),
+                    // The first attempt's own claim could not be saved: it
+                    // sent nothing.
+                    Err(SendError::ClaimNotSaved) if !journaled => {
+                        return Err(op_send_error(SendError::Storage, false))
+                    }
                     Err(error) => return Err(op_send_error(error, true)),
                 }
             }
