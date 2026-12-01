@@ -5244,10 +5244,12 @@ public struct SignInReport: Codable, Equatable, Hashable, Sendable {
     public let verificationUrl: String?
     /// What the UI opens: the link with the code filled in.
     public let verificationUrlComplete: String?
-    /// The device sign-in's start named a Claude Code on the web session and
-    /// Cloud took it, so that session may approve this code itself
-    /// (`approve_relay_device`). Absent (false) for every other sign-in.
-    public let webSessionBound: Bool?
+    /// `sha256:<12 hex>` of the Claude Code on the web session this device
+    /// sign-in's start named and Cloud took (`cloud_login::web_session_hash`),
+    /// so a caller can tell whether it is its own session that may approve
+    /// the code (`approve_relay_device`). Absent for every other sign-in;
+    /// never the id itself.
+    public let webSession: String?
     public let workspaceAvatarUrl: String?
     public let workspaceChoices: [WorkspaceChoice]?
     /// Distinct workspaces available to the signed-in person; absent on older Cloud versions.
@@ -5256,7 +5258,7 @@ public struct SignInReport: Codable, Equatable, Hashable, Sendable {
     public let workspaceId: String?
     public let workspaceName: String?
 
-    public init(action: AccountAction? = nil, authCheckedAt: Int64? = nil, authError: String? = nil, authHealth: String? = nil, error: String? = nil, expiresAt: String? = nil, interval: Int? = nil, needsSignIn: Bool? = nil, person: AccountPerson? = nil, phase: String? = nil, progress: CaptureProgress? = nil, reusedLogin: Bool? = nil, siteUrl: String? = nil, state: SignInState, userCode: String? = nil, verificationUrl: String? = nil, verificationUrlComplete: String? = nil, webSessionBound: Bool? = nil, workspaceAvatarUrl: String? = nil, workspaceChoices: [WorkspaceChoice]? = nil, workspaceCount: Int? = nil, workspaceId: String? = nil, workspaceName: String? = nil) {
+    public init(action: AccountAction? = nil, authCheckedAt: Int64? = nil, authError: String? = nil, authHealth: String? = nil, error: String? = nil, expiresAt: String? = nil, interval: Int? = nil, needsSignIn: Bool? = nil, person: AccountPerson? = nil, phase: String? = nil, progress: CaptureProgress? = nil, reusedLogin: Bool? = nil, siteUrl: String? = nil, state: SignInState, userCode: String? = nil, verificationUrl: String? = nil, verificationUrlComplete: String? = nil, webSession: String? = nil, workspaceAvatarUrl: String? = nil, workspaceChoices: [WorkspaceChoice]? = nil, workspaceCount: Int? = nil, workspaceId: String? = nil, workspaceName: String? = nil) {
         self.action = action
         self.authCheckedAt = authCheckedAt
         self.authError = authError
@@ -5274,7 +5276,7 @@ public struct SignInReport: Codable, Equatable, Hashable, Sendable {
         self.userCode = userCode
         self.verificationUrl = verificationUrl
         self.verificationUrlComplete = verificationUrlComplete
-        self.webSessionBound = webSessionBound
+        self.webSession = webSession
         self.workspaceAvatarUrl = workspaceAvatarUrl
         self.workspaceChoices = workspaceChoices
         self.workspaceCount = workspaceCount
@@ -5300,7 +5302,7 @@ public struct SignInReport: Codable, Equatable, Hashable, Sendable {
         case userCode = "user_code"
         case verificationUrl = "verification_url"
         case verificationUrlComplete = "verification_url_complete"
-        case webSessionBound = "web_session_bound"
+        case webSession = "web_session"
         case workspaceAvatarUrl = "workspace_avatar_url"
         case workspaceChoices = "workspace_choices"
         case workspaceCount = "workspace_count"
@@ -5327,7 +5329,7 @@ public struct SignInReport: Codable, Equatable, Hashable, Sendable {
         self.userCode = try c.decodeIfPresent(String.self, forKey: .userCode)
         self.verificationUrl = try c.decodeIfPresent(String.self, forKey: .verificationUrl)
         self.verificationUrlComplete = try c.decodeIfPresent(String.self, forKey: .verificationUrlComplete)
-        self.webSessionBound = try c.decodeIfPresent(Bool.self, forKey: .webSessionBound)
+        self.webSession = try c.decodeIfPresent(String.self, forKey: .webSession)
         self.workspaceAvatarUrl = try c.decodeIfPresent(String.self, forKey: .workspaceAvatarUrl)
         self.workspaceChoices = try c.decodeIfPresent([WorkspaceChoice].self, forKey: .workspaceChoices)
         self.workspaceCount = try c.decodeIfPresent(Int.self, forKey: .workspaceCount)
@@ -5354,7 +5356,7 @@ public struct SignInReport: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.userCode, forKey: .userCode)
         try c.encode(self.verificationUrl, forKey: .verificationUrl)
         try c.encode(self.verificationUrlComplete, forKey: .verificationUrlComplete)
-        try c.encodeIfPresent(self.webSessionBound, forKey: .webSessionBound)
+        try c.encodeIfPresent(self.webSession, forKey: .webSession)
         try c.encode(self.workspaceAvatarUrl, forKey: .workspaceAvatarUrl)
         try c.encode(self.workspaceChoices, forKey: .workspaceChoices)
         try c.encode(self.workspaceCount, forKey: .workspaceCount)

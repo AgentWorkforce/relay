@@ -25,9 +25,11 @@ pub struct SignInLink {
     pub expires_at: Option<String>,
     /// Seconds between device-approval polls.
     pub interval: Option<u64>,
-    /// The device sign-in's start named a Claude Code on the web session and
-    /// Cloud took it, so that session may approve this code itself
-    /// (`approve_relay_device`). Absent (false) for every other sign-in.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub web_session_bound: bool,
+    /// `sha256:<12 hex>` of the Claude Code on the web session this device
+    /// sign-in's start named and Cloud took (`cloud_login::web_session_hash`),
+    /// so a caller can tell whether it is its own session that may approve
+    /// the code (`approve_relay_device`). Absent for every other sign-in;
+    /// never the id itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_session: Option<String>,
 }

@@ -96,10 +96,10 @@ pub struct DeviceLogin {
     pub expires_at_ms: i64,
     /// Seconds between polls.
     pub interval: u64,
-    /// Whether Cloud accepted the start with a web session named in it, so a
-    /// Claude Code on the web session with that id may approve this code
-    /// itself (`approve_relay_device`).
-    web_session_bound: bool,
+    /// `web_session_hash` of the web session Cloud accepted the start with,
+    /// so a Claude Code on the web session with that id may approve this
+    /// code itself (`approve_relay_device`); none when the start was unbound.
+    web_session: Option<String>,
 }
 
 /// What a device sign-in may name when it starts, beyond the client: the
@@ -138,6 +138,17 @@ pub fn valid_web_session_id(value: &str) -> Option<String> {
     let rest = value.strip_prefix("cse_")?;
     ((8..=64).contains(&rest.len()) && rest.bytes().all(|byte| byte.is_ascii_alphanumeric()))
         .then(|| value.to_string())
+}
+
+/// A short, stable name for a web session id that is safe to show and log:
+/// `sha256:` and the first 12 hex digits of its SHA-256, never the id.
+pub fn web_session_hash(id: &str) -> String {
+    let hex: String = Sha256::digest(id.as_bytes())
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256:{hex}")
 }
 
 /// A workspace id as Cloud accepts it: a UUID in its 8-4-4-4-12 hex form.
@@ -234,10 +245,10 @@ impl DeviceLogin {
         let unreachable =
             |_: cloud_http::Unreachable| LoginError::error("Could not reach Agent Relay Cloud.");
         let mut answer = start(bound).await.map_err(unreachable)?;
-        let mut web_session_bound = web_session_id.is_some();
+        let mut web_session = web_session_id.as_deref().map(web_session_hash);
         if bound && answer.status == 400 {
             answer = start(false).await.map_err(unreachable)?;
-            web_session_bound = false;
+            web_session = None;
         }
         let grant = inner(&answer.body);
         let unsafe_start =
@@ -268,7 +279,7 @@ impl DeviceLogin {
             user_code: text(grant, "user_code"),
             expires_at_ms: crate::relay::state::now_ms() + seconds * 1000,
             interval: grant["interval"].as_u64().unwrap_or(5).clamp(1, 60),
-            web_session_bound,
+            web_session,
         })
     }
 
@@ -277,7 +288,7 @@ impl DeviceLogin {
     /// the binding takes the start and ignores the name, so this says what
     /// was sent and accepted, not that approval from the session will work.
     pub fn web_session_bound(&self) -> bool {
-        self.web_session_bound
+        self.web_session.is_some()
     }
 
     /// What the person needs to approve this computer.
@@ -288,7 +299,7 @@ impl DeviceLogin {
             user_code: self.user_code.clone(),
             expires_at: Some(iso(self.expires_at_ms)),
             interval: Some(self.interval),
-            web_session_bound: self.web_session_bound,
+            web_session: self.web_session.clone(),
         }
     }
 
@@ -440,6 +451,19 @@ mod tests {
     }
 
     #[test]
+    fn a_web_session_hash_is_short_stable_and_not_the_id() {
+        let hash = web_session_hash(SESSION);
+        assert_eq!(hash, web_session_hash(SESSION));
+        assert_ne!(hash, web_session_hash("cse_ZZZZZZZZ9999"));
+        assert!(hash.starts_with("sha256:"));
+        assert_eq!(hash.len(), "sha256:".len() + 12);
+        assert!(hash["sha256:".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit()));
+        assert!(!hash.contains(&SESSION["cse_".len()..]));
+    }
+
+    #[test]
     fn a_start_names_only_well_formed_binding_fields() {
         let binding = DeviceStartBinding {
             web_session_id: Some(SESSION.into()),
@@ -548,7 +572,7 @@ mod tests {
         assert!(login.web_session_bound());
         assert_eq!(login.user_code.as_deref(), Some("ABCD-EFGH"));
         let link = serde_json::to_value(login.public()).unwrap();
-        assert_eq!(link["web_session_bound"], true);
+        assert_eq!(link["web_session"], web_session_hash(SESSION));
         let bodies = server.join().unwrap();
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0]["web_session_id"], SESSION);
@@ -563,7 +587,7 @@ mod tests {
         assert!(!login.web_session_bound());
         // The link reads as it always did: no new key for an unbound sign-in.
         let link = serde_json::to_value(login.public()).unwrap();
-        assert!(link.get("web_session_bound").is_none());
+        assert!(link.get("web_session").is_none());
         let bodies = server.join().unwrap();
         assert_eq!(bodies, vec![json!({ "client_name": client_name() })]);
     }
