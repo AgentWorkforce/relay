@@ -719,6 +719,7 @@ impl NodeHost for Recording {
                 resources: resources::Resources::default(),
                 agents: Vec::new(),
                 reclaimed: Vec::new(),
+                usage: Default::default(),
             },
         }
     }

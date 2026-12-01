@@ -2376,6 +2376,9 @@ mod tests {
             // A named pipe is reached through the probe, never curl.
             assert!(codex.contains(" connect-send "));
             assert!(!codex.contains("curl"));
+        } else if cfg!(target_os = "linux") {
+            assert!(codex.starts_with("[reply: eval "), "{codex}");
+            assert!(codex.ends_with("--data-binary @-']"), "{codex}");
         } else {
             assert!(codex.ends_with("--data-binary @-]"), "{codex}");
         }

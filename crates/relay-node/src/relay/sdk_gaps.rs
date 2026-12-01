@@ -20,7 +20,8 @@
 //! - `POST /v1/agents`: `CreateAgentRequest` has no `direct_machine_prefix`
 //!   or `auto_join_general`.
 //! - `GET /v1/agents` and `GET /v1/agents/{name}`: `Agent` has no `address`.
-//! - Delivery settlement v1 discovery and exact-ID evidence writes.
+//! - `GET /v1/deliveries/capabilities` and `POST /v1/deliveries/{id}/settle`
+//!   have no public methods for negotiated native acceptance without read.
 //! - `GET /v1/deliveries`: `DeliveryMessage` has no `agent_address` or
 //!   `metadata` (the relayfile path), and requires fields older servers omit.
 //! - `POST /v1/agents/{name}/subscription-channel` and
@@ -63,7 +64,10 @@ use relaycast::{AgentClient, ClientOptions, RelayError, RequestOptions};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 
 /// Seconds between `node.heartbeat` frames on a direct node socket.
 pub const NODE_HEARTBEAT_SECONDS: u64 = 15;
@@ -765,8 +769,23 @@ pub async fn open_node_socket(
     machine_id: &str,
     instance_id: &str,
 ) -> Result<NodeSocket, tokio_tungstenite::tungstenite::Error> {
-    let url = node_socket_url(base_url, &node.token, version);
-    let (mut socket, _) = crate::relay::websocket_tls::connect(url, None).await?;
+    let receive_only = node.token.starts_with("nt_hook_");
+    let url = if receive_only {
+        broker_node_socket_url(base_url, version)
+    } else {
+        node_socket_url(base_url, &node.token, version)
+    };
+    let mut request = url.into_client_request()?;
+    if receive_only {
+        let bearer = format!("Bearer {}", node.token).parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid receiver credential",
+            )
+        })?;
+        request.headers_mut().insert("Authorization", bearer);
+    }
+    let (mut socket, _) = crate::relay::websocket_tls::connect(request, None).await?;
     let register = register_frame(node, version, machine_id, instance_id);
     send_frame(&mut socket, &register).await?;
     Ok(socket)

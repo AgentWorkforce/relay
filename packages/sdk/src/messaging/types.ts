@@ -1168,6 +1168,13 @@ export interface RelayMessagingClient {
     send(input: RelaySendChannelMessageInput): Promise<RelayMessage>;
     list(channel: string, options?: RelayMessageListOptions): Promise<RelayMessage[]>;
     get(id: string): Promise<RelayMessage>;
+    /**
+     * Retrieve the persisted per-recipient delivery snapshot using the original
+     * sending agent's credential in the workspace where the message was sent.
+     *
+     * @param messageId - The message ID returned by the original send.
+     * @returns The message ID and its recipient delivery records.
+     */
     sentDeliveries?(messageId: string): Promise<RelaySentDeliverySnapshot>;
     reply(input: RelayReplyMessageInput): Promise<RelayMessage>;
     direct(input: RelaySendDirectMessageInput): Promise<RelayMessage>;

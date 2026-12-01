@@ -466,6 +466,15 @@ impl FakeRelaycast {
         self.queue(recipient, "dm", None, sender, text)
     }
 
+    /// [`FakeRelaycast::send_dm`] carrying its 1:1 conversation's channel
+    /// (`dmch_<key>` for conversation `dm_<key>`), as Relaycast's queue does:
+    /// what a reply beneath it is checked against (relay#2331).
+    pub fn send_private_dm(&self, sender: &str, recipient: &str, text: &str) -> (String, String) {
+        let conversation = conversation_id(sender, recipient);
+        let channel = format!("dmch_{}", &conversation["dm_".len()..]);
+        self.queue(recipient, "dm", Some(&channel), sender, text)
+    }
+
     /// Queues DMs from `sender` to `recipient` together, so no fetch sees
     /// only some of them; returns each `(delivery id, message id)` in order.
     pub fn send_dms(&self, sender: &str, recipient: &str, texts: &[&str]) -> Vec<(String, String)> {
@@ -788,6 +797,13 @@ impl FakeRelaycast {
     /// answer was lost on the way back.
     pub fn lose_gate_register_replies(&self, lose: bool) {
         self.shared.lock().unwrap().world.gate.lose_register_replies = lose;
+    }
+
+    /// Invalidates the old fixture token without changing the agent's identity.
+    pub fn expire_agent_token(&self, name: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        let agent = shared.world.agents.get_mut(name).unwrap();
+        agent.token.push_str("-rotated");
     }
 
     /// Expires `name`'s current `rg_` token now, as if its lifetime ran out.

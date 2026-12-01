@@ -471,6 +471,15 @@ the bridge socket is for UIs, the relay-send socket for sessions
   OpenCode server holding several sessions, and a Cursor window with several
   live conversations, name none of them, and a Grok leader is recognised by
   its verified executable.
+- **Linux Codex shell calls.** When a Codex app-server hosts several chats, the
+  core checks the command Codex started for the calling chat. Bash and zsh can
+  replace themselves with the last command in a script. If the script first
+  computes a body and expands it into curl's arguments, the kernel may show
+  curl and the expanded body without the script Codex announced. Relay's Linux
+  Codex hints use the shell's `eval` builtin with a fully quoted command to keep
+  the full script visible while curl connects. For a hand-written curl
+  request, run it as its own tool call or add `&& true` after curl and its
+  redirections if the call also runs diagnostics or other commands.
 - **Kept messages.** `GET /messages?ref=…` (the probe's `read`) answers
   the kept text and its `framing` (`peer`, `owner`, `owner_authority`,
   `leader`, `delegate`); `read` prints the matching note. The framing is proven by an
@@ -1093,6 +1102,8 @@ upstream request and is deleted once the SDK has it.
 | `POST /v1/agent/node-token`                                         | `at_` | **gap**: no public method (`sdk_gaps::mint_node_token`, over the SDK's `HttpClient`)                                                                                                                                                                                               |
 | `WS /v1/node/ws`                                                    | `nt_` | **gap**: `WsClient` acks every `deliver` on the socket (terminal, before injection), omits `machine_id` from `node.register`, heartbeats every 30 s instead of 15 s, signals `Open` before the registration reply, and cannot send `origin_surface` (`sdk_gaps::open_node_socket`) |
 | `GET /v1/deliveries`                                                | `at_` | `AgentClient::deliveries` — **gap**: `DeliveryMessage` has no `agent_address` or `metadata` (relayfile path) (`sdk_gaps::deliveries`)                                                                                                                                              |
+| `GET /v1/deliveries/capabilities` | `at_` | **gap**: discover `delivery.settle_without_read.v1` as the recipient (`sdk_gaps::supports_delivery_settlement`). |
+| `POST /v1/deliveries/{id}/settle` | `at_` | **gap**: submit persisted native acceptance for one delivery as the recipient (`sdk_gaps::settle_native_delivery`). Retries reuse the original evidence. Settlement does not record explicit consumption. |
 | `POST /v1/deliveries/{id}/ack` / `fail`                             | `at_` | `AgentClient::ack_delivery` / `fail_delivery`                                                                                                                                                                                                                                      |
 | `POST /v1/channels`, `…/join`, `…/leave`, `GET /v1/channels/{name}` | `at_` | `AgentClient::ensure_joined_channel`, `join_channel`, `leave_channel`, `get_channel`                                                                                                                                                                                               |
 | `DELETE /v1/channels/{name}`                                        | `rk_` | `AgentClient::archive_channel`, built with the workspace key                                                                                                                                                                                                                       |
@@ -1220,6 +1231,44 @@ credentials. The control bridge adds no user-facing layout or platform-specific 
 agent-relay-node call spawn.targets --json
 agent-relay-node call spawn.status --params '{"caller_name":"my-local-agent","action":"spawn","invocation_id":"invocation_id_from_receipt"}' --json
 ```
+
+### Subscription usage on spawn advertisements
+
+A spawn node can tell requesters how much of each harness's subscription
+this computer's login has used, so an agent can spawn where a Claude or Codex
+plan still has room. The core reads no credential and calls no vendor. The
+host's `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`)
+measures; each heartbeat reads its latest reading from memory and sends it
+under `metadata.live.usage` of that harness's `spawn:<harness>` capability.
+
+What is sent: per limit window, the percent used, the reset time and the
+length. Then the fullest window (`used_percent`) and whether one window is
+used up (`exhausted`). When every used-up window has a reset time,
+`limited_until` is the latest of them. Then the plan, an opaque account id
+(never an email address), `observed_at` and `source`. The summary covers every
+window, judged on the raw reading; only the list sent is cut to six windows. A
+window short of 100% never rounds up to 100.
+
+What is left out: a reading that is not current is omitted entirely, never
+sent with an error and never shown as 0%. That covers a reading the host does
+not have, one older than 330 seconds or dated in the future, one that
+failed, one with a window whose reset has passed, and one with an
+out-of-range or unnamed window. A harness with no current reading carries no
+`usage`, so unknown never reads as room.
+
+Demand: each heartbeat calls `set_offered` with the harnesses whose usage may
+be advertised: spawning is on, sharing is on, and the harness is not billed by
+API key. The host measures only those. An empty call revokes demand, and the
+host must drop what it has cached or pending. That happens when sharing or
+spawning is turned off, when a policy locks `spawn_share_usage`, and when a
+failed `settings.set` batch is put back. So a reading taken before sharing
+went off is never published after it comes back on. `set_offered` is
+required, so no host can skip revocation.
+
+**Share subscription usage** (`spawn_share_usage`) is on unless turned off.
+An agent may turn it off; only the person turns it on, and an operator
+widening it needs consent. Turning it off stops usage at once: the next
+heartbeat goes out without it.
 
 ### Who asked for a spawn
 

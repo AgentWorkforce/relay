@@ -1303,6 +1303,17 @@ impl Core {
         }
     }
 
+    /// The recorded route for one parent `agent` may answer (relay#2331).
+    pub fn reply_route(
+        &self,
+        agent: &str,
+        parent: &str,
+    ) -> Option<crate::relay::store::ReplyRoute> {
+        let (registration, _) = self.agent_credential(agent)?;
+        self.store
+            .read(|s| s.reply_route(&s.reply_owner(&registration).agent_id, parent))
+    }
+
     /// Whether the session sent `delivery` itself, as its name or its alias.
     fn sent_by_itself(&self, delivery: &Delivery, registration: &Registration) -> bool {
         let Some(sender) = delivery.sender.as_deref() else {

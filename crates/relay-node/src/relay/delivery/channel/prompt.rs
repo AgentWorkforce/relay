@@ -167,11 +167,16 @@ impl Core {
         let link_address = self
             .store
             .read(|store| store.link_address_for(registration, &self.machine_prefix));
-        if matches!(
-            registration.target.kind,
-            SessionKind::ClaudeCloud | SessionKind::Copilot
-        ) && socket.is_none()
-        {
+        if registration.target.kind == SessionKind::Copilot {
+            return hosted_mcp::copilot_reply_hint(
+                access,
+                &recipient,
+                &delivery.message_id,
+                socket.as_deref(),
+                &link_address,
+            );
+        }
+        if registration.target.kind == SessionKind::ClaudeCloud && socket.is_none() {
             return hosted_mcp::web_reply_hint(
                 access,
                 &recipient,

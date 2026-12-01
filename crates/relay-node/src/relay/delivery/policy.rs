@@ -285,7 +285,12 @@ impl Delivery {
                     message_id,
                     status: "delivered".into(),
                     reason: Some("dm".into()),
-                    channel_id: None,
+                    // Relaycast sends `dm.received` only for a 1:1 conversation
+                    // and names it (`dm_<key>`); its channel is `dmch_<key>`,
+                    // as a queue read gives it. A reply beneath this message
+                    // is checked against that conversation (relay#2331).
+                    channel_id: string(&body["conversation_id"])
+                        .and_then(|c| c.strip_prefix("dm_").map(|key| format!("dmch_{key}"))),
                     sender: string(&message["agent_name"]),
                     sender_id: string(&message["agent_id"]),
                     sender_address: string(&message["agent_address"]),

@@ -94,11 +94,15 @@ impl Outbound {
             let original = std::iter::once((registration.clone(), token));
             let credentials = aliases.chain(original).chain(retired);
             let mut not_found = None;
+            let mut auth_rejected = None;
             for (sender, token) in credentials {
                 let http = crate::relay::sdk_gaps::http(&sender.base_url, &token)
                     .map_err(|error| OutboundError::relaycast(&error))?;
                 match http.get(&path, None, None).await {
                     Ok(snapshot) => return Ok(snapshot),
+                    Err(error) if error.is_auth_rejection() => {
+                        auth_rejected.get_or_insert_with(|| OutboundError::relaycast(&error));
+                    }
                     Err(error) => {
                         let error = OutboundError::relaycast(&error);
                         if error.status != 404 {
@@ -108,7 +112,9 @@ impl Outbound {
                     }
                 }
             }
-            return Err(not_found.expect("the original credential is always tried"));
+            return Err(not_found
+                .or(auth_rejected)
+                .expect("the original credential is always tried"));
         }
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir);
         let record = message_pointer::lookup(&kept, &session.target.key(), query, now_ms())

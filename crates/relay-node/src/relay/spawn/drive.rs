@@ -707,15 +707,37 @@ impl Core {
         peer_id: &str,
         channel: Option<&str>,
     ) -> PairConversation {
+        self.pair_conversation_checked(registration, token, peer_id, channel)
+            .await
+            .0
+    }
+
+    /// [`Self::pair_conversation_in`], also saying whether an `Unknown`
+    /// came from relaygate refusing the token (`is_gate_unauthenticated`),
+    /// which a renewal may cure, rather than an outage, which it cannot.
+    pub(crate) async fn pair_conversation_checked(
+        &self,
+        registration: &Registration,
+        token: &Secret,
+        peer_id: &str,
+        channel: Option<&str>,
+    ) -> (PairConversation, bool) {
         let carried = channel
             .and_then(|channel| channel.strip_prefix(ONE_TO_ONE_DM_CHANNEL))
             .map(|key| format!("dm_{key}"));
         let Ok(http) = sdk_gaps::http(&registration.base_url, token) else {
-            return PairConversation::Unknown;
+            return (PairConversation::Unknown, false);
         };
         let list = tokio::time::timeout(PAIR_LOOKUP_WAIT, sdk_gaps::dm_conversations(&http)).await;
-        let Ok(Ok(list)) = list else {
-            return PairConversation::Unknown;
+        let list = match list {
+            Ok(Ok(list)) => list,
+            Ok(Err(error)) => {
+                return (
+                    PairConversation::Unknown,
+                    sdk_gaps::is_gate_unauthenticated(&error),
+                )
+            }
+            Err(_) => return (PairConversation::Unknown, false),
         };
         let pair: HashSet<&str> = [registration.agent_id.as_str(), peer_id].into();
         let mut found = false;
@@ -738,13 +760,13 @@ impl Core {
                 .as_array()
                 .map_or(0, |p| p.len());
             if ids != pair || others != 2 {
-                return PairConversation::Shared;
+                return (PairConversation::Shared, false);
             }
             found = true;
         }
         match found {
-            true => PairConversation::Private,
-            false => PairConversation::Absent,
+            true => (PairConversation::Private, false),
+            false => (PairConversation::Absent, false),
         }
     }
 

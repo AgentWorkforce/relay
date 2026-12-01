@@ -87,17 +87,10 @@ pub fn reply_hint_with_token(
         "your reply",
     ];
     let agents = ["curl", "-s", "--unix-socket", path, "http://relay/agents"];
-    let quoted = |parts: &[&str]| {
-        parts
-            .iter()
-            .map(|p| shell_quote(p))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     Some(format!(
         "[reply: {}]\n[agents: {}]",
-        quoted(&send),
-        quoted(&agents)
+        curl_hint(&send, kind),
+        curl_hint(&agents, kind)
     ))
 }
 
@@ -123,13 +116,98 @@ pub fn fetch_hint(
         }
     }
     let url = format!("http://relay{request_path}");
-    Some(
-        ["curl", "-s", "-X", "POST", "--unix-socket", path, &url]
-            .iter()
-            .map(|p| shell_quote(p))
-            .collect::<Vec<_>>()
-            .join(" "),
+    Some(curl_hint(
+        &["curl", "-s", "-X", "POST", "--unix-socket", path, &url],
+        kind,
+    ))
+}
+
+pub(crate) fn curl_hint(parts: &[&str], kind: SessionKind) -> String {
+    let preserve_shell = cfg!(target_os = "linux") && kind == SessionKind::Codex;
+    let quote: fn(&str) -> String = if preserve_shell {
+        quote_eval_word
+    } else {
+        shell_quote
+    };
+    let command = parts
+        .iter()
+        .map(|part| quote(part))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if preserve_shell {
+        // Bash and zsh can exec the final curl after running earlier commands.
+        // The eval builtin keeps that shell and its full script visible to
+        // the shared Codex witness. It runs one generated command whose
+        // arguments are already quoted, with curl's stdin, stdout and status.
+        return format!("eval {}", quote(&command));
+    }
+    command
+}
+
+fn quote_eval_word(value: &str) -> String {
+    // Fish also escapes backslashes inside single quotes. Put them outside
+    // quoted segments so both shell parses preserve every literal backslash.
+    value
+        .split('\\')
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(r"\\")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_codex_curl_hints_keep_stdio_status_and_argument_quoting() {
+    use std::process::Command;
+
+    let argument = r"literal 'quote', \\ and $(printf surprise)";
+    let hint = curl_hint(&["curl", argument], SessionKind::Codex);
+    let script = format!(
+        "curl() {{ printf '%s\\n' \"$1\"; cat; return 7; }}\n{hint} <<'BODY'\nreply from stdin\nBODY\n"
+    );
+    let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{argument}\nreply from stdin\n")
+    );
+    assert_eq!(output.status.code(), Some(7));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_codex_curl_hint_keeps_bash_script_after_command_substitution() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let curl = dir.path().join("curl");
+    fs::write(
+        &curl,
+        r#"#!/usr/bin/env bash
+readarray -d '' -t parent_argv < "/proc/$PPID/cmdline"
+printf '%s\0' "${parent_argv[-1]}" "$@"
+exit 7
+"#,
     )
+    .unwrap();
+    fs::set_permissions(&curl, Permissions::from_mode(0o700)).unwrap();
+    let body = "patch line one\npatch line two";
+    let hint = curl_hint(
+        &[curl.to_str().unwrap(), "--data-binary", body],
+        SessionKind::Codex,
+    );
+    let script =
+        format!("prepared=$(printf '%s' ready)\n[[ $prepared == ready ]] || exit 3\n{hint}");
+    let output = Command::new("bash")
+        .args(["--noprofile", "--norc", "-c", &script])
+        .env_remove("BASH_ENV")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{script}\0--data-binary\0{body}\0")
+    );
+    assert_eq!(output.status.code(), Some(7));
 }
 
 /// `command` through the current probe executable, as a hint names it: one
