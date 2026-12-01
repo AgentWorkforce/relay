@@ -42,9 +42,12 @@ const MAX_AGE_SECONDS: i64 = 330;
 /// network or a lock held across I/O.
 pub trait SubscriptionUsage: Send + Sync {
     /// Replace demand with the harnesses allowed in this advertisement.
-    /// An empty slice revokes demand and invalidates cached and pending reads.
-    /// Implementations must answer from memory without waiting on I/O.
-    fn set_offered(&self, _harnesses: &[HarnessId]) {}
+    /// An empty slice revokes demand and invalidates cached and pending reads,
+    /// so a reading taken before sharing was turned off is never published
+    /// after it is turned back on. Required, with no default, so no host can
+    /// skip revocation by accident. Implementations must answer from memory
+    /// without waiting on I/O.
+    fn set_offered(&self, harnesses: &[HarnessId]);
 
     /// The latest reading for `harness`, or `None` when the host has none
     /// (the harness is not signed in, is billed by API key, or is not known).
@@ -300,7 +303,7 @@ mod tests {
         };
         assert_eq!(
             attributed("synthetic-scope-a")["account"],
-            attributed("synthetic-scope-a")["account"]
+            "synthetic-scope-a"
         );
         assert_ne!(
             attributed("synthetic-scope-a")["account"],
