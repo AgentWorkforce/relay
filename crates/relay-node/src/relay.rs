@@ -120,6 +120,7 @@ mod mobile_permissions;
 pub mod muse;
 pub(crate) mod native_continuation;
 pub mod node_credential;
+pub mod op_sender;
 pub mod openclaw;
 pub mod opencode;
 pub mod opencode_existing;
