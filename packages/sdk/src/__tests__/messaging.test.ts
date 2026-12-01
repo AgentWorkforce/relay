@@ -10,7 +10,7 @@ import {
   type RelayMessagingEvent,
 } from '../messaging/index.js';
 import { toRelayNode } from '../messaging/relaycast-translate.js';
-import { ActionRegistry, AgentRelay } from '../index.js';
+import { ActionRegistry, AgentRelay, toPublicMessagingEvent } from '../index.js';
 
 function createWorkspace() {
   return {
@@ -277,6 +277,58 @@ function createAgentClient() {
 }
 
 describe('RelaycastMessagingClient', () => {
+  it('surfaces sender notifications without treating recipient delivery as a sender receipt', () => {
+    const data = {
+      delivery_id: 'delivery_1',
+      message_id: 'message_1',
+      agent_id: 'recipient_1',
+      agent_name: 'Worker',
+      status: 'delivered',
+      at: '2026-11-30T05:00:00.000Z',
+      accepted: false,
+    };
+    const event = normalizeMessagingEvent({ type: 'delivery.delivered', data });
+    expect(toPublicMessagingEvent(event)).toEqual({
+      type: 'delivery.delivered',
+      status: 'delivered',
+      deliveryId: data.delivery_id,
+      messageId: data.message_id,
+      recipientId: data.agent_id,
+      recipientName: data.agent_name,
+      at: data.at,
+      accepted: false,
+    });
+    expect(
+      normalizeMessagingEvent({
+        type: 'delivery.delivered',
+        delivery_id: data.delivery_id,
+        message_id: data.message_id,
+      }).type
+    ).toBe('unknown');
+  });
+
+  it('reconciles sent delivery evidence using the sender agent client', async () => {
+    const snapshot = {
+      message_id: 'msg_1',
+      deliveries: [
+        { id: 'delivery_1', agent_id: 'recipient_1', state: 'replied', reply_message_id: 'reply_1' },
+      ],
+    };
+    const get = vi.fn().mockResolvedValue({
+      messageId: 'msg_1',
+      deliveries: [{ id: 'delivery_1', agentId: 'recipient_1', state: 'replied', replyMessageId: 'reply_1' }],
+    });
+    const messaging = new RelaycastMessagingClient({
+      relaycast: createWorkspace(),
+      agentClient: { client: { get } } as never,
+    });
+
+    await expect(messaging.messages.sentDeliveries('msg_1')).resolves.toEqual(snapshot);
+    expect(get).toHaveBeenCalledWith('/v1/messages/msg_1/deliveries');
+    await expect(messaging.messages.sentDeliveries('..')).rejects.toThrow('sent message ID');
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
   it('normalizes inherited replay ids and preserves an explicit message session reference', () => {
     expect(resolveReplaySessionRef('  session-current  ')).toBe('session-current');
     expect(resolveReplaySessionRef('x'.repeat(256))).toBeUndefined();

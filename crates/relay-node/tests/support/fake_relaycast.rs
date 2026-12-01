@@ -794,6 +794,13 @@ impl FakeRelaycast {
         self.shared.lock().unwrap().world.gate.lose_register_replies = lose;
     }
 
+    /// Invalidates the old fixture token without changing the agent's identity.
+    pub fn expire_agent_token(&self, name: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        let agent = shared.world.agents.get_mut(name).unwrap();
+        agent.token.push_str("-rotated");
+    }
+
     /// Expires `name`'s current `rg_` token now, as if its lifetime ran out.
     pub fn expire_gate_token(&self, name: &str) {
         let mut shared = self.shared.lock().unwrap();
@@ -1883,6 +1890,27 @@ fn route(
                     "status": file.status, "download_url": blob_url(&shared.base_url, &file.id)})),
                 None => error(404, "file_not_found"),
             }
+        }
+        ("GET", ["v1", "messages", id, "deliveries"]) => {
+            let Some(sender) = caller else {
+                return error(401, "unauthorized");
+            };
+            let Some(message) = world
+                .messages
+                .iter()
+                .find(|m| m.id == *id && m.sender == sender.name)
+            else {
+                return error(404, "message_not_found");
+            };
+            let deliveries: Vec<_> = world
+                .deliveries
+                .get(&message.recipient)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.item["message_id"].as_str() == Some(*id))
+                .map(|d| json!({"id": d.item["id"], "state": d.state}))
+                .collect();
+            ok(json!({"message_id": id, "deliveries": deliveries}))
         }
         ("GET", ["v1", "messages", id]) => match world.messages.iter().find(|m| m.id == *id) {
             Some(message) => ok(message_json(world, message, true)),

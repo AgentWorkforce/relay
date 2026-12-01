@@ -44,6 +44,7 @@ import {
   normalizeInbox,
   normalizeInboxItem,
   normalizeMessage,
+  normalizeSentDeliverySnapshot,
   normalizeMessagingEvent,
   normalizeReaction,
   normalizeReadReceipt,
@@ -117,6 +118,9 @@ import type {
   RelaySearchResult,
   RelaySendChannelMessageInput,
   RelaySendDirectMessageInput,
+  RelaySentDeliverySnapshot,
+  RelayDeliveryRecipient,
+  RelayDirectSendDelivery,
   RelaySendGroupDirectMessageInput,
   RelaySpawnPlacementAck,
   RelaySpawnPlacementInput,
@@ -407,6 +411,22 @@ export class RelaycastMessagingClient implements RelayMessagingClient {
       return messages.map((message) => normalizeMessage(message, { kind: 'channel', channelName }));
     },
     get: async (id: string): Promise<RelayMessage> => normalizeMessage(await this.relaycast.messages.get(id)),
+    sentDeliveries: async (messageId: string): Promise<RelaySentDeliverySnapshot> => {
+      if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(messageId) || messageId === '.' || messageId === '..') {
+        throw new Error('messages.sentDeliveries requires a sent message ID.');
+      }
+      const agent = this.requireAgentClient('messages.sentDeliveries') as RelaycastAgentLike & {
+        client?: { get?: (path: string) => Promise<unknown> };
+      };
+      if (!agent.client?.get) {
+        throw new Error(
+          'RelaycastMessagingClient.messages.sentDeliveries requires a relaycast agent client.'
+        );
+      }
+      return normalizeSentDeliverySnapshot(
+        await agent.client.get(`/v1/messages/${encodeURIComponent(messageId)}/deliveries`)
+      );
+    },
     reply: async (input: RelayReplyMessageInput): Promise<RelayMessage> => {
       const message = await this.requireAgentClient('messages.reply').reply(
         input.messageId,
@@ -1637,11 +1657,53 @@ export class RelaycastMessagingClient implements RelayMessagingClient {
           ? record.created_at
           : undefined;
 
-    return normalizeMessage(record.message, {
+    const message = normalizeMessage(record.message, {
       kind,
       conversationId: resolvedConversationId,
       createdAt,
     });
+    if (record.delivery === null) {
+      message.delivery = null;
+    } else if (record.delivery && typeof record.delivery === 'object') {
+      const delivery = record.delivery as Record<string, unknown>;
+      if (
+        typeof delivery.id === 'string' &&
+        typeof delivery.status === 'string' &&
+        typeof delivery.state === 'string'
+      ) {
+        const optionalText = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+        message.delivery = {
+          id: delivery.id,
+          status: delivery.status,
+          state: delivery.state,
+          accepted_at: optionalText(delivery.accepted_at ?? delivery.acceptedAt),
+          replied_at: optionalText(delivery.replied_at ?? delivery.repliedAt),
+          reply_message_id: optionalText(delivery.reply_message_id ?? delivery.replyMessageId),
+          expires_at: optionalText(delivery.expires_at ?? delivery.expiresAt),
+          error: optionalText(delivery.error),
+        } satisfies RelayDirectSendDelivery;
+      }
+    }
+    if (Array.isArray(record.recipients)) {
+      message.deliveryRecipients = record.recipients.flatMap(
+        (recipient: unknown): RelayDeliveryRecipient[] => {
+          if (recipient === null || typeof recipient !== 'object') return [];
+          const fields = recipient as Record<string, unknown>;
+          const agentId = fields.agent_id ?? fields.agentId;
+          const agentName = fields.agent_name ?? fields.agentName;
+          const deliveryId = fields.delivery_id ?? fields.deliveryId;
+          if (
+            typeof agentId !== 'string' ||
+            typeof agentName !== 'string' ||
+            typeof deliveryId !== 'string'
+          ) {
+            return [];
+          }
+          return [{ agent_id: agentId, agent_name: agentName, delivery_id: deliveryId }];
+        }
+      );
+    }
+    return message;
   }
 
   private addEventListener<K extends keyof RelayMessagingEventMap>(

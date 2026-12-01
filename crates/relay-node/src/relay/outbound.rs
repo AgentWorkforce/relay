@@ -1598,6 +1598,8 @@ impl Outbound {
                     "to": endpoint.value(),
                     "message_id": sent.message_id,
                     "conversation_id": sent.conversation_id,
+                    "recipients": sent.recipients,
+                    "delivery": sent.delivery,
                 });
                 if let (Some(parent), Some((route, verified_direct))) = (&reply_to, &reply_binding)
                 {

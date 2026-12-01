@@ -212,6 +212,13 @@ pub enum RelayCommands {
         #[command(flatten)]
         target: SessionSocket,
     },
+    /// Query persisted delivery evidence for a message sent by this session.
+    SentDeliveries {
+        #[arg(value_name = "MESSAGE_ID")]
+        message_id: String,
+        #[command(flatten)]
+        target: SessionSocket,
+    },
     /// Send to the Relay Connect room the calling session joined
     /// (`POST /connect/send`): to one participant (`--to`), or everyone.
     ConnectSend {
@@ -565,6 +572,13 @@ pub fn session_command(
             },
             None,
         ),
+        RelayCommands::SentDeliveries { target, message_id } => (
+            SocketTarget::Default(target),
+            SessionCommand::SentDeliveries {
+                message_id: message_id.clone(),
+            },
+            None,
+        ),
         RelayCommands::ConnectSend { target, to, body } => (
             SocketTarget::Default(target),
             SessionCommand::ConnectSend { to: to.clone() },
@@ -600,6 +614,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
         | RelayCommands::Register { .. }
         | RelayCommands::SubscribeChannel { .. }
         | RelayCommands::FetchAttachment { .. }
+        | RelayCommands::SentDeliveries { .. }
         | RelayCommands::ConnectSend { .. } => Err(user_error(
             "Name exactly one of --to, --address or --channel.",
         )),
