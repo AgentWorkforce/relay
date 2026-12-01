@@ -1,29 +1,30 @@
 //! Records for native registration incarnations and authenticated pre-wait intake.
 //! Callers must establish authority and persist changes before relying on them.
 use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, hash::Hash};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RuntimeScope {
     pub workspace_id: String,
     pub producer_id: String,
     pub session_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Incarnation {
     pub scope: RuntimeScope,
     pub epoch: String,
     pub issued_at: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Retirement {
     pub scope: RuntimeScope,
     pub epoch: String,
     pub retired_at: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Acceptance {
     pub scope: RuntimeScope,
     pub epoch: String,
@@ -57,44 +58,60 @@ impl IngressRecords {
     /// Keep immutable history even when an older writer omits this field.
     /// Retain conflicting records so a concurrent writer cannot overwrite them.
     pub(super) fn merged(records: [Option<&Self>; 3]) -> Option<Self> {
-        let mut merged = None;
-        for records in records.into_iter().flatten() {
-            let merged = merged.get_or_insert_with(Self::default);
-            append_distinct(&mut merged.incarnations, &records.incarnations);
-            append_distinct(&mut merged.retirements, &records.retirements);
-            append_distinct(&mut merged.acceptances, &records.acceptances);
+        let first = records.into_iter().flatten().next()?;
+        if records.into_iter().flatten().all(|records| records == first) {
+            return Some(first.clone());
         }
-        merged
+        Some(Self {
+            incarnations: distinct(records.into_iter().flatten().flat_map(|r| &r.incarnations)),
+            retirements: distinct(records.into_iter().flatten().flat_map(|r| &r.retirements)),
+            acceptances: distinct(records.into_iter().flatten().flat_map(|r| &r.acceptances)),
+        })
     }
 
-    fn unambiguous(&self, scope: &RuntimeScope) -> bool {
-        let incarnations = self.incarnations.iter().filter(|row| &row.scope == scope);
-        let retirements = self.retirements.iter().filter(|row| &row.scope == scope);
-        let acceptances = self.acceptances.iter().filter(|row| &row.scope == scope);
-        !repeated(incarnations.clone().map(|row| row.epoch.as_str()))
-            && !repeated(retirements.map(|row| row.epoch.as_str()))
-            && !repeated(acceptances.clone().map(|row| row.event_id.as_str()))
-            && acceptances.clone().all(|row| {
-                self.acceptances.iter().filter(|other| {
-                    other.scope.workspace_id == row.scope.workspace_id
-                        && other.delivery_id == row.delivery_id
-                }).take(2).count() == 1
-            })
-            && incarnations.filter(|row| self.active(scope, &row.epoch)).take(2).count() < 2
+    fn scope_state(&self, scope: &RuntimeScope) -> Result<Option<&str>, ()> {
+        let mut issued = HashSet::new();
+        for row in self.incarnations.iter().filter(|row| &row.scope == scope) {
+            if !issued.insert(row.epoch.as_str()) {
+                return Err(());
+            }
+        }
+        for row in self.retirements.iter().filter(|row| &row.scope == scope) {
+            if !issued.remove(row.epoch.as_str()) {
+                return Err(());
+            }
+        }
+        if issued.len() > 1 {
+            return Err(());
+        }
+
+        let mut events = HashSet::new();
+        let mut deliveries = HashSet::new();
+        for row in self.acceptances.iter().filter(|row| &row.scope == scope) {
+            if !events.insert(row.event_id.as_str()) || !deliveries.insert(row.delivery_id.as_str()) {
+                return Err(());
+            }
+        }
+        if self.acceptances.iter().any(|row| {
+            &row.scope != scope
+                && row.scope.workspace_id == scope.workspace_id
+                && deliveries.contains(row.delivery_id.as_str())
+        }) {
+            return Err(());
+        }
+        Ok(issued.into_iter().next())
     }
 
     pub fn issue(&mut self, record: Incarnation) -> RecordResult {
-        if !self.unambiguous(&record.scope) {
+        let Ok(active) = self.scope_state(&record.scope) else {
             return RecordResult::Conflict;
-        }
+        };
         if let Some(existing) = self.incarnations.iter().find(|row| {
             row.scope == record.scope && row.epoch == record.epoch
         }) {
             return if existing == &record { RecordResult::Recorded } else { RecordResult::Conflict };
         }
-        if self.incarnations.iter().any(|row| {
-            row.scope == record.scope && self.active(&row.scope, &row.epoch)
-        }) {
+        if active.is_some() {
             return RecordResult::Conflict;
         }
         self.incarnations.push(record);
@@ -102,15 +119,15 @@ impl IngressRecords {
     }
 
     pub fn retire(&mut self, record: Retirement) -> RecordResult {
-        if !self.unambiguous(&record.scope) {
+        let Ok(active) = self.scope_state(&record.scope) else {
             return RecordResult::Conflict;
-        }
+        };
         if let Some(existing) = self.retirements.iter().find(|row| {
             row.scope == record.scope && row.epoch == record.epoch
         }) {
             return if existing == &record { RecordResult::Recorded } else { RecordResult::Conflict };
         }
-        if !self.active(&record.scope, &record.epoch) {
+        if active != Some(record.epoch.as_str()) {
             return RecordResult::Unavailable;
         }
         self.retirements.push(record);
@@ -118,9 +135,9 @@ impl IngressRecords {
     }
 
     pub fn accept(&mut self, record: Acceptance) -> RecordResult {
-        if !self.unambiguous(&record.scope) {
+        let Ok(active) = self.scope_state(&record.scope) else {
             return RecordResult::Conflict;
-        }
+        };
         if let Some(existing) = self.acceptances.iter().find(|row| {
             (row.scope == record.scope && row.event_id == record.event_id)
                 || (row.scope.workspace_id == record.scope.workspace_id
@@ -128,35 +145,18 @@ impl IngressRecords {
         }) {
             return if existing == &record { RecordResult::Recorded } else { RecordResult::Conflict };
         }
-        if !self.active(&record.scope, &record.epoch) {
+        if active != Some(record.epoch.as_str()) {
             return RecordResult::Unavailable;
         }
         self.acceptances.push(record);
         RecordResult::Appended
     }
 
-    fn active(&self, scope: &RuntimeScope, epoch: &str) -> bool {
-        self.incarnations.iter().any(|row| row.scope == *scope && row.epoch == epoch)
-            && !self.retirements.iter().any(|row| row.scope == *scope && row.epoch == epoch)
-    }
 }
 
-fn append_distinct<T: Clone + PartialEq>(target: &mut Vec<T>, source: &[T]) {
-    for item in source {
-        if !target.contains(item) {
-            target.push(item.clone());
-        }
-    }
-}
-
-fn repeated<'a>(values: impl Iterator<Item = &'a str>) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    for value in values {
-        if !seen.insert(value) {
-            return true;
-        }
-    }
-    false
+fn distinct<'a, T: Clone + Eq + Hash + 'a>(rows: impl Iterator<Item = &'a T>) -> Vec<T> {
+    let mut seen = HashSet::new();
+    rows.filter(|row| seen.insert(*row)).cloned().collect()
 }
 
 #[cfg(test)]
