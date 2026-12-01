@@ -252,15 +252,15 @@ impl SenderStates {
         Ok(self.dir.join(format!("{}.json", local_id(agent)?)))
     }
 
-    /// Makes whatever state entries are visible durable. A rename whose
-    /// directory sync failed is still visible to the next reader in this
-    /// process; settling first means no call ever acts on state a crash
-    /// could still roll back.
-    /// `settle` with the underlying I/O error kind kept.
+    /// [`SenderStates::settle`] with the underlying I/O error kind kept.
     pub fn settle_io(&self) -> std::io::Result<()> {
         super::settle_dir(&self.dir, self.sync)
     }
 
+    /// Makes whatever state entries are visible durable. A rename whose
+    /// directory sync failed is still visible to the next reader in this
+    /// process; settling first means no call ever acts on state a crash
+    /// could still roll back.
     pub fn settle(&self) -> Result<(), EnrollError> {
         super::settle_dir(&self.dir, self.sync)
             .map_err(|_| EnrollError::State("OP sender state could not be made durable"))
@@ -394,8 +394,9 @@ pub fn run_locked(
     result
 }
 
-/// A failure the same request can never get past: the Engine refused it,
-/// answered with a mismatch, or its challenge expired. A lost or
+/// A failure the same request can never get past: the Engine refused it
+/// (a plain 403 included), answered with a mismatch, or its challenge
+/// expired. A lost or
 /// unavailable answer, a rate limit or a refused bearer is not definitive:
 /// the request may yet complete (or already have).
 fn definitive(error: &EnrollError) -> bool {
@@ -404,6 +405,7 @@ fn definitive(error: &EnrollError) -> bool {
         EnrollError::Transport(TransportError::Refused(refusal)) => matches!(
             refusal,
             Refusal::Stale
+                | Refusal::Forbidden
                 | Refusal::Invalid
                 | Refusal::EnrollmentConflict
                 | Refusal::IdempotencyReused
@@ -1007,6 +1009,14 @@ mod tests {
         let engine = FakeEngine::default();
         run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
         (folder, states, keys, engine)
+    }
+
+    #[test]
+    fn a_forbidden_enrollment_operation_is_definitive_and_abandonable() {
+        let (_folder, states, keys, engine) = enrolled();
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Forbidden));
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
     }
 
     #[test]

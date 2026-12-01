@@ -173,7 +173,19 @@ async fn opted_in_over_https(
     // reply; every other route goes to the test's responder.
     let me: Arc<Mutex<String>> = Arc::default();
     let listed = me.clone();
+    // Like relaygate, a protected send is verified (its proof, signed by the
+    // enrolled runtime key over the exact request) before anything else.
+    let verifier: Arc<Mutex<Option<ProofVerifier>>> = Arc::default();
+    let verify = verifier.clone();
     let responder: tls::Responder = Box::new(move |r| {
+        let protected = r.path == "/v1/dm" || r.path.ends_with("/replies");
+        if protected {
+            if let Some(verifier) = verify.lock().unwrap().as_ref() {
+                if !verifier.accepts(r) {
+                    return tls::fail(403, "sender_incarnation_invalid");
+                }
+            }
+        }
         // The test's responder first (a Gate model may refuse the bearer).
         let answer = responder(r);
         if answer.is_some() || r.path != "/v1/dm/conversations" {
@@ -225,6 +237,17 @@ async fn opted_in_over_https(
     .await
     .unwrap()
     .unwrap();
+    let incarnation = SenderStates::new(&private)
+        .load(&agent_id)
+        .unwrap()
+        .incarnation
+        .unwrap();
+    *verifier.lock().unwrap() = Some(ProofVerifier {
+        public_key: incarnation.runtime_public_key.clone(),
+        workspace_id: incarnation.workspace_id.clone(),
+        agent_id: incarnation.agent_id.clone(),
+        incarnation_id: incarnation.id.clone(),
+    });
     h.core
         .store
         .update(|s| {
@@ -234,6 +257,62 @@ async fn opted_in_over_https(
         })
         .unwrap();
     (h, agent_id, private, seen, fake)
+}
+
+/// relaygate's proof check (51a `prepare`), for the HTTPS fakes: the proof
+/// names this enrollment, the request's key and exact path and body, and
+/// carries the runtime key's Ed25519 signature over the intent transcript.
+struct ProofVerifier {
+    public_key: String,
+    workspace_id: String,
+    agent_id: String,
+    incarnation_id: String,
+}
+
+impl ProofVerifier {
+    fn accepts(&self, r: &support::op_sender_tls::Seen) -> bool {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let Some(proof) = r
+            .header("Relay-Sender-Proof")
+            .and_then(|p| b64.decode(p).ok())
+            .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
+        else {
+            return false;
+        };
+        let s = |k: &str| proof[k].as_str().unwrap_or_default().to_string();
+        let body = super::sha256_hex(&r.body);
+        let fields_match = proof["v"] == 3
+            && s("workspace_id") == self.workspace_id
+            && s("agent_id") == self.agent_id
+            && s("incarnation_id") == self.incarnation_id
+            && r.header("Relay-Sender-Incarnation") == Some(self.incarnation_id.as_str())
+            && Some(s("request_key").as_str()) == r.header("Idempotency-Key")
+            && s("method") == "POST"
+            && s("path") == r.path
+            && s("body_sha256") == body;
+        if !fields_match {
+            return false;
+        }
+        let transcript = serde_json::to_string(&[
+            super::INTENT_DOMAIN.to_string(),
+            s("workspace_id"),
+            s("agent_id"),
+            s("incarnation_id"),
+            s("request_key"),
+            "POST".to_string(),
+            s("path"),
+            s("body_sha256"),
+        ])
+        .unwrap();
+        let (Ok(key), Ok(signature)) = (b64.decode(&self.public_key), b64.decode(s("signature")))
+        else {
+            return false;
+        };
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+            .verify(transcript.as_bytes(), &signature)
+            .is_ok()
+    }
 }
 
 /// The fake Engine's sends: each key's message gets one id, kept for
@@ -1671,6 +1750,217 @@ async fn a_journaled_reply_whose_parent_was_pruned_recovers_its_original() {
     );
     assert_eq!(claimed(), None, "no claim");
     h.stop().await;
+}
+
+fn seed_unclaimed(h: &Harness, agent: &str, parent: &str) {
+    use crate::relay::store::{Destination, Reply};
+    let (agent, parent) = (agent.to_string(), parent.to_string());
+    h.core
+        .store
+        .update(move |s| {
+            let replies = s.replies.get_or_insert_with(Vec::new);
+            replies.retain(|r| r.message_id != parent);
+            replies.push(Reply {
+                agent_id: agent,
+                message_id: parent.clone(),
+                destination: Destination::thread(&parent),
+                claimed: None,
+                sender_name: Some("alice".into()),
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            });
+        })
+        .unwrap();
+}
+
+fn claim_of(h: &Harness, parent: &str) -> Option<bool> {
+    let parent = parent.to_string();
+    h.core.store.read(|s| {
+        s.replies
+            .iter()
+            .flatten()
+            .find(|r| r.message_id == parent)
+            .and_then(|r| r.claimed)
+    })
+}
+
+// A recorded protected reply whose parent route is still kept, while its
+// conversation would now fail the destination check (a third participant
+// joined): the same key returns the original result from the journal,
+// before any network destination check; a new send there is still refused.
+#[tokio::test]
+async fn a_recorded_reply_is_recovered_before_destination_checks() {
+    use support::op_sender_tls as tls;
+    let shared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sh = shared.clone();
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/messages/888/replies" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000066", "message": {"id": "500000000000000066"}}})
+                    .to_string(),
+            )),
+            // Now shared with a third agent.
+            "/v1/dm/conversations" if sh.load(std::sync::atomic::Ordering::SeqCst) => {
+                tls::ok(json!([{
+                    "id": format!("dm_{PRIVATE_PAIR}"), "type": "1:1", "unread_count": 0,
+                    "participants": [
+                        {"agent_id": "someone", "agent_name": "codex-api"},
+                        {"agent_id": ALICE_ID, "agent_name": "alice"},
+                        {"agent_id": "agent-carol", "agent_name": "carol"},
+                    ],
+                }]))
+            }
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &agent, "888"))
+        .unwrap();
+    seed_unclaimed(&h, &agent_id, "888");
+    let body = json!({"to": "alice", "text": "reply", "reply_to": "888"});
+    let first = socket_send(&h, body.clone(), "recorded").await.unwrap();
+    assert_eq!(first["message_id"], "500000000000000066");
+    shared.store(true, std::sync::atomic::Ordering::SeqCst);
+    seed_unclaimed(&h, &agent_id, "888");
+    let (checks, sends) = (
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        requests(&seen, "/v1/messages/888/replies", None).len(),
+    );
+    let again = socket_send(&h, body.clone(), "recorded").await.unwrap();
+    assert_eq!(again["message_id"], "500000000000000066");
+    assert_eq!(
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        checks,
+        "no destination check"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/888/replies", None).len(),
+        sends
+    );
+    assert_eq!(claim_of(&h, "888"), None, "no claim");
+    // A new send there is checked, and now refused.
+    assert_eq!(
+        code(socket_send(&h, body, "new-key").await),
+        (409, "reply_target_not_direct".into())
+    );
+    h.stop().await;
+}
+
+// A pruned-parent recovery whose outcome lookup is refused (401): the Gate
+// registration is renewed, and the re-admitted operation is still a
+// recovery. It learns the original outcome and never resends, binds or
+// claims.
+#[tokio::test]
+async fn a_recovery_stays_one_across_a_gate_renewal() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let token = gate_token_of(&h);
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "888"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "888");
+    {
+        // Accepted, the answer lost, the outcome unknown: pending, with no
+        // renewal attempted.
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("rk".into());
+        g.outcome_down = true;
+    }
+    let body = json!({"to": "alice", "text": "reply", "reply_to": "888"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "rk").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(model.state.lock().unwrap().registers, 0);
+    // The parent's route is pruned, the outcome is known again, and the
+    // bearer has expired (the outcome lookup will be refused with 401).
+    let pruned = agent.clone();
+    h.core
+        .store
+        .update(move |s| {
+            if let Some(routes) = s.reply_routes.as_mut() {
+                routes.retain(|r| !(r.agent_id == pruned && r.message_id == "888"));
+            }
+        })
+        .unwrap();
+    seed_unclaimed(&h, &agent, "888");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.outcome_down = false;
+        g.valid.remove(&token);
+    }
+    let (sends, enrolls) = (
+        requests(&seen, "/v1/messages/888/replies", None).len(),
+        requests(&seen, ENROLL, None).len(),
+    );
+    let recovered = socket_send(&h, body, "rk").await.unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000002");
+    assert_eq!(model.state.lock().unwrap().registers, 1, "renewed once");
+    assert_eq!(
+        requests(&seen, "/v1/messages/888/replies", None).len(),
+        sends,
+        "never resent"
+    );
+    assert_eq!(
+        requests(&seen, ENROLL, None).len(),
+        enrolls,
+        "no binding renewal"
+    );
+    assert_eq!(claim_of(&h, "888"), None, "no claim");
+    h.stop().await;
+}
+
+// The HTTPS fakes verify the proof as relaygate does: a request whose
+// signed body was altered is refused, so the positive socket tests prove
+// real, matching signatures.
+#[test]
+fn the_fake_engine_refuses_a_proof_that_does_not_match() {
+    let folder = tempfile::tempdir().unwrap();
+    let key = super::KeyStore::new(folder.path())
+        .create("local-1")
+        .unwrap();
+    let verifier = ProofVerifier {
+        public_key: key.public_key(),
+        workspace_id: "4242".into(),
+        agent_id: "300000000000000001".into(),
+        incarnation_id: "si_tls_1".into(),
+    };
+    let body = br#"{"to":"alice","text":"x","mode":"wait"}"#.to_vec();
+    let intent = super::Intent::new(
+        "4242",
+        "300000000000000001",
+        "si_tls_1",
+        "k1",
+        "/v1/dm",
+        &body,
+    )
+    .unwrap();
+    let headers = key.sign_send(&intent);
+    let seen = |body: Vec<u8>, proof: &str| support::op_sender_tls::Seen {
+        path: "/v1/dm".into(),
+        headers: vec![
+            ("Idempotency-Key".into(), "k1".into()),
+            (
+                "Relay-Sender-Incarnation".into(),
+                headers.incarnation.clone(),
+            ),
+            ("Relay-Sender-Proof".into(), proof.into()),
+        ],
+        body,
+    };
+    assert!(verifier.accepts(&seen(body.clone(), &headers.proof)));
+    assert!(
+        !verifier.accepts(&seen(b"{}".to_vec(), &headers.proof)),
+        "body changed"
+    );
+    assert!(!verifier.accepts(&seen(body, "e30")), "no signature");
 }
 
 // MARK: Actual relaygate + Engine through an external sidecar (manual)

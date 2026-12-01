@@ -504,10 +504,17 @@ impl Harness {
         body: Value,
         key: &str,
     ) -> Result<Value, OutboundError> {
+        // The same query handling as `call`.
+        let (path, query) = match path.split_once('?') {
+            Some((path, query)) => (path, query),
+            None => (path, ""),
+        };
         let request = Request {
             method: method.into(),
             path: path.into(),
-            query: Default::default(),
+            query: url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect(),
             headers: [("idempotency-key".to_string(), key.to_string())]
                 .into_iter()
                 .collect(),
@@ -570,6 +577,11 @@ impl Harness {
                 serving: self.serving.clone(),
                 agent_led_defaults_at_start: self.agent_led_defaults_at_start,
             }),
+            // A gate-only install keeps the same Cloud (and device token).
+            cloud: match &self.gate_cloud {
+                Some(cloud) => cloud.clone(),
+                None => Plugins::default().cloud,
+            },
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(self.config.clone(), plugins);

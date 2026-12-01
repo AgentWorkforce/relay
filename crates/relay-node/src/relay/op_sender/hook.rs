@@ -314,6 +314,18 @@ impl ProtectedOp {
         Some(self)
     }
 
+    /// Answered without sending anything: from the journal, or by the
+    /// original outcome alone (`still_bound` false).
+    pub fn answers_without_sending(&self) -> bool {
+        !matches!(
+            self.prepared,
+            Prepared::Ready {
+                still_bound: true,
+                ..
+            }
+        )
+    }
+
     /// Already answered from the journal (a recorded acceptance or
     /// refusal): the caller must take no side effect (such as an
     /// automatic-answer claim) before returning it.

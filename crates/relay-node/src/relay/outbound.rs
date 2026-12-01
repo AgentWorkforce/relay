@@ -429,6 +429,20 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
     )
 }
 
+/// How a protected `/send` is admitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admit {
+    /// A send that may go out (with every current check).
+    New,
+    /// Recovery only: a journaled operation answered from its journal or
+    /// original outcome, never sent again; no binding renewal.
+    Recover,
+    /// Before any network destination check: a journaled operation that
+    /// answers without sending is kept (as a recovery); anything else is
+    /// dropped (lock released) for the normal path.
+    Peek,
+}
+
 /// A reply parent this session was never given (or whose route is gone,
 /// with no journaled operation to recover).
 fn not_delivered() -> OutboundError {
@@ -524,7 +538,7 @@ impl Outbound {
             owner_approval,
             non_direct_reply,
             idempotency_key,
-            false,
+            Admit::New,
         )
         .await
         .map_err(|(error, _)| error)
@@ -546,7 +560,7 @@ impl Outbound {
         owner_approval: bool,
         non_direct_reply: bool,
         idempotency_key: Option<&str>,
-        recovery_only: bool,
+        mode: Admit,
     ) -> Result<
         (
             Option<crate::relay::op_sender::hook::ProtectedOp>,
@@ -571,8 +585,8 @@ impl Outbound {
         // the recipient (a channel mention or thread reply) is a channel-thread
         // reply: unsupported, like an explicit channel.
         let unsupported = channel.is_some() || files || owner_approval || non_direct_reply;
-        // A recovery renews no binding: it sends nothing new.
-        let gate = registration.gate.is_some() && !recovery_only;
+        // Only a send that may go out binds a renewed bearer.
+        let gate = registration.gate.is_some() && mode == Admit::New;
         let (agent, base, bearer, text, key) = (
             registration.agent_id.clone(),
             registration.base_url.clone(),
@@ -588,10 +602,12 @@ impl Outbound {
             let admission = hook::admit(&dir, &agent, key.as_deref())
                 .map_err(|error| plain(op_send_error(error, key.is_some())))?;
             if admission.mode == hook::Mode::Ordinary {
-                if recovery_only {
-                    return Err(plain(not_delivered()));
-                }
-                return Ok((None, Some(admission)));
+                return match mode {
+                    Admit::Recover => Err(plain(not_delivered())),
+                    // Nothing journaled to recover: the normal path decides.
+                    Admit::Peek => Ok((None, None)),
+                    Admit::New => Ok((None, Some(admission))),
+                };
             }
             if unsupported {
                 return Err(plain(OutboundError::new(
@@ -624,15 +640,21 @@ impl Outbound {
                     let refused = matches!(error, SendError::Refused(Refusal::Unauthorized));
                     (op_send_error(error, journaled), refused)
                 })?;
-            if recovery_only {
+            match mode {
+                Admit::New => Ok((Some(op), None)),
                 // Only an operation journaled before this call may be
                 // recovered without its parent's current route.
-                return match op.recovery_only() {
+                Admit::Recover => match op.recovery_only() {
                     Some(op) => Ok((Some(op), None)),
                     None => Err(plain(not_delivered())),
-                };
+                },
+                // Kept only when it answers without sending; otherwise the
+                // lock is released and the normal checks run.
+                Admit::Peek if op.answers_without_sending() => {
+                    Ok((op.recovery_only(), None))
+                }
+                Admit::Peek => Ok((None, None)),
             }
-            Ok((Some(op), None))
         })
         .await
         .map_err(|_| {
@@ -1542,6 +1564,38 @@ impl Outbound {
         // phase needs it (reply verification, binding, the send itself);
         // a session's other identities keep their own.
         let mut registration_renewed = false;
+        // A journaled protected reply that answers without a new send (its
+        // saved answer, or its original outcome) is recovered before any
+        // network destination check, which decides only sends that may go
+        // out (relay#2331). Decided under the actor lock.
+        let mut early_op = None;
+        if !recovery_only {
+            if let (Some((parent, _)), true) = (
+                &reply_to,
+                self.journaled_key(&registration, idempotency_key.as_deref()),
+            ) {
+                let (op, _) = self
+                    .admit_op_sender_renewable(
+                        &registration,
+                        &token,
+                        None,
+                        endpoint.as_ref(),
+                        Some(parent),
+                        text,
+                        false,
+                        false,
+                        false,
+                        idempotency_key.as_deref(),
+                        Admit::Peek,
+                    )
+                    .await
+                    .map_err(|(error, _)| error)?;
+                if op.is_some() {
+                    recovery_only = true;
+                    early_op = op;
+                }
+            }
+        }
         let reply_binding = match (&reply_to, &endpoint) {
             // A recovery needs no destination check: nothing new is sent.
             _ if recovery_only => None,
@@ -1751,31 +1805,38 @@ impl Outbound {
                     owner_approval.is_some(),
                     non_direct_reply,
                     idempotency_key.as_deref(),
-                    recovery_only,
+                    if recovery_only {
+                        Admit::Recover
+                    } else {
+                        Admit::New
+                    },
                 )
                 .await
             }
         };
-        let (protected_op, _ordinary_admission) = match admit(token.clone()).await {
-            Ok(admitted) => admitted,
-            // relaygate refused the gate agent's bearer while binding it to
-            // the runtime: nothing of this operation went out with it. Renew
-            // the registration once (under the lock held above) and admit
-            // again, which binds the new token.
-            Err((error, true)) if registration.gate.is_some() && !registration_renewed => {
-                if self
-                    .core
-                    .renew_gate_locked(&registration.name, Some(&token))
-                    .await
-                    != crate::relay::agents::Renewal::Renewed
-                {
-                    return Err(error);
+        let (protected_op, _ordinary_admission) = match early_op.take() {
+            Some(op) => (Some(op), None),
+            None => match admit(token.clone()).await {
+                Ok(admitted) => admitted,
+                // relaygate refused the gate agent's bearer while binding it to
+                // the runtime: nothing of this operation went out with it. Renew
+                // the registration once (under the lock held above) and admit
+                // again, which binds the new token.
+                Err((error, true)) if registration.gate.is_some() && !registration_renewed => {
+                    if self
+                        .core
+                        .renew_gate_locked(&registration.name, Some(&token))
+                        .await
+                        != crate::relay::agents::Renewal::Renewed
+                    {
+                        return Err(error);
+                    }
+                    registration_renewed = true;
+                    token = gate_token()?;
+                    admit(token.clone()).await.map_err(|(error, _)| error)?
                 }
-                registration_renewed = true;
-                token = gate_token()?;
-                admit(token.clone()).await.map_err(|(error, _)| error)?
-            }
-            Err((error, _)) => return Err(error),
+                Err((error, _)) => return Err(error),
+            },
         };
         // Admission decided: a journaled protected operation keeps the
         // uncertainty a keyed request started with (Trace::start); an
@@ -1907,8 +1968,10 @@ impl Outbound {
                         return Err(in_doubt());
                     }
                     token = gate_token().map_err(|_| in_doubt())?;
+                    // A recovery stays one: re-admitted as such, it can only
+                    // learn the original outcome, never send.
                     let (again, _) = self
-                        .admit_op_sender(
+                        .admit_op_sender_renewable(
                             registration,
                             &token,
                             None,
@@ -1919,6 +1982,11 @@ impl Outbound {
                             false,
                             false,
                             idempotency_key.as_deref(),
+                            if recovery_only {
+                                Admit::Recover
+                            } else {
+                                Admit::New
+                            },
                         )
                         .await
                         .map_err(|_| in_doubt())?;

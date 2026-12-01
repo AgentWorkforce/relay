@@ -254,6 +254,8 @@ pub struct GateState {
     pub expire_on_accept: bool,
     /// Keys refused with a plain 403 (no documented code).
     pub forbid: std::collections::HashSet<String>,
+    /// The outcome route is unavailable (503).
+    pub outcome_down: bool,
     /// A token stops being accepted as soon as a renewal has bound it.
     pub expire_after_binding: bool,
     /// Keys refused for good (409 `sender_incarnation_stale`).
@@ -333,6 +335,9 @@ impl GateModel {
                     "approved_enrollment_ref": body["approved_enrollment_ref"],
                     "runtime_public_key": body["runtime_public_key"],
                 }}))
+            }
+            "/v1/agent/sender-incarnation/outcome" if g.outcome_down => {
+                fail(503, "sender_incarnation_unavailable")
             }
             "/v1/agent/sender-incarnation/outcome" => {
                 let key = body["request_key"].as_str().unwrap_or_default();
