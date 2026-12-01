@@ -75,6 +75,12 @@ pub struct Pending {
     /// durable; a retry then only finishes that cleanup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
+    /// The operation failed definitively (refused, mismatched, or its
+    /// challenge expired): it can never complete, so an operator may
+    /// abandon it. Never set after a lost or unavailable answer, whose
+    /// request may already have succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
 }
 
 /// An actor's OP sender state, saved beside its runtime key.
@@ -274,19 +280,20 @@ impl SenderStates {
         self.save(agent, &state, &owner)
     }
 
-    /// Operator recovery: drops a pending enroll or renew that can never
-    /// complete (refused, or answered with a mismatch), so a new operation
-    /// can start. Nothing is sent. A pending retirement is never dropped
-    /// (the Engine may already have retired the incarnation): only `run`
-    /// finishes it. Returns the dropped operation, if any.
+    /// Operator recovery: drops a pending enroll or renew that failed
+    /// definitively (marked terminal by `run`), so a new operation can
+    /// start. Nothing is sent. One whose answer was lost or unavailable may
+    /// already have succeeded and is never dropped: only `run` resumes it.
+    /// Neither is a pending retirement (the Engine may already have retired
+    /// the incarnation). Returns the dropped operation, if any.
     pub fn abandon_pending(&self, agent: &str) -> Result<Option<Operation>, EnrollError> {
         let owner = self.lock(agent)?;
         self.settle()?;
         let mut state = self.load(agent)?;
         match &state.pending {
             None => Ok(None),
-            Some(pending) if pending.operation == Operation::Retire => {
-                Err(EnrollError::OtherOperationPending(Operation::Retire))
+            Some(pending) if pending.operation == Operation::Retire || !pending.terminal => {
+                Err(EnrollError::OtherOperationPending(pending.operation))
             }
             Some(pending) => {
                 let operation = pending.operation;
@@ -302,7 +309,8 @@ impl SenderStates {
 ///
 /// Each step is saved before the network call it precedes, so a crash or a
 /// lost answer resumes the same request. On any error the pending operation
-/// stays as it was for a later retry.
+/// stays as it was for a later retry; a definitive failure also marks it
+/// terminal, which is the only state an operator may abandon.
 pub fn run(
     states: &SenderStates,
     keys: &KeyStore,
@@ -311,6 +319,59 @@ pub fn run(
     transport: &dyn EnrollmentTransport,
 ) -> Result<Option<Incarnation>, EnrollError> {
     let owner = states.lock(agent)?;
+    run_locked(states, keys, agent, operation, transport, &owner)
+}
+
+/// [`run`] for a caller already holding `agent`'s exclusive lock `owner`.
+pub fn run_locked(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    operation: Operation,
+    transport: &dyn EnrollmentTransport,
+    owner: &ActorLock,
+) -> Result<Option<Incarnation>, EnrollError> {
+    let result = run_steps(states, keys, agent, operation, transport, owner);
+    if result.as_ref().is_err_and(definitive) {
+        // Best effort: an unmarked failure only means no abandonment.
+        if let Ok(mut state) = states.load(agent) {
+            if let Some(pending) = state.pending.as_mut().filter(|p| p.operation == operation) {
+                pending.terminal = true;
+                let _ = states.save(agent, &state, owner);
+            }
+        }
+    }
+    result
+}
+
+/// A failure the same request can never get past: the Engine refused it,
+/// answered with a mismatch, or its challenge expired. A lost or
+/// unavailable answer, a rate limit or a refused bearer is not definitive:
+/// the request may yet complete (or already have).
+fn definitive(error: &EnrollError) -> bool {
+    match error {
+        EnrollError::Mismatch(_) | EnrollError::Transport(TransportError::ChallengeExpired) => true,
+        EnrollError::Transport(TransportError::Refused(refusal)) => matches!(
+            refusal,
+            Refusal::Stale
+                | Refusal::Invalid
+                | Refusal::EnrollmentConflict
+                | Refusal::IdempotencyReused
+                | Refusal::OriginalUnavailable
+                | Refusal::Other
+        ),
+        _ => false,
+    }
+}
+
+fn run_steps(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    operation: Operation,
+    transport: &dyn EnrollmentTransport,
+    owner: &ActorLock,
+) -> Result<Option<Incarnation>, EnrollError> {
     // Before anything read here can lead to a network call: an earlier save
     // whose directory sync failed may be visible but not yet durable.
     states.settle()?;
@@ -344,15 +405,16 @@ pub fn run(
                 challenge: None,
                 signature: None,
                 retired: false,
+                terminal: false,
             };
             state.pending = Some(pending.clone());
-            states.save(agent, &state, &owner)?;
+            states.save(agent, &state, owner)?;
             pending
         }
     };
     if pending.retired {
         // Retirement already confirmed: finish local cleanup, nothing remote.
-        return finish_retirement(states, keys, agent, state, &owner);
+        return finish_retirement(states, keys, agent, state, owner);
     }
     let request = ChallengeRequest {
         operation,
@@ -375,7 +437,7 @@ pub fn run(
         }
         pending.challenge = Some(challenge);
         state.pending = Some(pending.clone());
-        states.save(agent, &state, &owner)?;
+        states.save(agent, &state, owner)?;
     }
     let challenge = pending.challenge.clone().expect("set above");
     if pending.signature.is_none() {
@@ -399,7 +461,7 @@ pub fn run(
         )?;
         pending.signature = Some(signature);
         state.pending = Some(pending.clone());
-        states.save(agent, &state, &owner)?;
+        states.save(agent, &state, owner)?;
     }
     let issued = transport
         .enroll(&EnrollRequest {
@@ -437,12 +499,12 @@ pub fn run(
         // a failed unlink nor a crash forgets it.
         pending.retired = true;
         state.pending = Some(pending);
-        states.save(agent, &state, &owner)?;
-        return finish_retirement(states, keys, agent, state, &owner);
+        states.save(agent, &state, owner)?;
+        return finish_retirement(states, keys, agent, state, owner);
     }
     state.pending = None;
     state.incarnation = Some(issued.clone());
-    states.save(agent, &state, &owner)?;
+    states.save(agent, &state, owner)?;
     Ok(Some(issued))
 }
 
@@ -898,6 +960,14 @@ mod tests {
     #[test]
     fn an_operator_can_abandon_a_pending_enroll_or_renew_but_not_a_retirement() {
         let (_folder, states, keys, engine) = enrolled();
+        // A renewal whose answer was unavailable may already have succeeded:
+        // it is never abandoned, only resumed.
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(
+            states.abandon_pending(AGENT),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
         // A renewal refused for good stays pending (run never drops it) ...
         *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Other));
         assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
