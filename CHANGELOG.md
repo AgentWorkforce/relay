@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: GitHub Copilot desktop messages show shorter peer guidance and exact threaded-reply instructions, including the MCP link, a session-socket fallback when available, and a warning to stay on this desktop's Relay route.
 
+### Fixed
+
+- `agent-relay-node`: Antigravity transcript delivery confirmation (`recorded` / `final_answer`) now unwraps Antigravity 2.36's `<SYSTEM_MESSAGE>` preamble and `Stop` / `PreInvocation` / `PostInvocation` / `SessionStart` hook prefixes so delivered messages settle as delivered instead of falling into `in_doubt`.
+
 ## [18.18.0] - 2026-12-01
 
 ### Added

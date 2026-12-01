@@ -9,19 +9,41 @@ use std::path::Path;
 const RECEIPT_TAIL_BYTES: u64 = 1024 * 1024;
 const MAX_ANSWER_CHARS: usize = 10_000;
 
-fn attributed(text: &str, expected_ref: &str) -> bool {
-    if MessageRef::in_text(text).as_deref() == Some(expected_ref) {
-        return true;
+/// Antigravity 2.36+ prepends this explanatory notice (which itself mentions
+/// `<SYSTEM_MESSAGE>`) before the actual `<SYSTEM_MESSAGE>` envelope.
+const SYSTEM_MESSAGE_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+
+fn unwrap_system_message(text: &str) -> Option<&str> {
+    let rest = text
+        .strip_prefix(SYSTEM_MESSAGE_PREAMBLE)
+        .unwrap_or(text)
+        .trim_start_matches(['\r', '\n', ' ']);
+    let inner = rest
+        .strip_prefix("<SYSTEM_MESSAGE>")?
+        .trim_start_matches(['\r', '\n', ' ']);
+    Some(inner.split("</SYSTEM_MESSAGE>").next().unwrap_or(inner))
+}
+
+fn strip_hook_prefix(text: &str) -> &str {
+    if let Some(rest) = text.strip_prefix("Stop hook blocked termination:") {
+        return rest.trim_start_matches([' ', '\t', '\r', '\n']);
     }
-    // Antigravity may wrap injected system messages in <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>.
-    if let Some((_, rest)) = text.split_once("<SYSTEM_MESSAGE>") {
-        let inner = rest.trim_start_matches(['\r', '\n', ' ']);
-        let inner = inner.split("</SYSTEM_MESSAGE>").next().unwrap_or(inner);
-        if MessageRef::in_text(inner).as_deref() == Some(expected_ref) {
-            return true;
+    for event in ["PreInvocation", "PostInvocation", "SessionStart", "Stop"] {
+        if let Some(rest) = text
+            .strip_prefix("The following system message was injected by a ")
+            .and_then(|s| s.strip_prefix(event))
+            .and_then(|s| s.strip_prefix(" hook:"))
+        {
+            return rest.trim_start_matches([' ', '\t', '\r', '\n']);
         }
     }
-    false
+    text
+}
+
+fn attributed_system(text: &str, expected_ref: &str) -> bool {
+    let payload = unwrap_system_message(text).unwrap_or(text);
+    let candidate = strip_hook_prefix(payload);
+    MessageRef::in_text(candidate).as_deref() == Some(expected_ref)
 }
 
 fn is_receipt_row(row: &Value, expected_ref: &str) -> bool {
@@ -31,12 +53,14 @@ fn is_receipt_row(row: &Value, expected_ref: &str) -> bool {
     let Some(kind) = row["type"].as_str() else {
         return false;
     };
-    if !matches!(kind, "SYSTEM_MESSAGE" | "USER_INPUT" | "EPHEMERAL_MESSAGE") {
+    let Some(content) = row["content"].as_str() else {
         return false;
+    };
+    match kind {
+        "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" => attributed_system(content, expected_ref),
+        "USER_INPUT" => MessageRef::in_text(content).as_deref() == Some(expected_ref),
+        _ => false,
     }
-    row["content"]
-        .as_str()
-        .is_some_and(|content| attributed(content, expected_ref))
 }
 
 fn has_tool_calls(row: &Value) -> bool {
