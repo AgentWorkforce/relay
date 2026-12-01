@@ -2807,7 +2807,13 @@ fn an_existing_app_data_folder_open_to_others_is_made_private() {
 #[test]
 fn a_reply_parent_binds_its_sender_and_destination() {
     use crate::relay::links::Endpoint;
-    let mut store = Store::default();
+    // Routes are kept only for a registered agent (`prune_reply_routes`).
+    let mut agent = registration("agent", target(THREAD));
+    agent.agent_id = "a1".into();
+    let mut store = Store {
+        registrations: vec![agent],
+        ..Store::default()
+    };
     let mut dm = delivery("m1", "dm");
     dm.sender_address = Some("alice@node-1".into());
     store.record_reply_route_for("a1", &dm);
@@ -2861,9 +2867,15 @@ fn a_reply_parent_binds_its_sender_and_destination() {
 #[test]
 fn a_reply_parent_saved_without_its_destination_stays_usable_and_unchecked() {
     use crate::relay::links::Endpoint;
-    let mut store = decode(
-        r#"{"registrations":[],"tokens":{},"replyRoutes":[{"agentID":"a1","messageID":"old"}]}"#,
-    );
+    // An old saved route has only its agent and message.
+    let old: ReplyRoute = serde_json::from_str(r#"{"agentID":"a1","messageID":"old"}"#).unwrap();
+    let mut agent = registration("agent", target(THREAD));
+    agent.agent_id = "a1".into();
+    let mut store = Store {
+        registrations: vec![agent],
+        reply_routes: Some(vec![old]),
+        ..Store::default()
+    };
     let legacy = store.reply_route("a1", "old").unwrap();
     assert_eq!(
         legacy.binding(&Endpoint::Name("anyone".into())),
