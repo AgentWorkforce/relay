@@ -2,7 +2,7 @@
 //! no Cloud session to act as the person (`account.needs_sign_in`).
 
 use crate::relay::outbound::OutboundError;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Whether the account is attached but must sign in again for Cloud calls.
 fn needs_sign_in(account: &Value) -> bool {
@@ -49,7 +49,10 @@ pub(super) fn reported(attached: bool, account: &Value) -> (bool, String) {
 }
 
 /// Copies the device sign-in link fields (URL, code, expiry, poll interval)
-/// from the account status into a setup answer.
+/// from the account status into a setup answer, with whether the sign-in is
+/// bound to a Claude Code on the web session (`web_session_bound`) and, when
+/// it is, that session's hash (`web_session`), so the caller can check it
+/// is its own.
 pub(super) fn copy_sign_in_link(account: &Value, result: &mut Value) {
     for key in [
         "verification_url",
@@ -60,12 +63,32 @@ pub(super) fn copy_sign_in_link(account: &Value, result: &mut Value) {
     ] {
         result[key] = account[key].clone();
     }
+    let web_session = account["web_session"].as_str();
+    result["web_session_bound"] = json!(web_session.is_some());
+    if let Some(hash) = web_session {
+        result["web_session"] = json!(hash);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_setup_link_says_which_web_session_it_is_bound_to() {
+        let link = json!({"verification_url": "https://agentrelay.com/device",
+            "user_code": "ABCD-EFGH", "interval": 5, "web_session": "sha256:0123456789ab"});
+        let mut bound = json!({});
+        copy_sign_in_link(&link, &mut bound);
+        assert_eq!(bound["user_code"], "ABCD-EFGH");
+        assert_eq!(bound["web_session_bound"], true);
+        assert_eq!(bound["web_session"], "sha256:0123456789ab");
+        let mut unbound = json!({});
+        copy_sign_in_link(&json!({"user_code": "ABCD-EFGH"}), &mut unbound);
+        assert_eq!(unbound["web_session_bound"], false);
+        assert!(unbound.get("web_session").is_none());
+    }
 
     #[test]
     fn an_account_without_a_usable_session_needs_to_sign_in_again() {

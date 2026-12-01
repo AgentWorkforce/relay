@@ -269,6 +269,12 @@ impl DeviceLogin {
                 "Agent Relay Cloud returned an approval link on another site.",
             ));
         }
+        // Cloud (#6898) and relay-control (#392) answer a bound start exactly
+        // as an unbound one, so a 2xx is the only sign the binding took. A
+        // Cloud that says outright it did not bind is believed.
+        if grant["web_session_bound"] == false {
+            web_session = None;
+        }
         let seconds = grant["expires_in"].as_i64().unwrap_or(600).clamp(1, 900);
         Ok(DeviceLogin {
             site_url: site,
@@ -284,9 +290,12 @@ impl DeviceLogin {
     }
 
     /// Whether this sign-in's start named a web session and Cloud took it:
-    /// that session may then approve the code itself. Cloud that predates
-    /// the binding takes the start and ignores the name, so this says what
-    /// was sent and accepted, not that approval from the session will work.
+    /// that session may then approve the code itself. Cloud's answer to a
+    /// start does not confirm the binding (one saying `web_session_bound:
+    /// false` is the exception), and Cloud that predates it takes the start
+    /// and ignores the name, so this says what was sent and accepted, not
+    /// that approval from the session will work: `approve_relay_device` then
+    /// refuses with `device_not_bound` and the person approves as before.
     pub fn web_session_bound(&self) -> bool {
         self.web_session.is_some()
     }
@@ -500,7 +509,9 @@ mod tests {
     }
 
     /// A Cloud on loopback answering each device start with `statuses` in
-    /// turn; it hands back the start bodies it read.
+    /// turn; it hands back the start bodies it read. 200 is a grant that
+    /// says outright the binding did not take (`web_session_bound: false`);
+    /// 201 is a grant as Cloud answers today.
     fn cloud(statuses: Vec<u16>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -530,19 +541,23 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 bodies.push(serde_json::from_slice::<Value>(&body).unwrap());
                 drop(reader);
-                let reply = if status == 201 {
-                    json!({ "device_code": "synthetic-device-code", "user_code": "ABCD-EFGH",
+                let reply = if matches!(status, 200 | 201) {
+                    let mut grant = json!({ "device_code": "synthetic-device-code", "user_code": "ABCD-EFGH",
                         "verification_uri": link,
                         "verification_uri_complete": format!("{link}?user_code=ABCD-EFGH"),
-                        "expires_in": 600, "interval": 5 })
+                        "expires_in": 600, "interval": 5 });
+                    if status == 200 {
+                        grant["web_session_bound"] = json!(false);
+                    }
+                    grant
                 } else {
                     json!({ "error": "invalid_request" })
                 }
                 .to_string();
-                let reason = if status == 201 {
-                    "Created"
-                } else {
-                    "Bad Request"
+                let reason = match status {
+                    200 => "OK",
+                    201 => "Created",
+                    _ => "Bad Request",
                 };
                 write!(
                     stream,
@@ -629,6 +644,27 @@ mod tests {
         assert!(!login.web_session_bound());
         let bodies = server.join().unwrap();
         assert_eq!(bodies, vec![json!({ "client_name": client_name() })]);
+    }
+
+    #[tokio::test]
+    async fn a_cloud_that_says_it_did_not_bind_is_believed() {
+        let (site, server) = cloud(vec![200]);
+        let login = DeviceLogin::begin_with(
+            &site,
+            None,
+            &DeviceStartBinding {
+                web_session_id: Some(SESSION.into()),
+                workspace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!login.web_session_bound());
+        assert!(serde_json::to_value(login.public())
+            .unwrap()
+            .get("web_session")
+            .is_none());
+        assert_eq!(server.join().unwrap()[0]["web_session_id"], SESSION);
     }
 
     #[tokio::test]

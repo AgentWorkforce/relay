@@ -14,7 +14,8 @@ pub struct SignInReport {
     pub link: SignInLink,
 }
 
-/// The page a sign-in waits on; every field is null when none is.
+/// The page a sign-in waits on; every field is null when none is, except
+/// `web_session`, which is omitted whenever it is absent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
 pub struct SignInLink {
     pub verification_url: Option<String>,
