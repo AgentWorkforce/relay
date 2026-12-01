@@ -58,6 +58,10 @@ pub enum Mode {
 /// this value lives (shared for ordinary sends, exclusive for protected).
 pub struct Admission {
     pub mode: Mode,
+    /// The caller's key already names a journaled operation (decided under
+    /// the lock): a failure from here on cannot promise that nothing of it
+    /// was ever sent.
+    pub journaled: bool,
     private_dir: PathBuf,
     agent: String,
     lock: ActorLock,
@@ -118,6 +122,7 @@ pub fn admit_with_sync(
         }
         Ok(Admission {
             mode,
+            journaled,
             private_dir: private_dir.to_path_buf(),
             agent: agent.to_string(),
             lock,
@@ -131,55 +136,6 @@ pub fn admit_with_sync(
     // mid-operation for this actor then).
     drop(shared);
     decide(states.lock(agent).map_err(lock_error)?)
-}
-
-/// relaygate binds an incarnation to the exact bearer it was enrolled or
-/// renewed with, and refuses a protected send on any other. Before a Gate
-/// agent's protected send with `bearer`, one not recorded as bound is bound
-/// by renewing the current incarnation with it: the same runtime key and
-/// incarnation, with relaygate checking Control's current approval. Never a
-/// new key or incarnation, and an ordinary Gate registration is never taken
-/// as approval. Returns whether a renewal ran; an actor that is not opted in
-/// and enrolled is left to the ordinary admission.
-pub fn rebind(
-    private_dir: &Path,
-    agent: &str,
-    base_url: &str,
-    bearer: &str,
-) -> Result<bool, SendError> {
-    use super::enrollment::{run, Operation};
-    let states = SenderStates::new(private_dir);
-    let state = {
-        let _shared = states.lock_shared(agent).map_err(lock_error)?;
-        states.settle().map_err(|_| SendError::Storage)?;
-        states.load(agent).map_err(|_| SendError::Storage)?
-    };
-    if state.approved_enrollment_ref.is_none() || state.incarnation.is_none() {
-        return Ok(false);
-    }
-    let digest = super::sha256_hex(bearer.as_bytes());
-    match &state.pending {
-        None if state.bound_bearer_sha256.as_deref() == Some(digest.as_str()) => return Ok(false),
-        None => {}
-        // An unfinished renewal is resumed with this bearer.
-        Some(pending) if pending.operation == Operation::Renew => {}
-        Some(_) => return Err(SendError::LifecyclePending),
-    }
-    let client = Client::new(base_url, bearer).map_err(|_| SendError::Unconfigured)?;
-    match run(
-        &states,
-        &KeyStore::new(private_dir),
-        agent,
-        Operation::Renew,
-        &client,
-    ) {
-        Ok(_) => Ok(true),
-        Err(EnrollError::Busy) => Err(SendError::Busy),
-        Err(EnrollError::Unconfigured | EnrollError::NotApplicable) => Err(SendError::Unconfigured),
-        // The renewal stays pending (or another operation is): no protected
-        // send until it completes.
-        Err(_) => Err(SendError::LifecyclePending),
-    }
 }
 
 /// A protected operation prepared under its admission's exclusive lock:
@@ -201,10 +157,11 @@ pub fn prepare(
     target: &Target<'_>,
     text: &str,
     request_key: &str,
+    gate: bool,
 ) -> Result<ProtectedOp, SendError> {
     debug_assert_eq!(admission.mode, Mode::Protected);
     let client = Client::new(base_url, bearer).map_err(|_| SendError::Unconfigured)?;
-    prepare_with(admission, client, target, text, request_key)
+    prepare_with(admission, client, target, text, request_key, gate)
 }
 
 /// `prepare` over a given client (tests use a loopback one).
@@ -214,13 +171,22 @@ pub fn prepare_with(
     target: &Target<'_>,
     text: &str,
     request_key: &str,
+    gate: bool,
 ) -> Result<ProtectedOp, SendError> {
     let (path, body) = request(target, text);
     let dir = &admission.private_dir;
     let outbox = Outbox::new(dir);
+    let (states, keys) = (SenderStates::new(dir), KeyStore::new(dir));
+    // A fresh operation is signed by the current incarnation: a Gate bearer
+    // is bound to it before anything is journaled or sent.
+    if gate && !admission.journaled {
+        bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
+    }
+    // The keyed operation is selected and checked first (origin, actor,
+    // cached answer, original or changed authority) ...
     let prepared = outbox.prepare_locked(
-        &SenderStates::new(dir),
-        &KeyStore::new(dir),
+        &states,
+        &keys,
         &admission.agent,
         &path,
         &body,
@@ -228,12 +194,64 @@ pub fn prepare_with(
         &client,
         &admission.lock,
     )?;
+    // ... and only a resend by the still-current incarnation needs its
+    // bearer bound. A cached answer or an outcome-only lookup (which
+    // relaygate allows on any valid token) never renews anything.
+    if gate
+        && admission.journaled
+        && matches!(
+            prepared,
+            Prepared::Ready {
+                still_bound: true,
+                ..
+            }
+        )
+    {
+        bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
+    }
     Ok(ProtectedOp {
         outbox,
         client,
         prepared,
         _lock: admission.lock,
     })
+}
+
+/// relaygate binds an incarnation to the exact bearer it was enrolled or
+/// renewed with, and refuses a protected send on any other. A bearer not
+/// recorded as bound is bound by renewing the current incarnation with it,
+/// within the caller's exclusive admission (no second lock): the same
+/// runtime key and incarnation (a different one is refused, never adopted),
+/// with relaygate checking Control's current approval. Never a new key or
+/// incarnation, and an ordinary Gate registration is never taken as
+/// approval. Nothing to bind without an approved, enrolled incarnation.
+fn bind_locked(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    client: &Client,
+    owner: &ActorLock,
+) -> Result<(), SendError> {
+    use super::enrollment::{run_locked, EnrollmentTransport as _, Operation};
+    let state = states.load(agent).map_err(|_| SendError::Storage)?;
+    if state.approved_enrollment_ref.is_none() || state.incarnation.is_none() {
+        return Ok(());
+    }
+    match &state.pending {
+        None if state.bound_bearer_sha256 == client.bearer_sha256() => return Ok(()),
+        None => {}
+        // An unfinished renewal is resumed with this bearer.
+        Some(pending) if pending.operation == Operation::Renew => {}
+        Some(_) => return Err(SendError::LifecyclePending),
+    }
+    match run_locked(states, keys, agent, Operation::Renew, client, owner) {
+        Ok(_) => Ok(()),
+        Err(EnrollError::Busy) => Err(SendError::Busy),
+        Err(EnrollError::Unconfigured | EnrollError::NotApplicable) => Err(SendError::Unconfigured),
+        // The renewal stays pending (or another operation is): no protected
+        // send until it completes.
+        Err(_) => Err(SendError::LifecyclePending),
+    }
 }
 
 impl ProtectedOp {
@@ -279,6 +297,7 @@ mod tests {
             &Target::Name("w"),
             "hi",
             "k1",
+            false,
         )
         .unwrap();
         assert_eq!(op.dispatch().unwrap().message_id, "77");
@@ -371,7 +390,8 @@ mod tests {
                 "at_test",
                 &Target::Name("w"),
                 "x",
-                "k3"
+                "k3",
+                false
             ),
             Err(SendError::Unconfigured)
         ));
@@ -382,7 +402,8 @@ mod tests {
                 client,
                 &Target::Reply("abc"),
                 "x",
-                "k4"
+                "k4",
+                false
             ),
             Err(SendError::Proof(_))
         ));
@@ -454,6 +475,7 @@ mod tests {
             &Target::Name("w"),
             "hi",
             "k9",
+            false,
         )
         .unwrap();
         assert!(!op.completed(), "a new operation is ready, not completed");
@@ -466,6 +488,7 @@ mod tests {
             &Target::Name("w"),
             "hi",
             "k9",
+            false,
         )
         .unwrap();
         assert!(again.completed(), "the recorded acceptance is completed");

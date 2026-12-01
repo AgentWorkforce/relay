@@ -277,6 +277,13 @@ pub type SyncDir = fn(&Path) -> std::io::Result<()>;
 /// The real directory sync. Where it cannot be done, the persistence
 /// guarantee is refused rather than assumed.
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_sync::unsupported(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "directory sync is unsupported here (test)",
+        ));
+    }
     #[cfg(unix)]
     {
         std::fs::File::open(dir)?.sync_all()
@@ -288,6 +295,39 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
             std::io::ErrorKind::Unsupported,
             "directory sync is unsupported here",
         ))
+    }
+}
+
+/// Tests only: directory sync reported Unsupported (as on Windows) under a
+/// registered directory, so the real core paths can be driven on Unix.
+#[cfg(test)]
+pub(crate) mod test_sync {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static UNSUPPORTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Withdraws its directory when dropped.
+    #[must_use]
+    pub struct Unsupported(PathBuf);
+
+    impl Drop for Unsupported {
+        fn drop(&mut self) {
+            UNSUPPORTED.lock().unwrap().retain(|d| d != &self.0);
+        }
+    }
+
+    pub fn unsupported_under(dir: &Path) -> Unsupported {
+        UNSUPPORTED.lock().unwrap().push(dir.to_path_buf());
+        Unsupported(dir.to_path_buf())
+    }
+
+    pub(super) fn unsupported(dir: &Path) -> bool {
+        UNSUPPORTED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| dir.starts_with(d))
     }
 }
 

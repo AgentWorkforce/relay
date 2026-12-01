@@ -333,6 +333,19 @@ pub fn run(
     transport: &dyn EnrollmentTransport,
 ) -> Result<Option<Incarnation>, EnrollError> {
     let owner = states.lock(agent)?;
+    run_locked(states, keys, agent, operation, transport, &owner)
+}
+
+/// [`run`] for a caller already holding `agent`'s exclusive lock `owner`
+/// (a protected send binding its bearer within its own admission).
+pub fn run_locked(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    operation: Operation,
+    transport: &dyn EnrollmentTransport,
+    owner: &ActorLock,
+) -> Result<Option<Incarnation>, EnrollError> {
     // Before anything read here can lead to a network call: an earlier save
     // whose directory sync failed may be visible but not yet durable.
     states.settle()?;
@@ -368,13 +381,13 @@ pub fn run(
                 retired: false,
             };
             state.pending = Some(pending.clone());
-            states.save(agent, &state, &owner)?;
+            states.save(agent, &state, owner)?;
             pending
         }
     };
     if pending.retired {
         // Retirement already confirmed: finish local cleanup, nothing remote.
-        return finish_retirement(states, keys, agent, state, &owner);
+        return finish_retirement(states, keys, agent, state, owner);
     }
     let request = ChallengeRequest {
         operation,
@@ -397,7 +410,7 @@ pub fn run(
         }
         pending.challenge = Some(challenge);
         state.pending = Some(pending.clone());
-        states.save(agent, &state, &owner)?;
+        states.save(agent, &state, owner)?;
     }
     let challenge = pending.challenge.clone().expect("set above");
     if pending.signature.is_none() {
@@ -421,7 +434,7 @@ pub fn run(
         )?;
         pending.signature = Some(signature);
         state.pending = Some(pending.clone());
-        states.save(agent, &state, &owner)?;
+        states.save(agent, &state, owner)?;
     }
     let issued = transport
         .enroll(&EnrollRequest {
@@ -459,13 +472,13 @@ pub fn run(
         // a failed unlink nor a crash forgets it.
         pending.retired = true;
         state.pending = Some(pending);
-        states.save(agent, &state, &owner)?;
-        return finish_retirement(states, keys, agent, state, &owner);
+        states.save(agent, &state, owner)?;
+        return finish_retirement(states, keys, agent, state, owner);
     }
     state.pending = None;
     state.incarnation = Some(issued.clone());
     state.bound_bearer_sha256 = transport.bearer_sha256();
-    states.save(agent, &state, &owner)?;
+    states.save(agent, &state, owner)?;
     Ok(Some(issued))
 }
 

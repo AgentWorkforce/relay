@@ -429,9 +429,11 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
 }
 
 /// A protected-send failure as a `/send` answer. `dispatched` says whether
-/// the request may have reached Relaycast: before that, a failure means
-/// nothing was sent; after, only a definite refusal is reported as one, and
-/// anything that leaves the operation pending is in doubt.
+/// this operation may already have reached Relaycast: in this call, or in an
+/// earlier one under the same key (a journaled operation, or a key whose
+/// journal could not be read). Only a positively fresh operation's failure
+/// promises that nothing was sent; otherwise only a definite refusal is
+/// reported as one, and anything else is in doubt with same-key recovery.
 fn op_send_error(
     error: crate::relay::op_sender::http::SendError,
     dispatched: bool,
@@ -511,6 +513,7 @@ impl Outbound {
             (None, None) => None,
         };
         let unsupported = channel.is_some() || files || owner_approval;
+        let gate = registration.gate.is_some();
         let (agent, base, bearer, text, key) = (
             registration.agent_id.clone(),
             registration.base_url.clone(),
@@ -519,8 +522,11 @@ impl Outbound {
             idempotency_key.map(str::to_string),
         );
         tokio::task::spawn_blocking(move || {
+            // Until the lock-held lookup says otherwise, a keyed request may
+            // be the retry of an operation already sent: no promise that
+            // nothing was sent.
             let admission = hook::admit(&dir, &agent, key.as_deref())
-                .map_err(|error| op_send_error(error, false))?;
+                .map_err(|error| op_send_error(error, key.is_some()))?;
             if admission.mode == hook::Mode::Ordinary {
                 return Ok((None, Some(admission)));
             }
@@ -547,39 +553,15 @@ impl Outbound {
                 1 => hook::Target::Address(&value),
                 _ => hook::Target::Reply(&value),
             };
-            let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key)
-                .map_err(|error| op_send_error(error, false))?;
+            // Only a positively fresh operation may promise nothing was
+            // sent; a journaled one keeps its uncertainty.
+            let journaled = admission.journaled;
+            let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key, gate)
+                .map_err(|error| op_send_error(error, journaled))?;
             Ok((Some(op), None))
         })
         .await
         .map_err(|_| OutboundError::new(500, "send_failed", "The protected send stopped."))?
-    }
-
-    /// A Gate agent's protected sends need `token` bound to its runtime
-    /// incarnation at relaygate ([`hook::rebind`](crate::relay::op_sender::hook::rebind)),
-    /// off the async runtime. Not a Gate agent: nothing to bind.
-    async fn rebind_op_sender(
-        &self,
-        registration: &Registration,
-        token: &crate::relay::workspace::Secret,
-    ) -> Result<bool, crate::relay::op_sender::http::SendError> {
-        use crate::relay::op_sender::http::SendError;
-        if registration.gate.is_none() {
-            return Ok(false);
-        }
-        let Some(dir) = self.core.store.path().parent().map(Path::to_path_buf) else {
-            return Ok(false);
-        };
-        let (agent, base, bearer) = (
-            registration.agent_id.clone(),
-            registration.base_url.clone(),
-            token.expose().to_string(),
-        );
-        tokio::task::spawn_blocking(move || {
-            crate::relay::op_sender::hook::rebind(&dir, &agent, &base, &bearer)
-        })
-        .await
-        .unwrap_or(Err(SendError::Busy))
     }
 
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
@@ -1438,12 +1420,6 @@ impl Outbound {
             Some(_) => gate_token()?,
             None => token,
         };
-        // A Gate agent's current token must be bound to its runtime
-        // incarnation before it carries a protected send (relaygate binds the
-        // exact token); nothing has been sent yet.
-        self.rebind_op_sender(&registration, &token)
-            .await
-            .map_err(|error| op_send_error(error, false))?;
         // OP#106 admission, before any upload, claim or send: the actor's
         // settled mode under its lock. Ordinary sends hold the lock shared
         // until they finish; a protected one is prepared durably here (every
@@ -1578,9 +1554,6 @@ impl Outbound {
                         return Err(in_doubt());
                     }
                     token = gate_token().map_err(|_| in_doubt())?;
-                    self.rebind_op_sender(registration, &token)
-                        .await
-                        .map_err(|_| in_doubt())?;
                     let (again, _) = self
                         .admit_op_sender(
                             registration,

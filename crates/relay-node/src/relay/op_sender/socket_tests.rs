@@ -597,11 +597,34 @@ async fn a_renewed_token_that_cannot_be_bound_is_never_used_to_resend() {
         "the renewal stays pending"
     );
     model.state.lock().unwrap().control_down = false;
+    // The key's operation is old now (a renewal is pending for the actor):
+    // only its original outcome is asked, nothing renewed or resent.
+    let enrolls = requests(&seen, ENROLL, None).len();
+    let doubt = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "unbound")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(requests(&seen, ENROLL, None).len(), enrolls);
+    assert_eq!(requests(&seen, "/v1/dm", Some("unbound")).len(), 1);
+    // A fresh send completes the pending renewal (binding the new token),
+    // and then the same key sends its frozen request once.
+    let next = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "next"}),
+            "next",
+        )
+        .await
+        .unwrap();
+    assert_eq!(next["message_id"], "500000000000000002");
     let sent = h
         .call_with_key(IN_CODEX, "POST", "/send", body, "unbound")
         .await
         .unwrap();
-    assert_eq!(sent["message_id"], "500000000000000002");
+    assert_eq!(sent["message_id"], "500000000000000003");
     let state = sender_state(&private, &agent);
     assert!(state.pending.is_none());
     assert_eq!(state.incarnation.unwrap().id, "si_tls_1");
@@ -754,9 +777,10 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
             .count()
     };
 
-    // Before the send: the journal cannot be written.
+    // Before the send, the journal cannot be read: whether this key was
+    // ever sent cannot be told, so no promise that nothing was sent.
     jam(&dir);
-    let refused = h
+    let unknown = h
         .call_with_key(
             IN_CODEX,
             "POST",
@@ -768,8 +792,36 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
         .expect_err("refused");
     unjam(&dir);
     assert_eq!(
+        (unknown.status, unknown.code.as_str()),
+        (504, "send_in_doubt")
+    );
+    assert!(!unknown.message.contains("nothing was sent"));
+    assert_eq!(dms(), 0);
+
+    // A positively fresh operation (no journal entry for its key) refused
+    // before any network: here its runtime key is missing.
+    let keys = private.join("op-sender-keys");
+    let key_file = std::fs::read_dir(&keys)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::rename(&key_file, key_file.with_extension("aside")).unwrap();
+    let refused = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "fresh"}),
+            "fresh-refused",
+        )
+        .await
+        .expect_err("refused");
+    std::fs::rename(key_file.with_extension("aside"), &key_file).unwrap();
+    assert_eq!(
         (refused.status, refused.code.as_str()),
-        (503, "save_failed")
+        (409, "sender_proof_unconfigured")
     );
     assert!(
         refused.message.contains("nothing was sent"),
@@ -800,5 +852,336 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
         .await
         .unwrap();
     assert_eq!(recovered["message_id"], "500000000000000001");
+    h.stop().await;
+}
+
+// MARK: Original authority first (CORE-RENEW-1/2/3 at 9395072)
+
+/// Requests to OP or registration routes (not the background delivery
+/// polling, which any Gate agent does).
+fn op_requests(seen: &Mutex<Vec<support::op_sender_tls::Seen>>) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| !r.path.starts_with("/v1/deliveries"))
+        .count()
+}
+
+/// The agent's Gate token replaced (as a background renewal would) by one
+/// relaygate accepts but has never bound.
+fn swap_in_unbound_token(h: &Harness, model: &support::op_sender_tls::GateModel, token: &str) {
+    model.state.lock().unwrap().valid.insert(token.into());
+    let token = token.to_string();
+    h.core
+        .store
+        .update(move |s| {
+            s.tokens.insert(
+                "codex-api".into(),
+                crate::relay::workspace::Secret::new(token),
+            );
+        })
+        .unwrap();
+}
+
+// Recorded answers are returned as they are: a changed token and an
+// unavailable Control renew nothing and make no request at all.
+#[tokio::test]
+async fn cached_answers_take_no_renewal_and_make_no_request() {
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    model.state.lock().unwrap().stale.insert("refused".into());
+    let accepted = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "a"}),
+            "accepted",
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted["message_id"], "500000000000000002");
+    let refused = json!({"to": "alice", "text": "r"});
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", refused.clone(), "refused")
+                .await
+        ),
+        (409, "sender_proof_refused".into())
+    );
+    swap_in_unbound_token(&h, &model, "rg_codex-api_background");
+    model.state.lock().unwrap().control_down = true;
+    let before = (op_requests(&seen), sender_state(&private, &agent));
+    let again = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "a"}),
+            "accepted",
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["message_id"], "500000000000000002");
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", refused, "refused")
+                .await
+        ),
+        (409, "sender_proof_refused".into())
+    );
+    assert_eq!(op_requests(&seen), before.0, "no request");
+    assert_eq!(
+        sender_state(&private, &agent),
+        before.1,
+        "no lifecycle change"
+    );
+    h.stop().await;
+}
+
+// A pending operation frozen at origin A, while the agent's registration
+// is now at origin B with another bearer: no request to B (or A), and no
+// lifecycle change; it stays in doubt.
+#[tokio::test]
+async fn a_pending_operation_frozen_at_one_origin_makes_no_request_to_another() {
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    model.state.lock().unwrap().forbid.insert("pending".into());
+    let body = json!({"to": "alice", "text": "p"});
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "pending")
+                .await
+        ),
+        (504, "send_in_doubt".into())
+    );
+    let other = Arc::new(support::op_sender_tls::GateModel::default());
+    other.state.lock().unwrap().valid.insert("rg_other".into());
+    let answer = other.clone();
+    let b = support::op_sender_tls::start(Box::new(move |r| answer.answer(r)));
+    let url = b.url.clone();
+    h.core
+        .store
+        .update(move |s| {
+            for r in s.registrations.iter_mut().filter(|r| r.name == "codex-api") {
+                r.base_url = url.clone();
+            }
+            s.tokens.insert(
+                "codex-api".into(),
+                crate::relay::workspace::Secret::new("rg_other"),
+            );
+        })
+        .unwrap();
+    let before = (op_requests(&seen), sender_state(&private, &agent));
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body, "pending")
+                .await
+        ),
+        (504, "send_in_doubt".into())
+    );
+    assert!(op_requests(&b.seen) == 0, "nothing to origin B");
+    assert_eq!(op_requests(&seen), before.0, "nothing to origin A");
+    assert_eq!(
+        sender_state(&private, &agent),
+        before.1,
+        "no lifecycle change"
+    );
+    h.stop().await;
+}
+
+// An operation from before an approved-ref change is answered by its
+// original outcome only (relaygate allows that on any valid token): no
+// renewal under the changed approval, no resend, one message.
+#[tokio::test]
+async fn an_old_operation_after_a_ref_change_is_recovered_by_its_outcome_only() {
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("old".into());
+        g.expire_on_accept = true;
+        g.register_down = true;
+    }
+    let body = json!({"to": "alice", "text": "old"});
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "old")
+                .await
+        ),
+        (504, "send_in_doubt".into())
+    );
+    super::SenderStates::new(&private)
+        .set_approved_ref(&agent, Some("approved-other"))
+        .unwrap();
+    swap_in_unbound_token(&h, &model, "rg_codex-api_background");
+    model.state.lock().unwrap().control_down = true;
+    let enrolls = requests(&seen, ENROLL, None).len();
+    let recovered = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "old")
+        .await
+        .unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000002");
+    assert_eq!(requests(&seen, ENROLL, None).len(), enrolls, "no renewal");
+    assert_eq!(requests(&seen, "/v1/dm", Some("old")).len(), 1, "no resend");
+    assert_eq!(model.state.lock().unwrap().accepted.len(), 2);
+    h.stop().await;
+}
+
+// Accepted with its answer lost, the outcome refused (401), the token
+// renewed but not bindable (Control down). No retry is ever told nothing
+// was sent: the next one learns the original outcome.
+#[tokio::test]
+async fn a_retry_of_a_lost_acceptance_never_promises_nothing_was_sent() {
+    let (h, model, _, seen, _, _fake) = gate_over_https().await;
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("lost".into());
+        g.expire_on_accept = true;
+        g.control_down = true;
+    }
+    let body = json!({"to": "alice", "text": "lost"});
+    let first = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((first.status, first.code.as_str()), (504, "send_in_doubt"));
+    // Control is still down.
+    let again = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "lost")
+        .await
+        .unwrap();
+    assert_eq!(again["message_id"], "500000000000000002");
+    assert_eq!(requests(&seen, "/v1/dm", Some("lost")).len(), 1);
+    assert_eq!(model.state.lock().unwrap().accepted.len(), 2);
+    h.stop().await;
+}
+
+// After a lost acceptance, the next call cannot read the journal: in
+// doubt, no request, never "nothing was sent"; restored, it recovers the
+// original.
+#[tokio::test]
+async fn an_unreadable_journal_on_a_retry_stays_in_doubt() {
+    let (h, model, private, seen, _, _fake) = gate_over_https().await;
+    let token = gate_token_of(&h);
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("lost".into());
+        g.expire_on_accept = true;
+        g.register_down = true;
+    }
+    let body = json!({"to": "alice", "text": "lost"});
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
+                .await
+        ),
+        (504, "send_in_doubt".into())
+    );
+    let dir = private.join("op-sender-outbox");
+    std::fs::rename(&dir, dir.with_extension("aside")).unwrap();
+    std::fs::write(&dir, b"not a directory").unwrap();
+    let before = op_requests(&seen);
+    let doubt = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
+        .await
+        .expect_err("in doubt");
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(dir.with_extension("aside"), &dir).unwrap();
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(!doubt.message.contains("nothing was sent"));
+    assert_eq!(op_requests(&seen), before, "no request");
+    model.state.lock().unwrap().valid.insert(token);
+    let recovered = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "lost")
+        .await
+        .unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000002");
+    assert_eq!(model.state.lock().unwrap().accepted.len(), 2);
+    h.stop().await;
+}
+
+// Where directory sync is unsupported (as on Windows), an ordinary Gate
+// agent still sends, with no OP request; a real I/O error still fails
+// closed.
+#[tokio::test]
+async fn an_ordinary_gate_agent_sends_where_directory_sync_is_unsupported() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    let unsupported = super::test_sync::unsupported_under(&private);
+    for key in [None, Some("ordinary-key")] {
+        let body = json!({"to": "alice", "text": "ordinary"});
+        let sent = match key {
+            Some(key) => h.call_with_key(IN_CODEX, "POST", "/send", body, key).await,
+            None => h.call(IN_CODEX, "POST", "/send", body).await,
+        }
+        .unwrap();
+        assert!(sent["message_id"].is_string(), "{sent}");
+    }
+    assert!(h
+        .fake
+        .requests()
+        .iter()
+        .all(|r| !r.path.starts_with("/v1/agent/sender-incarnation")));
+    assert!(!private.join("op-sender-outbox").exists());
+    drop(unsupported);
+    // A real I/O error is no "unsupported": fail closed.
+    let state = private.join("op-sender-state");
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::write(&state, b"not a directory").unwrap();
+    let failed = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "io"}),
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    h.stop().await;
+}
+
+// The same Unsupported sync for an opted-in agent, and for a journaled
+// operation after opting out: protected guarantees need it, so both are
+// refused with no request.
+#[tokio::test]
+async fn protected_and_journaled_sends_fail_closed_where_directory_sync_is_unsupported() {
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    model.state.lock().unwrap().forbid.insert("pending".into());
+    let body = json!({"to": "alice", "text": "p"});
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "pending")
+                .await
+        ),
+        (504, "send_in_doubt".into())
+    );
+    model.state.lock().unwrap().forbid.clear();
+    let _unsupported = super::test_sync::unsupported_under(&private);
+    let before = op_requests(&seen);
+    let fresh = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "u"}),
+            "u1",
+        )
+        .await;
+    assert!(fresh.is_err(), "{fresh:?}");
+    super::SenderStates::new(&private)
+        .set_approved_ref(&agent, None)
+        .unwrap_err();
+    // Opting out needs the same durability; with it restored, opt out and
+    // make sync unsupported again.
+    drop(_unsupported);
+    super::SenderStates::new(&private)
+        .set_approved_ref(&agent, None)
+        .unwrap();
+    let _unsupported = super::test_sync::unsupported_under(&private);
+    let journaled = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "pending")
+        .await;
+    assert!(journaled.is_err(), "{journaled:?}");
+    assert_eq!(op_requests(&seen), before, "no request");
     h.stop().await;
 }

@@ -254,6 +254,8 @@ pub struct GateState {
     pub expire_on_accept: bool,
     /// Keys refused with a plain 403 (no documented code).
     pub forbid: std::collections::HashSet<String>,
+    /// Keys refused for good (409 `sender_incarnation_stale`).
+    pub stale: std::collections::HashSet<String>,
     /// Run when a registration is issued (fault injection).
     pub on_register: Option<Box<dyn FnMut() + Send>>,
 }
@@ -330,6 +332,9 @@ impl GateModel {
             path if path == "/v1/dm" || path.ends_with("/replies") => {
                 if g.forbid.contains(&key) {
                     return fail(403, "forbidden");
+                }
+                if g.stale.contains(&key) {
+                    return fail(409, "sender_incarnation_stale");
                 }
                 let incarnation = r.header("Relay-Sender-Incarnation").unwrap_or_default();
                 if g.bindings.get(&bearer).map(String::as_str) != Some(incarnation) {
