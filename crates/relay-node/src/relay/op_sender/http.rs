@@ -589,7 +589,8 @@ pub(crate) mod tests {
     }
 
     /// Captured HTTP from the final Gate 51a + Engine f021 composition
-    /// (op-sender-v3-http-envelope-fixtures-final-f021, sha256 71a2cad2…),
+    /// (op-sender-v3-http-envelope-fixtures-final-f021, sha256 71a2cad2…; its
+    /// provenance paths here are reduced to file names, responses unchanged),
     /// replayed by route. Its Control samples were explicitly fake.
     fn fixture(name: &str) -> Option<(u16, String)> {
         let all: Value = serde_json::from_str(include_str!("v3-http-fixtures.json")).unwrap();
