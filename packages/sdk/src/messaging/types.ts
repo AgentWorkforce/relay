@@ -331,6 +331,21 @@ export interface RelayDeliveryRecipient {
   delivery_id: string;
 }
 
+/** Provenance reported by Relaycast after a recipient writes v1 evidence. */
+export interface RelayRecordedDeliveryEvidence {
+  message_id: string;
+  delivery_id: string;
+  recipient_agent_id: string;
+  evidence_id: string;
+  adapter: string;
+  session_id: string;
+  turn_id: string | null;
+  source_at: string | null;
+  source_authority: string | null;
+  observed_at: string;
+  recorded_at: string;
+}
+
 /** Persisted sender-scoped evidence, using Relaycast's wire field names. */
 export interface RelaySentDelivery {
   id: string;
@@ -345,6 +360,15 @@ export interface RelaySentDelivery {
   acked_at: string | null;
   /** Relaycast's read marker, which can also be written by legacy auto-ACK. */
   read_at: string | null;
+  /** Attested native acceptance with exact-row settlement. */
+  settlement?: (RelayRecordedDeliveryEvidence & { kind: 'native_accepted' }) | null;
+  /** Independently attested consumption, possibly in a later turn of the same session. */
+  explicit_consume?:
+    | (RelayRecordedDeliveryEvidence & {
+        kind: 'explicit_consume';
+        consume_turn_id?: string;
+      })
+    | null;
   replied_at: string | null;
   reply_message_id: string | null;
   dead_lettered_at: string | null;
