@@ -204,11 +204,7 @@ fn receipt_id(receipt: &serde_json::Map<String, Value>) -> Option<String> {
 
 impl EnrollmentTransport for Client {
     fn challenge(&self, request: &ChallengeRequest) -> Result<Challenge, TransportError> {
-        let data = self.post_json(
-            "/v1/agent/sender-incarnation/challenge",
-            request,
-            &[200, 201],
-        )?;
+        let data = self.post_json("/v1/agent/sender-incarnation/challenge", request, &[200])?;
         Ok(Challenge {
             challenge_id: field(&data, "challenge_id")?,
             challenge: field(&data, "challenge")?,
@@ -218,7 +214,7 @@ impl EnrollmentTransport for Client {
     }
 
     fn enroll(&self, request: &EnrollRequest) -> Result<Incarnation, TransportError> {
-        let data = self.post_json("/v1/agent/sender-incarnation/enroll", request, &[200, 201])?;
+        let data = self.post_json("/v1/agent/sender-incarnation/enroll", request, &[200])?;
         let Some(Value::Object(issued)) = data.get("sender_incarnation") else {
             return Err(TransportError::Unavailable);
         };
@@ -549,8 +545,9 @@ mod tests {
         serde_json::json!({"to": "worker", "text": "approved dev canary", "mode": "wait"})
     }
 
-    /// Root's source-derived shapes (op-sender-v3-http-envelope-fixtures,
-    /// sha256 532fa655…), replayed by route. Shapes, not captured traffic.
+    /// Captured HTTP from the final Gate 51a + Engine f021 composition
+    /// (op-sender-v3-http-envelope-fixtures-final-f021, sha256 71a2cad2…),
+    /// replayed by route. Its Control samples were explicitly fake.
     fn fixture(name: &str) -> Option<(u16, String)> {
         let all: Value = serde_json::from_str(include_str!("v3-http-fixtures.json")).unwrap();
         let f = all["fixtures"]
@@ -564,29 +561,35 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_fixture_shapes_parse_end_to_end() {
+    fn the_captured_fixtures_parse_end_to_end() {
         let retiring = Arc::new(Mutex::new(false));
         let lose = Arc::new(Mutex::new(false));
-        let (r, l) = (retiring.clone(), lose.clone());
+        let created = Arc::new(Mutex::new(false));
+        let (r, l, c) = (retiring.clone(), lose.clone(), created.clone());
         let (url, _seen) = fake_engine(Box::new(move |req| match req.path.as_str() {
             "/v1/agent/sender-incarnation/challenge" => fixture("challenge"),
+            "/v1/agent/sender-incarnation/enroll" if *c.lock().unwrap() => {
+                // A lifecycle answer with 201 is not accepted (200 only).
+                fixture("enroll").map(|(_, json)| (201, json))
+            }
             "/v1/agent/sender-incarnation/enroll" if *r.lock().unwrap() => {
                 fixture("retire_confirmation")
             }
             "/v1/agent/sender-incarnation/enroll" => fixture("enroll"),
-            "/v1/dm" if *l.lock().unwrap() => None,
-            "/v1/dm" => fixture("qualified_dm_fresh"),
-            "/v1/messages/300000000000000010/replies" => fixture("dm_reply_fresh"),
-            "/v1/agent/sender-incarnation/outcome" => fixture("outcome_accepted_dm"),
-            "/v1/messages/1/replies" => fixture("representative_invalid_proof_gate_upstream"),
-            "/v1/messages/2/replies" => fixture("representative_rate_limited_gate"),
+            // The Gate's lost-response answer, then recovery via outcome.
+            "/v1/dm" if *l.lock().unwrap() => fixture("qualified_dm_gate_lost_response"),
+            "/v1/dm" => fixture("qualified_dm_fresh_engine"),
+            "/v1/messages/253483973287120896/replies" => fixture("dm_reply_fresh_gate"),
+            "/v1/agent/sender-incarnation/outcome" => fixture("outcome_accepted_gate"),
+            "/v1/messages/1/replies" => fixture("invalid_local_proof_gate"),
+            "/v1/messages/2/replies" => fixture("invalid_translation_engine"),
             _ => None,
         }));
         let folder = tempfile::tempdir().unwrap();
         let states = SenderStates::new(folder.path());
         let keys = KeyStore::new(folder.path());
-        // The fixtures carry the public TEST vector key; install it as this
-        // actor's runtime key so the issued record matches.
+        // The captured run used the public TEST vector key; install it as
+        // this actor's runtime key so the issued record matches.
         let vectors: Value = serde_json::from_str(include_str!("v3-vectors.json")).unwrap();
         let pkcs8 = base64::engine::general_purpose::STANDARD
             .decode(vectors["test_private_key_pkcs8"].as_str().unwrap())
@@ -599,39 +602,37 @@ mod tests {
         )
         .unwrap();
         states
-            .set_approved_ref("local-1", Some("approved-SHAPE-ONLY"))
+            .set_approved_ref("local-1", Some("approved-composition-test"))
             .unwrap();
         let client = Client::loopback_for_tests(&url, "at_test");
         let issued = run(&states, &keys, "local-1", Operation::Enroll, &client)
             .unwrap()
             .unwrap();
-        assert_eq!(issued.id, "si_SHAPE_ONLY_20261201");
-        assert_eq!(issued.workspace_id, "300000000000000004");
-        // Fresh DM (201, id == message.id) and DM-thread reply (201).
+        assert_eq!(issued.id, "si_253483973240983552");
+        assert_eq!(issued.workspace_id, "253483973064822784");
+        assert_eq!(issued.agent_id, "253483973186457600");
+        // Fresh Engine DM (201, id == message.id) and Gate DM-thread reply (201).
         let send =
             ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "fx-1").unwrap();
-        assert_eq!(send.send(&client).unwrap().message_id, "300000000000000010");
+        assert_eq!(send.send(&client).unwrap().message_id, "253483973287120896");
         let reply = ProtectedSend::build(
             &states,
             &keys,
             "local-1",
-            "/v1/messages/300000000000000010/replies",
+            "/v1/messages/253483973287120896/replies",
             &serde_json::json!({"text": "r"}),
             "fx-2",
         )
         .unwrap();
         assert_eq!(
             reply.send(&client).unwrap().message_id,
-            "300000000000000011"
+            "253483973354229760"
         );
-        // Lost answer: the accepted outcome (raw receipt under data.outcome).
+        // Gate lost-response 503, recovered from the accepted outcome.
         *lose.lock().unwrap() = true;
-        assert_eq!(send.send(&client).unwrap().message_id, "300000000000000010");
-        // Refusals: invalid proof (no message field) and rate limiting.
-        for (path, expected) in [
-            ("/v1/messages/1/replies", Refusal::Invalid),
-            ("/v1/messages/2/replies", Refusal::RateLimited),
-        ] {
+        assert_eq!(send.send(&client).unwrap().message_id, "253483973287120896");
+        // Invalid local proof (Gate) and invalid translation (Engine).
+        for path in ["/v1/messages/1/replies", "/v1/messages/2/replies"] {
             let r = ProtectedSend::build(
                 &states,
                 &keys,
@@ -641,9 +642,24 @@ mod tests {
                 "fx-3",
             )
             .unwrap();
-            assert_eq!(r.send(&client), Err(SendError::Refused(expected)), "{path}");
+            assert_eq!(
+                r.send(&client),
+                Err(SendError::Refused(Refusal::Invalid)),
+                "{path}"
+            );
         }
-        // Retire confirmation (retired: true, no retired_at) is accepted.
+        // A 201 renewal answer is not a confirmed lifecycle result.
+        *created.lock().unwrap() = true;
+        assert!(run(&states, &keys, "local-1", Operation::Renew, &client).is_err());
+        *created.lock().unwrap() = false;
+        assert_eq!(
+            run(&states, &keys, "local-1", Operation::Renew, &client)
+                .unwrap()
+                .unwrap()
+                .id,
+            "si_253483973240983552"
+        );
+        // Retire confirmation (retired: true, exact id, no retired_at).
         *retiring.lock().unwrap() = true;
         assert_eq!(
             run(&states, &keys, "local-1", Operation::Retire, &client),
