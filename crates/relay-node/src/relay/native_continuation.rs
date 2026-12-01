@@ -178,6 +178,43 @@ impl Core {
                 "The native message no longer belongs to the verified owner and session.".into(),
             );
         }
+        // The delivered marker is only a lookup hint. Cloud must attest the
+        // exact stored message, recipient agent, session and current person.
+        // A failed or slow lookup uses the ordinary native turn.
+        let verified_voice_fast = if canonical.target.kind == SessionKind::Codex {
+            match (
+                delivery.cloud_voice_request_id.as_deref(),
+                delivery.sender_id.as_deref(),
+            ) {
+                (Some(request_id), Some(sender_agent_id)) => {
+                    let credential = self
+                        .store
+                        .read(|store| store.credential_named(&canonical.name));
+                    match credential {
+                        Some((registered, recipient_token)) if registered == canonical => {
+                            crate::relay::codex::voice::lookup(
+                                &account,
+                                &recipient_token,
+                                &crate::relay::codex::voice::Binding {
+                                    workspace_id: &account.workspace_id,
+                                    sender_agent_id,
+                                    recipient_agent_id: &canonical.agent_id,
+                                    recipient_session_id: &canonical.target.id,
+                                    message_id: &delivery.message_id,
+                                    request_id,
+                                },
+                            )
+                            .await
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let voice_checked_at = std::time::Instant::now();
         let injector = self.plugins.injector.clone();
         let delivery = delivery.clone();
         let Some(core) = self.arc() else {
@@ -206,7 +243,11 @@ impl Core {
             // must never fall back to a different route or peer submission.
             injector.inject_native(
                 &canonical,
-                &DeliveryRoute::of(&delivery).native(true),
+                &DeliveryRoute::of(&delivery)
+                    .native(true)
+                    .verified_voice_fast(
+                        verified_voice_fast && voice_checked_at.elapsed().as_secs() < 5,
+                    ),
                 &text,
                 &|| {
                     core.native_managed_binding_current(&canonical)

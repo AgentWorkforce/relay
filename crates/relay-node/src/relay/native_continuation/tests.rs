@@ -67,6 +67,7 @@ struct Native {
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
+    fast_routes: Mutex<Vec<bool>>,
 }
 impl Injector for Native {
     fn inject(&self, _: &Target, _: &str, _: &str) -> InjectOutcome {
@@ -113,6 +114,10 @@ impl Injector for Native {
             .lock()
             .unwrap()
             .push((route.message_id.into(), text.into()));
+        self.fast_routes
+            .lock()
+            .unwrap()
+            .push(route.verified_voice_fast);
         InjectOutcome::Delivered
     }
 }
@@ -143,6 +148,11 @@ type Fixture = (
 
 #[cfg(unix)]
 async fn fixture() -> Fixture {
+    fixture_kind("pi").await
+}
+
+#[cfg(unix)]
+async fn fixture_kind(kind: &str) -> Fixture {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let agent = server.seed_agent("native", "agent", json!({}));
@@ -163,7 +173,7 @@ async fn fixture() -> Fixture {
         },
     );
     let registration: Registration = serde_json::from_value(json!({
-        "name":agent.name,"agentID":agent.id,"target":{"kind":"pi","id":"native-session"},
+        "name":agent.name,"agentID":agent.id,"target":{"kind":kind,"id":"native-session"},
         "title":"Pi","baseURL":server.base_url,"workspaceKey":fake_relaycast::WORKSPACE_KEY,
         "registeredAt":"2026-10-26T00:00:00Z"
     }))
@@ -208,6 +218,20 @@ async fn fixture() -> Fixture {
         ..Default::default()
     };
     (home, server, core, native, registration, delivery, cloud)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sender_voice_hint_cannot_enable_fast_without_cloud_attestation() {
+    let (_home, _server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    delivery.cloud_voice_request_id = Some("caller-supplied-hint".into());
+    assert_eq!(
+        core.deliver_native_continuation(&registration, &delivery, "spoken words".into())
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*native.fast_routes.lock().unwrap(), [false]);
 }
 
 #[cfg(unix)]

@@ -53,6 +53,9 @@ pub struct DeliveryRoute<'a> {
     /// theirs alone, for a spawned agent's own user turn
     /// (`spawn::launch::Message::native`).
     pub native: bool,
+    /// Cloud attested this exact post-send voice message and native session.
+    /// This bit is set by Core, never by sender metadata alone.
+    pub verified_voice_fast: bool,
 }
 
 impl<'a> DeliveryRoute<'a> {
@@ -66,12 +69,20 @@ impl<'a> DeliveryRoute<'a> {
             sender_id: delivery.sender_id.as_deref(),
             sender_address: delivery.sender_address.as_deref(),
             native: false,
+            verified_voice_fast: false,
         }
     }
 
     /// The same route, as a native turn or not.
     pub fn native(self, native: bool) -> DeliveryRoute<'a> {
         DeliveryRoute { native, ..self }
+    }
+
+    pub fn verified_voice_fast(self, verified_voice_fast: bool) -> DeliveryRoute<'a> {
+        DeliveryRoute {
+            verified_voice_fast,
+            ..self
+        }
     }
 }
 

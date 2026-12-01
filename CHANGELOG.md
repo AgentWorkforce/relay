@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: a native Codex owner turn can request Fast service for one Skip voice message after Cloud attests the exact stored DM, sender, recipient, session and request. Missing or denied attestation keeps the ordinary turn service.
+
 - The TypeScript SDK exposes separate sender snapshot types for native acceptance and independently recorded explicit consumption.
 
 - The local session socket and TypeScript SDK can query a sent message's persisted Relaycast delivery records as the sending agent. Direct-message results include persisted disposition and recipient delivery identifiers when Relaycast supplies them. The SDK exposes typed sender delivery notifications.
