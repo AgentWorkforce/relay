@@ -3297,6 +3297,87 @@ async fn a_reply_into_a_shared_or_group_conversation_is_never_a_direct_reply() {
 }
 
 #[tokio::test]
+async fn another_relaycasts_private_conversation_never_permits_a_reply_here() {
+    // relay#2332 review: conversation and agent ids mean nothing across
+    // servers. A saved identity of this session at another Relaycast, whose
+    // private 1:1 happens to carry the same ids, must not let a reply out
+    // at this one.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let foreign = &h.connect_fake;
+    // The same alice id on both servers, by construction.
+    let number = |id: &str| id.trim_start_matches("agent_").parse::<u64>().unwrap();
+    let mut alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let mut twin = foreign.seed_agent("alice", "agent", json!({}));
+    for _ in 0..100 {
+        match number(&twin.id).cmp(&number(&alice.id)) {
+            std::cmp::Ordering::Less => twin = foreign.seed_agent("alice", "agent", json!({})),
+            std::cmp::Ordering::Greater => alice = h.fake.seed_agent("alice", "agent", json!({})),
+            std::cmp::Ordering::Equal => break,
+        }
+    }
+    assert_eq!(twin.id, alice.id, "the fixture needs colliding ids");
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    // The parent names a conversation this Relaycast does not list to the
+    // session (as when the lookup comes back empty).
+    let (delivery, parent) = h.fake.queue(
+        "codex-api",
+        "dm",
+        Some("dmch_alice_ghost"),
+        "alice",
+        "Question?",
+    );
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+
+    // The other Relaycast: the same ids, a private 1:1 with alice.
+    let ghost = foreign.seed_agent("ghost", "agent", json!({}));
+    foreign.send_private_dm("alice", "ghost", "hi");
+    h.core
+        .store
+        .update(|store| {
+            let mut other = store
+                .registrations
+                .iter()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .clone();
+            other.name = "ghost".into();
+            other.agent_id = ghost.id.clone();
+            other.base_url = foreign.base_url.clone();
+            other.alias = None;
+            other.retired_aliases = None;
+            store.tokens.insert(
+                "ghost".into(),
+                agent_relay_node::relay::workspace::Secret::new(ghost.token.clone()),
+            );
+            store.registrations.push(other);
+        })
+        .unwrap();
+    let claims = h.core.store.read(|s| s.replies.clone());
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
+    assert!(foreign
+        .calls("POST", &format!("/v1/messages/{parent}/replies"))
+        .is_empty());
+    assert_eq!(h.core.store.read(|s| s.replies.clone()), claims);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn each_session_gets_thirty_requests_a_minute() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;

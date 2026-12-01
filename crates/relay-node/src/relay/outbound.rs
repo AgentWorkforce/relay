@@ -1289,7 +1289,11 @@ impl Outbound {
                         // agent joined: confirm before anything is sent. The
                         // parent may have reached any of this session's
                         // agents (a renamed session keeps its earlier ones),
-                        // so each is asked about that one conversation.
+                        // so each is asked about that one conversation. Only
+                        // agents at this send's own Relaycast and workspace
+                        // count: conversation and agent ids mean nothing
+                        // across servers, so another origin's answer is never
+                        // permission to send here.
                         let identities: Vec<(Registration, Secret)> = std::iter::once((
                             registration.clone(),
                             token.clone(),
@@ -1298,6 +1302,8 @@ impl Outbound {
                             |(other, _)| {
                                 other.target == registration.target
                                     && other.agent_id != registration.agent_id
+                                    && other.base_url == registration.base_url
+                                    && other.workspace_key == registration.workspace_key
                             },
                         ))
                         .collect();
