@@ -52,6 +52,11 @@ impl Client {
         if url.scheme() != "https" || !origin_only || !bearer_ok(bearer) {
             return Err(refused);
         }
+        // The same platform trust as every other Cloud and SDK client:
+        // file-selected roots (SSL_CERT_FILE/DIR) are refused, as there.
+        if !crate::relay::websocket_tls::platform_root_environment_is_safe() {
+            return Err(refused);
+        }
         Ok(Client::build(url.origin().ascii_serialization(), bearer))
     }
 
@@ -72,9 +77,14 @@ impl Client {
     }
 
     fn build(base_url: String, bearer: &str) -> Client {
+        // The operating system's roots, shared with the Cloud, SDK and
+        // WebSocket clients (`websocket_tls`), so a Relaycast or proxy
+        // certificate the platform trusts works here too: never ureq's
+        // bundled roots alone.
         let builder = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(20))
-            .redirects(0);
+            .redirects(0)
+            .tls_config(crate::relay::websocket_tls::client_config());
         // Tests only: a local HTTPS fake's own CA, for its origin alone.
         #[cfg(test)]
         let builder = match crate::relay::test_tls::for_origin(&base_url) {

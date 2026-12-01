@@ -233,11 +233,19 @@ impl Outbound {
         // OP#106: a channel-thread reply is never a protected operation, so
         // an actor in protected mode is refused here; an ordinary one holds
         // its shared admission until the reply is written.
-        let _admission = match self.core.store.path().parent() {
+        // Admission settles and reads files: off the async runtime, as on
+        // the main /send path. A keyed request may be a retry, so a failure
+        // promises nothing about an earlier attempt.
+        let _admission = match self.core.store.path().parent().map(Path::to_path_buf) {
             Some(dir) => {
                 use crate::relay::op_sender::hook;
-                let admission = hook::admit(dir, &registration.agent_id, key.as_deref())
-                    .map_err(|error| super::op_send_error(error, false))?;
+                let (agent, request_key) = (registration.agent_id.clone(), key.clone());
+                let admission = tokio::task::spawn_blocking(move || {
+                    hook::admit(&dir, &agent, request_key.as_deref())
+                })
+                .await
+                .map_err(|_| OutboundError::new(500, "send_failed", "The channel reply stopped."))?
+                .map_err(|error| super::op_send_error(error, key.is_some()))?;
                 if admission.mode == hook::Mode::Protected {
                     return Err(OutboundError::new(
                         409,
