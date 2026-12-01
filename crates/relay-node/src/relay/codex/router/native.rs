@@ -143,6 +143,20 @@ impl CodexRouter {
         }
     }
 
+    pub fn inject_native_existing_guarded_with_receipt(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, false, Some(accepted)) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
     /// The same native-window receipt and owner checks with a per-turn fast
     /// tier. No production caller exists until exact Cloud attestation lands.
     #[allow(dead_code)]
@@ -236,7 +250,13 @@ impl CodexRouter {
             return Ok(outcome);
         }
         if !self.routes.idle(thread) {
-            return Ok(InjectOutcome::WaitingForTurn(BEHIND_TURN.into()));
+            // This check precedes submit_native. The normal receipt caller
+            // can release its pre-dispatch reservation and retry safely.
+            return Ok(if !fast && accepted.is_some() {
+                InjectOutcome::Waiting(BEHIND_TURN.into())
+            } else {
+                InjectOutcome::WaitingForTurn(BEHIND_TURN.into())
+            });
         }
         if !self.routes.hidden_refs(thread).is_empty() {
             return Ok(InjectOutcome::Waiting(BEHIND_HIDDEN.into()));
@@ -345,6 +365,9 @@ impl CodexRouter {
                     .routes
                     .native_window_fast(thread, text, id, owner, admit),
             }
+        } else if accepted.is_some() {
+            self.routes
+                .native_window_with_receipt(thread, text, id, owner, admit, &capture)
         } else {
             self.routes.native_window(thread, text, id, owner, admit)
         };

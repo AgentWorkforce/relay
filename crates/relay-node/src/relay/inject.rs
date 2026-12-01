@@ -121,6 +121,22 @@ pub trait Injector: Send + Sync + 'static {
         InjectOutcome::Refused("Native mobile continuation is unavailable for this session.".into())
     }
 
+    /// This adapter can report an exact native turn for this route.
+    fn native_turn_receipts(&self, _registration: &Registration) -> bool {
+        false
+    }
+
+    fn inject_native_with_receipt(
+        &self,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        _accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        self.inject_native(registration, route, text, admit)
+    }
+
     /// Puts `text` into the session through the session's own route.
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome;
 

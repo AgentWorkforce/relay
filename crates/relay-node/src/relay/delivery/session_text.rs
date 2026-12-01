@@ -130,6 +130,20 @@ impl Core {
         if self.organization_now_holds(registration, delivery) {
             return InjectOutcome::Waiting(HELD_SINCE.into());
         }
+        if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
+            let opted_out = !self.store.read(|store| store.mobile_native_continuation_on());
+            if opted_out && reservation.ready_to_submit {
+                return if self.remove_unsubmitted_native_reservation(&reservation) {
+                    InjectOutcome::Refused("Native continuation was turned off before submission.".into())
+                } else {
+                    InjectOutcome::Waiting("Waiting to save the native cancellation.".into())
+                };
+            }
+            if source != InputSource::Owner {
+                return InjectOutcome::Waiting("Waiting for the pinned native owner route.".into());
+            }
+            return self.deliver_native_continuation(registration, delivery, text).await;
+        }
         if let Some(outcome) = self
             .previous_mobile_delivery(registration, delivery, source.mobile_turn())
             .await

@@ -43,6 +43,7 @@ pub mod channel_text;
 pub mod final_answer;
 mod inbox_watch;
 mod integration_routing;
+mod native_settlement;
 mod person_alert;
 pub mod policy;
 mod recheck;
@@ -1480,6 +1481,13 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
+        if self.native_settlement_reservation(registration, &delivery.id)
+            .is_some_and(|attempt| !attempt.ready_to_submit)
+        {
+            // The independent settlement lane owns this attempt even if
+            // Relaycast still offers the row in its active queue.
+            return;
+        }
         let (handled, in_doubt, refused) = self.store.read(|s| {
             (
                 s.was_handled(&delivery.id),
@@ -1710,9 +1718,11 @@ impl Core {
                 // injection is on disk; otherwise the next pass retries the
                 // save and the acknowledgement, never the injection.
                 if recorded.is_ok() {
-                    let _ = self
-                        .relaycast_ack(&workspace, base, token, &delivery.id)
-                        .await;
+                    if !self.has_pending_native_settlement(registration, &delivery.id) {
+                        let _ = self
+                            .relaycast_ack(&workspace, base, token, &delivery.id)
+                            .await;
+                    }
                     clean_terminal(self, registration, terminal);
                     self.claude_delivery.finish(&delivery.id);
                 }
@@ -1736,7 +1746,9 @@ impl Core {
                     record_reply(store, delivery, registration, manual, &prefix);
                     mark_terminal(store, registration, terminal.as_ref());
                 });
-                if recorded.is_ok() {
+                if recorded.is_ok()
+                    && !self.has_pending_native_settlement(registration, &delivery.id)
+                {
                     let _ = self
                         .relaycast_fail(
                             &workspace,
@@ -2076,6 +2088,21 @@ impl Core {
         }
     }
 
+    async fn retry_terminal_settlements(&self) {
+        self.retry_refused_settlements().await;
+        self.retry_native_settlements().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_native_fixture(
+        self: &Arc<Self>,
+        delivery: &Delivery,
+        registration: &Registration,
+    ) {
+        self.handle(delivery, registration, true).await;
+        self.retry_native_settlements().await;
+    }
+
     /// Retry terminal refusals even for absent/archived registrations. Never
     /// read their queue or make them present merely to settle a refusal.
     async fn retry_refused_settlements(&self) {
@@ -2156,7 +2183,7 @@ impl Core {
         self.poll_registration_queues(&present);
         let mut heartbeats: BoxFuture<'_, ()> =
             Box::pin(self.poll_registration_heartbeats(present.clone()));
-        let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_refused_settlements());
+        let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_terminal_settlements());
         let mut refusals_finished = false;
         let cadence = self.config.delivery_timing.fast_poll;
         let mut polls = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
@@ -2195,7 +2222,7 @@ impl Core {
                         heartbeat_finished = false;
                     }
                     if refusals_finished {
-                        refusals = Box::pin(self.retry_refused_settlements());
+                        refusals = Box::pin(self.retry_terminal_settlements());
                         refusals_finished = false;
                     }
                     // Keep one Connect pass in flight without suspending

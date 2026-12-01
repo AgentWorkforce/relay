@@ -504,49 +504,12 @@ fn op_send_error(
 
 impl Outbound {
     /// OP#106 admission for one `/send` (see `op_sender::hook`), with its
-    /// directory settlement and journal writes off the async runtime.
-    /// Returns the prepared protected operation, or the ordinary admission
-    /// to hold (shared actor lock) until the ordinary send completes.
-    #[allow(clippy::too_many_arguments)]
-    async fn admit_op_sender(
-        &self,
-        registration: &Registration,
-        token: &crate::relay::workspace::Secret,
-        channel: Option<&str>,
-        endpoint: Option<&Endpoint>,
-        reply_to: Option<&str>,
-        text: &str,
-        files: bool,
-        owner_approval: bool,
-        non_direct_reply: bool,
-        idempotency_key: Option<&str>,
-    ) -> Result<
-        (
-            Option<crate::relay::op_sender::hook::ProtectedOp>,
-            Option<crate::relay::op_sender::hook::Admission>,
-        ),
-        OutboundError,
-    > {
-        self.admit_op_sender_renewable(
-            registration,
-            token,
-            channel,
-            endpoint,
-            reply_to,
-            text,
-            files,
-            owner_approval,
-            non_direct_reply,
-            idempotency_key,
-            Admit::New,
-        )
-        .await
-        .map_err(|(error, _)| error)
-    }
-
-    /// [`Outbound::admit_op_sender`], also saying whether relaygate refused
-    /// the bearer itself (401) while binding it: nothing of this operation
-    /// was sent with it, and the Gate registration may be renewed once.
+    /// directory settlement and journal writes off the async runtime: the
+    /// prepared protected operation, or the ordinary admission to hold
+    /// (shared actor lock) until the ordinary send completes. An error
+    /// also says whether relaygate refused the bearer itself (401) while
+    /// binding it: nothing of this operation was sent with it, and the Gate
+    /// registration may be renewed once.
     #[allow(clippy::too_many_arguments)]
     async fn admit_op_sender_renewable(
         &self,
