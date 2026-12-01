@@ -20,7 +20,8 @@
 //! - `POST /v1/agents`: `CreateAgentRequest` has no `direct_machine_prefix`
 //!   or `auto_join_general`.
 //! - `GET /v1/agents` and `GET /v1/agents/{name}`: `Agent` has no `address`.
-//! - Delivery settlement v1 discovery and exact-ID evidence writes.
+//! - `GET /v1/deliveries/capabilities` and `POST /v1/deliveries/{id}/settle`
+//!   have no public methods for negotiated native acceptance without read.
 //! - `GET /v1/deliveries`: `DeliveryMessage` has no `agent_address` or
 //!   `metadata` (the relayfile path), and requires fields older servers omit.
 //! - `POST /v1/agents/{name}/subscription-channel` and
