@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: an agent can be opted in to protected direct messages (OP sender v3) by setting its approved enrollment reference in the core's private state. Once opted in, its direct messages and replies sent through the session socket (`agent-relay-node send`, `send_relay_message`) are signed with a per-agent runtime key and journaled durably before they are sent, and they need an `Idempotency-Key`; channel posts, channel-thread replies, files and owner approvals are refused with `sender_proof_unsupported` (409), and a protected send never falls back to an ordinary one. An uncertain protected send answers `send_in_doubt` (504) and is recovered by retrying with the same key. Agents without a reference are unchanged. Nothing is opted in by default.
+
 - The Linux core can receive Agent Relay messages for muse.ai in a local spool that the Muse hook checks every five seconds.
 
 ### Changed

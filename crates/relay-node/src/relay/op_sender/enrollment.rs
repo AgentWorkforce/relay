@@ -205,8 +205,18 @@ impl SenderStates {
     fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<ActorLock, EnrollError> {
         use fs2::FileExt as _;
         let path = self.dir.join(format!("{}.lock", local_id(agent)?));
-        super::private_dir(&self.dir, self.sync)
+        // A lock file needs no durability, only its directory: create it
+        // private without a directory sync, so platforms without one can
+        // still take locks for ordinary sends.
+        std::fs::create_dir_all(&self.dir)
             .map_err(|_| EnrollError::State("OP sender state directory could not be created"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |_| EnrollError::State("OP sender state directory could not be secured"),
+            )?;
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -233,6 +243,11 @@ impl SenderStates {
     /// directory sync failed is still visible to the next reader in this
     /// process; settling first means no call ever acts on state a crash
     /// could still roll back.
+    /// `settle` with the underlying I/O error kind kept.
+    pub fn settle_io(&self) -> std::io::Result<()> {
+        super::settle_dir(&self.dir, self.sync)
+    }
+
     pub fn settle(&self) -> Result<(), EnrollError> {
         super::settle_dir(&self.dir, self.sync)
             .map_err(|_| EnrollError::State("OP sender state could not be made durable"))

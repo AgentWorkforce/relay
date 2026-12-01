@@ -78,20 +78,44 @@ pub fn admit(
     agent: &str,
     request_key: Option<&str>,
 ) -> Result<Admission, SendError> {
-    let states = SenderStates::new(private_dir);
-    let keys = KeyStore::new(private_dir);
-    let outbox = Outbox::new(private_dir);
+    admit_with_sync(private_dir, agent, request_key, super::sync_dir)
+}
+
+/// `admit` with an injectable directory sync (tests; platforms).
+pub fn admit_with_sync(
+    private_dir: &Path,
+    agent: &str,
+    request_key: Option<&str>,
+    sync: super::SyncDir,
+) -> Result<Admission, SendError> {
+    let states = SenderStates::with_sync(private_dir, sync);
+    let keys = KeyStore::with_sync(private_dir, sync);
+    let outbox = Outbox::with_sync(private_dir, sync);
     let decide = |lock: ActorLock| -> Result<Admission, SendError> {
-        outbox.settle().map_err(|_| SendError::Storage)?;
-        states.settle().map_err(|_| SendError::Storage)?;
-        keys.settle().map_err(|_| SendError::Storage)?;
+        // Settle everything read below. A platform without directory sync
+        // (Unsupported) can still send ordinarily, but never in protected
+        // mode, whose guarantees need it; any other failure is an error.
+        let mut durable = true;
+        for result in [outbox.settle(), states.settle_io(), keys.settle_io()] {
+            match result {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => durable = false,
+                Err(_) => return Err(SendError::Storage),
+            }
+        }
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
-        let journaled = request_key.is_some_and(|key| outbox.has_entry(agent, key));
+        let journaled = match request_key {
+            Some(key) => outbox.has_entry(agent, key)?,
+            None => false,
+        };
         let mode = if state.approved_enrollment_ref.is_some() || journaled {
             Mode::Protected
         } else {
             Mode::Ordinary
         };
+        if mode == Mode::Protected && !durable {
+            return Err(SendError::Storage);
+        }
         Ok(Admission {
             mode,
             private_dir: private_dir.to_path_buf(),
@@ -164,6 +188,13 @@ pub fn prepare_with(
 }
 
 impl ProtectedOp {
+    /// Already answered from the journal (a recorded acceptance or
+    /// refusal): the caller must take no side effect (such as an
+    /// automatic-answer claim) before returning it.
+    pub fn completed(&self) -> bool {
+        matches!(self.prepared, Prepared::Done(_))
+    }
+
     /// The network part; the actor lock is released when this returns.
     pub fn dispatch(self) -> Result<Receipt, SendError> {
         self.outbox.dispatch(self.prepared, &self.client)
@@ -310,6 +341,90 @@ mod tests {
             seen.lock().unwrap().len(),
             before,
             "no request before dispatch"
+        );
+    }
+
+    fn unsupported(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no directory sync here",
+        ))
+    }
+
+    #[test]
+    fn without_directory_sync_ordinary_sends_still_admit_and_protected_ones_fail_closed() {
+        let (url, _seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let dir = folder.path();
+        // Like a platform without directory sync (Windows): ordinary sends
+        // keep working...
+        assert_eq!(
+            admit_with_sync(dir, "local-9", None, unsupported)
+                .unwrap()
+                .mode,
+            Mode::Ordinary
+        );
+        // ...a protected actor is refused rather than sent unsigned.
+        assert!(matches!(
+            admit_with_sync(dir, "local-1", None, unsupported),
+            Err(SendError::Storage)
+        ));
+        let _ = states;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_lookup_that_cannot_tell_is_an_error_not_absence() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (url, _seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let dir = folder.path();
+        states.set_approved_ref("local-1", None).unwrap();
+        let outbox_dir = dir.join("op-sender-outbox");
+        std::fs::create_dir_all(&outbox_dir).unwrap();
+        // Real absence: ordinary.
+        assert_eq!(
+            admit(dir, "local-1", Some("kx")).unwrap().mode,
+            Mode::Ordinary
+        );
+        // Readable but not searchable: the entry's existence cannot be told.
+        std::fs::set_permissions(&outbox_dir, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let outcome = admit(dir, "local-1", Some("kx")).map(|a| a.mode);
+        std::fs::set_permissions(&outbox_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(outcome, Err(SendError::Storage)), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_send_answered_from_the_journal_is_completed_before_any_side_effect() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, _states, _keys, client) = enrolled(&url);
+        let dir = folder.path();
+        let op = prepare_with(
+            admit(dir, "local-1", Some("k9")).unwrap(),
+            client,
+            &Target::Name("w"),
+            "hi",
+            "k9",
+        )
+        .unwrap();
+        assert!(!op.completed(), "a new operation is ready, not completed");
+        assert_eq!(op.dispatch().unwrap().message_id, "77");
+        let sends = seen.lock().unwrap().len();
+        let client = super::super::http::Client::loopback_for_tests(&url, "at_test");
+        let again = prepare_with(
+            admit(dir, "local-1", Some("k9")).unwrap(),
+            client,
+            &Target::Name("w"),
+            "hi",
+            "k9",
+        )
+        .unwrap();
+        assert!(again.completed(), "the recorded acceptance is completed");
+        assert_eq!(again.dispatch().unwrap().message_id, "77");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            sends,
+            "no network for a completed operation"
         );
     }
 }

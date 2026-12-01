@@ -160,9 +160,15 @@ impl Outbox {
     /// Whether a journal entry exists for `agent` and `request_key`: such an
     /// operation stays protected (resumed or answered from the journal) even
     /// after the actor is opted out.
-    pub fn has_entry(&self, agent: &str, request_key: &str) -> bool {
-        self.path(agent, request_key)
-            .is_ok_and(|path| path.exists())
+    /// A lookup that cannot tell (other than not-found) is an error, never
+    /// taken as absence.
+    pub fn has_entry(&self, agent: &str, request_key: &str) -> Result<bool, SendError> {
+        let path = self.path(agent, request_key)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(SendError::Storage),
+        }
     }
 
     /// Sends (or resolves) the protected request identified by `agent` and

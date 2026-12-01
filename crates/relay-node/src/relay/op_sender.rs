@@ -313,6 +313,11 @@ impl KeyStore {
         Ok(self.dir.join(format!("{}.pkcs8", local_id(agent_id)?)))
     }
 
+    /// `settle` with the underlying I/O error kind kept.
+    pub fn settle_io(&self) -> std::io::Result<()> {
+        settle_dir(&self.dir, self.sync)
+    }
+
     /// Makes whatever key entries are visible durable (see
     /// `SenderStates::settle`). A missing directory has nothing to settle.
     pub fn settle(&self) -> Result<(), ProofError> {

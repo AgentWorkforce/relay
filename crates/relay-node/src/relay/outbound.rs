@@ -1400,7 +1400,10 @@ impl Outbound {
         send_trace::mark(send_trace::Stage::Uploading);
         let attached = upload_files(&registration.base_url, &token, paths, confine).await?;
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
-        if let Some(endpoint) = &endpoint {
+        // A protected send already answered from the journal takes no new
+        // side effect: no automatic-answer claim.
+        let answered = protected_op.as_ref().is_some_and(|op| op.completed());
+        if let (Some(endpoint), false) = (&endpoint, answered) {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
                 .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
