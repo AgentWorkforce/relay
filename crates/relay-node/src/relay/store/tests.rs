@@ -2957,6 +2957,56 @@ fn unknown_parents_are_refused_and_old_stores_stay_readable() {
             .binding(&Endpoint::Name("alice".into())),
         ReplyBinding::Unrecorded
     );
+    // A later delivery naming the sender fills it in once (review: a
+    // senderless route must not stay unchecked forever)...
+    store.record_reply_route_for("a1", &dm_from_alice("m4", Some("dmch_alice_me")));
+    let learned = store.reply_route("a1", "m4").unwrap();
+    assert_eq!(learned.peer_id.as_deref(), Some("agent_alice"));
+    assert_eq!(
+        learned.binding(&Endpoint::Name("bob".into())),
+        ReplyBinding::Mismatched
+    );
+    // ...and is never rewritten after.
+    let mut mallory = dm_from_alice("m4", Some("dmch_mallory_me"));
+    mallory.sender = Some("mallory".into());
+    mallory.sender_id = Some("agent_mallory".into());
+    store.record_reply_route_for("a1", &mallory);
+    assert_eq!(store.reply_route("a1", "m4").unwrap(), learned);
+    // A name-only DM route (no sender id, no conversation) completes from a
+    // later delivery of the same parent, and replaying it changes nothing.
+    let mut name_only = delivery("m8", "dm");
+    name_only.sender_address = None;
+    store.record_reply_route_for("a1", &name_only);
+    assert_eq!(
+        store
+            .reply_route("a1", "m8")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Unverifiable
+    );
+    let full = dm_from_alice("m8", Some("dmch_alice_me"));
+    store.record_reply_route_for("a1", &full);
+    store.record_reply_route_for("a1", &full);
+    assert!(matches!(
+        store
+            .reply_route("a1", "m8")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::DirectCandidate { .. }
+    ));
+    // A senderless route of unknown reason learns both sender and kind.
+    let mut blank = delivery("m9", "dm");
+    blank.sender = None;
+    blank.reason = None;
+    store.record_reply_route_for("a1", &blank);
+    store.record_reply_route_for("a1", &dm_from_alice("m9", Some("dmch_alice_me")));
+    let route = store.reply_route("a1", "m9").unwrap();
+    assert_eq!(route.kind.as_deref(), Some("dm"));
+    assert_eq!(route.peer_id.as_deref(), Some("agent_alice"));
+    // A route survives a reopen of the saved store as completed.
+    let reopened: ReplyRoute =
+        serde_json::from_value(serde_json::to_value(&route).unwrap()).unwrap();
+    assert_eq!(reopened, route);
     // A delivery with no reason is not assumed to be a DM.
     let mut unexplained = delivery("m5", "dm");
     unexplained.reason = None;

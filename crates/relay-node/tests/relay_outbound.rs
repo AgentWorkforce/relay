@@ -3378,6 +3378,42 @@ async fn another_relaycasts_private_conversation_never_permits_a_reply_here() {
 }
 
 #[tokio::test]
+async fn a_rate_limited_session_reply_asks_relaycast_nothing() {
+    // relay#2332 review: the session's limit applies before the named
+    // reply's conversation lookups, not after them.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    for _ in 0..29 {
+        h.call(IN_CODEX, "POST", "/register", json!({}))
+            .await
+            .unwrap();
+    }
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations").len();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (429, "rate_limited".into())
+    );
+    assert_eq!(h.fake.calls("GET", "/v1/dm/conversations").len(), lookups);
+    assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn each_session_gets_thirty_requests_a_minute() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
@@ -6230,6 +6266,80 @@ async fn a_gate_agent_send_with_an_expired_token_registers_once_and_sends() {
     );
     h.fake.set_api_error("GET /v1/deliveries", None);
     assert_no_workspace_key(&h.fake);
+    h.stop().await;
+}
+
+// relay#2332 review: a named reply's conversation check runs under the
+// renewal lock with the current gate token, and renews an expired one once
+// before refusing, so a valid private reply is not blocked by stale auth.
+#[tokio::test]
+async fn a_gate_agent_reply_with_an_expired_token_renews_before_the_privacy_check() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let stale = h.fake.agent("codex-api").unwrap().token;
+    h.fake.expire_gate_token("codex-api");
+    let registers = h.fake.calls("POST", "/v1/register").len();
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "Answer.", "reply_to": parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    let renewed = h.fake.agent("codex-api").unwrap().token;
+    assert_ne!(renewed, stale);
+    assert_eq!(h.fake.calls("POST", "/v1/register").len(), registers + 1);
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations");
+    assert_eq!(lookups.last().unwrap().authorization, gate_bearer(&renewed));
+    let replies = h
+        .fake
+        .calls("POST", &format!("/v1/messages/{parent}/replies"));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].authorization, gate_bearer(&renewed));
+    h.stop().await;
+}
+
+// An outage on the conversation lookup is not an expired token: the named
+// reply is refused without renewing the gate agent or sending anything.
+#[tokio::test]
+async fn a_gate_agent_reply_during_a_lookup_outage_is_refused_without_renewing() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    h.fake
+        .set_api_error("GET /v1/dm/conversations", Some((503, "unavailable")));
+    let registers = h.fake.calls("POST", "/v1/register").len();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    assert_eq!(h.fake.calls("POST", "/v1/register").len(), registers);
+    assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
+    h.fake.set_api_error("GET /v1/dm/conversations", None);
     h.stop().await;
 }
 

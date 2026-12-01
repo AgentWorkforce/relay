@@ -1246,10 +1246,10 @@ impl Outbound {
             }
         };
         // relay#2331: a reply goes beneath its parent, wherever that is, and
-        // Relaycast's reply call carries no recipient. Check the requested
-        // recipient against the recorded parent before anything is claimed,
-        // uploaded or sent; a route saved before destinations were kept is
-        // allowed and reported as unchecked.
+        // Relaycast's reply call carries no recipient. The requested
+        // recipient is checked against the recorded parent below, before
+        // anything is claimed, uploaded or sent; a parent whose destination
+        // was not recorded is refused.
         if reply_to.is_some() && !paths.is_empty() {
             // Relaycast thread replies carry no attachments; the files would
             // upload and then silently not arrive.
@@ -1259,6 +1259,42 @@ impl Outbound {
                 "Files cannot be attached to a reply; send them in a message without \"reply_to\".",
             ));
         }
+        self.admit(&session.target.key())?;
+        // A gate agent's token is read again under its renewal lock, held
+        // through the uploads and the send: a renewal revokes the token it
+        // replaces, and a send refused with that one would leave a claimed
+        // automatic answer unsent. A workspace-key agent takes no lock.
+        let _renewals = match &registration.gate {
+            Some(_) => Some(
+                self.core
+                    .gate_locks
+                    .get(&registration.name)
+                    .lock_owned()
+                    .await,
+            ),
+            None => None,
+        };
+        // The sender may be an alias, with a token of its own. Read after
+        // the lock wait: only while the name is still this session's agent,
+        // never another session that took the name up meanwhile.
+        let gate_token = || {
+            self.core
+                .store
+                .read(|s| s.credential_named(&registration.name))
+                .filter(|(current, _)| {
+                    current.agent_id == registration.agent_id
+                        && current.target == registration.target
+                })
+                .map(|(_, token)| token)
+                .ok_or_else(OutboundError::not_registered)
+        };
+        let mut token = match &registration.gate {
+            Some(_) => gate_token()?,
+            None => token,
+        };
+        // Checked under the renewal lock with the current token, after the
+        // session's rate limit and before anything is uploaded, claimed or
+        // sent (relay#2331).
         let reply_binding = match (&reply_to, &endpoint) {
             (Some((_, route)), Some(endpoint)) => {
                 use crate::relay::store::ReplyBinding;
@@ -1307,27 +1343,61 @@ impl Outbound {
                             },
                         ))
                         .collect();
+                        let mut identities = identities;
                         let mut seen = PairConversation::Unknown;
-                        for (identity, secret) in &identities {
-                            match self
-                                .core
-                                .pair_conversation_in(identity, secret, &peer_id, Some(&channel))
-                                .await
-                            {
-                                PairConversation::Private => {
-                                    seen = PairConversation::Private;
-                                    break;
+                        for attempt in 0..2 {
+                            seen = PairConversation::Unknown;
+                            let mut refused_token = false;
+                            for (index, (identity, secret)) in identities.iter().enumerate() {
+                                let (answer, unauthenticated) = self
+                                    .core
+                                    .pair_conversation_checked(
+                                        identity,
+                                        secret,
+                                        &peer_id,
+                                        Some(&channel),
+                                    )
+                                    .await;
+                                if index == 0 && unauthenticated {
+                                    refused_token = true;
                                 }
-                                PairConversation::Shared => {
-                                    seen = PairConversation::Shared;
-                                    break;
-                                }
-                                other => {
-                                    if seen == PairConversation::Unknown {
-                                        seen = other;
+                                match answer {
+                                    PairConversation::Private => {
+                                        seen = PairConversation::Private;
+                                        break;
+                                    }
+                                    PairConversation::Shared => {
+                                        seen = PairConversation::Shared;
+                                        break;
+                                    }
+                                    other => {
+                                        if seen == PairConversation::Unknown {
+                                            seen = other;
+                                        }
                                     }
                                 }
                             }
+                            // A gate agent's token may have expired or been
+                            // replaced: renew once, under the lock already
+                            // held, and ask again before refusing.
+                            // Only relaygate refusing this session's own token
+                            // is renewed; an outage stays a refusal.
+                            if seen != PairConversation::Private
+                                && seen != PairConversation::Shared
+                                && refused_token
+                                && attempt == 0
+                                && registration.gate.is_some()
+                                && self
+                                    .core
+                                    .renew_gate_locked(&registration.name, Some(&token))
+                                    .await
+                                    == crate::relay::agents::Renewal::Renewed
+                            {
+                                token = gate_token()?;
+                                identities[0].1 = token.clone();
+                                continue;
+                            }
+                            break;
                         }
                         match seen {
                             PairConversation::Private => true,
@@ -1337,10 +1407,16 @@ impl Outbound {
                                     "That reply parent's conversation has other participants, so the reply would not go only to the requested recipient. Send a new message without \"reply_to\".",
                                 )
                             }
-                            PairConversation::Absent | PairConversation::Unknown => {
+                            PairConversation::Absent => {
                                 return refuse(
                                     "reply_target_unverified",
                                     "The reply parent's conversation could not be confirmed as private to the requested recipient. Send a new message without \"reply_to\".",
+                                )
+                            }
+                            PairConversation::Unknown => {
+                                return refuse(
+                                    "reply_target_unverified",
+                                    "The reply parent's conversation could not be checked: Relaycast could not be reached or refused this session's credential. Nothing was sent; try again, or send a new message without \"reply_to\".",
                                 )
                             }
                         }
@@ -1351,39 +1427,6 @@ impl Outbound {
             _ => None,
         };
         let reply_to = reply_to.map(|(parent, _)| parent);
-        self.admit(&session.target.key())?;
-        // A gate agent's token is read again under its renewal lock, held
-        // through the uploads and the send: a renewal revokes the token it
-        // replaces, and a send refused with that one would leave a claimed
-        // automatic answer unsent. A workspace-key agent takes no lock.
-        let _renewals = match &registration.gate {
-            Some(_) => Some(
-                self.core
-                    .gate_locks
-                    .get(&registration.name)
-                    .lock_owned()
-                    .await,
-            ),
-            None => None,
-        };
-        // The sender may be an alias, with a token of its own. Read after
-        // the lock wait: only while the name is still this session's agent,
-        // never another session that took the name up meanwhile.
-        let gate_token = || {
-            self.core
-                .store
-                .read(|s| s.credential_named(&registration.name))
-                .filter(|(current, _)| {
-                    current.agent_id == registration.agent_id
-                        && current.target == registration.target
-                })
-                .map(|(_, token)| token)
-                .ok_or_else(OutboundError::not_registered)
-        };
-        let mut token = match &registration.gate {
-            Some(_) => gate_token()?,
-            None => token,
-        };
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.

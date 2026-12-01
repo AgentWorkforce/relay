@@ -809,11 +809,34 @@ pub enum ReplyBinding {
 }
 
 impl ReplyRoute {
-    fn recorded(&self) -> bool {
-        self.peer_name.is_some()
-            || self.peer_address.is_some()
-            || self.peer_id.is_some()
-            || self.kind.is_some()
+    /// Fills the fields `later` knows and this route lacks, unless the two
+    /// disagree on any field both know (relay#2332 review).
+    fn complete_from(&mut self, later: &ReplyRoute) {
+        fn differ(a: &Option<String>, b: &Option<String>) -> bool {
+            matches!((a, b), (Some(a), Some(b)) if a != b)
+        }
+        let known = |kind: &Option<String>| kind.as_deref().is_some_and(|k| k != "unknown");
+        if differ(&self.peer_name, &later.peer_name)
+            || differ(&self.peer_address, &later.peer_address)
+            || differ(&self.peer_id, &later.peer_id)
+            || differ(&self.channel_id, &later.channel_id)
+            || (known(&self.kind) && known(&later.kind) && self.kind != later.kind)
+        {
+            return;
+        }
+        for (mine, theirs) in [
+            (&mut self.peer_name, &later.peer_name),
+            (&mut self.peer_address, &later.peer_address),
+            (&mut self.peer_id, &later.peer_id),
+            (&mut self.channel_id, &later.channel_id),
+        ] {
+            if mine.is_none() {
+                *mine = theirs.clone();
+            }
+        }
+        if !known(&self.kind) && later.kind.is_some() {
+            self.kind = later.kind.clone();
+        }
     }
 
     /// The DM conversation channel, when the parent is in one.
@@ -1764,16 +1787,17 @@ impl Store {
         });
     }
 
-    /// Adds a route once. A route first saved without its destination
-    /// learns it later; a recorded destination is never rewritten.
+    /// Adds a route once. A later delivery of the same parent completes the
+    /// fields it lacks (a legacy or senderless route learns its sender, a
+    /// name-only one its id and conversation), but never rewrites one it
+    /// already has: any conflicting field leaves the route as it was.
     fn upsert_reply_route(&mut self, route: ReplyRoute) {
         let routes = self.reply_routes.get_or_insert_with(Vec::new);
         match routes
             .iter_mut()
             .find(|r| r.agent_id == route.agent_id && r.message_id == route.message_id)
         {
-            Some(existing) if !existing.recorded() => *existing = route,
-            Some(_) => {}
+            Some(existing) => existing.complete_from(&route),
             None => routes.push(route),
         }
         self.prune_reply_routes();
