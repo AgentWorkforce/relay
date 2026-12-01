@@ -67,6 +67,11 @@ pub struct Pending {
     pub expected_current_id: Option<String>,
     pub challenge: Option<Challenge>,
     pub signature: Option<String>,
+    /// For `retire`: the Engine confirmed the retirement. The operation stays
+    /// pending, signed request and all, until the runtime key's removal is
+    /// durable; a retry then only finishes that cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 /// An actor's OP sender state, saved beside its runtime key.
@@ -297,12 +302,17 @@ pub fn run(
                 expected_current_id: current,
                 challenge: None,
                 signature: None,
+                retired: false,
             };
             state.pending = Some(pending.clone());
             states.save(agent, &state, &owner)?;
             pending
         }
     };
+    if pending.retired {
+        // Retirement already confirmed: finish local cleanup, nothing remote.
+        return finish_retirement(states, keys, agent, state, &owner);
+    }
     let request = ChallengeRequest {
         operation,
         enrollment_request_id: pending.enrollment_request_id.clone(),
@@ -370,22 +380,35 @@ pub fn run(
         // Renewal preserves the incarnation; a different one is not adopted.
         return Err(EnrollError::Mismatch("renewal changed the incarnation"));
     }
-    state.pending = None;
-    let result = match operation {
-        Operation::Retire => {
-            state.incarnation = None;
-            None
-        }
-        Operation::Enroll | Operation::Renew => {
-            state.incarnation = Some(issued.clone());
-            Some(issued)
-        }
-    };
-    states.save(agent, &state, &owner)?;
     if operation == Operation::Retire {
-        keys.remove(agent)?;
+        // Record the confirmed retirement before touching the key, so neither
+        // a failed unlink nor a crash forgets it.
+        pending.retired = true;
+        state.pending = Some(pending);
+        states.save(agent, &state, &owner)?;
+        return finish_retirement(states, keys, agent, state, &owner);
     }
-    Ok(result)
+    state.pending = None;
+    state.incarnation = Some(issued.clone());
+    states.save(agent, &state, &owner)?;
+    Ok(Some(issued))
+}
+
+/// Removes the retired runtime key durably, then commits the cleared state.
+/// Safe to repeat: a key already gone is still synced, and the confirmed
+/// pending retirement stays until the final save succeeds.
+fn finish_retirement(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    mut state: SenderState,
+    owner: &ActorLock,
+) -> Result<Option<Incarnation>, EnrollError> {
+    keys.remove(agent)?;
+    state.pending = None;
+    state.incarnation = None;
+    states.save(agent, &state, owner)?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -404,6 +427,8 @@ mod tests {
         lie: RefCell<Option<&'static str>>,
         /// Runs while the first call is paused inside its challenge.
         during_challenge: RefCell<Option<Box<dyn Fn()>>>,
+        /// Runs when enroll is answered, before Core acts on the answer.
+        during_enroll: RefCell<Option<Box<dyn Fn()>>>,
     }
 
     impl EnrollmentTransport for FakeEngine {
@@ -426,6 +451,9 @@ mod tests {
 
         fn enroll(&self, request: &EnrollRequest) -> Result<Incarnation, TransportError> {
             self.enrolls.borrow_mut().push(request.clone());
+            if let Some(hook) = self.during_enroll.borrow_mut().take() {
+                hook();
+            }
             if let Some(error) = self.fail_enroll.borrow_mut().take() {
                 return Err(error);
             }
@@ -791,6 +819,86 @@ mod tests {
         );
         FAIL_SYNC.with(|f| f.set(false));
         keys.remove(AGENT).unwrap();
+    }
+
+    /// Enrolls, then returns the handles for a retirement test.
+    fn enrolled() -> (tempfile::TempDir, SenderStates, KeyStore, FakeEngine) {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), flaky_sync);
+        let keys = KeyStore::with_sync(folder.path(), flaky_sync);
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        (folder, states, keys, engine)
+    }
+
+    #[test]
+    fn a_retirement_whose_key_unlink_fails_is_finished_later_without_the_engine() {
+        let (folder, states, keys, engine) = enrolled();
+        let key_dir = folder.path().join("op-sender-keys");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // The Engine confirms, then the unlink itself fails.
+            let dir = key_dir.clone();
+            *engine.during_enroll.borrow_mut() = Some(Box::new(move || {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }));
+            assert!(run(&states, &keys, AGENT, Operation::Retire, &engine).is_err());
+            let state = states.load(AGENT).unwrap();
+            assert!(
+                state.pending.as_ref().unwrap().retired,
+                "retirement remembered"
+            );
+            assert!(keys.load(AGENT).unwrap().is_some(), "old key still present");
+            std::fs::set_permissions(&key_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // The same state also stands for a crash between the retired save and
+        // the unlink. Retry finishes cleanup only: no challenge, no enroll.
+        let (challenges, enrolls) = (
+            engine.challenges.borrow().len(),
+            engine.enrolls.borrow().len(),
+        );
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Retire, &engine),
+            Ok(None)
+        );
+        assert_eq!(engine.challenges.borrow().len(), challenges);
+        assert_eq!(engine.enrolls.borrow().len(), enrolls);
+        let state = states.load(AGENT).unwrap();
+        assert_eq!((state.pending, state.incarnation), (None, None));
+        assert!(keys.load(AGENT).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_retirement_whose_final_save_fails_is_finished_without_the_removed_key() {
+        let (_folder, states, keys, engine) = enrolled();
+        // After the Engine confirms: the retired save (3 directory syncs) and
+        // the key removal (1) succeed, then the final state save fails.
+        *engine.during_enroll.borrow_mut() = Some(Box::new(|| {
+            SYNCS_BEFORE_FAILING.with(|n| n.set(4));
+            FAIL_SYNC.with(|f| f.set(true));
+        }));
+        assert!(run(&states, &keys, AGENT, Operation::Retire, &engine).is_err());
+        FAIL_SYNC.with(|f| f.set(false));
+        assert!(keys.load(AGENT).unwrap().is_none(), "key already removed");
+        assert!(states.load(AGENT).unwrap().pending.unwrap().retired);
+        let enrolls = engine.enrolls.borrow().len();
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Retire, &engine),
+            Ok(None)
+        );
+        assert_eq!(
+            engine.enrolls.borrow().len(),
+            enrolls,
+            "no second retirement request"
+        );
+        let state = states.load(AGENT).unwrap();
+        assert_eq!((state.pending, state.incarnation), (None, None));
+        // Not stuck: a fresh enrollment mints a new operation with a new key.
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
     }
 
     #[test]
