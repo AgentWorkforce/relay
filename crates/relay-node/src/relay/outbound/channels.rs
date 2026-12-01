@@ -233,6 +233,33 @@ impl Outbound {
         // The session's send budget first, before any blocking OP admission
         // or disk work, as on the main /send path.
         self.admit(&session.target.key())?;
+        // A Gate agent's token may be renewed (and the old one revoked)
+        // while admission runs: as on the main /send path, the renewal lock
+        // is held through admission and the reply, and the token is read
+        // again under it, only while the name is still this agent's.
+        let _renewal = match &registration.gate {
+            Some(_) => Some(
+                self.core
+                    .gate_locks
+                    .get(&registration.name)
+                    .lock_owned()
+                    .await,
+            ),
+            None => None,
+        };
+        let token = match &registration.gate {
+            Some(_) => self
+                .core
+                .store
+                .read(|s| s.credential_named(&registration.name))
+                .filter(|(current, _)| {
+                    current.agent_id == registration.agent_id
+                        && current.target == registration.target
+                })
+                .map(|(_, token)| token)
+                .ok_or_else(OutboundError::not_registered)?,
+            None => token,
+        };
         // OP#106: a channel-thread reply is never a protected operation, so
         // an actor in protected mode is refused here; an ordinary one holds
         // its shared admission until the reply is written.

@@ -1952,10 +1952,12 @@ impl Store {
     /// Marks an automatic answer that is already queued. False when there
     /// is nothing queued for this send.
     /// The automatic answer a socket send by `agent_id` to `endpoint` (or
-    /// beneath `reply_to`) would claim now: for a reply, its parent; for a
-    /// direct message, the latest queued answer to that endpoint, if still
-    /// unclaimed. A protected operation records it at its first attempt so
-    /// every later attempt claims exactly this one, never a newer answer.
+    /// beneath `reply_to`) would claim now: for a reply, its parent, only
+    /// while that parent's answer is unclaimed (queued, or still to be
+    /// written under an automatic policy); for a direct message, the latest
+    /// queued answer to that endpoint, if still unclaimed. A protected
+    /// operation records it at its first attempt so every later attempt
+    /// claims exactly this one (or none), never a newer opportunity.
     pub fn socket_reply_target(
         &self,
         agent_id: &str,
@@ -1963,7 +1965,18 @@ impl Store {
         reply_to: Option<&str>,
     ) -> Option<String> {
         if let Some(parent) = reply_to {
-            return Some(parent.to_string());
+            let eligible = match self
+                .replies
+                .iter()
+                .flatten()
+                .rfind(|r| r.agent_id == agent_id && r.message_id == parent)
+            {
+                Some(reply) => reply.claimed != Some(true),
+                None => self.registrations.iter().any(|registration| {
+                    registration.agent_id == agent_id && registration.answers_requester_finally()
+                }),
+            };
+            return eligible.then(|| parent.to_string());
         }
         let replies = self.replies.as_ref()?;
         let index = replies.iter().rposition(|r| {
@@ -1977,9 +1990,10 @@ impl Store {
     }
 
     /// Claims exactly `target` (`socket_reply_target` at the operation's
-    /// first attempt; None: no answer was eligible then). A reply claims its
-    /// parent as `claim_socket_reply` does. Claiming an already claimed
-    /// answer changes nothing, so a retry may repeat it safely.
+    /// first attempt; None: no answer was eligible then, and none is
+    /// claimed). A reply whose parent was eligible claims it as
+    /// `claim_socket_reply` does. Claiming an already claimed answer changes
+    /// nothing, so a retry may repeat it safely.
     pub fn claim_socket_reply_target(
         &mut self,
         agent_id: &str,
@@ -1987,12 +2001,12 @@ impl Store {
         reply_to: Option<&str>,
         target: Option<&str>,
     ) -> bool {
-        if reply_to.is_some() {
-            return self.claim_socket_reply(agent_id, endpoint, reply_to);
-        }
         let Some(target) = target else {
             return false;
         };
+        if let Some(parent) = reply_to {
+            return parent == target && self.claim_socket_reply(agent_id, endpoint, reply_to);
+        }
         match self
             .replies
             .iter_mut()

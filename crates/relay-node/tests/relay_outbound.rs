@@ -3348,6 +3348,11 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
             .is_empty(),
         "no ordinary channel post"
     );
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        dms,
+        "no DM (text-only or otherwise) for an unsupported send"
+    );
     // Opting out restores ordinary messaging for new operations.
     agent_relay_node::relay::op_sender::SenderStates::new(&private)
         .set_approved_ref(&agent_id, None)

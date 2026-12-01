@@ -434,6 +434,33 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
 #[cfg(test)]
 static FORCED_JOURNAL_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Tests only: hides journal entries from the pre-lock hint (as a same-key
+/// operation journaled after the hint was read would be).
+#[cfg(test)]
+static FORCED_ABSENT_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Tests only: forces an absent hint for `key` until dropped.
+#[cfg(test)]
+pub(crate) struct ForcedAbsentHint(String);
+
+#[cfg(test)]
+impl ForcedAbsentHint {
+    pub(crate) fn new(key: &str) -> ForcedAbsentHint {
+        FORCED_ABSENT_HINTS.lock().unwrap().push(key.to_string());
+        ForcedAbsentHint(key.to_string())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedAbsentHint {
+    fn drop(&mut self) {
+        FORCED_ABSENT_HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|k| k != &self.0);
+    }
+}
+
 /// Tests only: forces the hint for `key` until dropped (panic included).
 #[cfg(test)]
 #[must_use]
@@ -557,7 +584,8 @@ impl Outbound {
         idempotency_key: Option<&str>,
         mode: Admit,
         renewals: &RenewalGuard,
-        answer_target: Option<String>,
+        // A new operation fixes its automatic answer under the actor lock.
+        fixes_answer: bool,
     ) -> Result<
         (
             Option<crate::relay::op_sender::hook::ProtectedOp>,
@@ -596,6 +624,12 @@ impl Outbound {
         );
         let plain = |error: OutboundError| (error, false);
         let renewals = renewals.clone();
+        let (core, name, answer_endpoint, answer_parent) = (
+            self.core.clone(),
+            registration.name.clone(),
+            endpoint.cloned(),
+            reply_to.map(str::to_string),
+        );
         tokio::task::spawn_blocking(move || {
             let _renewals = renewals;
             // Until the lock-held lookup says otherwise, a keyed request may
@@ -648,7 +682,14 @@ impl Outbound {
             // A new operation fixes the automatic answer it will claim.
             let mut admission = admission;
             admission.answer = Some(crate::relay::op_sender::journal::AnswerPlan {
-                target: answer_target,
+                // Read under the exclusive actor lock: a concurrent send by
+                // this actor has claimed (or not) before this is read.
+                target: match (&answer_endpoint, fixes_answer) {
+                    (Some(endpoint), true) => {
+                        core.socket_reply_target(&name, endpoint, answer_parent.as_deref())
+                    }
+                    _ => None,
+                },
             });
             let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key, gate)
                 .map_err(|error| {
@@ -684,6 +725,32 @@ impl Outbound {
         })?
     }
 
+    /// A reply about to be sent again after a Gate renewal: its parent
+    /// conversation is still confirmed private to the recipient with the
+    /// renewed credential. Not a reply (or a recovery, which never sends):
+    /// true. Anything unconfirmed: false.
+    async fn reply_still_direct(
+        &self,
+        registration: &Registration,
+        token: &Secret,
+        reply_binding: Option<&(crate::relay::store::ReplyRoute, bool)>,
+        endpoint: Option<&Endpoint>,
+    ) -> bool {
+        let (Some((route, _)), Some(endpoint)) = (reply_binding, endpoint) else {
+            return true;
+        };
+        match route.binding(endpoint) {
+            crate::relay::store::ReplyBinding::DirectCandidate { peer_id, channel } => {
+                self.core
+                    .pair_conversation_checked(registration, token, &peer_id, Some(&channel))
+                    .await
+                    .0
+                    == crate::relay::spawn::drive::PairConversation::Private
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `key` may name a protected operation already journaled for
     /// `registration` (a hint before the actor lock; admission decides). An
     /// unreadable journal may hold it.
@@ -701,6 +768,10 @@ impl Outbound {
             .any(|k| k == key)
         {
             return true;
+        }
+        #[cfg(test)]
+        if FORCED_ABSENT_HINTS.lock().unwrap().iter().any(|k| k == key) {
+            return false;
         }
         crate::relay::op_sender::journal::Outbox::new(&dir)
             .has_entry(&registration.agent_id, key)
@@ -1627,7 +1698,7 @@ impl Outbound {
                         idempotency_key.as_deref(),
                         Admit::Peek,
                         &renewals,
-                        None,
+                        false,
                     )
                     .await
                     .map_err(|(error, _)| error)?;
@@ -1840,7 +1911,10 @@ impl Outbound {
             // reply, but an earlier attempt may have been accepted: its
             // original outcome alone may still answer it (never a new send
             // or claim). Otherwise it stays in doubt, as refused above.
-            Err(refused) if retry_of_journaled => {
+            // A keyed refusal is definitive only once the key is confirmed
+            // unjournaled under the actor lock: the pre-lock hint may have
+            // missed a same-key operation journaled meanwhile.
+            Err(refused) if retry_of_journaled || idempotency_key.is_some() => {
                 let recovered = self
                     .admit_op_sender_renewable(
                         &registration,
@@ -1855,7 +1929,7 @@ impl Outbound {
                         idempotency_key.as_deref(),
                         Admit::Recover,
                         &renewals,
-                        None,
+                        false,
                     )
                     .await;
                 match recovered {
@@ -1864,18 +1938,16 @@ impl Outbound {
                         early_op = Some(op);
                         None
                     }
-                    _ => return Err(refused),
+                    // Confirmed: no operation under this key.
+                    Err((error, _)) if error.code == not_delivered().code => return Err(refused),
+                    // The journal could not be read: it may hold one.
+                    Err((error, _)) => return Err(error),
+                    Ok(_) => return Err(refused),
                 }
             }
             Err(refused) => return Err(refused),
         };
         let reply_to = reply_to.map(|(parent, _)| parent);
-        // The automatic answer a new protected operation fixes as its own
-        // (claimed only before an actual send, never a newer one on retry).
-        let answer_target = endpoint.as_ref().and_then(|e| {
-            self.core
-                .socket_reply_target(&registration.name, e, reply_to.as_deref())
-        });
         // Checked above and allowed as a thread reply, but not confirmed
         // private to the recipient: never a protected reply.
         let non_direct_reply = reply_binding
@@ -1888,7 +1960,6 @@ impl Outbound {
         // recoverable operation, never a local refusal.
         let admit = |token: Secret| {
             let renewals = &renewals;
-            let answer_target = &answer_target;
             let (registration, channel, endpoint, reply_to) =
                 (&registration, &channel, &endpoint, &reply_to);
             let (paths, owner_approval, idempotency_key) =
@@ -1911,7 +1982,7 @@ impl Outbound {
                         Admit::New
                     },
                     renewals,
-                    answer_target.clone(),
+                    !recovery_only,
                 )
                 .await
             }
@@ -1935,6 +2006,24 @@ impl Outbound {
                     }
                     registration_renewed = true;
                     token = gate_token()?;
+                    // Admitted again only while a reply's parent conversation
+                    // is still confirmed private with the renewed credential.
+                    // Otherwise the key may name an earlier attempt: in doubt,
+                    // and a same-key retry runs every check again.
+                    if !self
+                        .reply_still_direct(
+                            &registration,
+                            &token,
+                            reply_binding.as_ref(),
+                            endpoint.as_ref(),
+                        )
+                        .await
+                    {
+                        return Err(op_send_error(
+                            crate::relay::op_sender::http::SendError::InDoubt,
+                            true,
+                        ));
+                    }
                     let (op, admission, _) =
                         admit(token.clone()).await.map_err(|(error, _)| error)?;
                     (op, admission)
@@ -2052,13 +2141,15 @@ impl Outbound {
                         tokio::task::spawn_blocking(move || {
                             let _renewals = renewals;
                             let target = op.answer_target();
+                            // Only an answer fixed as eligible is claimed: a
+                            // plan with none touches no claim state.
                             op.dispatch_with(&mut || match (&endpoint, &target) {
-                                (Some(endpoint), Some(target)) => core
+                                (Some(endpoint), Some(Some(target))) => core
                                     .claim_socket_reply_target(
                                         &name,
                                         endpoint,
                                         reply_to.as_deref(),
-                                        target.as_deref(),
+                                        Some(target.as_str()),
                                     )
                                     .map_err(|_| SendError::ClaimNotSaved),
                                 _ => Ok(()),
@@ -2068,6 +2159,7 @@ impl Outbound {
                         .map_err(|_| in_doubt())
                     }
                 };
+                let mut redispatched = false;
                 let mut result = dispatch(op).await?;
                 // relaygate refused the gate agent's bearer (401, on the send
                 // or the outcome lookup; not a 403). The journal entry stays
@@ -2092,6 +2184,21 @@ impl Outbound {
                         return Err(in_doubt());
                     }
                     token = gate_token().map_err(|_| in_doubt())?;
+                    // The first dispatch may have reached Relaycast: no
+                    // later failure of this request may report it unsent.
+                    redispatched = true;
+                    // A reply is resent only while its parent conversation
+                    // is still confirmed private to the recipient with the
+                    // renewed credential; otherwise it may only learn its
+                    // original outcome (a same-key retry runs every check).
+                    let still_direct = self
+                        .reply_still_direct(
+                            registration,
+                            &token,
+                            reply_binding.as_ref(),
+                            endpoint.as_ref(),
+                        )
+                        .await;
                     // A recovery stays one: re-admitted as such, it can only
                     // learn the original outcome, never send.
                     let (again, _, _) = self
@@ -2106,13 +2213,13 @@ impl Outbound {
                             false,
                             false,
                             idempotency_key.as_deref(),
-                            if recovery_only {
+                            if recovery_only || !still_direct {
                                 Admit::Recover
                             } else {
                                 Admit::New
                             },
                             &renewals,
-                            None,
+                            false,
                         )
                         .await
                         .map_err(|_| in_doubt())?;
@@ -2143,7 +2250,7 @@ impl Outbound {
                     }),
                     // The first attempt's own claim could not be saved: it
                     // sent nothing.
-                    Err(SendError::ClaimNotSaved) if !journaled => {
+                    Err(SendError::ClaimNotSaved) if !journaled && !redispatched => {
                         return Err(op_send_error(SendError::Storage, false))
                     }
                     Err(error) => return Err(op_send_error(error, true)),

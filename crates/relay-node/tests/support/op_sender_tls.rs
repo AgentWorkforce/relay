@@ -267,6 +267,10 @@ pub struct GateState {
     pub stale: std::collections::HashSet<String>,
     /// Run when a registration is issued (fault injection).
     pub on_register: Option<Box<dyn FnMut() + Send>>,
+    /// Once a registration is issued, `/v1/dm/conversations` answers this
+    /// listing (a conversation that changed during the renewal).
+    pub conversations_after_register: Option<serde_json::Value>,
+    pub conversations: Option<serde_json::Value>,
     /// Holds each protected send, once it has arrived, until released.
     pub send_hold: Option<std::sync::Arc<SendHold>>,
 }
@@ -325,6 +329,9 @@ impl GateModel {
                     return fail(503, "unavailable");
                 }
                 g.registers += 1;
+                if let Some(listing) = g.conversations_after_register.take() {
+                    g.conversations = Some(listing);
+                }
                 if g.control_down_on_register {
                     g.control_down = true;
                 }
@@ -379,6 +386,9 @@ impl GateModel {
                     "approved_enrollment_ref": body["approved_enrollment_ref"],
                     "runtime_public_key": body["runtime_public_key"],
                 }}))
+            }
+            "/v1/dm/conversations" if g.conversations.is_some() => {
+                ok(g.conversations.clone().unwrap_or_default())
             }
             "/v1/agent/sender-incarnation/outcome" if g.outcome_down => {
                 fail(503, "sender_incarnation_unavailable")

@@ -308,6 +308,16 @@ fn bind_locked(
             super::Refusal::Unauthorized,
         ))) => Err(SendError::Refused(super::Refusal::Unauthorized)),
         Err(EnrollError::Busy) => Err(SendError::Busy),
+        // No usable runtime key (nothing pending was created): an unusable
+        // enrollment, never a pending operation to wait for, and never a
+        // replacement key.
+        Err(EnrollError::State("runtime key is missing"))
+            if states
+                .load(agent)
+                .is_ok_and(|state| state.pending.is_none()) =>
+        {
+            Err(SendError::Unconfigured)
+        }
         Err(EnrollError::Unconfigured | EnrollError::NotApplicable) => Err(SendError::Unconfigured),
         // The renewal stays pending (or another operation is): no protected
         // send until it completes.
@@ -535,6 +545,33 @@ mod tests {
         let protected = admit(dir, "local-1", None).unwrap();
         assert_eq!(protected.mode, Mode::Protected);
         assert!(matches!(admit(dir, "local-1", None), Err(SendError::Busy)));
+    }
+
+    // CORE2DD-9: a bearer to bind but no runtime key (and nothing pending):
+    // an unusable enrollment, with no challenge, enrollment or send, no
+    // pending operation and no replacement key.
+    #[test]
+    fn a_missing_runtime_key_is_an_unusable_enrollment_not_a_pending_one() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let dir = folder.path();
+        let keys = dir.join("op-sender-keys");
+        for entry in std::fs::read_dir(&keys).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let before = seen.lock().unwrap().len();
+        let result = prepare_with(
+            admit(dir, "local-1", Some("k9")).unwrap(),
+            Client::loopback_for_tests(&url, "at_changed"),
+            &Target::Name("w"),
+            "hi",
+            "k9",
+            true,
+        );
+        assert!(matches!(result, Err(SendError::Unconfigured)));
+        assert_eq!(seen.lock().unwrap().len(), before, "no request");
+        assert!(states.load("local-1").unwrap().pending.is_none());
+        assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 0, "no new key");
     }
 
     #[test]

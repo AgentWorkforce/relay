@@ -454,6 +454,8 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
         json!({"text": "protected reply"})
     );
 
+    assert_eq!(claim(), Some(true), "the fresh reply claimed its answer");
+
     // A cached acceptance: the original receipt, no request, and the
     // eligible automatic answer stays unclaimed.
     set_claim(None);
@@ -748,12 +750,26 @@ async fn a_renewed_token_that_cannot_be_bound_is_never_used_to_resend() {
     // incarnation is completed with the new token, and the frozen request
     // is sent once.
     let outcomes = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+    let mark = seen.lock().unwrap().len();
     let sent = socket_send(&h, body, "unbound").await.unwrap();
     assert_eq!(sent["message_id"], "500000000000000002");
     assert_eq!(
         requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
         outcomes + 1,
         "the original outcome first"
+    );
+    // In this order: the outcome lookup, then the binding, then the send.
+    let order: Vec<String> = seen.lock().unwrap()[mark..]
+        .iter()
+        .map(|r| r.path.clone())
+        .filter(|p| p.starts_with("/v1/agent/sender-incarnation/") || p == "/v1/dm")
+        .collect();
+    let at = |path: &str| order.iter().position(|p| p == path);
+    assert!(
+        at("/v1/agent/sender-incarnation/outcome") < at(ENROLL)
+            && at(ENROLL) < at("/v1/dm")
+            && at("/v1/agent/sender-incarnation/outcome").is_some(),
+        "{order:?}"
     );
     let state = sender_state(&private, &agent);
     assert!(state.pending.is_none());
@@ -1274,9 +1290,11 @@ async fn an_invalid_request_never_renews_a_binding() {
         .store
         .update(move |s| record_private_dm_route(s, &agent_id, "abc"))
         .unwrap();
+    let challenges = || requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len();
     let before = (
         requests(&seen, ENROLL, None).len(),
         sender_state(&private, &agent),
+        challenges(),
     );
     let refused = socket_send(
         &h,
@@ -1286,6 +1304,7 @@ async fn an_invalid_request_never_renews_a_binding() {
     .await;
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(requests(&seen, ENROLL, None).len(), before.0, "no renewal");
+    assert_eq!(challenges(), before.2, "no challenge");
     assert_eq!(sender_state(&private, &agent), before.1);
     h.stop().await;
 }
@@ -1440,6 +1459,8 @@ async fn an_accepted_reply_awaiting_renewal_is_recovered_before_destination_chec
         .cloned()
         .expect("accepted");
     // Control stays down: the destination and renewal would both fail now.
+    // The answer is unclaimed again, so any claim by the recovery shows.
+    seed_unclaimed(&h, &agent, "778");
     let (checks, sends, enrolls, claimed) = (
         requests(&seen, "/v1/dm/conversations", None).len(),
         requests(&seen, "/v1/messages/778/replies", None).len(),
@@ -1560,9 +1581,11 @@ async fn an_ordinary_keyed_send_stalled_uploading_says_nothing_was_sent() {
     let file = dir.path().join("note.txt");
     std::fs::write(&file, b"hi").unwrap();
     let release = h.fake.hold("POST /v1/files/upload");
+    // The upload is parked until released, so the deadline can only pass
+    // while it is held; a generous one keeps setup time out of it.
     crate::relay::outbound::send_trace::set_test_deadline(
         "ordinary-upload",
-        Duration::from_millis(400),
+        Duration::from_secs(3),
     );
     let result = socket_send(
         &h,
@@ -1828,12 +1851,18 @@ async fn a_journaled_reply_whose_parent_was_pruned_recovers_its_original() {
     );
     // The outcome becomes known: the original id, with nothing sent.
     known.store(true, std::sync::atomic::Ordering::SeqCst);
+    let lookups = requests(&seen, "/v1/dm/conversations", None).len();
     let recovered = socket_send(&h, body, "pruned").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000055");
     assert_eq!(
         requests(&seen, "/v1/messages/888/replies", None).len(),
         sends,
         "no new send"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        lookups,
+        "no destination lookup"
     );
     assert_eq!(claimed(), None, "no claim");
     h.stop().await;
@@ -3090,5 +3119,302 @@ async fn actual_gate_engine_external_bridge() {
         h.fake.calls("POST", "/v1/dm").is_empty(),
         "never through the ordinary path"
     );
+    h.stop().await;
+}
+
+// MARK: Independent review 6141738562 (CORE2DD at 2dde6cfb)
+
+fn shared_listing(me: &str) -> Value {
+    json!([{
+        "id": format!("dm_{PRIVATE_PAIR}"), "type": "1:1", "unread_count": 0,
+        "participants": [
+            {"agent_id": me, "agent_name": "codex-api"},
+            {"agent_id": ALICE_ID, "agent_name": "alice"},
+            {"agent_id": "agent-carol", "agent_name": "carol"},
+        ],
+    }])
+}
+
+// CORE2DD-1: the first dispatch is accepted and its answer lost, the
+// outcome lookup is refused (401), and after the Gate renewal the second
+// dispatch cannot save its claim. The first POST may have been accepted, so
+// the request is in doubt with the same key, never "nothing was sent"; the
+// same key then recovers the original.
+#[tokio::test]
+async fn a_failed_claim_after_a_gate_renewal_keeps_the_first_dispatch_in_doubt() {
+    use crate::relay::delivery::claim_save_failures;
+    let (h, model, _, _, agent, _fake) = gate_over_https().await;
+    seed_unclaimed(&h, &agent, "4101");
+    let store = h.core.store.path().to_path_buf();
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("cdd1".into());
+        g.expire_on_accept = true;
+        let path = store.clone();
+        g.on_register = Some(Box::new(move || claim_save_failures::arm(&path, true)));
+    }
+    let body = json!({"to": "alice", "text": "cdd1"});
+    let doubt = socket_send(&h, body.clone(), "cdd1")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(!doubt.message.contains("nothing was sent"));
+    assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal");
+    claim_save_failures::arm(&store, false);
+    model.state.lock().unwrap().on_register = None;
+    let original = model
+        .state
+        .lock()
+        .unwrap()
+        .accepted
+        .get("cdd1")
+        .cloned()
+        .expect("accepted");
+    let recovered = socket_send(&h, body, "cdd1").await.unwrap();
+    assert_eq!(recovered["message_id"], original.as_str());
+    assert_eq!(model.state.lock().unwrap().accepted.len(), 2, "warm + one");
+    h.stop().await;
+}
+
+// CORE2DD-2: a reply refused (401) on its first send; the conversation
+// gains a third participant during the Gate renewal. It is never resent:
+// with the renewed credential the parent is no longer private, so only its
+// original outcome is asked (none: in doubt with the same key).
+#[tokio::test]
+async fn a_reply_resent_after_a_gate_renewal_rechecks_its_destination() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "892"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "892");
+    swap_in_unbound_token(&h, &model, "rg_codex-api_cdd2");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.expire_after_binding = true;
+        g.conversations_after_register = Some(shared_listing(&agent));
+    }
+    let body = json!({"to": "alice", "text": "cdd2", "reply_to": "892"});
+    let doubt = socket_send(&h, body, "cdd2").await.expect_err("not resent");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal");
+    assert_eq!(
+        requests(&seen, "/v1/messages/892/replies", Some("cdd2")).len(),
+        1,
+        "the refused send only: no resend"
+    );
+    assert!(model.state.lock().unwrap().accepted.get("cdd2").is_none());
+    h.stop().await;
+}
+
+// CORE2DD-3: the pre-lock hint missed a same-key operation that was
+// journaled and accepted (as when another request with that key raced this
+// one). A destination refusal is then checked under the lock: the original
+// result is returned, never a definitive refusal or a second send. A fresh
+// key is still refused.
+#[tokio::test]
+async fn a_keyed_destination_refusal_rechecks_the_journal_under_the_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use support::op_sender_tls as tls;
+    let shared = Arc::new(AtomicBool::new(false));
+    let sh = shared.clone();
+    let me_id: Arc<Mutex<String>> = Arc::default();
+    let mi = me_id.clone();
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/messages/893/replies" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000068", "message": {"id": "500000000000000068"}}})
+                    .to_string(),
+            )),
+            "/v1/dm/conversations" if sh.load(SeqCst) => {
+                tls::ok(shared_listing(&mi.lock().unwrap()))
+            }
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    *me_id.lock().unwrap() = agent_id.clone();
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &agent, "893"))
+        .unwrap();
+    seed_unclaimed(&h, &agent_id, "893");
+    let body = json!({"to": "alice", "text": "raced", "reply_to": "893"});
+    let first = socket_send(&h, body.clone(), "raced").await.unwrap();
+    assert_eq!(first["message_id"], "500000000000000068");
+    shared.store(true, SeqCst);
+    let _absent = crate::relay::outbound::ForcedAbsentHint::new("raced");
+    let again = socket_send(&h, body.clone(), "raced").await.unwrap();
+    assert_eq!(again["message_id"], "500000000000000068");
+    assert_eq!(
+        requests(&seen, "/v1/messages/893/replies", None).len(),
+        1,
+        "no second send"
+    );
+    assert_eq!(
+        code(socket_send(&h, body, "fresh-893").await),
+        (409, "reply_target_not_direct".into())
+    );
+    h.stop().await;
+}
+
+// CORE2DD-4: a reply whose first attempt had no eligible automatic answer
+// (none queued, no automatic policy) fixes "none". An answer for that
+// parent queued before the retry is not the operation's: the retry sends
+// and leaves it unclaimed.
+#[tokio::test]
+async fn a_reply_with_no_eligible_answer_at_first_claims_none_on_retry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use support::op_sender_tls as tls;
+    let (sends, outcome) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (sn, oc) = (sends.clone(), outcome.clone());
+    let (h, agent_id, _, _, _fake) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            // The first send's answer is lost; a resend is answered.
+            "/v1/messages/894/replies" => (sn.fetch_add(1, SeqCst) > 0).then(|| {
+                (
+                    201,
+                    json!({"ok": true, "data": {"id": "500000000000000069", "message": {"id": "500000000000000069"}}})
+                        .to_string(),
+                )
+            }),
+            "/v1/agent/sender-incarnation/outcome" if !oc.load(SeqCst) => {
+                tls::fail(503, "sender_incarnation_unavailable")
+            }
+            "/v1/agent/sender-incarnation/outcome" => tls::ok(json!({"status": "missing"})),
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &agent, "894"))
+        .unwrap();
+    let body = json!({"to": "alice", "text": "late", "reply_to": "894"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "late").await),
+        (504, "send_in_doubt".into())
+    );
+    seed_unclaimed(&h, &agent_id, "894");
+    outcome.store(true, SeqCst);
+    let sent = socket_send(&h, body, "late").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000069");
+    assert_eq!(claim_of(&h, "894"), None, "the later answer is not claimed");
+    h.stop().await;
+}
+
+// CORE2DD-8: a Gate agent's channel-thread reply waits for a running
+// renewal (the renewal lock) and sends with the token read under it, never
+// one read before the renewal.
+#[tokio::test]
+async fn a_gate_channel_thread_reply_uses_the_token_current_under_the_renewal_lock() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let agent_id = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    // A thread parent that exists at the fake.
+    let parent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "parent"}),
+        )
+        .await
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let route = crate::relay::outbound::channels::thread_route("swarm", &parent);
+    h.core
+        .store
+        .update(move |s| {
+            s.reply_routes
+                .get_or_insert_with(Vec::new)
+                .push(crate::relay::store::ReplyRoute {
+                    agent_id,
+                    message_id: route,
+                    ..Default::default()
+                });
+        })
+        .unwrap();
+    let stale = gate_token_of(&h);
+    let lock = h.core.gate_locks.get("codex-api").lock_owned().await;
+    let hr = &h;
+    let renew = async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let renewal = hr
+            .core
+            .renew_gate_locked(
+                "codex-api",
+                Some(&crate::relay::workspace::Secret::new(stale)),
+            )
+            .await;
+        drop(lock);
+        renewal
+    };
+    let reply = h.call(
+        IN_CODEX,
+        "POST",
+        "/send",
+        json!({"channel": "swarm", "thread_id": parent, "text": "after renewal"}),
+    );
+    let (sent, renewal) = tokio::join!(reply, renew);
+    assert_eq!(renewal, crate::relay::agents::Renewal::Renewed);
+    assert!(sent.is_ok(), "{sent:?}");
+    let renewed = gate_token_of(&h);
+    let calls = h
+        .fake
+        .calls("POST", &format!("/v1/messages/{parent}/replies"));
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .authorization
+            .as_deref()
+            .is_some_and(|a| a.ends_with(&renewed)),
+        "sent with the renewed token"
+    );
+    h.stop().await;
+}
+
+// cubic 4762068605: an operation that fixed no eligible answer touches no
+// claim state, so a claim store that cannot be saved never stops it.
+#[tokio::test]
+async fn a_send_with_no_answer_to_claim_needs_no_claim_save() {
+    use crate::relay::delivery::claim_save_failures;
+    let (h, _, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000070", "message": {"id": "500000000000000070"}}})
+                    .to_string(),
+            )),
+            _ => support::op_sender_tls::enrollment(r),
+        }),
+    )
+    .await;
+    let store = h.core.store.path().to_path_buf();
+    claim_save_failures::arm(&store, true);
+    let sent = socket_send(&h, json!({"to": "alice", "text": "no answer"}), "unowed").await;
+    claim_save_failures::arm(&store, false);
+    assert_eq!(sent.unwrap()["message_id"], "500000000000000070");
+    assert_eq!(requests(&seen, "/v1/dm", Some("unowed")).len(), 1);
     h.stop().await;
 }

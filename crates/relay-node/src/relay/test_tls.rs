@@ -41,7 +41,8 @@ impl Drop for Registration {
 }
 
 /// Clients for exactly `origin` trust `ca_der` (and only it) while the
-/// returned registration lives.
+/// returned registration lives. Dropping it affects only clients built
+/// afterwards: a client already built keeps the configuration it copied.
 pub fn trust(origin: &str, ca_der: &[u8]) -> Registration {
     let mut roots = rustls::RootCertStore::empty();
     roots
