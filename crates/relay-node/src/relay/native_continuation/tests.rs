@@ -100,7 +100,7 @@ impl Injector for Native {
         if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {
             return InjectOutcome::Delivered;
         }
-        panic!("an owner-native delivery must not fall back to peer input")
+        panic!("unexpected peer input for fixture message {message_id}")
     }
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
         None
@@ -784,6 +784,8 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     }
 
     if opt_out {
+        // The background drain may route the later message as soon as the original fails.
+        *native.allowed_peer.lock().unwrap() = Some(later_message);
         core.store
             .update(|store| store.mobile_native_continuation = Some(false))
             .unwrap();
@@ -807,9 +809,7 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
         assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
     }
 
-    if opt_out {
-        *native.allowed_peer.lock().unwrap() = Some(later_message);
-    } else {
+    if !opt_out {
         native.refuse.store(false, Ordering::SeqCst);
     }
     let expected = if opt_out { "acked" } else { "settled" };
