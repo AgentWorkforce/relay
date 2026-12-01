@@ -1048,6 +1048,7 @@ mod tests {
             challenge: None,
             signature: None,
             retired: false,
+            terminal: false,
         });
         write(&state);
         let prepared = |states: &SenderStates| {
