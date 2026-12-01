@@ -310,6 +310,13 @@ impl KeyStore {
         Ok(self.dir.join(format!("{}.pkcs8", local_id(agent_id)?)))
     }
 
+    /// Makes whatever key entries are visible durable (see
+    /// `SenderStates::settle`). A missing directory has nothing to settle.
+    pub fn settle(&self) -> Result<(), ProofError> {
+        settle_dir(&self.dir, self.sync)
+            .map_err(|_| ProofError::Key("runtime key could not be made durable"))
+    }
+
     /// The actor's key, if one was created.
     pub fn load(&self, agent_id: &str) -> Result<Option<RuntimeKey>, ProofError> {
         match std::fs::read(self.path(agent_id)?) {
@@ -335,28 +342,45 @@ impl KeyStore {
         match std::fs::remove_file(self.path(agent_id)?) {
             Ok(()) => (self.sync)(&self.dir)
                 .map_err(|_| ProofError::Key("runtime key removal could not be made durable")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // Already gone, perhaps by an earlier call whose directory sync
+            // failed: sync again so the removal is durable before success.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                settle_dir(&self.dir, self.sync)
+                    .map_err(|_| ProofError::Key("runtime key removal could not be made durable"))
+            }
             Err(_) => Err(ProofError::Key("runtime key could not be removed")),
         }
     }
 }
 
-/// Creates the private directory durably: a newly made directory is synced
-/// into its parent, and it is kept at 0700.
+/// Creates the private directory durably and keeps it 0700. Its entry in the
+/// parent is synced every time, not only when this call created it: a
+/// previous creation whose parent sync failed is visible but not durable,
+/// and a retry must repair it rather than trust that it exists.
 pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
-    let created = !dir.exists();
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    if created {
-        if let Some(parent) = dir.parent() {
-            sync(parent)?;
-        }
+    if let Some(parent) = dir.parent() {
+        sync(parent)?;
     }
     Ok(())
+}
+
+/// Makes `dir`'s visible entries, and its own entry in its parent, durable.
+/// Nothing to do when `dir` does not exist.
+pub(crate) fn settle_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    sync(dir)?;
+    match dir.parent() {
+        Some(parent) => sync(parent),
+        None => Ok(()),
+    }
 }
 
 /// Creates `path` with mode 0600 inside a 0700 `dir`, refusing to replace an

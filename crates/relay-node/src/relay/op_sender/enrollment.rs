@@ -190,6 +190,15 @@ impl SenderStates {
         Ok(self.dir.join(format!("{}.json", local_id(agent)?)))
     }
 
+    /// Makes whatever state entries are visible durable. A rename whose
+    /// directory sync failed is still visible to the next reader in this
+    /// process; settling first means no call ever acts on state a crash
+    /// could still roll back.
+    fn settle(&self) -> Result<(), EnrollError> {
+        super::settle_dir(&self.dir, self.sync)
+            .map_err(|_| EnrollError::State("OP sender state could not be made durable"))
+    }
+
     pub fn load(&self, agent: &str) -> Result<SenderState, EnrollError> {
         match std::fs::read(self.path(agent)?) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -256,6 +265,10 @@ pub fn run(
     transport: &dyn EnrollmentTransport,
 ) -> Result<Option<Incarnation>, EnrollError> {
     let owner = states.lock(agent)?;
+    // Before anything read here can lead to a network call: an earlier save
+    // whose directory sync failed may be visible but not yet durable.
+    states.settle()?;
+    keys.settle()?;
     let mut state = states.load(agent)?;
     let mut pending = match state.pending.clone() {
         Some(pending) if pending.operation == operation => pending,
@@ -638,11 +651,25 @@ mod tests {
 
     thread_local! {
         static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Directory syncs still allowed before `FAIL_SYNC` takes effect.
+        static SYNCS_BEFORE_FAILING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// Fails syncs of exactly this directory name, whatever `FAIL_SYNC` says.
+        static FAIL_DIR: RefCell<Option<&'static str>> = const { RefCell::new(None) };
     }
 
     fn flaky_sync(dir: &Path) -> std::io::Result<()> {
+        let named = FAIL_DIR.with(|f| *f.borrow());
+        if let Some(name) = named {
+            if dir.file_name().is_some_and(|n| n == name) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+        }
         if FAIL_SYNC.with(std::cell::Cell::get) {
-            return Err(std::io::Error::other("injected directory sync failure"));
+            let allowed = SYNCS_BEFORE_FAILING.with(std::cell::Cell::get);
+            if allowed == 0 {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            SYNCS_BEFORE_FAILING.with(|n| n.set(allowed - 1));
         }
         crate::relay::op_sender::sync_dir(dir)
     }
@@ -689,6 +716,81 @@ mod tests {
             .borrow()
             .iter()
             .all(|c| c.enrollment_request_id == first_id));
+    }
+
+    #[test]
+    fn a_retry_never_acts_on_a_rename_whose_directory_sync_failed() {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), flaky_sync);
+        let keys = KeyStore::with_sync(folder.path(), flaky_sync);
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        // Each state save makes three directory syncs: the private dir's
+        // parent, the temp file's dir, and the dir after the rename. The
+        // challenge save completes (3), the signature save syncs parent and
+        // temp (2 more) and renames, then the sync after that rename fails:
+        // the signed request is visible but not durable, and nothing was sent.
+        *engine.during_challenge.borrow_mut() = Some(Box::new(|| {
+            SYNCS_BEFORE_FAILING.with(|n| n.set(5));
+            FAIL_SYNC.with(|f| f.set(true));
+        }));
+        assert!(run(&states, &keys, AGENT, Operation::Enroll, &engine).is_err());
+        let pending = states.load(AGENT).unwrap().pending.unwrap();
+        assert!(pending.signature.is_some());
+        assert!(engine.enrolls.borrow().is_empty());
+        // Retry with only the state directory's sync still failing (the lock
+        // and its parent sync succeed): the visible signed request must be
+        // settled before use, so it must not enroll.
+        FAIL_SYNC.with(|f| f.set(false));
+        FAIL_DIR.with(|f| *f.borrow_mut() = Some("op-sender-state"));
+        assert!(matches!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::State(_))
+        ));
+        assert!(engine.enrolls.borrow().is_empty());
+        assert_eq!(engine.challenges.borrow().len(), 1);
+        FAIL_DIR.with(|f| *f.borrow_mut() = None);
+        // Healthy again: settles, then resumes the same request.
+        FAIL_SYNC.with(|f| f.set(false));
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        assert_eq!(engine.enrolls.borrow().len(), 1);
+        assert_eq!(engine.challenges.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_key_entry_whose_sync_failed_is_settled_before_it_is_used() {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), flaky_sync);
+        let keys = KeyStore::with_sync(folder.path(), flaky_sync);
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        // First key: dir created (parent sync) and file written, then the
+        // key directory's sync fails. The key file is visible but not durable.
+        SYNCS_BEFORE_FAILING.with(|n| n.set(1));
+        FAIL_SYNC.with(|f| f.set(true));
+        assert!(keys.create(AGENT).is_err());
+        assert!(
+            keys.load(AGENT).unwrap().is_some(),
+            "visible after the failed sync"
+        );
+        // A run while storage still fails never reaches the Engine with it.
+        let engine = FakeEngine::default();
+        assert!(run(&states, &keys, AGENT, Operation::Enroll, &engine).is_err());
+        assert!(engine.challenges.borrow().is_empty());
+        FAIL_SYNC.with(|f| f.set(false));
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        // Removing an already-missing key still syncs before reporting success.
+        keys.remove(AGENT).unwrap();
+        FAIL_SYNC.with(|f| f.set(true));
+        assert!(
+            keys.remove(AGENT).is_err(),
+            "not-found removal must sync too"
+        );
+        FAIL_SYNC.with(|f| f.set(false));
+        keys.remove(AGENT).unwrap();
     }
 
     #[test]
