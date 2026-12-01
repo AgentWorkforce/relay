@@ -47,6 +47,9 @@ pub struct Incarnation {
     pub agent_id: String,
     pub approved_enrollment_ref: String,
     pub runtime_public_key: String,
+    /// The Engine confirmed this incarnation retired (a `retire` answer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,9 +111,22 @@ pub enum TransportError {
     Unavailable,
     /// The challenge expired before enrollment. Surfaced, never papered over.
     ChallengeExpired,
-    /// The Engine refused, with its error code (`sender_enrollment_conflict`,
-    /// `sender_incarnation_stale`, …).
-    Refused(String),
+    /// The Engine refused. Only a fixed local category is kept; upstream
+    /// error text never reaches Core's errors or logs.
+    Refused(Refusal),
+}
+
+/// The documented refusals, mapped from the Engine's error codes. Anything
+/// unknown or malformed is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Stale,
+    Invalid,
+    EnrollmentConflict,
+    IdempotencyReused,
+    OriginalUnavailable,
+    Unauthorized,
+    Other,
 }
 
 /// `POST /v1/agent/sender-incarnation/challenge` and `/enroll`, through
@@ -199,7 +215,7 @@ impl SenderStates {
     /// directory sync failed is still visible to the next reader in this
     /// process; settling first means no call ever acts on state a crash
     /// could still roll back.
-    fn settle(&self) -> Result<(), EnrollError> {
+    pub fn settle(&self) -> Result<(), EnrollError> {
         super::settle_dir(&self.dir, self.sync)
             .map_err(|_| EnrollError::State("OP sender state could not be made durable"))
     }
@@ -380,6 +396,17 @@ pub fn run(
         // Renewal preserves the incarnation; a different one is not adopted.
         return Err(EnrollError::Mismatch("renewal changed the incarnation"));
     }
+    if operation == Operation::Retire
+        && (!issued.retired || Some(&issued.id) != pending.expected_current_id.as_ref())
+    {
+        // Only an explicit retirement of exactly this incarnation is confirmed.
+        return Err(EnrollError::Mismatch("retirement not confirmed"));
+    }
+    if operation != Operation::Retire && issued.retired {
+        return Err(EnrollError::Mismatch(
+            "an issued incarnation is already retired",
+        ));
+    }
     if operation == Operation::Retire {
         // Record the confirmed retirement before touching the key, so neither
         // a failed unlink nor a crash forgets it.
@@ -468,6 +495,7 @@ mod tests {
                 agent_id: "300000000000000001".into(),
                 approved_enrollment_ref: request.request.approved_enrollment_ref.clone(),
                 runtime_public_key: request.request.runtime_public_key.clone(),
+                retired: request.request.operation == Operation::Retire,
             };
             match *self.lie.borrow() {
                 Some("actor") => issued.agent_id = "300000000000000009".into(),
