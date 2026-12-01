@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: a spawn node can advertise how much of each harness's subscription this computer's login has left, so an agent choosing where to spawn can pass over a computer whose Claude or Codex plan is used up and pick one with room. The host supplies the readings through a new plugin, `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`); the core reads no credential and calls no vendor. Each heartbeat puts the harness's latest reading under `metadata.live.usage` of its `spawn:<harness>` capability: each limit window's percent used and reset time, the fullest window (`used_percent`), whether one window is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque account id (never an email address) and when it was read. A window whose reset has passed counts as unused. A failed reading says so in `error`, and a harness with no reading carries no `usage`, so unknown is never advertised as unused. Readings are bounded (six windows, short labels) to keep heartbeats small. A new spawn setting, `spawn_share_usage` (on unless turned off; an agent may turn it off, only the person turns it on), stops it: with it off no reading is asked for or sent. Without the plugin nothing changes.
 
+### Added
+
+- `agent-relay-node`: the bridge's `messages.send` accepts an optional `files` list (absolute local paths, at most 5, each at most 25 MB) and uploads them as you before sending, so the desktop Chat page can attach screenshots and files to a direct message. Links are followed and judged by where they lead; directories and anything in Agent Relay's own data are refused, and files cannot ride on a reply. Files of a message Relaycast refuses are deleted again. Clients that omit `files` send as before.
+
 ### Fixed
 
 - `agent-relay-node`: Copilot and Cursor hooks installed by Agent Relay Desktop Dev now use the Dev core's session socket and private provider configuration. They stay disconnected when that core is unavailable.
