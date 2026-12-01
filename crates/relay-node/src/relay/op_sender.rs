@@ -265,15 +265,44 @@ pub(crate) fn local_id(agent_id: &str) -> Result<&str, ProofError> {
         .ok_or(ProofError::InvalidField("agent_id"))
 }
 
+/// Makes a directory entry change (create, rename, remove) durable: fsync of
+/// the containing directory. Replaceable in tests to inject failures.
+pub type SyncDir = fn(&Path) -> std::io::Result<()>;
+
+/// The real directory sync. Where it cannot be done, the persistence
+/// guarantee is refused rather than assumed.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "directory sync is unsupported here",
+        ))
+    }
+}
+
 /// Runtime keys by Core-local actor id, in the core's private directory.
+/// Callers outside `enrollment::run` must hold the actor's lock
+/// (`SenderStates::lock`).
 pub struct KeyStore {
     dir: PathBuf,
+    sync: SyncDir,
 }
 
 impl KeyStore {
     pub fn new(private_dir: &Path) -> KeyStore {
+        KeyStore::with_sync(private_dir, sync_dir)
+    }
+
+    pub fn with_sync(private_dir: &Path, sync: SyncDir) -> KeyStore {
         KeyStore {
             dir: private_dir.join("op-sender-keys"),
+            sync,
         }
     }
 
@@ -290,38 +319,62 @@ impl KeyStore {
         }
     }
 
-    /// A fresh key for an explicit enrollment or replacement. An existing key
-    /// is never overwritten here: replacement retires it first (`remove`).
+    /// A fresh key for an explicit enrollment or replacement, durable (file
+    /// and directory entry) before it is returned. An existing key is never
+    /// overwritten here: replacement retires it first (`remove`).
     pub fn create(&self, agent_id: &str) -> Result<RuntimeKey, ProofError> {
         let path = self.path(agent_id)?;
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| ProofError::Key("runtime key could not be created"))?;
-        write_private(&self.dir, &path, pkcs8.as_ref())?;
+        write_private(&self.dir, &path, pkcs8.as_ref(), self.sync)?;
         RuntimeKey::from_pkcs8(pkcs8.as_ref())
     }
 
-    /// Drops the actor's key on unregister, replacement or takeover.
+    /// Drops the actor's key on unregister, replacement or takeover, durably.
     pub fn remove(&self, agent_id: &str) -> Result<(), ProofError> {
         match std::fs::remove_file(self.path(agent_id)?) {
-            Ok(()) => Ok(()),
+            Ok(()) => (self.sync)(&self.dir)
+                .map_err(|_| ProofError::Key("runtime key removal could not be made durable")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(ProofError::Key("runtime key could not be removed")),
         }
     }
 }
 
-/// Creates `path` with mode 0600 inside a 0700 `dir`; refuses to replace an
-/// existing file.
-pub(crate) fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), ProofError> {
+/// Creates the private directory durably: a newly made directory is synced
+/// into its parent, and it is kept at 0700.
+pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
+    let created = !dir.exists();
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if created {
+        if let Some(parent) = dir.parent() {
+            sync(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Creates `path` with mode 0600 inside a 0700 `dir`, refusing to replace an
+/// existing file, and makes both the bytes and the directory entry durable
+/// before returning.
+pub(crate) fn write_private(
+    dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+    sync: SyncDir,
+) -> Result<(), ProofError> {
     use std::io::Write as _;
-    std::fs::create_dir_all(dir)
-        .map_err(|_| ProofError::Key("key directory could not be created"))?;
+    private_dir(dir, sync).map_err(|_| ProofError::Key("key directory could not be created"))?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
     let mut file = options
@@ -329,7 +382,8 @@ pub(crate) fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(),
         .map_err(|_| ProofError::Key("runtime key already exists or could not be saved"))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|_| ProofError::Key("runtime key could not be saved"))
+        .map_err(|_| ProofError::Key("runtime key could not be saved"))?;
+    sync(dir).map_err(|_| ProofError::Key("runtime key could not be made durable"))
 }
 
 #[cfg(test)]
