@@ -3342,6 +3342,12 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
     }
     assert!(h.fake.calls("POST", "/v1/files/upload").is_empty());
     assert!(h.fake.calls("POST", "/v1/messages/123/replies").is_empty());
+    assert!(
+        h.fake
+            .calls("POST", "/v1/channels/general/messages")
+            .is_empty(),
+        "no ordinary channel post"
+    );
     // Opting out restores ordinary messaging for new operations.
     agent_relay_node::relay::op_sender::SenderStates::new(&private)
         .set_approved_ref(&agent_id, None)

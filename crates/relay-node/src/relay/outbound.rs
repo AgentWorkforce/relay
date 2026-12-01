@@ -429,6 +429,15 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
     )
 }
 
+/// Tests only: keys whose pre-lock journal hint says "journaled" whatever the
+/// journal holds.
+#[cfg(test)]
+pub(crate) static FORCED_JOURNAL_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A Gate sender's renewal lock, held for one `/send` and shared with the
+/// blocking work it starts (None for a workspace-key agent).
+type RenewalGuard = Arc<Option<tokio::sync::OwnedMutexGuard<()>>>;
+
 /// How a protected `/send` is admitted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admit {
@@ -524,10 +533,14 @@ impl Outbound {
         non_direct_reply: bool,
         idempotency_key: Option<&str>,
         mode: Admit,
+        renewals: &RenewalGuard,
     ) -> Result<
         (
             Option<crate::relay::op_sender::hook::ProtectedOp>,
             Option<crate::relay::op_sender::hook::Admission>,
+            // The key names an operation journaled before this call (lock-
+            // held), whether or not an operation is returned.
+            bool,
         ),
         (OutboundError, bool),
     > {
@@ -535,7 +548,7 @@ impl Outbound {
         use crate::relay::op_sender::http::SendError;
         use crate::relay::op_sender::Refusal;
         let Some(dir) = self.core.store.path().parent().map(Path::to_path_buf) else {
-            return Ok((None, None));
+            return Ok((None, None, false));
         };
         // 0 name, 1 address, 2 reply; resolved inside the blocking task.
         let target = match (reply_to, endpoint) {
@@ -558,7 +571,9 @@ impl Outbound {
             idempotency_key.map(str::to_string),
         );
         let plain = |error: OutboundError| (error, false);
+        let renewals = renewals.clone();
         tokio::task::spawn_blocking(move || {
+            let _renewals = renewals;
             // Until the lock-held lookup says otherwise, a keyed request may
             // be the retry of an operation already sent: no promise that
             // nothing was sent.
@@ -568,8 +583,16 @@ impl Outbound {
                 return match mode {
                     Admit::Recover => Err(plain(not_delivered())),
                     // Nothing journaled to recover: the normal path decides.
-                    Admit::Peek => Ok((None, None)),
-                    Admit::New => Ok((None, Some(admission))),
+                    Admit::Peek => Ok((None, None, false)),
+                    Admit::New => Ok((None, Some(admission), false)),
+                };
+            }
+            // A recovery or peek never prepares a fresh operation: without a
+            // lock-held journal entry, nothing may be journaled from a hint.
+            if mode != Admit::New && !admission.journaled {
+                return match mode {
+                    Admit::Peek => Ok((None, None, false)),
+                    _ => Err(plain(not_delivered())),
                 };
             }
             if unsupported {
@@ -604,19 +627,20 @@ impl Outbound {
                     (op_send_error(error, journaled), refused)
                 })?;
             match mode {
-                Admit::New => Ok((Some(op), None)),
+                Admit::New => Ok((Some(op), None, journaled)),
                 // Only an operation journaled before this call may be
                 // recovered without its parent's current route.
                 Admit::Recover => match op.recovery_only() {
-                    Some(op) => Ok((Some(op), None)),
+                    Some(op) => Ok((Some(op), None, true)),
                     None => Err(plain(not_delivered())),
                 },
                 // Kept only when it answers without sending; otherwise the
-                // lock is released and the normal checks run.
+                // lock is released and the normal checks run, knowing an
+                // earlier attempt exists.
                 Admit::Peek if op.answers_without_sending() => {
-                    Ok((op.recovery_only(), None))
+                    Ok((op.recovery_only(), None, true))
                 }
-                Admit::Peek => Ok((None, None)),
+                Admit::Peek => Ok((None, None, true)),
             }
         })
         .await
@@ -633,6 +657,16 @@ impl Outbound {
         else {
             return false;
         };
+        // Tests only: a hint that is wrong (as after a transient lookup error).
+        #[cfg(test)]
+        if FORCED_JOURNAL_HINTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == key)
+        {
+            return true;
+        }
         crate::relay::op_sender::journal::Outbox::new(&dir)
             .has_entry(&registration.agent_id, key)
             .unwrap_or(true)
@@ -1492,7 +1526,10 @@ impl Outbound {
         // through the uploads and the send: a renewal revokes the token it
         // replaces, and a send refused with that one would leave a claimed
         // automatic answer unsent. A workspace-key agent takes no lock.
-        let _renewals = match &registration.gate {
+        // Shared with any blocking preparation or dispatch this send starts:
+        // a cancelled or timed-out request cannot release the lock while that
+        // work, which may still use the token, runs on.
+        let renewals: RenewalGuard = Arc::new(match &registration.gate {
             Some(_) => Some(
                 self.core
                     .gate_locks
@@ -1501,7 +1538,7 @@ impl Outbound {
                     .await,
             ),
             None => None,
-        };
+        });
         // The sender may be an alias, with a token of its own. Read after
         // the lock wait: only while the name is still this session's agent,
         // never another session that took the name up meanwhile.
@@ -1532,12 +1569,16 @@ impl Outbound {
         // network destination check, which decides only sends that may go
         // out (relay#2331). Decided under the actor lock.
         let mut early_op = None;
+        // A dropped peek of a journaled key: an earlier attempt may have
+        // been accepted, so a destination refusal of this attempt must not
+        // promise that nothing was sent.
+        let mut retry_of_journaled = false;
         if !recovery_only {
             if let (Some((parent, _)), true) = (
                 &reply_to,
                 self.journaled_key(&registration, idempotency_key.as_deref()),
             ) {
-                let (op, _) = self
+                let (op, _, journaled) = self
                     .admit_op_sender_renewable(
                         &registration,
                         &token,
@@ -1550,12 +1591,15 @@ impl Outbound {
                         false,
                         idempotency_key.as_deref(),
                         Admit::Peek,
+                        &renewals,
                     )
                     .await
                     .map_err(|(error, _)| error)?;
                 if op.is_some() {
                     recovery_only = true;
                     early_op = op;
+                } else {
+                    retry_of_journaled = journaled;
                 }
             }
         }
@@ -1564,7 +1608,16 @@ impl Outbound {
             _ if recovery_only => None,
             (Some((_, route)), Some(endpoint)) => {
                 use crate::relay::store::ReplyBinding;
-                let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let refuse = |code: &str, why: &str| {
+                    if retry_of_journaled {
+                        Err(op_send_error(
+                            crate::relay::op_sender::http::SendError::InDoubt,
+                            true,
+                        ))
+                    } else {
+                        Err(OutboundError::new(409, code, why))
+                    }
+                };
                 let verified_direct = match route.binding(endpoint) {
                     ReplyBinding::Mismatched => {
                         return refuse(
@@ -1752,6 +1805,7 @@ impl Outbound {
         // deterministic check included) so the claim below follows a
         // recoverable operation, never a local refusal.
         let admit = |token: Secret| {
+            let renewals = &renewals;
             let (registration, channel, endpoint, reply_to) =
                 (&registration, &channel, &endpoint, &reply_to);
             let (paths, owner_approval, idempotency_key) =
@@ -1773,6 +1827,7 @@ impl Outbound {
                     } else {
                         Admit::New
                     },
+                    renewals,
                 )
                 .await
             }
@@ -1780,7 +1835,7 @@ impl Outbound {
         let (protected_op, _ordinary_admission) = match early_op.take() {
             Some(op) => (Some(op), None),
             None => match admit(token.clone()).await {
-                Ok(admitted) => admitted,
+                Ok((op, admission, _)) => (op, admission),
                 // relaygate refused the gate agent's bearer while binding it to
                 // the runtime: nothing of this operation went out with it. Renew
                 // the registration once (under the lock held above) and admit
@@ -1796,7 +1851,9 @@ impl Outbound {
                     }
                     registration_renewed = true;
                     token = gate_token()?;
-                    admit(token.clone()).await.map_err(|(error, _)| error)?
+                    let (op, admission, _) =
+                        admit(token.clone()).await.map_err(|(error, _)| error)?;
+                    (op, admission)
                 }
                 Err((error, _)) => return Err(error),
             },
@@ -1818,7 +1875,9 @@ impl Outbound {
         // A protected send already answered from the journal takes no new
         // side effect: no automatic-answer claim.
         let answered = protected_op.as_ref().is_some_and(|op| op.completed());
-        if let (Some(endpoint), false) = (&endpoint, answered || recovery_only) {
+        // Only a fresh operation claims: a journaled one's earlier attempt
+        // already did, and claiming again could take a newer answer.
+        if let (Some(endpoint), false) = (&endpoint, answered || recovery_only || journaled) {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
                 .map_err(|error| {
@@ -1902,10 +1961,16 @@ impl Outbound {
                 // failure that is not a definite answer is in doubt, and the
                 // same key recovers it.
                 let in_doubt = || op_send_error(SendError::InDoubt, true);
-                let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| async move {
-                    tokio::task::spawn_blocking(move || op.dispatch())
+                let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| {
+                    let renewals = renewals.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let _renewals = renewals;
+                            op.dispatch()
+                        })
                         .await
                         .map_err(|_| in_doubt())
+                    }
                 };
                 let mut result = dispatch(op).await?;
                 // relaygate refused the gate agent's bearer (401, on the send
@@ -1933,7 +1998,7 @@ impl Outbound {
                     token = gate_token().map_err(|_| in_doubt())?;
                     // A recovery stays one: re-admitted as such, it can only
                     // learn the original outcome, never send.
-                    let (again, _) = self
+                    let (again, _, _) = self
                         .admit_op_sender_renewable(
                             registration,
                             &token,
@@ -1950,6 +2015,7 @@ impl Outbound {
                             } else {
                                 Admit::New
                             },
+                            &renewals,
                         )
                         .await
                         .map_err(|_| in_doubt())?;

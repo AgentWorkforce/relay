@@ -96,17 +96,23 @@ pub fn admit_with_sync(
     let keys = KeyStore::with_sync(private_dir, sync);
     let outbox = Outbox::with_sync(private_dir, sync);
     let decide = |lock: ActorLock| -> Result<Admission, SendError> {
-        // Settle everything read below. A platform without directory sync
-        // (Unsupported) can still send ordinarily, but never in protected
-        // mode, whose guarantees need it; any other failure is an error.
+        // Settle everything the mode decision reads (state, journal). A
+        // platform without directory sync (Unsupported) can still send
+        // ordinarily, but never in protected mode, whose guarantees need it;
+        // any other failure is an error. Runtime keys matter only to a
+        // protected operation, so they are settled only for one: an ordinary
+        // send never depends on them.
         let mut durable = true;
-        for result in [outbox.settle(), states.settle_io(), keys.settle_io()] {
-            match result {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => durable = false,
-                Err(_) => return Err(SendError::Storage),
+        let mut settled = |result: std::io::Result<()>| match result {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                durable = false;
+                Ok(())
             }
-        }
+            Err(_) => Err(SendError::Storage),
+        };
+        settled(outbox.settle())?;
+        settled(states.settle_io())?;
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
         let journaled = match request_key {
             Some(key) => outbox.has_entry(agent, key)?,
@@ -117,8 +123,11 @@ pub fn admit_with_sync(
         } else {
             Mode::Ordinary
         };
-        if mode == Mode::Protected && !durable {
-            return Err(SendError::Storage);
+        if mode == Mode::Protected {
+            settled(keys.settle_io())?;
+            if !durable {
+                return Err(SendError::Storage);
+            }
         }
         Ok(Admission {
             mode,
@@ -149,6 +158,8 @@ pub struct ProtectedOp {
     resume: Option<Resume>,
     /// The key named an operation already journaled before this call.
     journaled: bool,
+    /// Outcome-only only because its own same-family renewal is unfinished.
+    awaits_renewal: bool,
     lock: ActorLock,
 }
 
@@ -225,14 +236,13 @@ pub fn prepare_with(
     {
         bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
     }
-    let resume = (gate
-        && admission.journaled
+    let awaits_renewal = admission.journaled
         && prepared.awaits_same_family_renewal(
             &states
                 .load(&admission.agent)
                 .map_err(|_| SendError::Storage)?,
-        ))
-    .then(|| Resume {
+        );
+    let resume = (gate && awaits_renewal).then(|| Resume {
         private_dir: dir.clone(),
         agent: admission.agent.clone(),
         path,
@@ -245,6 +255,7 @@ pub fn prepare_with(
         prepared,
         resume,
         journaled: admission.journaled,
+        awaits_renewal,
         lock: admission.lock,
     })
 }
@@ -316,14 +327,18 @@ impl ProtectedOp {
 
     /// Answered without sending anything: from the journal, or by the
     /// original outcome alone (`still_bound` false).
+    /// Not one that is outcome-only only while its own same-family renewal
+    /// is unfinished: that one may yet be sent (after the renewal and the
+    /// current destination checks), so it is no recovery.
     pub fn answers_without_sending(&self) -> bool {
-        !matches!(
-            self.prepared,
-            Prepared::Ready {
-                still_bound: true,
-                ..
-            }
-        )
+        !self.awaits_renewal
+            && !matches!(
+                self.prepared,
+                Prepared::Ready {
+                    still_bound: true,
+                    ..
+                }
+            )
     }
 
     /// Already answered from the journal (a recorded acceptance or

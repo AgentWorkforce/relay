@@ -230,6 +230,9 @@ impl Outbound {
         let (channel, thread, text) = thread_reply_fields(fields)?;
         super::send_trace::recipient(&format!("#{channel}"));
         let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        // The session's send budget first, before any blocking OP admission
+        // or disk work, as on the main /send path.
+        self.admit(&session.target.key())?;
         // OP#106: a channel-thread reply is never a protected operation, so
         // an actor in protected mode is refused here; an ordinary one holds
         // its shared admission until the reply is written.
@@ -267,7 +270,6 @@ impl Outbound {
                 "No post in this thread of this channel was delivered to the calling session.",
             ));
         }
-        self.admit(&session.target.key())?;
         super::send_trace::mark(super::send_trace::Stage::Writing);
         let sent = client::reply(&registration.base_url, &token, &thread, &text, key).await;
         super::send_trace::mark(super::send_trace::Stage::Receipt);

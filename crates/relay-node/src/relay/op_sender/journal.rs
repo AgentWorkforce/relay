@@ -334,6 +334,9 @@ impl Outbox {
                 == Some(entry.approved_enrollment_ref.as_str())
             && state.incarnation.as_ref().is_some_and(|i| {
                 i.id == entry.incarnation_id
+                    // Issued (last renewed) under the frozen approval too,
+                    // not merely configured with it again.
+                    && i.approved_enrollment_ref == entry.approved_enrollment_ref
                     && i.workspace_id == entry.intent.workspace_id
                     && i.agent_id == entry.intent.agent_id
             });
@@ -1133,5 +1136,43 @@ mod tests {
         // From the journal from now on: no request.
         assert_eq!(send(&outbox), Err(SendError::Refused(Refusal::Stale)));
         assert_eq!(dms(), 2);
+    }
+
+    #[test]
+    fn an_incarnation_reissued_under_another_approval_is_outcome_only() {
+        // Pending under approval A and incarnation si_1.
+        let (url, _seen, _c) = engine(Arc::new(Mutex::new(true)), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert!(outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-19", &client)
+            .is_err());
+        let prepared = |states: &SenderStates| {
+            let lock = states.lock("local-1").unwrap();
+            match outbox
+                .prepare_locked(
+                    states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "op-19",
+                    &client,
+                    &lock,
+                )
+                .unwrap()
+            {
+                Prepared::Ready { still_bound, .. } => still_bound,
+                Prepared::Done(_) => panic!("still pending"),
+            }
+        };
+        assert!(prepared(&states), "the same authority may resend");
+        // The same incarnation, now issued under approval B, while the
+        // configured approval reads A again: never a resend.
+        let file = folder.path().join("op-sender-state/local-1.json");
+        let mut state = states.load("local-1").unwrap();
+        state.incarnation.as_mut().unwrap().approved_enrollment_ref = "approval-b".into();
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!prepared(&states), "outcome only");
     }
 }

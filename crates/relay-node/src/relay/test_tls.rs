@@ -12,14 +12,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Origin → (the registration that set it, its configuration).
-type Roots = HashMap<String, (u64, Arc<rustls::ClientConfig>)>;
+/// Origin → its live registrations, oldest first: (id, configuration).
+type Roots = HashMap<String, Vec<(u64, Arc<rustls::ClientConfig>)>>;
 
 static ROOTS: Mutex<Option<Roots>> = Mutex::new(None);
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Deregisters its origin when dropped, unless a later registration for
-/// the same origin replaced it (that one is left alone).
+/// Withdraws its own trust when dropped. The most recent live
+/// registration for an origin is the one in force; an older one comes back
+/// into force when a newer one is dropped.
 #[must_use]
 pub struct Registration {
     origin: String,
@@ -29,11 +30,11 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(roots) = ROOTS.lock().unwrap().as_mut() {
-            if roots
-                .get(&self.origin)
-                .is_some_and(|(id, _)| *id == self.id)
-            {
-                roots.remove(&self.origin);
+            if let Some(live) = roots.get_mut(&self.origin) {
+                live.retain(|(id, _)| *id != self.id);
+                if live.is_empty() {
+                    roots.remove(&self.origin);
+                }
             }
         }
     }
@@ -61,7 +62,9 @@ pub fn trust(origin: &str, ca_der: &[u8]) -> Registration {
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
-        .insert(origin.clone(), (id, Arc::new(config)));
+        .entry(origin.clone())
+        .or_default()
+        .push((id, Arc::new(config)));
     Registration { origin, id }
 }
 
@@ -73,7 +76,8 @@ pub(crate) fn for_origin(base_url: &str) -> Option<Arc<rustls::ClientConfig>> {
         .lock()
         .unwrap()
         .as_ref()?
-        .get(&origin)
+        .get(&origin)?
+        .last()
         .map(|(_, config)| config.clone())
 }
 
@@ -86,14 +90,31 @@ fn normalized(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn an_older_registration_never_withdraws_a_newer_one() {
-        let ca: &[u8] = include_bytes!("../../tests/fixtures/op-sender-tls/ca.der");
+    fn each_live_registration_keeps_its_trust_whichever_drops_first() {
+        use std::sync::Arc;
+        let a: &[u8] = include_bytes!("../../tests/fixtures/op-sender-tls/ca.der");
+        let b: &[u8] = include_bytes!("../../tests/fixtures/op-sender-tls/ca-b.der");
         let origin = "https://127.0.0.1:1";
-        let first = super::trust(origin, ca);
-        let second = super::trust(origin, ca);
-        drop(first);
-        assert!(super::for_origin(origin).is_some(), "the newer one stays");
-        drop(second);
+        let same = |left: &Arc<rustls::ClientConfig>, right: &Arc<rustls::ClientConfig>| {
+            Arc::ptr_eq(left, right)
+        };
+        // Older dropped first: the newer stays in force.
+        let older = super::trust(origin, a);
+        let older_config = super::for_origin(origin).unwrap();
+        let newer = super::trust(origin, b);
+        let newer_config = super::for_origin(origin).unwrap();
+        assert!(!same(&older_config, &newer_config));
+        drop(older);
+        assert!(same(&super::for_origin(origin).unwrap(), &newer_config));
+        drop(newer);
+        assert!(super::for_origin(origin).is_none());
+        // Newer dropped first: the older comes back into force.
+        let older = super::trust(origin, a);
+        let older_config = super::for_origin(origin).unwrap();
+        let newer = super::trust(origin, b);
+        drop(newer);
+        assert!(same(&super::for_origin(origin).unwrap(), &older_config));
+        drop(older);
         assert!(super::for_origin(origin).is_none());
     }
 

@@ -39,6 +39,8 @@ pub const B: Identity = Identity {
 
 #[derive(Clone, Debug)]
 pub struct Seen {
+    /// The request line's method.
+    pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -124,11 +126,9 @@ pub fn start_with(identity: &Identity, trusted: Option<&[u8]>, responder: Respon
             if reader.read_line(&mut line).is_err() {
                 continue;
             }
-            let path = line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_string();
+            let mut request_line = line.split_whitespace();
+            let method = request_line.next().unwrap_or_default().to_string();
+            let path = request_line.next().unwrap_or_default().to_string();
             let mut headers = Vec::new();
             loop {
                 let mut h = String::new();
@@ -153,6 +153,7 @@ pub fn start_with(identity: &Identity, trusted: Option<&[u8]>, responder: Respon
                 continue;
             }
             let request = Seen {
+                method,
                 path,
                 headers,
                 body,
@@ -256,6 +257,10 @@ pub struct GateState {
     pub forbid: std::collections::HashSet<String>,
     /// The outcome route is unavailable (503).
     pub outcome_down: bool,
+    /// How long a protected send takes to be answered.
+    pub send_delay: Duration,
+    /// Control goes down as soon as a registration renewal is issued.
+    pub control_down_on_register: bool,
     /// A token stops being accepted as soon as a renewal has bound it.
     pub expire_after_binding: bool,
     /// Keys refused for good (409 `sender_incarnation_stale`).
@@ -284,6 +289,9 @@ impl GateModel {
                     return fail(503, "unavailable");
                 }
                 g.registers += 1;
+                if g.control_down_on_register {
+                    g.control_down = true;
+                }
                 let token = format!("rg_codex-api_renewed_{}", g.registers);
                 g.valid.insert(token.clone());
                 if let Some(hook) = g.on_register.as_mut() {
@@ -354,6 +362,9 @@ impl GateModel {
                 }
                 if g.stale.contains(&key) {
                     return fail(409, "sender_incarnation_stale");
+                }
+                if !g.send_delay.is_zero() {
+                    std::thread::sleep(g.send_delay);
                 }
                 let incarnation = r.header("Relay-Sender-Incarnation").unwrap_or_default();
                 if g.bindings.get(&bearer).map(String::as_str) != Some(incarnation) {

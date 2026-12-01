@@ -2637,6 +2637,9 @@ fn keep_private(directory: &Path) {
 /// through, and the file it is saved to.
 pub struct StoreHandle {
     inner: std::sync::Mutex<HandleState>,
+    /// The store file's path, fixed at open: read without `inner`, so an
+    /// async caller never waits behind a save.
+    path: PathBuf,
     /// Told whenever the store's error changes, for the status snapshot.
     on_error: std::sync::OnceLock<Box<dyn Fn(Option<String>) + Send + Sync>>,
 }
@@ -2676,14 +2679,15 @@ impl StoreHandle {
     /// Where the store file lives; its directory is this core's private
     /// state directory.
     pub fn path(&self) -> PathBuf {
-        self.inner.lock().unwrap().file.path().to_path_buf()
+        self.path.clone()
     }
 
     /// Loads (and if need be migrates) the store at `path`.
     pub fn open(path: PathBuf, machine_prefix: &str) -> StoreHandle {
-        let mut file = StoreFile::new(path, machine_prefix);
+        let mut file = StoreFile::new(path.clone(), machine_prefix);
         let (store, load_error) = file.load();
         StoreHandle {
+            path,
             inner: std::sync::Mutex::new(HandleState {
                 store,
                 file,
