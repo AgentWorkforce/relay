@@ -87,7 +87,7 @@ struct Native {
     ready: AtomicBool,
     receipts: AtomicBool,
     busy: AtomicBool,
-    refuse: AtomicBool,
+    refused_message: Mutex<Option<String>>,
     allowed_peer: Mutex<Option<String>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
     store_block: Mutex<Option<BlockFixtureStore>>,
@@ -139,7 +139,7 @@ impl Injector for Native {
             }
             return InjectOutcome::Waiting("busy before submission".into());
         }
-        if self.refuse.load(Ordering::SeqCst) {
+        if self.refused_message.lock().unwrap().as_deref() == Some(route.message_id) {
             return InjectOutcome::Refused("original window changed before submission".into());
         }
         let outcome = self.inject_native(registration, route, text, admit);
@@ -760,16 +760,17 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
         .update(|store| store.mobile_native_continuation = Some(true))
         .unwrap();
     server.set_native_settlement(true);
-    let (id, message_id) = server.send_dm("owner", "native", "original");
+    let (id, message_id) = server.queue("native", "dm", Some("dmch_fixture"), "owner", "original");
     delivery.id = id.clone();
-    delivery.message_id = message_id;
+    delivery.message_id = message_id.clone();
+    delivery.channel_id = Some("dmch_fixture".into());
     delivery.created_at_ms = Some(1_796_040_000_000);
     native.receipts.store(true, Ordering::SeqCst);
     native.busy.store(true, Ordering::SeqCst);
     core.handle_native_fixture(&delivery, &registration).await;
     assert!(core.native_settlement_reservation(&registration, &id).unwrap().ready_to_submit);
 
-    let (later_id, later_message) = server.send_dm("owner", "native", "later message");
+    let (later_id, later_message) = server.queue("native", "dm", Some("dmch_fixture"), "owner", "later message");
     let mut later = delivery.clone();
     later.id = later_id.clone();
     later.message_id = later_message.clone();
@@ -790,7 +791,7 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
             .update(|store| store.mobile_native_continuation = Some(false))
             .unwrap();
     } else {
-        native.refuse.store(true, Ordering::SeqCst);
+        *native.refused_message.lock().unwrap() = Some(message_id);
     }
     native.busy.store(false, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -809,9 +810,6 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
         assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
     }
 
-    if !opt_out {
-        native.refuse.store(false, Ordering::SeqCst);
-    }
     let expected = if opt_out { "acked" } else { "settled" };
     tokio::time::timeout(Duration::from_secs(10), async {
         while server.delivery_state(&later_id).unwrap().state == "queued" {
