@@ -85,7 +85,6 @@ pub mod copilot;
 pub mod cursor_cli;
 pub mod daemon;
 pub mod delegation;
-pub mod op_sender;
 pub mod delivery;
 pub(crate) mod detach;
 pub mod devin;
@@ -121,6 +120,7 @@ mod mobile_permissions;
 pub mod muse;
 pub(crate) mod native_continuation;
 pub mod node_credential;
+pub mod op_sender;
 pub mod openclaw;
 pub mod opencode;
 pub mod opencode_existing;
@@ -162,6 +162,8 @@ pub mod store;
 pub mod store_settings;
 #[doc(hidden)]
 pub mod test_account;
+#[cfg(test)]
+pub mod test_tls;
 pub mod transport;
 pub mod trusted;
 pub mod turn_end_advisories;

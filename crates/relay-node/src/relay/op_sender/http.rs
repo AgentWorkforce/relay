@@ -19,33 +19,6 @@ use serde_json::Value;
 use std::io::Read as _;
 use std::time::Duration;
 
-/// Tests only: a TLS client configuration trusting exactly one test CA,
-/// for an HTTPS fake Engine. Absent from every production build.
-#[cfg(any(test, feature = "test-tls-trust"))]
-static TEST_TLS: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
-    std::sync::OnceLock::new();
-
-/// Tests only: makes protected clients built afterwards trust `ca_der`
-/// (and nothing else), and the shared platform clients (a gate renewal)
-/// trust it beside the platform's roots. The certificate checks themselves
-/// are unchanged.
-#[cfg(any(test, feature = "test-tls-trust"))]
-pub fn trust_test_root(ca_der: &[u8]) {
-    crate::relay::websocket_tls::trust_test_root(ca_der);
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
-        .expect("a test CA");
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("TLS versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let _ = TEST_TLS.set(std::sync::Arc::new(config));
-}
-
 /// The most of any answer read: enrollment records and message receipts
 /// are small. A larger body is refused without buffering the rest.
 const MAX_BODY: u64 = 64 * 1024;
@@ -99,9 +72,10 @@ impl Client {
         let builder = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(20))
             .redirects(0);
-        #[cfg(any(test, feature = "test-tls-trust"))]
-        let builder = match TEST_TLS.get() {
-            Some(config) => builder.tls_config(config.clone()),
+        // Tests only: a local HTTPS fake's own CA, for its origin alone.
+        #[cfg(test)]
+        let builder = match crate::relay::test_tls::for_origin(&base_url) {
+            Some(config) => builder.tls_config(config),
             None => builder,
         };
         Client {

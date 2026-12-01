@@ -41,11 +41,6 @@ production-binaries = ["relay-cli"]
 # reads only the account's workspace and accepts only `rk_` workspace keys;
 # `fleet.*` stay in the contract and answer `method_not_found`.
 relay-cli = []
-# Tests only: lets an OP sender test trust a local test CA for its HTTPS fake
-# Engine (`op_sender::http::trust_test_root`). Never in a default or
-# production build; enabled for this crate's own tests via the
-# self dev-dependency below, which ordinary builds do not include.
-test-tls-trust = []
 
 [workspace]
 
@@ -128,8 +123,6 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # End of the core's Windows platform shims.
 
 [dev-dependencies]
-# This crate's own tests get the test-only TLS trust hook (see features).
-agent-relay-node = { path = ".", default-features = false, features = ["test-tls-trust"] }
 # Tests read and write the agent CLIs' TOML config files.
 toml_edit = "0.25"
 rusqlite = { version = "0.41", features = ["hooks"] }

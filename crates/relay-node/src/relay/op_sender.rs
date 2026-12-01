@@ -22,6 +22,8 @@ pub use enrollment::*;
 pub mod hook;
 pub mod http;
 pub mod journal;
+#[cfg(test)]
+mod socket_tests;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;

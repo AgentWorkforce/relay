@@ -1,20 +1,41 @@
-//! A fake OP sender Engine over HTTPS, for tests only.
+//! A fake OP sender Engine over HTTPS, for the crate's own `cfg(test)`
+//! socket tests (`relay::op_sender::socket_tests`).
 //!
 //! It serves a server certificate for 127.0.0.1 issued by a TEST CA whose
 //! private key was deleted after issuing it (tests/fixtures/op-sender-tls).
-//! Only a protected client in a test build, after
-//! `op_sender::http::trust_test_root(CA_DER)`, trusts it; nothing touches a
-//! machine trust store and no production build can.
+//! While a [`Fake`] runs, clients for exactly its origin trust that CA and
+//! nothing else (`relay::test_tls`, `cfg(test)` only); nothing touches a
+//! machine trust store or the shared platform configuration, and no
+//! non-test build contains any of it.
 #![allow(dead_code)]
 
+use agent_relay_node::relay::test_tls;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-pub const CA_DER: &[u8] = include_bytes!("../fixtures/op-sender-tls/ca.der");
-const SERVER_DER: &[u8] = include_bytes!("../fixtures/op-sender-tls/server.der");
-const SERVER_KEY_DER: &[u8] = include_bytes!("../fixtures/op-sender-tls/server.key.der");
+/// A TLS identity: the CA a client must trust, the server's chain and key.
+pub struct Identity {
+    pub ca: &'static [u8],
+    pub cert: &'static [u8],
+    pub key: &'static [u8],
+}
+
+pub const A: Identity = Identity {
+    ca: include_bytes!("../fixtures/op-sender-tls/ca.der"),
+    cert: include_bytes!("../fixtures/op-sender-tls/server.der"),
+    key: include_bytes!("../fixtures/op-sender-tls/server.key.der"),
+};
+
+/// A second, unrelated test CA and server certificate.
+pub const B: Identity = Identity {
+    ca: include_bytes!("../fixtures/op-sender-tls/ca-b.der"),
+    cert: include_bytes!("../fixtures/op-sender-tls/server-b.der"),
+    key: include_bytes!("../fixtures/op-sender-tls/server-b.key.der"),
+};
 
 #[derive(Clone, Debug)]
 pub struct Seen {
@@ -36,9 +57,36 @@ impl Seen {
 /// connection without answering (a lost response).
 pub type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
 
-/// Starts the fake on 127.0.0.1; returns its HTTPS origin and the log of
-/// requests it received.
-pub fn start(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
+/// A running fake. Dropping it stops its listener thread (bounded by the
+/// connection timeouts) and withdraws its origin's trust.
+pub struct Fake {
+    pub url: String,
+    pub seen: Arc<Mutex<Vec<Seen>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _trust: Option<test_tls::Registration>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept.
+        let _ = std::net::TcpStream::connect(self.url.trim_start_matches("https://"));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Starts the fake on 127.0.0.1 with identity [`A`], trusted for its own
+/// origin.
+pub fn start(responder: Responder) -> Fake {
+    start_with(&A, Some(A.ca), responder)
+}
+
+/// Starts a fake serving `identity`; clients for its origin trust `trusted`
+/// (none: no test trust at all).
+pub fn start_with(identity: &Identity, trusted: Option<&[u8]>, responder: Responder) -> Fake {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -46,8 +94,8 @@ pub fn start(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(
-        vec![CertificateDer::from(SERVER_DER.to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY_DER.to_vec())),
+        vec![CertificateDer::from(identity.cert.to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key.to_vec())),
     )
     .unwrap();
     let config = Arc::new(config);
@@ -56,11 +104,18 @@ pub fn start(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
         "https://127.0.0.1:{}",
         listener.local_addr().unwrap().port()
     );
+    let trust = trusted.map(|ca| test_tls::trust(&url, ca));
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
-    std::thread::spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (log, stopping) = (seen.clone(), stop.clone());
+    let thread = std::thread::spawn(move || {
         for stream in listener.incoming() {
+            if stopping.load(Ordering::SeqCst) {
+                return;
+            }
             let Ok(tcp) = stream else { continue };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
             let Ok(conn) = rustls::ServerConnection::new(config.clone()) else {
                 continue;
             };
@@ -116,7 +171,13 @@ pub fn start(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
             let _ = tls.flush();
         }
     });
-    (url, seen)
+    Fake {
+        url,
+        seen,
+        stop,
+        thread: Some(thread),
+        _trust: trust,
+    }
 }
 
 pub fn ok(data: serde_json::Value) -> Option<(u16, String)> {
