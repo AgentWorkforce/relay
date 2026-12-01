@@ -127,6 +127,21 @@ fn the_process_is_the_shell_or_the_command_it_became() {
 }
 
 #[test]
+fn a_final_curl_with_an_expanded_body_cannot_prove_the_bash_script() {
+    let script = r#"report=$(printf '%s' 'patch body')
+curl --unix-socket /tmp/relay.sock http://relay/send --data-binary "$report""#;
+    let announced = ["/bin/bash".into(), "-lc".into(), script.into()];
+    let retained = ["/bin/bash".into(), "-c".into(), script.into()];
+    let expanded = shell_words::split(
+        "curl --unix-socket /tmp/relay.sock http://relay/send --data-binary 'patch body'",
+    )
+    .unwrap();
+
+    assert!(runs_command(&announced, &retained));
+    assert!(!runs_command(&announced, &expanded));
+}
+
+#[test]
 fn only_command_items_with_a_line_and_start_count() {
     let mut watch = subscribed(A);
     let mut message = command("item/started", A, CALL, "inProgress");
