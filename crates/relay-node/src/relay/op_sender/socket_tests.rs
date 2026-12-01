@@ -1744,6 +1744,9 @@ async fn actual_gate_engine_external_bridge() {
     //    renewal fails, and it stays in doubt; nothing is sent.
     control.call("device", Some(json!({"active": false}))).await;
     control.call("revoke_bearer", Some(json!({}))).await;
+    // Past Core's spacing between Gate renewals (scenario 3 renewed moments
+    // ago), so the registration renewal is actually attempted and refused.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let before = control.events().await;
     assert_eq!(
         code(socket_send(&h, pending, "bridge-pend").await),
@@ -1755,10 +1758,20 @@ async fn actual_gate_engine_external_bridge() {
         sends_for(&before, "bridge-pend").len(),
         "nothing resent"
     );
-    assert!(after[before.len()..]
+    let attempted: Vec<&Value> = after[before.len()..]
         .iter()
         .filter(|e| e["path"] == "/v1/register")
-        .all(|e| e["status"].as_u64().is_some_and(|s| s >= 400)));
+        .collect();
+    assert!(
+        !attempted.is_empty(),
+        "a registration renewal was attempted"
+    );
+    assert!(
+        attempted
+            .iter()
+            .all(|e| e["status"].as_u64().is_some_and(|s| s >= 400)),
+        "and refused by the device check"
+    );
 
     // Throughout: every protected send was qualified, and no operation was
     // accepted twice. Nothing reached the ordinary (HTTP fake) Relaycast.
