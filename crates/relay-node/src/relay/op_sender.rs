@@ -17,6 +17,9 @@
 //! configured. Absent everything, sends stay ordinary (legacy, unknown).
 #![allow(dead_code)] // wired into enrollment and sends in the next milestone
 
+mod enrollment;
+pub use enrollment::*;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ring::rand::SystemRandom;
@@ -41,7 +44,7 @@ pub enum ProofError {
 }
 
 /// Visible ASCII, 1 to 255 bytes, as the wire bounds ids and request keys.
-fn bounded(value: &str, field: &'static str) -> Result<(), ProofError> {
+pub(crate) fn bounded(value: &str, field: &'static str) -> Result<(), ProofError> {
     let ok = (1..=255).contains(&value.len()) && value.bytes().all(|b| (0x21..=0x7e).contains(&b));
     ok.then_some(()).ok_or(ProofError::InvalidField(field))
 }
@@ -250,7 +253,19 @@ impl RuntimeKey {
     }
 }
 
-/// Runtime keys by Relaycast actor, in the core's private directory.
+/// A Core-local agent id usable as a file name: the id Core registered the
+/// actor under (a Gate-local id for a gate agent, before enrollment tells it
+/// the Engine's numeric actor). Letters, digits, `-` and `_` only.
+pub(crate) fn local_id(agent_id: &str) -> Result<&str, ProofError> {
+    bounded(agent_id, "agent_id")?;
+    agent_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        .then_some(agent_id)
+        .ok_or(ProofError::InvalidField("agent_id"))
+}
+
+/// Runtime keys by Core-local actor id, in the core's private directory.
 pub struct KeyStore {
     dir: PathBuf,
 }
@@ -263,12 +278,7 @@ impl KeyStore {
     }
 
     fn path(&self, agent_id: &str) -> Result<PathBuf, ProofError> {
-        // Numeric Engine actor ids only: never a path component of any other shape.
-        bounded(agent_id, "agent_id")?;
-        if !agent_id.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ProofError::InvalidField("agent_id"));
-        }
-        Ok(self.dir.join(format!("{agent_id}.pkcs8")))
+        Ok(self.dir.join(format!("{}.pkcs8", local_id(agent_id)?)))
     }
 
     /// The actor's key, if one was created.
@@ -302,7 +312,7 @@ impl KeyStore {
 
 /// Creates `path` with mode 0600 inside a 0700 `dir`; refuses to replace an
 /// existing file.
-fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), ProofError> {
+pub(crate) fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), ProofError> {
     use std::io::Write as _;
     std::fs::create_dir_all(dir)
         .map_err(|_| ProofError::Key("key directory could not be created"))?;
@@ -535,9 +545,10 @@ mod tests {
         store.remove("300000000000000001").unwrap();
         let replacement = store.create("300000000000000001").unwrap();
         assert_ne!(replacement.public_key(), first.public_key());
-        // Only numeric actor ids name a key file.
+        // Only safe local ids name a key file; a Gate-local id is fine.
         assert!(store.load("../etc/passwd").is_err());
-        assert!(store.create("gate-uuid-1").is_err());
+        assert!(store.create("a.b").is_err());
+        assert!(store.create("gate-uuid-1").is_ok());
         // Debug shows the public key only.
         let shown = format!("{replacement:?}");
         assert!(shown.contains(&replacement.public_key()));
