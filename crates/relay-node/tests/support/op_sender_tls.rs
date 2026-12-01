@@ -267,6 +267,42 @@ pub struct GateState {
     pub stale: std::collections::HashSet<String>,
     /// Run when a registration is issued (fault injection).
     pub on_register: Option<Box<dyn FnMut() + Send>>,
+    /// Holds each protected send, once it has arrived, until released.
+    pub send_hold: Option<std::sync::Arc<SendHold>>,
+}
+
+/// A protected send held at the fake: the test sees it arrive, then
+/// releases its answer.
+#[derive(Default)]
+pub struct SendHold {
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl SendHold {
+    fn arrive_and_wait(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.0 = true;
+        self.changed.notify_all();
+        while !g.1 {
+            g = self.changed.wait(g).unwrap();
+        }
+    }
+
+    /// Whether a send has arrived, waiting at most `within`.
+    pub fn arrived(&self, within: std::time::Duration) -> bool {
+        let g = self.state.lock().unwrap();
+        let (g, _) = self
+            .changed
+            .wait_timeout_while(g, within, |g| !g.0)
+            .unwrap();
+        g.0
+    }
+
+    pub fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
 }
 
 impl GateModel {
@@ -365,6 +401,11 @@ impl GateModel {
                 }
                 if !g.send_delay.is_zero() {
                     std::thread::sleep(g.send_delay);
+                }
+                if let Some(hold) = g.send_hold.clone() {
+                    drop(g);
+                    hold.arrive_and_wait();
+                    g = self.state.lock().unwrap();
                 }
                 let incarnation = r.header("Relay-Sender-Incarnation").unwrap_or_default();
                 if g.bindings.get(&bearer).map(String::as_str) != Some(incarnation) {

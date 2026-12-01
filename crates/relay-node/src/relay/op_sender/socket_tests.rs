@@ -958,13 +958,19 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
 
 // MARK: Original authority first (CORE-RENEW-1/2/3 at 9395072)
 
-/// Requests to OP or registration routes (not the background delivery
-/// polling, which any Gate agent does).
+/// Requests to the registration and protected-operation routes only (not
+/// background delivery polling or registration heartbeats, which any Gate
+/// agent sends).
 fn op_requests(seen: &Mutex<Vec<support::op_sender_tls::Seen>>) -> usize {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|r| !r.path.starts_with("/v1/deliveries"))
+        .filter(|r| {
+            r.path == "/v1/register"
+                || r.path == "/v1/dm"
+                || r.path.ends_with("/replies")
+                || r.path.starts_with("/v1/agent/sender-incarnation/")
+        })
         .count()
 }
 
@@ -1937,6 +1943,90 @@ async fn a_recorded_reply_is_recovered_before_destination_checks() {
     h.stop().await;
 }
 
+// An in-doubt protected reply (accepted, its answer lost, no outcome yet)
+// whose conversation has since become shared: the destination check blocks
+// a resend, so the same key is answered by the original outcome alone,
+// with no second send and no claim. A new key there is still refused.
+#[tokio::test]
+async fn an_in_doubt_reply_whose_destination_now_refuses_recovers_its_original_outcome() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use support::op_sender_tls as tls;
+    let (shared, outcome) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (sh, oc) = (shared.clone(), outcome.clone());
+    let accepted: Arc<Mutex<Option<String>>> = Arc::default();
+    let ac = accepted.clone();
+    let me_id: Arc<Mutex<String>> = Arc::default();
+    let mi = me_id.clone();
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            // Accepted, its answer lost.
+            "/v1/messages/889/replies" => {
+                ac.lock()
+                    .unwrap()
+                    .get_or_insert_with(|| "500000000000000067".into());
+                None
+            }
+            "/v1/agent/sender-incarnation/outcome" if !oc.load(SeqCst) => {
+                tls::fail(503, "sender_incarnation_unavailable")
+            }
+            "/v1/agent/sender-incarnation/outcome" => match ac.lock().unwrap().clone() {
+                Some(id) => {
+                    tls::ok(json!({"status": "accepted", "message_id": id, "outcome": {"id": id}}))
+                }
+                None => tls::ok(json!({"status": "missing"})),
+            },
+            "/v1/dm/conversations" if sh.load(SeqCst) => tls::ok(json!([{
+                "id": format!("dm_{PRIVATE_PAIR}"), "type": "1:1", "unread_count": 0,
+                "participants": [
+                    {"agent_id": mi.lock().unwrap().clone(), "agent_name": "codex-api"},
+                    {"agent_id": ALICE_ID, "agent_name": "alice"},
+                    {"agent_id": "agent-carol", "agent_name": "carol"},
+                ],
+            }])),
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    *me_id.lock().unwrap() = agent_id.clone();
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &agent, "889"))
+        .unwrap();
+    seed_unclaimed(&h, &agent_id, "889");
+    let body = json!({"to": "alice", "text": "reply", "reply_to": "889"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "in-doubt").await),
+        (504, "send_in_doubt".into())
+    );
+    let original = accepted.lock().unwrap().clone().expect("accepted");
+    // A third participant joins; the outcome route is back.
+    shared.store(true, SeqCst);
+    outcome.store(true, SeqCst);
+    let (sends, claimed) = (
+        requests(&seen, "/v1/messages/889/replies", None).len(),
+        claim_of(&h, "889"),
+    );
+    let recovered = socket_send(&h, body.clone(), "in-doubt").await.unwrap();
+    assert_eq!(recovered["message_id"], original.as_str());
+    assert_eq!(
+        requests(&seen, "/v1/messages/889/replies", None).len(),
+        sends,
+        "no second send"
+    );
+    assert_eq!(claim_of(&h, "889"), claimed, "no claim");
+    // A new send there is checked, and refused.
+    assert_eq!(
+        code(socket_send(&h, body, "new-key-889").await),
+        (409, "reply_target_not_direct".into())
+    );
+    h.stop().await;
+}
+
 // A pruned-parent recovery whose outcome lookup is refused (401): the Gate
 // registration is renewed, and the re-admitted operation is still a
 // recovery. It learns the original outcome and never resends, binds or
@@ -2157,22 +2247,58 @@ async fn an_ordinary_send_does_not_depend_on_the_runtime_key_directory() {
     h.stop().await;
 }
 
+// An unkeyed send by an ordinary agent can be no retry of a journaled
+// operation, so a broken journal directory (a dangling symlink) does not
+// stop it. A keyed send may be such a retry: it stays fail-closed, in
+// doubt.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unkeyed_ordinary_send_does_not_depend_on_the_journal() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    std::os::unix::fs::symlink(private.join("gone"), private.join("op-sender-outbox")).unwrap();
+    let body = json!({"to": "alice", "text": "ordinary"});
+    let sent = h
+        .call(IN_CODEX, "POST", "/send", body.clone())
+        .await
+        .unwrap();
+    assert!(sent["message_id"].is_string(), "{sent}");
+    assert_eq!(
+        code(socket_send(&h, body, "keyed-journal").await),
+        (504, "send_in_doubt".into())
+    );
+    h.stop().await;
+}
+
 // A send whose request runs out of time while its protected dispatch is
 // still running keeps the Gate renewal lock until that blocking work ends:
 // no renewal can replace the bearer under it.
 #[tokio::test]
 async fn a_timed_out_send_keeps_the_renewal_lock_until_its_dispatch_ends() {
     let (h, model, _, _, _, _fake) = gate_over_https().await;
-    model.state.lock().unwrap().send_delay = Duration::from_millis(1_500);
-    crate::relay::outbound::send_trace::set_test_deadline("slowsend", Duration::from_millis(300));
+    // The send is held at the fake (arrived, unanswered) until released, so
+    // the request's deadline passes while its dispatch is surely running.
+    let hold = Arc::new(support::op_sender_tls::SendHold::default());
+    model.state.lock().unwrap().send_hold = Some(hold.clone());
+    crate::relay::outbound::send_trace::set_test_deadline("slowsend", Duration::from_secs(2));
     let doubt = socket_send(&h, json!({"to": "alice", "text": "slow"}), "slowsend")
         .await
         .expect_err("timed out");
     assert_eq!(doubt.code, "send_in_doubt");
+    assert!(hold.arrived(Duration::ZERO), "its dispatch is running");
     let lock = h.core.gate_locks.get("codex-api");
     assert!(lock.try_lock().is_err(), "held by the running dispatch");
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
-    assert!(lock.try_lock().is_ok(), "released once it ended");
+    hold.release();
+    let released = async {
+        while lock.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), released)
+        .await
+        .expect("released once it ended");
     h.stop().await;
 }
 
@@ -2748,6 +2874,28 @@ async fn actual_gate_engine_external_bridge() {
     let events = control.events().await;
     let attempts = sends_for(&events, "bridge-lost");
     assert_eq!(accepted(&attempts), 1, "one accepted message");
+    // Evidence the success answer was dropped (an ordinary send would also
+    // give one acceptance): after it, Core recovered the same key by a
+    // further attempt or an outcome lookup.
+    let accepted_at = events
+        .iter()
+        .position(|e| {
+            is_send(e)
+                && e["request_key"] == "bridge-lost"
+                && e["status"]
+                    .as_u64()
+                    .is_some_and(|s| (200..300).contains(&s))
+        })
+        .expect("the accepted attempt");
+    assert!(
+        events[accepted_at + 1..].iter().any(|e| {
+            (is_send(e) && e["request_key"] == "bridge-lost")
+                || e["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("/sender-incarnation/outcome"))
+        }),
+        "the dropped answer was recovered, not answered directly"
+    );
     let original = attempts
         .iter()
         .find(|e| {
@@ -2777,7 +2925,10 @@ async fn actual_gate_engine_external_bridge() {
         accepted(&sends_for(&control.events().await, "bridge-auth")),
         0
     );
-    let moved = "https://127.0.0.1:9".to_string();
+    // A test-owned replacement origin (trusted for itself only) that
+    // records every request it is sent and answers none.
+    let replacement = support::op_sender_tls::start(Box::new(|_| None));
+    let moved = replacement.url.clone();
     let set_origin = |origin: String| {
         let sender = sender.clone();
         h.core
@@ -2801,7 +2952,12 @@ async fn actual_gate_engine_external_bridge() {
     assert_eq!(
         op_events(&control.events().await).len(),
         before,
-        "no request"
+        "no request at the original origin"
+    );
+    assert_eq!(
+        op_requests(&replacement.seen),
+        0,
+        "no request at the replacement origin"
     );
     set_origin(m.origin.clone());
     control

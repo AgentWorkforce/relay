@@ -395,17 +395,17 @@ pub fn run_locked(
 }
 
 /// A failure the same request can never get past: the Engine refused it
-/// (a plain 403 included), answered with a mismatch, or its challenge
-/// expired. A lost or
-/// unavailable answer, a rate limit or a refused bearer is not definitive:
-/// the request may yet complete (or already have).
+/// with a documented code (relaygate's own 403 is
+/// `sender_incarnation_invalid`), answered with a mismatch, or its
+/// challenge expired. A lost or unavailable answer, a rate limit, a refused
+/// bearer or an undocumented 403 (a proxy's, say) is not definitive: it says
+/// nothing of an earlier attempt, which may already have completed.
 fn definitive(error: &EnrollError) -> bool {
     match error {
         EnrollError::Mismatch(_) | EnrollError::Transport(TransportError::ChallengeExpired) => true,
         EnrollError::Transport(TransportError::Refused(refusal)) => matches!(
             refusal,
             Refusal::Stale
-                | Refusal::Forbidden
                 | Refusal::Invalid
                 | Refusal::EnrollmentConflict
                 | Refusal::IdempotencyReused
@@ -1011,10 +1011,22 @@ mod tests {
         (folder, states, keys, engine)
     }
 
+    // A renewal whose answer was lost may have completed: a retry's
+    // undocumented 403 says nothing of it, so it stays unabandonable. Only
+    // relaygate's documented refusal (`sender_incarnation_invalid`) is
+    // definitive.
     #[test]
-    fn a_forbidden_enrollment_operation_is_definitive_and_abandonable() {
+    fn an_undocumented_403_never_makes_a_possibly_completed_renewal_abandonable() {
         let (_folder, states, keys, engine) = enrolled();
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
         *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Forbidden));
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(
+            states.abandon_pending(AGENT),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Invalid));
         assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
         assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
     }

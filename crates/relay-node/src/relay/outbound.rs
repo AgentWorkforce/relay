@@ -1639,7 +1639,10 @@ impl Outbound {
                 }
             }
         }
-        let reply_binding = match (&reply_to, &endpoint) {
+        // Inside an async block so a destination refusal of a journaled
+        // retry can still be answered by its original outcome (below).
+        let reply_binding: Result<Option<_>, OutboundError> = async {
+            Ok(match (&reply_to, &endpoint) {
             // A recovery needs no destination check: nothing new is sent.
             _ if recovery_only => None,
             (Some((_, route)), Some(endpoint)) => {
@@ -1828,6 +1831,43 @@ impl Outbound {
                 Some((route.clone(), verified_direct))
             }
             _ => None,
+            })
+        }
+        .await;
+        let reply_binding = match reply_binding {
+            Ok(binding) => binding,
+            // The current destination checks block a resend of a journaled
+            // reply, but an earlier attempt may have been accepted: its
+            // original outcome alone may still answer it (never a new send
+            // or claim). Otherwise it stays in doubt, as refused above.
+            Err(refused) if retry_of_journaled => {
+                let recovered = self
+                    .admit_op_sender_renewable(
+                        &registration,
+                        &token,
+                        None,
+                        endpoint.as_ref(),
+                        reply_to.as_ref().map(|(parent, _)| parent.as_str()),
+                        text,
+                        false,
+                        false,
+                        false,
+                        idempotency_key.as_deref(),
+                        Admit::Recover,
+                        &renewals,
+                        None,
+                    )
+                    .await;
+                match recovered {
+                    Ok((Some(op), _, _)) => {
+                        recovery_only = true;
+                        early_op = Some(op);
+                        None
+                    }
+                    _ => return Err(refused),
+                }
+            }
+            Err(refused) => return Err(refused),
         };
         let reply_to = reply_to.map(|(parent, _)| parent);
         // The automatic answer a new protected operation fixes as its own

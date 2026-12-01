@@ -114,9 +114,14 @@ pub fn admit_with_sync(
             }
             Err(_) => Err(SendError::Storage),
         };
-        settled(outbox.settle())?;
         settled(states.settle_io())?;
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
+        // An unkeyed send by an actor with no approved ref can be neither
+        // protected nor the retry of a journaled operation: it never
+        // depends on the journal. A keyed or opted-in one does, fail-closed.
+        if request_key.is_some() || state.approved_enrollment_ref.is_some() {
+            settled(outbox.settle())?;
+        }
         let journaled = match request_key {
             Some(key) => outbox.has_entry(agent, key)?,
             None => false,
