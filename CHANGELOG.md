@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `relay init` now explains that users are responsible for their agents’ actions and that Relay content delivered through Antigravity goes to Google.
+
 ## [18.18.0] - 2026-12-01
 
 ### Added
