@@ -920,7 +920,10 @@ fn a_possible_injection_keeps_manual_and_automatic_reply_opportunities() {
         store.reply_routes,
         Some(vec![ReplyRoute {
             agent_id: "a1".into(),
-            message_id: "m1".into()
+            message_id: "m1".into(),
+            peer_name: Some("alice".into()),
+            kind: Some("dm".into()),
+            ..ReplyRoute::default()
         }])
     );
     let replies = store.replies.unwrap();
@@ -2797,4 +2800,95 @@ fn an_existing_app_data_folder_open_to_others_is_made_private() {
         .unwrap();
     assert!(folder.join("store.json").exists());
     assert_eq!(mode(&folder), 0o700);
+}
+
+// relay#2331: a reply parent keeps its own destination, and a socket send
+// naming a recipient is judged against it.
+#[test]
+fn a_reply_parent_binds_its_sender_and_destination() {
+    use crate::relay::links::Endpoint;
+    let mut store = Store::default();
+    let mut dm = delivery("m1", "dm");
+    dm.sender_address = Some("alice@node-1".into());
+    store.record_reply_route_for("a1", &dm);
+    let route = store.reply_route("a1", "m1").unwrap();
+    let matched = ReplyBinding::Matched {
+        kind: Some("dm".into()),
+        channel_id: None,
+    };
+    assert_eq!(route.binding(&Endpoint::Name("alice".into())), matched);
+    assert_eq!(
+        route.binding(&Endpoint::Address("alice@node-1".into())),
+        matched
+    );
+    // Another agent, the same name on another computer, or a lookalike.
+    for other in [
+        Endpoint::Name("bob".into()),
+        Endpoint::Address("alice@node-2".into()),
+        Endpoint::Address("bob@node-1".into()),
+        Endpoint::Name("alice2".into()),
+    ] {
+        assert_eq!(route.binding(&other), ReplyBinding::Mismatched, "{other:?}");
+    }
+
+    // A mention lives in a channel thread; its sender may still be answered.
+    let mut mention = delivery("m2", "mention");
+    mention.channel_id = Some("ch_1".into());
+    store.record_reply_route_for("a1", &mention);
+    let route = store.reply_route("a1", "m2").unwrap();
+    assert_eq!(
+        route.binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Matched {
+            kind: Some("mention".into()),
+            channel_id: Some("ch_1".into())
+        }
+    );
+    assert_eq!(
+        route.binding(&Endpoint::Name("bob".into())),
+        ReplyBinding::Mismatched
+    );
+
+    // A channel thread root is answered with thread_id, never a named reply.
+    store.record_channel_reply_route("a1", "root");
+    let root = store.reply_route("a1", "root").unwrap();
+    assert_eq!(
+        root.binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Mismatched
+    );
+    assert!(store.reply_routes_for("a1").contains("root"));
+}
+
+#[test]
+fn a_reply_parent_saved_without_its_destination_stays_usable_and_unchecked() {
+    use crate::relay::links::Endpoint;
+    let mut store = decode(
+        r#"{"registrations":[],"tokens":{},"replyRoutes":[{"agentID":"a1","messageID":"old"}]}"#,
+    );
+    let legacy = store.reply_route("a1", "old").unwrap();
+    assert_eq!(
+        legacy.binding(&Endpoint::Name("anyone".into())),
+        ReplyBinding::Unrecorded
+    );
+    // A later delivery of the same parent fills its destination in once...
+    store.record_reply_route_for("a1", &delivery("old", "dm"));
+    let learned = store.reply_route("a1", "old").unwrap();
+    assert_eq!(learned.peer_name.as_deref(), Some("alice"));
+    // ...and a recorded destination is never rewritten.
+    let mut other = delivery("old", "dm");
+    other.sender = Some("mallory".into());
+    store.record_reply_route_for("a1", &other);
+    store.record_reply_route("a1", "old");
+    assert_eq!(store.reply_route("a1", "old").unwrap(), learned);
+    assert_eq!(store.reply_routes.as_ref().unwrap().len(), 1);
+    // Old stores without the new fields keep their exact saved shape.
+    let saved = serde_json::to_value(ReplyRoute {
+        agent_id: "a1".into(),
+        message_id: "m".into(),
+        ..ReplyRoute::default()
+    })
+    .unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"agentID": "a1", "messageID": "m"})
+    );
 }

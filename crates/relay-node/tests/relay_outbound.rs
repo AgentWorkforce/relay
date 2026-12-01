@@ -3118,6 +3118,74 @@ async fn a_session_replies_only_beneath_what_it_was_sent() {
 }
 
 #[tokio::test]
+async fn a_reply_naming_another_recipient_is_refused_before_anything_is_sent() {
+    // relay#2331: Relaycast's reply call carries no recipient, so a reply
+    // beneath alice's message would reach alice's conversation, not bob.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_agent("bob", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "What failed?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let dms_before = h.fake.calls("POST", "/v1/dm").len();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "bob", "text": "x", "reply_to": message})
+            )
+            .await
+        ),
+        (409, "reply_target_mismatch".into())
+    );
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), dms_before);
+
+    // The parent's own sender is answered, and the receipt says how.
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "The lint step.", "reply_to": message}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["to"], "alice");
+    assert_eq!(sent["reply"]["parent"], message.as_str());
+    assert_eq!(sent["reply"]["requested_to"], "alice");
+    assert_eq!(sent["reply"]["destination"], "direct");
+    assert_eq!(sent["reply"]["recipient_checked"], true);
+    assert_eq!(
+        h.fake
+            .calls("POST", &format!("/v1/messages/{message}/replies"))
+            .len(),
+        1
+    );
+    // A plain message carries no reply section.
+    let plain = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "bob", "text": "Hi."}),
+        )
+        .await
+        .unwrap();
+    assert!(plain.get("reply").is_none());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn each_session_gets_thirty_requests_a_minute() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;

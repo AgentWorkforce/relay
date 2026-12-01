@@ -753,12 +753,84 @@ impl Reply {
 /// answer through the relay-send socket. Kept apart from automatic-answer
 /// work so turning automatic answers on later cannot answer messages that
 /// arrived while they were off.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// The parent's own destination is kept with it when known, so a socket
+/// send naming a recipient can be checked against where `reply_to` really
+/// goes (relay#2331). Routes saved before that carry none and stay usable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReplyRoute {
     #[serde(rename = "agentID")]
     pub agent_id: String,
     #[serde(rename = "messageID")]
     pub message_id: String,
+    /// The parent's sender name, as the injected reply command named it.
+    #[serde(rename = "peerName", default, skip_serializing_if = "Option::is_none")]
+    pub peer_name: Option<String>,
+    /// The parent's sender exact address, when Relaycast published one.
+    #[serde(
+        rename = "peerAddress",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub peer_address: Option<String>,
+    /// The delivery reason (`dm`, `mention`, `thread-reply`, `message`), or
+    /// `channel` for a channel thread root answered with `thread_id`.
+    #[serde(rename = "kind", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(rename = "channelID", default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+}
+
+/// Where a socket send's `reply_to` goes, judged against its recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyBinding {
+    /// The parent came from the requested recipient.
+    Matched {
+        kind: Option<String>,
+        channel_id: Option<String>,
+    },
+    /// A parent recorded before destinations were kept: not checkable.
+    Unrecorded,
+    /// The parent came from someone else, or is a channel thread root.
+    Mismatched,
+}
+
+impl ReplyRoute {
+    fn recorded(&self) -> bool {
+        self.peer_name.is_some() || self.peer_address.is_some() || self.kind.is_some()
+    }
+
+    /// Judges `endpoint` against this parent. A channel root is answered in
+    /// its thread with `thread_id`, never as a reply naming a recipient.
+    pub fn binding(&self, endpoint: &crate::relay::links::Endpoint) -> ReplyBinding {
+        use crate::relay::links::Endpoint;
+        if !self.recorded() {
+            return ReplyBinding::Unrecorded;
+        }
+        if self.kind.as_deref() == Some("channel") {
+            return ReplyBinding::Mismatched;
+        }
+        let name_of = |address: &str| address.split('@').next().map(str::to_string);
+        let matched = match endpoint {
+            Endpoint::Name(name) => {
+                self.peer_name.as_deref() == Some(name.as_str())
+                    || self.peer_address.as_deref().and_then(name_of).as_deref()
+                        == Some(name.as_str())
+            }
+            Endpoint::Address(address) => match &self.peer_address {
+                Some(peer) => peer == address,
+                None => self.peer_name.is_some() && self.peer_name == name_of(address),
+            },
+        };
+        if matched {
+            ReplyBinding::Matched {
+                kind: self.kind.clone(),
+                channel_id: self.channel_id.clone(),
+            }
+        } else {
+            ReplyBinding::Mismatched
+        }
+    }
 }
 
 /// Everything the core remembers about this computer's agents.
@@ -1599,16 +1671,58 @@ impl Store {
             .collect()
     }
 
-    pub fn record_reply_route(&mut self, agent_id: &str, message_id: &str) {
-        let routes = self.reply_routes.get_or_insert_with(Vec::new);
-        if !routes
+    /// The recorded route for one parent, if the session may answer it.
+    pub fn reply_route(&self, agent_id: &str, message_id: &str) -> Option<ReplyRoute> {
+        self.reply_routes
             .iter()
-            .any(|route| route.agent_id == agent_id && route.message_id == message_id)
+            .flatten()
+            .find(|route| route.agent_id == agent_id && route.message_id == message_id)
+            .cloned()
+    }
+
+    /// Records a parent without its destination (legacy and migration).
+    pub fn record_reply_route(&mut self, agent_id: &str, message_id: &str) {
+        self.upsert_reply_route(ReplyRoute {
+            agent_id: agent_id.into(),
+            message_id: message_id.into(),
+            ..ReplyRoute::default()
+        });
+    }
+
+    /// Records a delivered message as a parent, with the sender its reply
+    /// command names and where the message lives.
+    pub fn record_reply_route_for(&mut self, agent_id: &str, delivery: &Delivery) {
+        self.upsert_reply_route(ReplyRoute {
+            agent_id: agent_id.into(),
+            message_id: delivery.message_id.clone(),
+            peer_name: delivery.sender.clone(),
+            peer_address: delivery.sender_address.clone(),
+            kind: Some(delivery.reason.clone().unwrap_or_else(|| "dm".into())),
+            channel_id: delivery.channel_id.clone(),
+        });
+    }
+
+    /// Records a channel thread root, answered only with `thread_id`.
+    pub fn record_channel_reply_route(&mut self, agent_id: &str, message_id: &str) {
+        self.upsert_reply_route(ReplyRoute {
+            agent_id: agent_id.into(),
+            message_id: message_id.into(),
+            kind: Some("channel".into()),
+            ..ReplyRoute::default()
+        });
+    }
+
+    /// Adds a route once. A route first saved without its destination
+    /// learns it later; a recorded destination is never rewritten.
+    fn upsert_reply_route(&mut self, route: ReplyRoute) {
+        let routes = self.reply_routes.get_or_insert_with(Vec::new);
+        match routes
+            .iter_mut()
+            .find(|r| r.agent_id == route.agent_id && r.message_id == route.message_id)
         {
-            routes.push(ReplyRoute {
-                agent_id: agent_id.into(),
-                message_id: message_id.into(),
-            });
+            Some(existing) if !existing.recorded() => *existing = route,
+            Some(_) => {}
+            None => routes.push(route),
         }
         self.prune_reply_routes();
     }
@@ -1635,7 +1749,7 @@ impl Store {
         prefix: &str,
     ) {
         if manual_reply_allowed {
-            self.record_reply_route(&registration.agent_id, &delivery.message_id);
+            self.record_reply_route_for(&registration.agent_id, delivery);
         }
         // A session that can reply through the socket chooses its own
         // answer; the automatic one is a fallback unless explicitly enabled.

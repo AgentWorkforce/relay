@@ -1243,6 +1243,28 @@ impl Outbound {
                 Some(parent.to_string())
             }
         };
+        // relay#2331: a reply goes beneath its parent, wherever that is, and
+        // Relaycast's reply call carries no recipient. Check the requested
+        // recipient against the recorded parent before anything is claimed,
+        // uploaded or sent; a route saved before destinations were kept is
+        // allowed and reported as unchecked.
+        let reply_binding = match (&reply_to, &endpoint) {
+            (Some(parent), Some(endpoint)) => {
+                let binding = match self.core.reply_route(&registration.name, parent) {
+                    Some(route) => route.binding(endpoint),
+                    None => crate::relay::store::ReplyBinding::Unrecorded,
+                };
+                if binding == crate::relay::store::ReplyBinding::Mismatched {
+                    return Err(OutboundError::new(
+                        409,
+                        "reply_target_mismatch",
+                        "That reply parent did not come from the requested recipient, so the reply would not reach them. Send a new message without \"reply_to\", or answer a channel thread with \"thread_id\".",
+                    ));
+                }
+                Some(binding)
+            }
+            _ => None,
+        };
         if reply_to.is_some() && !paths.is_empty() {
             // Relaycast thread replies carry no attachments; the files would
             // upload and then silently not arrive.
@@ -1401,12 +1423,37 @@ impl Outbound {
                 "channel": channel,
                 "message_id": sent.message_id,
             }),
-            (None, Some(endpoint)) => json!({
-                "from": registration.name,
-                "to": endpoint.value(),
-                "message_id": sent.message_id,
-                "conversation_id": sent.conversation_id,
-            }),
+            (None, Some(endpoint)) => {
+                let mut answer = json!({
+                    "from": registration.name,
+                    // The caller's requested recipient. For a reply this is
+                    // not a resolved route; see "reply" below.
+                    "to": endpoint.value(),
+                    "message_id": sent.message_id,
+                    "conversation_id": sent.conversation_id,
+                });
+                if let (Some(parent), Some(binding)) = (&reply_to, &reply_binding) {
+                    answer["reply"] = match binding {
+                        crate::relay::store::ReplyBinding::Matched { kind, channel_id } => json!({
+                            "parent": parent,
+                            "requested_to": endpoint.value(),
+                            "destination": if kind.as_deref() == Some("dm") { "direct" } else { "thread" },
+                            "parent_kind": kind,
+                            "channel_id": channel_id,
+                            "recipient_checked": true,
+                        }),
+                        _ => json!({
+                            "parent": parent,
+                            "requested_to": endpoint.value(),
+                            "destination": "unknown",
+                            "parent_kind": null,
+                            "channel_id": null,
+                            "recipient_checked": false,
+                        }),
+                    };
+                }
+                answer
+            }
             _ => unreachable!("one send destination is required"),
         };
         if !attached.is_empty() {
