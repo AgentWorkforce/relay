@@ -178,6 +178,50 @@ impl Core {
                 "The native message no longer belongs to the verified owner and session.".into(),
             );
         }
+        // The delivered marker is only a lookup hint. Cloud must attest the
+        // exact stored message, recipient agent, session and current person.
+        // A failed or slow lookup uses the ordinary native turn.
+        let voice_started_at = std::time::Instant::now();
+        let voice_fast_until = if canonical.target.kind == SessionKind::Codex {
+            match (
+                delivery.cloud_voice_request_id.as_deref(),
+                delivery.sender_id.as_deref(),
+            ) {
+                (Some(request_id), Some(sender_agent_id)) => {
+                    let credential = self
+                        .store
+                        .read(|store| store.credential_for_agent_id(&registration.agent_id));
+                    match credential {
+                        Some((registered, recipient_token))
+                            if registered.agent_id == registration.agent_id
+                                && registered.base_url == registration.base_url
+                                && registered.target == canonical.target =>
+                        {
+                            crate::relay::codex::voice::lookup(
+                                &account,
+                                &recipient_token,
+                                &crate::relay::codex::voice::Binding {
+                                    workspace_id: &account.workspace_id,
+                                    sender_agent_id,
+                                    recipient_agent_id: &registered.agent_id,
+                                    recipient_session_id: &canonical.target.id,
+                                    message_id: &delivery.message_id,
+                                    request_id,
+                                },
+                            )
+                            .await
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let voice_fast_until = voice_fast_until.map(|cloud_deadline| {
+            cloud_deadline.min(voice_started_at + std::time::Duration::from_secs(5))
+        });
         let injector = self.plugins.injector.clone();
         let pinned = self.native_settlement_reservation(registration, &delivery.id);
         if let Some(saved) = &pinned {
@@ -186,17 +230,20 @@ impl Core {
                 || saved.message_id != delivery.message_id
                 || !injector.native_turn_receipts(&canonical)
             {
-                return InjectOutcome::Waiting("The pinned native settlement is unresolved.".into());
+                return InjectOutcome::Waiting(
+                    "The pinned native settlement is unresolved.".into(),
+                );
             }
         }
         let settlement = if injector.native_turn_receipts(&canonical) {
-            let credential = self.store.read(|store| {
-                store.credential_for_agent_id(&registration.agent_id)
-            });
+            let credential = self
+                .store
+                .read(|store| store.credential_for_agent_id(&registration.agent_id));
             let Some((registered, token)) = credential else {
                 return InjectOutcome::Waiting("Waiting for the recipient credential.".into());
             };
-            if registered.base_url != registration.base_url || registered.target != canonical.target {
+            if registered.base_url != registration.base_url || registered.target != canonical.target
+            {
                 return InjectOutcome::Waiting("The recipient binding changed.".into());
             }
             let discovery = async {
@@ -207,13 +254,17 @@ impl Core {
             let scope = self.relaycast_registration_scope(&registered, &token);
             self.observe_relaycast_result(&scope, &discovery);
             match discovery {
-                Ok(false) if pinned.is_some() => return InjectOutcome::Waiting(
-                    "Waiting for the pinned native settlement capability.".into(),
-                ),
+                Ok(false) if pinned.is_some() => {
+                    return InjectOutcome::Waiting(
+                        "Waiting for the pinned native settlement capability.".into(),
+                    )
+                }
                 Ok(supported) => supported,
-                Err(_) => return InjectOutcome::Waiting(
-                    "Waiting to discover native settlement support.".into(),
-                ),
+                Err(_) => {
+                    return InjectOutcome::Waiting(
+                        "Waiting to discover native settlement support.".into(),
+                    )
+                }
             }
         } else {
             false
@@ -245,11 +296,14 @@ impl Core {
             }
             // Adapter revalidates its pinned runtime and durable receipt. It
             // must never fall back to a different route or peer submission.
-            let route = DeliveryRoute::of(&delivery).native(true);
+            let route = DeliveryRoute::of(&delivery)
+                .native(true)
+                .voice_fast_until(voice_fast_until);
             let admit = || {
                 core.native_managed_binding_current(&canonical)
                     && core.native_account_current(&account)
-                    && core.native_continuation_registration(&canonical).as_ref() == Some(&canonical)
+                    && core.native_continuation_registration(&canonical).as_ref()
+                        == Some(&canonical)
             };
             if !settlement {
                 return injector.inject_native(&canonical, &route, &text, &admit);
@@ -265,10 +319,13 @@ impl Core {
                 acceptance: None,
             };
             if !matches!(
-                core.store.update(|store| store.record_native_settlement(reservation.clone())),
+                core.store
+                    .update(|store| store.record_native_settlement(reservation.clone())),
                 Ok(true)
             ) {
-                return InjectOutcome::Waiting("Waiting to save the native settlement mode.".into());
+                return InjectOutcome::Waiting(
+                    "Waiting to save the native settlement mode.".into(),
+                );
             }
             let saved = std::sync::atomic::AtomicBool::new(false);
             let accepted = |receipt: crate::relay::codex::TurnReceipt| {
@@ -291,7 +348,8 @@ impl Core {
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
                 if matches!(
-                    core.store.remember(|store| store.record_native_settlement(attempt)),
+                    core.store
+                        .remember(|store| store.record_native_settlement(attempt)),
                     Ok(true)
                 ) {
                     saved.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -300,17 +358,26 @@ impl Core {
             let outcome =
                 injector.inject_native_with_receipt(&canonical, &route, &text, &admit, &accepted);
             if !saved.load(std::sync::atomic::Ordering::Relaxed)
-                && matches!(&outcome, InjectOutcome::Retry(_) | InjectOutcome::Waiting(_))
-                && core.store.remember(|store| {
-                    if let Some(pending) = store.pending_native_settlements.as_mut() {
-                        if let Some(attempt) = pending.iter_mut().find(|attempt| **attempt == reservation)
-                        {
-                            attempt.ready_to_submit = true;
+                && matches!(
+                    &outcome,
+                    InjectOutcome::Retry(_) | InjectOutcome::Waiting(_)
+                )
+                && core
+                    .store
+                    .remember(|store| {
+                        if let Some(pending) = store.pending_native_settlements.as_mut() {
+                            if let Some(attempt) =
+                                pending.iter_mut().find(|attempt| **attempt == reservation)
+                            {
+                                attempt.ready_to_submit = true;
+                            }
                         }
-                    }
-                }).is_err()
+                    })
+                    .is_err()
             {
-                return InjectOutcome::Waiting("Waiting to save the unsubmitted native reservation.".into());
+                return InjectOutcome::Waiting(
+                    "Waiting to save the unsubmitted native reservation.".into(),
+                );
             }
             if matches!(&outcome, InjectOutcome::Refused(_))
                 && !saved.load(std::sync::atomic::Ordering::Relaxed)
@@ -318,7 +385,8 @@ impl Core {
             {
                 let _ = core.store.remember(|store| {
                     if let Some(pending) = store.pending_native_settlements.as_mut() {
-                        if let Some(attempt) = pending.iter_mut().find(|attempt| **attempt == reservation)
+                        if let Some(attempt) =
+                            pending.iter_mut().find(|attempt| **attempt == reservation)
                         {
                             attempt.ready_to_submit = true;
                         }

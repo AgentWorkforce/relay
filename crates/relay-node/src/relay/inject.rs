@@ -53,6 +53,11 @@ pub struct DeliveryRoute<'a> {
     /// theirs alone, for a spawned agent's own user turn
     /// (`spawn::launch::Message::native`).
     pub native: bool,
+    /// Monotonic deadline until which Cloud permits the Fast tier for this
+    /// exact post-send voice message and native session. `None` means ordinary
+    /// service. Core sets this only after its authenticated Cloud lookup, never
+    /// from sender metadata alone.
+    pub voice_fast_until: Option<std::time::Instant>,
 }
 
 impl<'a> DeliveryRoute<'a> {
@@ -66,12 +71,23 @@ impl<'a> DeliveryRoute<'a> {
             sender_id: delivery.sender_id.as_deref(),
             sender_address: delivery.sender_address.as_deref(),
             native: false,
+            voice_fast_until: None,
         }
     }
 
     /// The same route, as a native turn or not.
     pub fn native(self, native: bool) -> DeliveryRoute<'a> {
         DeliveryRoute { native, ..self }
+    }
+
+    pub fn voice_fast_until(
+        self,
+        voice_fast_until: Option<std::time::Instant>,
+    ) -> DeliveryRoute<'a> {
+        DeliveryRoute {
+            voice_fast_until,
+            ..self
+        }
     }
 }
 

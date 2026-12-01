@@ -94,6 +94,7 @@ struct Native {
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
+    fast_routes: Mutex<Vec<bool>>,
 }
 impl Injector for Native {
     fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
@@ -144,9 +145,14 @@ impl Injector for Native {
         }
         let outcome = self.inject_native(registration, route, text, admit);
         if outcome == InjectOutcome::Delivered {
-            accepted(crate::relay::codex::TurnReceipt::new(
-                &registration.target.id, "turn-fixture", route.message_id,
-            ).unwrap());
+            accepted(
+                crate::relay::codex::TurnReceipt::new(
+                    &registration.target.id,
+                    "turn-fixture",
+                    route.message_id,
+                )
+                .unwrap(),
+            );
         }
         outcome
     }
@@ -173,6 +179,10 @@ impl Injector for Native {
             .lock()
             .unwrap()
             .push((route.message_id.into(), text.into()));
+        self.fast_routes
+            .lock()
+            .unwrap()
+            .push(route.voice_fast_until.is_some());
         InjectOutcome::Delivered
     }
 }
@@ -203,6 +213,11 @@ type Fixture = (
 
 #[cfg(unix)]
 async fn fixture() -> Fixture {
+    fixture_kind("pi").await
+}
+
+#[cfg(unix)]
+async fn fixture_kind(kind: &str) -> Fixture {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let agent = server.seed_agent("native", "agent", json!({}));
@@ -223,8 +238,9 @@ async fn fixture() -> Fixture {
         },
     );
     let registration: Registration = serde_json::from_value(json!({
-        "name":agent.name,"agentID":agent.id,"target":{"kind":"pi","id":"native-session"},
+        "name":agent.name,"agentID":agent.id,"target":{"kind":kind,"id":"native-session"},
         "title":"Pi","baseURL":server.base_url,"workspaceKey":fake_relaycast::WORKSPACE_KEY,
+        "machinePrefix":core.machine_prefix,
         "registeredAt":"2026-10-26T00:00:00Z"
     }))
     .unwrap();
@@ -268,6 +284,134 @@ async fn fixture() -> Fixture {
         ..Default::default()
     };
     (home, server, core, native, registration, delivery, cloud)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sender_voice_hint_cannot_enable_fast_without_cloud_attestation() {
+    let (_home, _server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    delivery.cloud_voice_request_id = Some("caller-supplied-hint".into());
+    assert_eq!(
+        core.deliver_native_continuation(&registration, &delivery, "spoken words".into())
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*native.fast_routes.lock().unwrap(), [false]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exact_cloud_attestation_enables_fast_for_the_original_native_codex_message() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    delivery.cloud_voice_request_id = Some("request-1".into());
+    server.set_voice_attestation(json!({
+        "authorized": true,
+        "workspaceId": "workspace",
+        "senderAgentId": delivery.sender_id,
+        "senderUserId": "person",
+        "recipientAgentId": registration.agent_id,
+        "recipientSessionId": registration.target.id,
+        "messageId": delivery.message_id,
+        "requestId": "request-1",
+        "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+    }));
+    assert_eq!(
+        core.deliver_native_continuation(&registration, &delivery, "spoken words".into())
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*native.fast_routes.lock().unwrap(), [true]);
+    let requests = server.calls(
+        "POST",
+        "/cloud/api/v1/workspaces/workspace/messaging/voice-attestation",
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["messageId"], delivery.message_id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloud_attestation_for_renamed_alias_enables_fast_on_canonical_native_session() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    let alias = server.seed_agent("native-renamed", "agent", json!({}));
+    core.store
+        .update(|store| {
+            let original = store
+                .registrations
+                .iter_mut()
+                .find(|item| item.agent_id == registration.agent_id)
+                .unwrap();
+            original.alias = Some(crate::relay::store::AgentAlias {
+                name: alias.name.clone(),
+                agent_id: alias.id.clone(),
+                token: Secret::new(alias.token.clone()),
+                registered_at: "2026-10-26T00:01:00Z".into(),
+                gate: None,
+            });
+        })
+        .unwrap();
+    let alias_registration = core
+        .store
+        .read(|store| store.credential_for_agent_id(&alias.id).unwrap().0);
+    delivery.cloud_voice_request_id = Some("request-alias".into());
+    server.set_voice_attestation(json!({
+        "authorized": true,
+        "workspaceId": "workspace",
+        "senderAgentId": delivery.sender_id,
+        "senderUserId": "person",
+        "recipientAgentId": alias.id,
+        "recipientSessionId": registration.target.id,
+        "messageId": delivery.message_id,
+        "requestId": "request-alias",
+        "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+    }));
+    assert_eq!(
+        core.deliver_native_continuation(&alias_registration, &delivery, "spoken words".into())
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*native.fast_routes.lock().unwrap(), [true]);
+    let requests = server.calls(
+        "POST",
+        "/cloud/api/v1/workspaces/workspace/messaging/voice-attestation",
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["recipientAgentId"], alias.id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloud_attested_fast_keeps_native_settlement_receipt() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    native.receipts.store(true, Ordering::SeqCst);
+    delivery.cloud_voice_request_id = Some("request-1".into());
+    server.set_voice_attestation(json!({
+        "authorized": true,
+        "workspaceId": "workspace",
+        "senderAgentId": delivery.sender_id,
+        "senderUserId": "person",
+        "recipientAgentId": registration.agent_id,
+        "recipientSessionId": registration.target.id,
+        "messageId": delivery.message_id,
+        "requestId": "request-1",
+        "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+    }));
+    assert_eq!(
+        core.deliver_native_continuation(&registration, &delivery, "spoken words".into())
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*native.fast_routes.lock().unwrap(), [true]);
+    let reservation = core
+        .native_settlement_reservation(&registration, &delivery.id)
+        .expect("native settlement reservation");
+    let acceptance = reservation.acceptance.expect("exact turn acceptance");
+    assert_eq!(acceptance.message_id, delivery.message_id);
 }
 
 #[cfg(unix)]
@@ -621,11 +765,15 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
     assert!(native.calls.lock().unwrap().is_empty());
     assert_eq!(server.delivery_state(&delivery_id).unwrap().state, "queued");
 
-    let reservation = core.native_settlement_reservation(&registration, &delivery_id).unwrap();
+    let reservation = core
+        .native_settlement_reservation(&registration, &delivery_id)
+        .unwrap();
     assert!(reservation.ready_to_submit);
     assert!(reservation.acceptance.is_none());
     let mut file = crate::relay::store::StoreFile::new(
-        core.config.app_data_dir.join(crate::relay::app_store::STORE_FILE),
+        core.config
+            .app_data_dir
+            .join(crate::relay::app_store::STORE_FILE),
         &core.machine_prefix,
     );
     let (reopened, error) = file.load();
@@ -664,9 +812,14 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
     core.handle_native_fixture(&delivery, &registration).await;
 
     assert_eq!(native.calls.lock().unwrap().len(), 1);
-    assert_eq!(server.delivery_state(&delivery_id).unwrap().state, "settled");
+    assert_eq!(
+        server.delivery_state(&delivery_id).unwrap().state,
+        "settled"
+    );
     for action in ["ack", "fail"] {
-        assert!(server.calls("POST", &format!("/v1/deliveries/{delivery_id}/{action}")).is_empty());
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{delivery_id}/{action}"))
+            .is_empty());
     }
     let writes = server.calls("POST", &format!("/v1/deliveries/{delivery_id}/settle"));
     assert_eq!(writes.len(), 1);
@@ -696,7 +849,10 @@ async fn native_settlement_core_save_fault(fail_ready_state: bool) {
     delivery.id = id.clone();
     delivery.message_id = message_id;
     native.receipts.store(true, Ordering::SeqCst);
-    let store_path = core.config.app_data_dir.join(crate::relay::app_store::STORE_FILE);
+    let store_path = core
+        .config
+        .app_data_dir
+        .join(crate::relay::app_store::STORE_FILE);
 
     let initial_block = if fail_ready_state {
         native.busy.store(true, Ordering::SeqCst);
@@ -710,14 +866,19 @@ async fn native_settlement_core_save_fault(fail_ready_state: bool) {
     assert!(native.calls.lock().unwrap().is_empty());
     assert_eq!(server.delivery_state(&id).unwrap().state, "queued");
     for action in ["ack", "fail", "settle"] {
-        assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
     }
     let saved = core.native_settlement_reservation(&registration, &id);
     if fail_ready_state {
         let saved = saved.expect("proven-unsent mode must survive the failed ready-state save");
         assert!(saved.ready_to_submit && saved.acceptance.is_none());
     } else {
-        assert!(saved.is_none(), "failed pre-dispatch reservation must roll back");
+        assert!(
+            saved.is_none(),
+            "failed pre-dispatch reservation must roll back"
+        );
     }
 
     drop(initial_block);
@@ -735,9 +896,16 @@ async fn native_settlement_core_save_fault(fail_ready_state: bool) {
 
     assert_eq!(native.calls.lock().unwrap().len(), 1);
     assert_eq!(server.delivery_state(&id).unwrap().state, "settled");
-    assert_eq!(server.calls("POST", &format!("/v1/deliveries/{id}/settle")).len(), 1);
+    assert_eq!(
+        server
+            .calls("POST", &format!("/v1/deliveries/{id}/settle"))
+            .len(),
+        1
+    );
     for action in ["ack", "fail"] {
-        assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
     }
 }
 
@@ -768,9 +936,19 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     native.receipts.store(true, Ordering::SeqCst);
     native.busy.store(true, Ordering::SeqCst);
     core.handle_native_fixture(&delivery, &registration).await;
-    assert!(core.native_settlement_reservation(&registration, &id).unwrap().ready_to_submit);
+    assert!(
+        core.native_settlement_reservation(&registration, &id)
+            .unwrap()
+            .ready_to_submit
+    );
 
-    let (later_id, later_message) = server.queue("native", "dm", Some("dmch_fixture"), "owner", "later message");
+    let (later_id, later_message) = server.queue(
+        "native",
+        "dm",
+        Some("dmch_fixture"),
+        "owner",
+        "later message",
+    );
     let mut later = delivery.clone();
     later.id = later_id.clone();
     later.message_id = later_message.clone();
@@ -781,7 +959,9 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     assert!(native.calls.lock().unwrap().is_empty());
     assert_eq!(server.delivery_state(&later_id).unwrap().state, "queued");
     for action in ["ack", "fail", "settle"] {
-        assert!(server.calls("POST", &format!("/v1/deliveries/{later_id}/{action}")).is_empty());
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{later_id}/{action}"))
+            .is_empty());
     }
 
     if opt_out {
@@ -803,13 +983,20 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     .await
     .unwrap();
 
-    assert!(!native.calls.lock().unwrap().iter().any(|(message_id, _)| {
-        message_id == &delivery.message_id
-    }));
+    assert!(!native
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(message_id, _)| { message_id == &delivery.message_id }));
     assert_eq!(server.delivery_state(&id).unwrap().state, "failed");
-    assert!(core.native_settlement_reservation(&registration, &id).is_none());
+    assert!(core
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
     for action in ["ack", "settle"] {
-        assert!(server.calls("POST", &format!("/v1/deliveries/{id}/{action}")).is_empty());
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
     }
 
     let expected = if opt_out { "acked" } else { "settled" };
