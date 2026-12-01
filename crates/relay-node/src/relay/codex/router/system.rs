@@ -63,6 +63,25 @@ impl CodexRoutes for SystemCodexRoutes {
             admit,
         )
     }
+    fn native_window_fast_until(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+    ) -> Result<bool, TurnError> {
+        hosts::window_native_turn_fast_until(
+            &self.config.ipc_socket,
+            &self.spelled(thread),
+            text,
+            message_id,
+            owner,
+            admit,
+            deadline,
+        )
+    }
     fn native_window_fast_with_receipt(
         &self,
         thread: &str,

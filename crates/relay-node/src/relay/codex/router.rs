@@ -94,6 +94,20 @@ pub trait CodexRoutes: Send + Sync {
     ) -> Result<bool, TurnError> {
         Ok(false)
     }
+    /// A verified voice turn with a monotonic approval deadline. The default
+    /// is ordinary service: only a host that checks the deadline immediately
+    /// before start-turn may opt into Fast.
+    fn native_window_fast_until(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        _deadline: std::time::Instant,
+    ) -> Result<bool, TurnError> {
+        self.native_window(thread, text, message_id, owner, admit)
+    }
     /// Emits a receipt only when the exact window confirms a turn ID. The
     /// default can still deliver, but cannot authorize delta publication.
     #[allow(dead_code)]

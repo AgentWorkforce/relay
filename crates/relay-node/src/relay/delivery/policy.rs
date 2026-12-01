@@ -249,7 +249,8 @@ impl Delivery {
             relayfile_resource_ref: string(&message["metadata"]["relayfile"]["resource_ref"]),
             attachments: Attachment::list(&[message, item]),
             created_at_ms: sent_at(message),
-            cloud_voice_request_id: string(&message["metadata"]["cloud_voice_request_id"]),
+            cloud_voice_request_id: string(&message["metadata"]["cloud_voice_request_id"])
+                .filter(|_| item["reason"] == "dm"),
             has_owner_approval: has_owner_approval(&[message, item]),
         })
     }
@@ -304,7 +305,8 @@ impl Delivery {
                     relayfile_resource_ref: None,
                     attachments: Attachment::list(&[message, body]),
                     created_at_ms: sent_at(message),
-                    cloud_voice_request_id: string(&message["metadata"]["cloud_voice_request_id"]),
+                    cloud_voice_request_id: string(&message["metadata"]["cloud_voice_request_id"])
+                        .or_else(|| string(&body["metadata"]["cloud_voice_request_id"])),
                     has_owner_approval: has_owner_approval(&[message, body]),
                 })
             }
@@ -1022,11 +1024,29 @@ mod tests {
                 .as_deref(),
             Some("request-1")
         );
+        let mut channel = item.clone();
+        channel["reason"] = json!("mention");
+        assert_eq!(
+            Delivery::from_queue_item(&channel)
+                .unwrap()
+                .cloud_voice_request_id,
+            None
+        );
         let pushed = json!({"type":"deliver","delivery_id":"d","msg_id":"m",
             "payload":{"type":"dm.received","data":{"message":{"id":"m","agent_id":"person",
                 "text":"spoken request","metadata":{"cloud_voice_request_id":"request-1"}}}}});
         assert_eq!(
             Delivery::from_push_frame(&pushed)
+                .unwrap()
+                .cloud_voice_request_id
+                .as_deref(),
+            Some("request-1")
+        );
+        let pushed_body_metadata = json!({"type":"deliver","delivery_id":"d","msg_id":"m",
+            "payload":{"type":"dm.received","data":{"message":{"id":"m","agent_id":"person",
+                "text":"spoken request"},"metadata":{"cloud_voice_request_id":"request-1"}}}});
+        assert_eq!(
+            Delivery::from_push_frame(&pushed_body_metadata)
                 .unwrap()
                 .cloud_voice_request_id
                 .as_deref(),

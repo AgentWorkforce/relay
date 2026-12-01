@@ -181,7 +181,8 @@ impl Core {
         // The delivered marker is only a lookup hint. Cloud must attest the
         // exact stored message, recipient agent, session and current person.
         // A failed or slow lookup uses the ordinary native turn.
-        let verified_voice_fast = if canonical.target.kind == SessionKind::Codex {
+        let voice_started_at = std::time::Instant::now();
+        let voice_fast_until = if canonical.target.kind == SessionKind::Codex {
             match (
                 delivery.cloud_voice_request_id.as_deref(),
                 delivery.sender_id.as_deref(),
@@ -206,15 +207,17 @@ impl Core {
                             )
                             .await
                         }
-                        _ => false,
+                        _ => None,
                     }
                 }
-                _ => false,
+                _ => None,
             }
         } else {
-            false
+            None
         };
-        let voice_checked_at = std::time::Instant::now();
+        let voice_fast_until = voice_fast_until.map(|cloud_deadline| {
+            cloud_deadline.min(voice_started_at + std::time::Duration::from_secs(5))
+        });
         let injector = self.plugins.injector.clone();
         let delivery = delivery.clone();
         let Some(core) = self.arc() else {
@@ -245,9 +248,7 @@ impl Core {
                 &canonical,
                 &DeliveryRoute::of(&delivery)
                     .native(true)
-                    .verified_voice_fast(
-                        verified_voice_fast && voice_checked_at.elapsed().as_secs() < 5,
-                    ),
+                    .voice_fast_until(voice_fast_until),
                 &text,
                 &|| {
                     core.native_managed_binding_current(&canonical)

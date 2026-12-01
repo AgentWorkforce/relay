@@ -55,7 +55,7 @@ pub struct DeliveryRoute<'a> {
     pub native: bool,
     /// Cloud attested this exact post-send voice message and native session.
     /// This bit is set by Core, never by sender metadata alone.
-    pub verified_voice_fast: bool,
+    pub voice_fast_until: Option<std::time::Instant>,
 }
 
 impl<'a> DeliveryRoute<'a> {
@@ -69,7 +69,7 @@ impl<'a> DeliveryRoute<'a> {
             sender_id: delivery.sender_id.as_deref(),
             sender_address: delivery.sender_address.as_deref(),
             native: false,
-            verified_voice_fast: false,
+            voice_fast_until: None,
         }
     }
 
@@ -78,9 +78,12 @@ impl<'a> DeliveryRoute<'a> {
         DeliveryRoute { native, ..self }
     }
 
-    pub fn verified_voice_fast(self, verified_voice_fast: bool) -> DeliveryRoute<'a> {
+    pub fn voice_fast_until(
+        self,
+        voice_fast_until: Option<std::time::Instant>,
+    ) -> DeliveryRoute<'a> {
         DeliveryRoute {
-            verified_voice_fast,
+            voice_fast_until,
             ..self
         }
     }

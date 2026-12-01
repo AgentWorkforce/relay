@@ -47,6 +47,39 @@ fn native_fast_tier_is_explicit_and_keeps_the_owner_receipt() {
 }
 
 #[test]
+fn cloud_deadline_selects_fast_only_while_current_and_keeps_one_native_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(temp.path());
+    let router = CodexRouter::new(fake.clone());
+    let future = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    assert_eq!(
+        router.inject_native_existing_fast_guarded_until(
+            THREAD,
+            "voice-current",
+            "spoken",
+            &|| true,
+            future
+        ),
+        InjectOutcome::Delivered
+    );
+    let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    assert_eq!(
+        router.inject_native_existing_fast_guarded_until(
+            THREAD,
+            "voice-expired",
+            "spoken",
+            &|| true,
+            expired
+        ),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(fake.fast_native.lock().unwrap().len(), 1);
+    assert_eq!(fake.native.lock().unwrap().len(), 1);
+    assert!(router.native_choice(THREAD, "voice-current"));
+    assert!(router.native_choice(THREAD, "voice-expired"));
+}
+
+#[test]
 fn coordination_notice_cannot_find_or_change_an_existing_native_message_choice() {
     let temp = tempfile::tempdir().unwrap();
     let fake = Fake::new(temp.path());
@@ -159,6 +192,21 @@ impl CodexRoutes for Fake {
             .unwrap()
             .push((text.into(), id.into(), owner.into()));
         self.result.lock().unwrap().clone()
+    }
+    fn native_window_fast_until(
+        &self,
+        thread: &str,
+        text: &str,
+        id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+    ) -> Result<bool, TurnError> {
+        if std::time::Instant::now() < deadline {
+            self.native_window_fast(thread, text, id, owner, admit)
+        } else {
+            self.native_window(thread, text, id, owner, admit)
+        }
     }
     fn native_window_fast_with_receipt(
         &self,

@@ -251,6 +251,8 @@ struct Shared {
     api_errors: BTreeMap<String, (u16, String)>,
     /// The `Retry-After` every error from `api_errors` carries, if any.
     api_retry_after: Option<String>,
+    /// Test-only Cloud answer for the post-send Skip voice attestation route.
+    voice_attestation: Option<Value>,
 }
 
 enum SocketCommand {
@@ -329,6 +331,10 @@ impl FakeRelaycast {
 
     pub fn requests(&self) -> Vec<Recorded> {
         self.shared.lock().unwrap().requests.clone()
+    }
+
+    pub fn set_voice_attestation(&self, response: Value) {
+        self.shared.lock().unwrap().voice_attestation = Some(response);
     }
 
     /// Requests to `method path`.
@@ -1341,6 +1347,23 @@ fn route(
         return error(401, "relaygate_unauthenticated");
     }
     let caller = world.agents.values().find(|a| a.token == bearer).cloned();
+    if method == "POST"
+        && segments.as_slice()
+            == [
+                "cloud",
+                "api",
+                "v1",
+                "workspaces",
+                "workspace",
+                "messaging",
+                "voice-attestation",
+            ]
+    {
+        return match (caller, shared.voice_attestation.as_ref()) {
+            (Some(_), Some(response)) => (200, response.clone()),
+            _ => error(403, "voice_not_authorized"),
+        };
+    }
     match (method, segments.as_slice()) {
         ("GET", ["v1", "workspace", "leaders"]) if !workspace_key => error(401, "unauthorized"),
         ("GET", ["v1", "workspace", "leaders"]) => match &shared.world.leaders {

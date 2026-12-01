@@ -53,7 +53,7 @@ fn dm<'a>(sender: &'a str, address: &'a str) -> DeliveryRoute<'a> {
         sender_id: None,
         sender_address: Some(address),
         native: false,
-        verified_voice_fast: false,
+        voice_fast_until: None,
     }
 }
 

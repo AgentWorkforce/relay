@@ -49,8 +49,10 @@ fresh 60-second expiry checked after the HTTP response. It returns false on
 any denial, mismatch or network failure. Native Codex owner delivery derives
 the binding from the current registration and calls it only when the stored DM
 carries a request hint. It then rechecks account, registration and managed
-binding at actual turn submission, and uses Fast only within five seconds of
-the lookup. The ordinary proxy path still needs equivalent authorization
+binding at actual turn submission. The Cloud expiry becomes a monotonic
+deadline capped at five seconds from the start of lookup; the exact window
+checks it again immediately before `start_turn` and uses ordinary service if
+it expired. The ordinary proxy path still needs equivalent authorization
 before its staged Fast option can be called. Cloud#6802 merged durable
 post-send issuance and readback, but no installed voice request has produced
 an authorized receipt.

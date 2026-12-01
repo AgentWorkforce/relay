@@ -117,7 +117,7 @@ impl Injector for Native {
         self.fast_routes
             .lock()
             .unwrap()
-            .push(route.verified_voice_fast);
+            .push(route.voice_fast_until.is_some());
         InjectOutcome::Delivered
     }
 }
@@ -232,6 +232,37 @@ async fn sender_voice_hint_cannot_enable_fast_without_cloud_attestation() {
         InjectOutcome::Delivered
     );
     assert_eq!(*native.fast_routes.lock().unwrap(), [false]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exact_cloud_attestation_enables_fast_for_the_original_native_codex_message() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    delivery.cloud_voice_request_id = Some("request-1".into());
+    server.set_voice_attestation(json!({
+        "authorized": true,
+        "workspaceId": "workspace",
+        "senderAgentId": delivery.sender_id,
+        "senderUserId": "person",
+        "recipientAgentId": registration.agent_id,
+        "recipientSessionId": registration.target.id,
+        "messageId": delivery.message_id,
+        "requestId": "request-1",
+        "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+    }));
+    assert_eq!(
+        core.deliver_native_continuation(&registration, &delivery, "spoken words".into())
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*native.fast_routes.lock().unwrap(), [true]);
+    let requests = server.calls(
+        "POST",
+        "/cloud/api/v1/workspaces/workspace/messaging/voice-attestation",
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["messageId"], delivery.message_id);
 }
 
 #[cfg(unix)]

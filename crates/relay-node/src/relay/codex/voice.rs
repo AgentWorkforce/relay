@@ -57,15 +57,15 @@ pub(crate) fn authorized(response: &Value, binding: &Binding<'_>, now: DateTime<
 /// token is the recipient agent's Relaycast credential, never the person's
 /// Cloud session. The request ID is only a lookup key: Cloud must have issued
 /// a durable intent for the exact post-send message before authorizing it.
-/// No production delivery path calls this until that hosted contract and the
-/// native/proxy path on Skip's host have been verified.
+/// Native Codex owner delivery calls this for a DM with a request hint.
+/// Proxy delivery remains ordinary until it has an equivalent binding.
 pub(crate) async fn lookup(
     account: &crate::relay::cloud_session::CloudAccount,
     recipient_token: &crate::relay::workspace::Secret,
     binding: &Binding<'_>,
-) -> bool {
+) -> Option<std::time::Instant> {
     let Some(site) = crate::relay::workspace::validated_base_url(&account.site_url) else {
-        return false;
+        return None;
     };
     if account.workspace_id != binding.workspace_id
         || account.user_id.as_deref().is_none_or(str::is_empty)
@@ -81,7 +81,7 @@ pub(crate) async fn lookup(
         .iter()
         .any(|value| value.is_empty())
     {
-        return false;
+        return None;
     }
     let workspace = crate::relay::cloud_session::segment(binding.workspace_id);
     let url = format!(
@@ -104,11 +104,21 @@ pub(crate) async fn lookup(
     )
     .await
     else {
-        return false;
+        return None;
     };
-    answer.status == 200
-        && authorized(&answer.body, binding, Utc::now())
-        && answer.body["senderUserId"].as_str() == account.user_id.as_deref()
+    let now = Utc::now();
+    if answer.status != 200
+        || !authorized(&answer.body, binding, now)
+        || answer.body["senderUserId"].as_str() != account.user_id.as_deref()
+    {
+        return None;
+    }
+    let expires = answer.body["expiresAt"]
+        .as_str()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())?
+        .with_timezone(&Utc);
+    let remaining = (expires - Utc::now()).to_std().ok()?;
+    std::time::Instant::now().checked_add(remaining)
 }
 
 #[cfg(test)]
@@ -252,14 +262,13 @@ mod tests {
             workspace_id: "w1".into(),
             user_id: Some("u1".into()),
         };
-        assert!(
-            lookup(
-                &account,
-                &crate::relay::workspace::Secret::new("recipient-token"),
-                &BINDING
-            )
-            .await
-        );
+        assert!(lookup(
+            &account,
+            &crate::relay::workspace::Secret::new("recipient-token"),
+            &BINDING
+        )
+        .await
+        .is_some());
         let request = request.recv().unwrap();
         assert!(request.starts_with(
             "POST /cloud/api/v1/workspaces/w1/messaging/voice-attestation HTTP/1.1\r\n"
@@ -285,7 +294,7 @@ mod tests {
             workspace_id: "w1".into(),
             user_id: Some("u1".into()),
         };
-        assert!(!lookup(&account, &token, &BINDING).await);
+        assert!(lookup(&account, &token, &BINDING).await.is_none());
         request.recv().unwrap();
         server.join().unwrap();
 
@@ -297,14 +306,14 @@ mod tests {
             workspace_id: "w1".into(),
             user_id: Some("u1".into()),
         };
-        assert!(!lookup(&account, &token, &BINDING).await);
+        assert!(lookup(&account, &token, &BINDING).await.is_none());
         request.recv().unwrap();
         server.join().unwrap();
         let wrong_workspace = crate::relay::cloud_session::CloudAccount {
             workspace_id: "other".into(),
             ..account
         };
-        assert!(!lookup(&wrong_workspace, &token, &BINDING).await);
+        assert!(lookup(&wrong_workspace, &token, &BINDING).await.is_none());
 
         let (site_url, request, server) = serve("200 OK", live_response());
         let wrong_person = crate::relay::cloud_session::CloudAccount {
@@ -312,7 +321,7 @@ mod tests {
             workspace_id: "w1".into(),
             user_id: Some("other-user".into()),
         };
-        assert!(!lookup(&wrong_person, &token, &BINDING).await);
+        assert!(lookup(&wrong_person, &token, &BINDING).await.is_none());
         request.recv().unwrap();
         server.join().unwrap();
     }
