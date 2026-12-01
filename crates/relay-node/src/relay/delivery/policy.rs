@@ -188,6 +188,9 @@ pub struct Delivery {
     pub attachments: Vec<Attachment>,
     /// When the message was sent, in milliseconds since the epoch.
     pub created_at_ms: Option<i64>,
+    /// A sender-supplied lookup hint for Cloud's post-send voice authority.
+    /// It is never authorization by itself.
+    pub cloud_voice_request_id: Option<String>,
     /// Relaycast stored an owner approval with the message
     /// (`has_owner_approval`): the core asks Agent Relay Cloud to attest it
     /// (`relay::delegation`). Never the approval itself, which the core
@@ -246,6 +249,7 @@ impl Delivery {
             relayfile_resource_ref: string(&message["metadata"]["relayfile"]["resource_ref"]),
             attachments: Attachment::list(&[message, item]),
             created_at_ms: sent_at(message),
+            cloud_voice_request_id: string(&message["metadata"]["cloud_voice_request_id"]),
             has_owner_approval: has_owner_approval(&[message, item]),
         })
     }
@@ -300,6 +304,7 @@ impl Delivery {
                     relayfile_resource_ref: None,
                     attachments: Attachment::list(&[message, body]),
                     created_at_ms: sent_at(message),
+                    cloud_voice_request_id: string(&message["metadata"]["cloud_voice_request_id"]),
                     has_owner_approval: has_owner_approval(&[message, body]),
                 })
             }
@@ -318,6 +323,7 @@ impl Delivery {
                 relayfile_resource_ref: None,
                 attachments: Attachment::list(&[body, &body["message"]]),
                 created_at_ms: sent_at(body).or_else(|| sent_at(&body["message"])),
+                cloud_voice_request_id: None,
                 has_owner_approval: has_owner_approval(&[body, &body["message"]]),
             }),
             _ => None,
@@ -1001,6 +1007,39 @@ mod tests {
                 text: Some("hello".into()),
                 ..Delivery::default()
             }]
+        );
+    }
+
+    #[test]
+    fn voice_request_marker_is_only_a_lookup_hint_from_direct_message_metadata() {
+        let item = json!({"id":"d","message_id":"m","status":"queued","reason":"dm",
+            "message":{"id":"m","agent_id":"person","text":"spoken request",
+                "metadata":{"cloud_voice_request_id":"request-1"}}});
+        assert_eq!(
+            Delivery::from_queue_item(&item)
+                .unwrap()
+                .cloud_voice_request_id
+                .as_deref(),
+            Some("request-1")
+        );
+        let pushed = json!({"type":"deliver","delivery_id":"d","msg_id":"m",
+            "payload":{"type":"dm.received","data":{"message":{"id":"m","agent_id":"person",
+                "text":"spoken request","metadata":{"cloud_voice_request_id":"request-1"}}}}});
+        assert_eq!(
+            Delivery::from_push_frame(&pushed)
+                .unwrap()
+                .cloud_voice_request_id
+                .as_deref(),
+            Some("request-1")
+        );
+        let reply = json!({"type":"deliver","delivery_id":"d","msg_id":"m",
+            "payload":{"type":"thread.reply","data":{"agent_id":"person","text":"reply",
+                "metadata":{"cloud_voice_request_id":"request-1"}}}});
+        assert_eq!(
+            Delivery::from_push_frame(&reply)
+                .unwrap()
+                .cloud_voice_request_id,
+            None
         );
     }
 

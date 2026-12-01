@@ -14,10 +14,10 @@ the original DM cannot bind it. Before selecting Fast, the node needs a
 post-send authorization lookup from Cloud using the signed-in Desktop session
 and the recipient agent token, as it already does for owner delegation.
 
-Staged lookup (Cloud has a held offline PR; no hosted route yet):
+Staged lookup (Cloud's route is merged; no production delivery path calls it yet):
 
 ```text
-POST /api/v1/workspaces/{workspaceId}/messaging/voice-attestation
+POST /cloud/api/v1/workspaces/{workspaceId}/messaging/voice-attestation
 Authorization: Bearer <recipient Relaycast agent token>
 {messageId, requestId, recipientAgentId, recipientSessionId, senderAgentId}
 
@@ -48,11 +48,11 @@ currently signed-in person. It accepts only a 200 with all matching fields and a
 fresh 60-second expiry checked after the HTTP response. It returns false on
 any denial, mismatch or network failure. The native owner-delivery and ordinary
 proxy paths still need to derive that binding from their current registration
-and connect this lookup only after hosted issuance is verified. It must then
+and connect this lookup only after verified Desktop issuance is exercised on
+the hosted route. It must then
 recheck account, registration, owner and workspace at the actual turn
-submission. Cloud#6802 has an offline
-durable post-send issuance row and forged-marker refusal test, but no hosted
-readback.
+submission. Cloud#6802 merged the durable post-send issuance row and readback
+route, but no installed voice request has produced an authorized receipt.
 
 ## Both delivery routes
 

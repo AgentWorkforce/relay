@@ -84,7 +84,10 @@ pub(crate) async fn lookup(
         return false;
     }
     let workspace = crate::relay::cloud_session::segment(binding.workspace_id);
-    let url = format!("{site}/api/v1/workspaces/{workspace}/messaging/voice-attestation");
+    let url = format!(
+        "{}/workspaces/{workspace}/messaging/voice-attestation",
+        crate::relay::cloud_session::api_base(&site)
+    );
     let request = json!({
         "senderAgentId": binding.sender_agent_id,
         "recipientAgentId": binding.recipient_agent_id,
@@ -258,8 +261,9 @@ mod tests {
             .await
         );
         let request = request.recv().unwrap();
-        assert!(request
-            .starts_with("POST /api/v1/workspaces/w1/messaging/voice-attestation HTTP/1.1\r\n"));
+        assert!(request.starts_with(
+            "POST /cloud/api/v1/workspaces/w1/messaging/voice-attestation HTTP/1.1\r\n"
+        ));
         assert!(request
             .to_ascii_lowercase()
             .contains("authorization: bearer recipient-token\r\n"));
