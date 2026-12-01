@@ -212,9 +212,6 @@ pub struct MessagingState {
     /// name)`: an entry is there while that identity's reads are settled.
     /// The task settling them is marked by the number beside its queue.
     settling: HashMap<(String, String), (u64, Vec<acks::ConversationRead>)>,
-    /// The newest message marked read in each conversation, by
-    /// `(base url, identity name, conversation id)`.
-    marked: HashMap<(String, String, String), String>,
 }
 
 impl MessagingState {
@@ -1241,17 +1238,11 @@ impl Core {
                 .await?
             }
         };
-        let read = acks::ConversationRead {
-            identity: identity.clone(),
-            scope: scope.clone(),
-            conversation: selected,
-            on_page: page.iter().filter_map(|m| text(&m["id"])).collect(),
-            latest: before.is_none(),
-        };
+        // Reading the history is not reading it on Relaycast: an app that
+        // follows a conversation in the background would mark it read on
+        // every device, the phone included. The person marks it read
+        // (`messages.mark_read`) when they have seen it.
         let hydrated = self.hydrate(&http, identity, &scope, page).await?;
-        // Read on Relaycast after the page is returned, and only this
-        // conversation: there an ack is also a read.
-        self.settle_read(read);
         Ok(threaded(&hydrated, &identity.name))
     }
 

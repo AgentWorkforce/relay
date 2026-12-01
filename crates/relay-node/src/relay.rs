@@ -58,6 +58,7 @@
 pub mod activity;
 pub mod admission;
 pub mod agents;
+pub mod antigravity;
 pub mod app_store;
 pub mod automatic_edit;
 pub mod backoff;
@@ -99,6 +100,7 @@ pub mod harness;
 pub mod hermes;
 pub mod hook_agents;
 pub mod hook_owner;
+pub mod hook_program;
 pub mod hosted_mcp;
 pub mod inject;
 pub mod integration_defaults;

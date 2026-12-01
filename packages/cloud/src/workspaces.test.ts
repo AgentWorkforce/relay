@@ -350,4 +350,83 @@ describe('resolveWorkspaceByKey', () => {
     expect(readWorkspaceStore().active).toBe('active');
     expect(readWorkspaceStore().workspaces.active?.key).toBe('rk_live_active');
   });
+
+  it('ignores a repository workspace pin host/metadata when selecting credentials from env.AGENT_RELAY_HOME', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-ws-user-home-'));
+    const otherProfileHome = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-ws-other-home-'));
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-ws-repo-'));
+    try {
+      const repoDataDir = path.join(repoRoot, '.agentworkforce', 'relay');
+      fs.mkdirSync(repoDataDir, { recursive: true });
+      // Synthetic repository pin claiming a different Cloud host / workspace metadata.
+      fs.writeFileSync(
+        path.join(repoDataDir, 'workspace-key.json'),
+        JSON.stringify({
+          workspaceKey: 'rk_live_repo_selected',
+          relaycastCloudApiUrl: 'https://other-profile.example.test',
+          enrolledNodeId: 'node_repo',
+        })
+      );
+
+      fs.writeFileSync(
+        authFilePath({ AGENT_RELAY_HOME: userHome }),
+        JSON.stringify({
+          apiUrl: 'https://user-home.cloud.test',
+          accessToken: 'synthetic-user-home-token',
+          refreshToken: 'synthetic-user-home-refresh',
+          accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+        })
+      );
+      fs.writeFileSync(
+        authFilePath({ AGENT_RELAY_HOME: otherProfileHome }),
+        JSON.stringify({
+          apiUrl: 'https://other-profile.example.test',
+          accessToken: 'synthetic-other-profile-token',
+          refreshToken: 'synthetic-other-profile-refresh',
+          accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+        })
+      );
+
+      const seenRequests: Array<{ url: string; auth: string | null }> = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL, init?: RequestInit) => {
+          seenRequests.push({
+            url: String(input),
+            auth: new Headers(init?.headers).get('authorization'),
+          });
+          return new Response(
+            JSON.stringify({
+              workspace: {
+                ...resolvedWorkspace.workspace,
+                key: 'rk_live_repo_selected',
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        })
+      );
+
+      const originalCwd = process.cwd();
+      process.chdir(repoRoot);
+      try {
+        await resolveWorkspaceByKey('rk_live_repo_selected', {
+          env: { AGENT_RELAY_HOME: userHome },
+        });
+      } finally {
+        process.chdir(originalCwd);
+      }
+
+      expect(seenRequests).toEqual([
+        {
+          url: 'https://user-home.cloud.test/api/v1/workspaces/current/resolve',
+          auth: 'Bearer synthetic-user-home-token',
+        },
+      ]);
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true });
+      fs.rmSync(otherProfileHome, { recursive: true, force: true });
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });

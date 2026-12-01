@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import * as tar from 'tar';
 import type { RunWorkflowResponse } from './types.js';
 
 const s3SendMock = vi.hoisted(() => vi.fn());
@@ -765,6 +768,150 @@ describe('runWorkflow code sync', () => {
       runId: 'run-1',
       s3CodeKey: 'code.tar.gz',
     });
+  });
+
+  async function extractTarballContents(tarball: Buffer): Promise<{
+    files: string[];
+    contents: string;
+  }> {
+    const extractDir = await mkdtemp(path.join(os.tmpdir(), 'cloud-tar-inspect-'));
+    try {
+      await pipeline(Readable.from(tarball), tar.extract({ cwd: extractDir }));
+      const files: string[] = [];
+      const contentChunks: string[] = [];
+
+      const walk = async (dir: string): Promise<void> => {
+        const entries = await readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          const full = path.join(dir, entry.name);
+          const rel = path.relative(extractDir, full).replace(/\\/g, '/');
+          if (entry.isDirectory()) {
+            files.push(`${rel}/`);
+            await walk(full);
+          } else {
+            files.push(rel);
+            contentChunks.push(await readFile(full, 'utf8'));
+          }
+        }
+      };
+
+      await walk(extractDir);
+      return { files, contents: contentChunks.join('\n') };
+    } finally {
+      await rm(extractDir, { recursive: true, force: true });
+    }
+  }
+
+  it('excludes custom AGENT_RELAY_HOME and Relay credential files from workflow archives while keeping tracked artifacts', async () => {
+    const customHome = path.join(tmpRoot, 'custom-relay-home');
+    await mkdir(path.join(customHome, 'cloud-auth.json.lock'), { recursive: true });
+    await mkdir(path.join(tmpRoot, '.agentworkforce', 'relay'), { recursive: true });
+    await mkdir(path.join(tmpRoot, '.agentworkforce', 'trajectories'), { recursive: true });
+
+    const leakedAccessSentinel = 'synthetic-leak-sentinel-access-token';
+    const leakedRefreshSentinel = 'synthetic-leak-sentinel-refresh-token';
+    const leakedHomeFileSentinel = 'synthetic-custom-home-extra-secret';
+
+    await writeFile('README.md', 'workflow workspace\n');
+    await writeFile('.agentworkforce/trajectories/note.md', 'keep-trajectory\n');
+    await writeFile(
+      path.join(customHome, 'cloud-auth.json'),
+      JSON.stringify({ accessToken: leakedAccessSentinel, refreshToken: leakedRefreshSentinel })
+    );
+    await writeFile(path.join(customHome, 'cloud-auth.json.lock', 'owner'), leakedRefreshSentinel);
+    await writeFile(path.join(customHome, 'profile-notes.txt'), leakedHomeFileSentinel);
+    await writeFile(
+      '.agentworkforce/relay/cloud-auth.json',
+      JSON.stringify({ accessToken: leakedAccessSentinel })
+    );
+    await writeFile('cloud-auth.json', JSON.stringify({ accessToken: leakedAccessSentinel }));
+
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(
+      workflowPath,
+      [
+        'version: "1.0"',
+        'name: exclude-creds',
+        'swarm:',
+        '  pattern: dag',
+        'agents: []',
+        'workflows: []',
+      ].join('\n')
+    );
+
+    vi.stubEnv('AGENT_RELAY_HOME', customHome);
+    const runBodies: unknown[] = [];
+    mockPrepareAndRun(runBodies);
+
+    await runWorkflow(workflowPath);
+
+    expect(s3SendMock).toHaveBeenCalledTimes(1);
+    const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
+    const { files, contents } = await extractTarballContents(uploadedBuffer);
+
+    expect(files).toContain('README.md');
+    expect(files).toContain('workflow.yaml');
+    expect(files).toContain('.agentworkforce/trajectories/note.md');
+    expect(files.some((entry) => entry.includes('custom-relay-home'))).toBe(false);
+    expect(files.some((entry) => entry.includes('.agentworkforce/relay'))).toBe(false);
+    expect(files.some((entry) => entry.includes('cloud-auth.json'))).toBe(false);
+    expect(contents).not.toContain(leakedAccessSentinel);
+    expect(contents).not.toContain(leakedRefreshSentinel);
+    expect(contents).not.toContain(leakedHomeFileSentinel);
+    expect(JSON.stringify(runBodies)).not.toContain(leakedAccessSentinel);
+    expect(JSON.stringify(runBodies)).not.toContain(leakedRefreshSentinel);
+  });
+
+  it('strips accidentally git-tracked Relay credentials from workflow archives', async () => {
+    const customHome = path.join(tmpRoot, 'git-custom-home');
+    await mkdir(customHome, { recursive: true });
+    await mkdir(path.join(tmpRoot, '.agentworkforce', 'relay'), { recursive: true });
+    await writeFile('app.ts', 'export const ok = true;\n');
+    await writeFile(path.join(customHome, 'custom-secret.txt'), 'synthetic-git-custom-home-secret');
+    await writeFile(
+      '.agentworkforce/relay/cloud-auth.json',
+      '{"accessToken":"synthetic-git-tracked-secret"}'
+    );
+
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(
+      workflowPath,
+      ['version: "1.0"', 'name: git-exclude', 'swarm:', '  pattern: dag', 'agents: []', 'workflows: []'].join(
+        '\n'
+      )
+    );
+
+    execFileSync('git', ['init', '-q'], { cwd: tmpRoot });
+    execFileSync(
+      'git',
+      [
+        'add',
+        '-f',
+        'app.ts',
+        'workflow.yaml',
+        path.join(customHome, 'custom-secret.txt'),
+        '.agentworkforce/relay/cloud-auth.json',
+      ],
+      {
+        cwd: tmpRoot,
+      }
+    );
+
+    vi.stubEnv('AGENT_RELAY_HOME', customHome);
+    const runBodies: unknown[] = [];
+    mockPrepareAndRun(runBodies);
+
+    await runWorkflow(workflowPath);
+
+    const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
+    const { files, contents } = await extractTarballContents(uploadedBuffer);
+
+    expect(files).toContain('app.ts');
+    expect(files).toContain('workflow.yaml');
+    expect(files.some((entry) => entry.includes('git-custom-home'))).toBe(false);
+    expect(files.some((entry) => entry.includes('.agentworkforce/relay'))).toBe(false);
+    expect(contents).not.toContain('synthetic-git-custom-home-secret');
+    expect(contents).not.toContain('synthetic-git-tracked-secret');
   });
 });
 

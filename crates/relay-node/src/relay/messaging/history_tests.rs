@@ -563,8 +563,7 @@ impl Calls {
 }
 
 /// One history call: the requests made before it answered, those made
-/// after (the conversation read settled on Relaycast), and how long it
-/// took to answer.
+/// after (none: it marks nothing read), and how long it took to answer.
 async fn call(
     core: &Arc<Core>,
     script: &Mutex<Script>,
@@ -600,16 +599,6 @@ fn read(deliveries: usize, listings: usize, pages: usize, details: usize) -> Cal
         listings,
         pages,
         details,
-        ..Calls::default()
-    }
-}
-
-/// The requests after the answer: deliveries, acks, marks.
-fn settled(deliveries: usize, acks: usize, marks: usize) -> Calls {
-    Calls {
-        deliveries,
-        acks,
-        marks,
         ..Calls::default()
     }
 }
@@ -653,24 +642,24 @@ async fn request_counts_per_history_call() {
     row(
         "name, first",
         call(&core, &script, &named).await,
-        (read(1, 1, 1, 1), settled(1, 0, 1)),
+        (read(1, 1, 1, 1), Calls::default()),
     );
     row(
         "name, following",
         call(&core, &script, &named).await,
-        (read(1, 0, 1, 0), settled(1, 0, 0)),
+        (read(1, 0, 1, 0), Calls::default()),
     );
     age(&core, FOLLOW);
     row(
         "name, following at 9 s",
         call(&core, &script, &named).await,
-        (read(1, 0, 1, 0), settled(1, 0, 0)),
+        (read(1, 0, 1, 0), Calls::default()),
     );
     age(&core, LISTING_TTL);
     row(
         "name, after the kept time",
         call(&core, &script, &named).await,
-        (read(1, 1, 1, 0), settled(1, 0, 0)),
+        (read(1, 1, 1, 0), Calls::default()),
     );
     // An empty answer does not rest on the kept listing: it is read again,
     // one listing more than a found conversation costs.
@@ -688,18 +677,18 @@ async fn request_counts_per_history_call() {
     row(
         "address, first",
         call(&core, &script, &address).await,
-        (read(1, 1, 1, 1), settled(1, 0, 1)),
+        (read(1, 1, 1, 1), Calls::default()),
     );
     row(
         "address, remembered",
         call(&core, &script, &address).await,
-        (read(1, 0, 1, 0), settled(1, 0, 0)),
+        (read(1, 0, 1, 0), Calls::default()),
     );
     age(&core, FOLLOW);
     row(
         "address, following at 9 s",
         call(&core, &script, &address).await,
-        (read(1, 0, 1, 0), settled(1, 0, 0)),
+        (read(1, 0, 1, 0), Calls::default()),
     );
     // Read again, the listing shows c2 first (remembered): its newest page
     // is the proof and the answer, and c1 is not read.
@@ -707,14 +696,14 @@ async fn request_counts_per_history_call() {
     row(
         "address, after the kept time",
         call(&core, &script, &address).await,
-        (read(1, 1, 1, 0), settled(1, 0, 0)),
+        (read(1, 1, 1, 0), Calls::default()),
     );
     // After the listing is read again, c1 is not: it did not change.
     core.person_woke();
     row(
         "address, after a wake",
         call(&core, &script, &address).await,
-        (read(1, 1, 1, 0), settled(1, 0, 0)),
+        (read(1, 1, 1, 0), Calls::default()),
     );
     // No conversation lists an agent by its name: none is read, the kept
     // listing is read again, and the miss is cached off that one.
@@ -741,17 +730,17 @@ async fn request_counts_per_history_call() {
         queued("del_4", "msg_c3"),
         queued("del_5", "msg_c3"),
     ];
-    // New deliveries read the listing again; after the answer, only the
-    // read conversation's delivery is acknowledged.
+    // New deliveries read the listing again; none is acknowledged, here
+    // or after the answer: the history is not marked read.
     row(
         "name, 5 queued",
         call(&core, &script, &named).await,
-        (read(1, 1, 1, 0), settled(1, 1, 0)),
+        (read(1, 1, 1, 0), Calls::default()),
     );
     row(
         "name, after queued",
         call(&core, &script, &named).await,
-        (read(1, 0, 1, 0), settled(1, 0, 0)),
+        (read(1, 0, 1, 0), Calls::default()),
     );
 
     let (_home, core, script) = core_with(three()).await;
@@ -763,48 +752,17 @@ async fn request_counts_per_history_call() {
     row(
         "name, 50 incomplete",
         call(&core, &script, &named).await,
-        (read(1, 1, 1, 50), settled(1, 0, 1)),
+        (read(1, 1, 1, 50), Calls::default()),
     );
     row(
         "name, 50 following",
         call(&core, &script, &named).await,
-        (read(1, 0, 1, 0), settled(1, 0, 0)),
+        (read(1, 0, 1, 0), Calls::default()),
     );
 
     for (case, before, after, took) in &rows {
         println!("| {case} | {before} | {after} | {} ms |", took.as_millis());
     }
-}
-
-#[tokio::test]
-async fn reading_a_conversation_acknowledges_its_deliveries_after_the_answer() {
-    if ran_without_file_roots("reading_a_conversation_acknowledges_its_deliveries_after_the_answer")
-    {
-        return;
-    }
-    let (_home, core, script) = core_with(three()).await;
-    let named = Endpoint::Name("peer-c2".into());
-    let queue = || {
-        let script = script.lock().unwrap();
-        let queued: Vec<String> = script.deliveries.iter().map(|(id, _)| id.clone()).collect();
-        (Calls::of(&script.requests).acks, queued)
-    };
-    script.lock().unwrap().deliveries = vec![queued("del_1", "msg_c2"), queued("del_2", "msg_c1")];
-    core.history(&named, None).await.unwrap();
-    core.reads_settled().await;
-    // This conversation's, once; another conversation's stays queued.
-    assert_eq!(queue(), (1, vec!["del_2".to_string()]));
-    core.history(&named, None).await.unwrap();
-    core.reads_settled().await;
-    assert_eq!(queue(), (1, vec!["del_2".to_string()]));
-    script
-        .lock()
-        .unwrap()
-        .deliveries
-        .push(queued("del_3", "msg_c2"));
-    core.history(&named, None).await.unwrap();
-    core.reads_settled().await;
-    assert_eq!(queue(), (2, vec!["del_2".to_string()]));
 }
 
 #[tokio::test]

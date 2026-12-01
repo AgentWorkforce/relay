@@ -371,7 +371,9 @@ const SESSION_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
 /// is told to ask the person first, and how to `POST /register` if they say
 /// yes, when that is allowed, and otherwise which setting
 /// is off. A session with no person to answer (`claude -p`, the Agent SDK,
-/// a structured pipe) is not told that. A session already on the relay gets
+/// a structured pipe) is not told that, but a person's chat that an app runs
+/// as a structured pipe (Claude's desktop app, Conductor, T3 Code, Paseo)
+/// is, as in a terminal. A session already on the relay gets
 /// the preamble (`hosted_mcp::preamble`). This command never registers it.
 /// Any failure prints `{}`, so the session still starts.
 pub fn claude_session_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
@@ -384,10 +386,13 @@ pub fn claude_session_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     // no Claude Code process owns says nothing, even when a Claude session
     // further up started that agent.
     let claude = crate::relay::claude::session_hook::claude_ancestor(&table, parent);
-    let interactive = crate::relay::claude::session_hook::has_person(&table, parent);
     let output = match session_hook_socket(socket, build).filter(|_| claude.is_some()) {
         Some(socket) => {
             let (registered, probe) = session_registered(&socket);
+            // Read after the status: that read already waits for Claude to
+            // write the session file an app-hosted chat is recognized by.
+            let interactive = crate::relay::claude::session_hook::has_person(&table, parent)
+                || claude.is_some_and(|claude| hosted_chat(&table, claude));
             // The core names its rules' probe; an older one does not, and
             // this probe is the one it runs.
             let probe = probe.or_else(crate::relay::outbound::fetch::probe_executable);
@@ -404,6 +409,25 @@ pub fn claude_session_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     stdout.write_all(&serde_json::to_vec(&output)?)?;
     stdout.write_all(b"\n")?;
     Ok(())
+}
+
+/// Whether the Claude Code process `claude` running this hook is a chat an
+/// app hosts (Claude's desktop app, Conductor, T3 Code, Paseo), read from
+/// the Claude login this hook runs under (`CLAUDE_CONFIG_DIR`, else
+/// `~/.claude`) without changing anything there.
+fn hosted_chat(table: &crate::relay::process::SystemProcesses, claude: i32) -> bool {
+    let Ok(home) = paths::home() else {
+        return false;
+    };
+    let config =
+        crate::relay::claude::ClaudeConfig::from_env(&|key| std::env::var(key).ok(), &home);
+    let registry = crate::relay::claude::read_registry(&config, table);
+    crate::relay::claude::session_hook::is_hosted_chat(
+        table,
+        claude,
+        &registry,
+        crate::relay::peer::current_uid(),
+    )
 }
 
 /// This hook process's parent.
@@ -516,7 +540,8 @@ pub fn claude_question_hook(socket: Option<&Path>, build: &Build) -> Result<()> 
 /// the queue for a later boundary. An empty inbox, an event that does not
 /// inject or any failure prints nothing and exits 0, so a hook boundary
 /// can never break the session it observes. `--dev` selects Agent Relay
-/// Dev's own inbox, never production's.
+/// Dev's session socket (and drains an unmigrated legacy `inbox-dev.d` if
+/// present, without reading production's `inbox.d`).
 pub fn devin_hook(development: bool) -> Result<()> {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
@@ -550,9 +575,24 @@ pub fn devin_hook(development: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let config = crate::relay::devin::DevinConfig::from_env(&|key| std::env::var(key).ok(), &home)
-        .development(development);
-    let mut answer = crate::relay::devin::hook_answer(&config, &payload);
+    let config = crate::relay::devin::DevinConfig::from_env(&|key| std::env::var(key).ok(), &home);
+    let legacy_dev_inbox = config.data_dir.join("relay").join("inbox-dev.d");
+    // Hold a shared migration lock across reading, printing, and settling a
+    // legacy `inbox-dev.d` queue so Dev startup migration (which takes an
+    // exclusive lock) cannot move pending files underneath a running hook.
+    let _migrate_guard = (development && owned_real_dir(&legacy_dev_inbox))
+        .then(|| legacy_dev_inbox.parent())
+        .flatten()
+        .and_then(|parent| {
+            crate::platform::fs::lock_shared(&parent.join(".inbox-migrate.lock")).ok()
+        });
+    let mut answer = if development {
+        owned_real_dir(&legacy_dev_inbox)
+            .then(|| crate::relay::devin::hook_answer_in(&legacy_dev_inbox, &payload))
+            .flatten()
+    } else {
+        crate::relay::devin::hook_answer(&config, &payload)
+    };
     // At a Stop not already continuing from a block, the build's turn-end
     // advisory from the core, after any pending messages or alone.
     let session = payload["session_id"].as_str().unwrap_or("");
@@ -588,6 +628,12 @@ pub fn devin_hook(development: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn owned_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_dir() && crate::platform::fs::owned_by_current_user(&meta)
+    })
 }
 
 fn hook_build(development: bool) -> Build {
@@ -656,7 +702,8 @@ fn turn_end_shown(socket: &Path, kind: SessionKind, session: &str, ids: &[String
 /// and put back if it is not (`cursor_cli::run_hook`). Anything else exits 0
 /// with `cursor_cli::no_answer`'s output (`{}`, or `{"continue":true}` for
 /// `beforeSubmitPrompt`), so a hook can never break the session it runs in.
-/// `--dev` selects Agent Relay Dev's inbox.
+/// `--dev` selects Agent Relay Dev's session socket (and drains an unmigrated
+/// legacy `inbox-dev.d` if present, without reading production's `inbox.d`).
 pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
     use crate::relay::cursor_cli::{wait as waiting, CursorConfig, CursorSettings};
     let mut input = Vec::new();
@@ -664,75 +711,97 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
     let payload = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
     let mut stdout = std::io::stdout();
     let mut answered = false;
-    if let Ok(home) = paths::home() {
-        let config =
-            CursorConfig::from_env(&|key| std::env::var(key).ok(), &home).development(development);
+    if let Some(target) = crate::relay::session_socket::provider_hook_target(development) {
+        let config = CursorConfig::from_env(&|key| target.env(key), &target.home);
         let table = crate::relay::process::SystemProcesses::default();
         // From this process, so its own environment is checked too.
         let pid = std::process::id() as i32;
         let settings = CursorSettings::new(
             &config,
-            CursorSettings::command_for(&std::env::current_exe().unwrap_or_default(), development),
+            CursorSettings::command_for(&std::env::current_exe().unwrap_or_default()),
         );
-        let interrupts = wait.then(waiting::Interrupts::install);
-        let stopping = || {
-            interrupts
-                .as_ref()
-                .is_some_and(waiting::Interrupts::requested)
+        let legacy_dev_inbox = target
+            .home
+            .join(".agentworkforce")
+            .join("desktop")
+            .join("cursor")
+            .join("inbox-dev.d");
+        let effective_config = if development {
+            owned_real_dir(&legacy_dev_inbox)
+                .then(|| config.clone().with_inbox(legacy_dev_inbox.clone()))
+        } else {
+            Some(config.clone())
         };
-        let installed = || settings.waits();
-        let claiming = |claim: &mut dyn FnMut() -> Option<waiting::Ended>| {
-            settings
-                .while_waiting(claim)
-                .unwrap_or(Some(waiting::Ended::Removed))
-        };
-        let watch = wait.then(|| waiting::Watch {
-            pid,
-            until: std::time::Instant::now() + waiting::WAIT,
-            poll: waiting::POLL,
-            stopping: &stopping,
-            installed: &installed,
-            claiming: &claiming,
-        });
-        let mut write = |output: &Value| {
-            answered = true;
-            serde_json::to_vec(output)
-                .map_err(std::io::Error::other)
-                .and_then(|bytes| {
-                    stdout.write_all(&bytes)?;
-                    stdout.write_all(b"\n")?;
-                    stdout.flush()
-                })
-                .is_ok()
-        };
-        // The build's turn-end advisory, asked of the core only once
-        // `run_hook_with` has proved this hook runs under the conversation's
-        // holder and its turn completed.
-        let socket = std::cell::OnceCell::new();
-        let socket = || {
-            socket
-                .get_or_init(|| session_hook_socket(None, &hook_build(development)))
-                .clone()
-        };
-        let take = |session: &str| turn_end_take(&socket()?, SessionKind::CursorCli, session);
-        let shown = |session: &str, ids: &[String]| {
-            if let Some(socket) = socket() {
-                turn_end_shown(&socket, SessionKind::CursorCli, session, ids);
-            }
-        };
-        let turn_end = crate::relay::cursor_cli::TurnEnd {
-            take: &take,
-            shown: &shown,
-        };
-        crate::relay::cursor_cli::run_hook_with(
-            &config,
-            &table,
-            pid,
-            &payload,
-            watch.as_ref(),
-            Some(&turn_end),
-            &mut write,
-        );
+        if let Some(hook_config) = effective_config {
+            let interrupts = wait.then(waiting::Interrupts::install);
+            let stopping = || {
+                interrupts
+                    .as_ref()
+                    .is_some_and(waiting::Interrupts::requested)
+            };
+            let installed =
+                || settings.waits() && (!development || owned_real_dir(&legacy_dev_inbox));
+            let claiming = |claim: &mut dyn FnMut() -> Option<waiting::Ended>| {
+                if development {
+                    let _migrate_guard = legacy_dev_inbox.parent().and_then(|parent| {
+                        crate::platform::fs::lock_shared(&parent.join(".inbox-migrate.lock")).ok()
+                    });
+                    if !owned_real_dir(&legacy_dev_inbox) {
+                        return Some(waiting::Ended::Removed);
+                    }
+                    settings
+                        .while_waiting(claim)
+                        .unwrap_or(Some(waiting::Ended::Removed))
+                } else {
+                    settings
+                        .while_waiting(claim)
+                        .unwrap_or(Some(waiting::Ended::Removed))
+                }
+            };
+            let watch = wait.then(|| waiting::Watch {
+                pid,
+                until: std::time::Instant::now() + waiting::WAIT,
+                poll: waiting::POLL,
+                stopping: &stopping,
+                installed: &installed,
+                claiming: &claiming,
+            });
+            let mut write = |output: &Value| {
+                answered = true;
+                serde_json::to_vec(output)
+                    .map_err(std::io::Error::other)
+                    .and_then(|bytes| {
+                        stdout.write_all(&bytes)?;
+                        stdout.write_all(b"\n")?;
+                        stdout.flush()
+                    })
+                    .is_ok()
+            };
+            // The build's turn-end advisory, asked of the core only once
+            // `run_hook_with` has proved this hook runs under the conversation's
+            // holder and its turn completed.
+            let take = |session: &str| {
+                turn_end_take(target.socket.as_deref()?, SessionKind::CursorCli, session)
+            };
+            let shown = |session: &str, ids: &[String]| {
+                if let Some(socket) = target.socket.as_deref() {
+                    turn_end_shown(socket, SessionKind::CursorCli, session, ids);
+                }
+            };
+            let turn_end = crate::relay::cursor_cli::TurnEnd {
+                take: &take,
+                shown: &shown,
+            };
+            crate::relay::cursor_cli::run_hook_with(
+                &hook_config,
+                &table,
+                pid,
+                &payload,
+                watch.as_ref(),
+                Some(&turn_end),
+                &mut write,
+            );
+        }
     }
     if !answered {
         let output = crate::relay::cursor_cli::no_answer(&payload);
@@ -891,6 +960,7 @@ fn socket_response_with(
             | "/connect/join"
             | "/codex/stop-hook"
             | "/copilot/mcp"
+            | "/antigravity/hook"
             | "/settings"
     ) {
         "application/json"
@@ -1409,5 +1479,7 @@ mod tests {
     }
 }
 
+mod antigravity_hook;
+pub use antigravity_hook::antigravity_hook;
 mod copilot_hook;
 pub use copilot_hook::copilot_hook;

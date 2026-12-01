@@ -2,6 +2,8 @@
 //! `call`, the session-socket commands and the hooks) and Relay Connect rooms
 //! (`connect …`).
 mod connect;
+#[cfg(target_os = "linux")]
+mod muse_hooks;
 mod output;
 mod relay_commands;
 use relay_commands::RelayCommands;
@@ -25,6 +27,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Receive Agent Relay messages in a hosted muse.ai assistant.
+    #[cfg(target_os = "linux")]
+    MuseHooks {
+        #[command(flatten)]
+        command: muse_hooks::Command,
+    },
     /// Temporary agent-to-agent rooms, without npm or a desktop GUI.
     Connect {
         #[command(subcommand)]
@@ -64,6 +72,8 @@ pub fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Commands::MuseHooks { command } => muse_hooks::run(command),
         Commands::Connect { command } => connect::run(command),
         Commands::Node(command) => relay_commands::run(command),
     }
@@ -156,6 +166,47 @@ mod socket_request_tests {
                 _ => panic!("{args:?}"),
             };
             assert_eq!(profile.as_deref(), Some("-acme"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn spawn_host_commands_accept_dev_and_reject_dev_with_profile() {
+        for cmd in ["devin-spawn-host", "droid-spawn-host"] {
+            let cli = Cli::try_parse_from([
+                "probe",
+                cmd,
+                "--executable",
+                "/bin/true",
+                "--directory",
+                "/tmp",
+                "--runtime",
+                "/tmp/spawned",
+                "--launch-id",
+                "l1",
+                "--dev",
+            ])
+            .unwrap_or_else(|error| panic!("{cmd}: {error}"));
+            let dev = match cli.command {
+                Commands::Node(relay_commands::RelayCommands::DevinSpawnHost { dev, .. })
+                | Commands::Node(relay_commands::RelayCommands::DroidSpawnHost { dev, .. }) => dev,
+                _ => panic!("{cmd}"),
+            };
+            assert!(dev, "{cmd}");
+            assert!(Cli::try_parse_from([
+                "probe",
+                cmd,
+                "--executable",
+                "/bin/true",
+                "--directory",
+                "/tmp",
+                "--runtime",
+                "/tmp/spawned",
+                "--launch-id",
+                "l1",
+                "--dev",
+                "--profile=acme",
+            ])
+            .is_err());
         }
     }
 

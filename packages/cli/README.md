@@ -347,7 +347,30 @@ back to the node process's own working directory.
 Omit it to start a new CLI session. The project’s Agent Relay workspace remains
 pinned independently until you explicitly create or select another workspace.
 
-`agent-relay cloud whoami` also prints the current organization and workspace IDs.
+`agent-relay cloud whoami` also prints the current organization, workspace IDs, and active `Token file:` path.
+
+### Custom Relay home (`AGENT_RELAY_HOME`) and upgrading
+
+When `AGENT_RELAY_HOME` is set to a non-blank directory, Cloud CLI authentication (`cloud-auth.json` and `cloud-auth.json.lock`) lives inside `$AGENT_RELAY_HOME` alongside `workspaces.json`, fleet enrollments, and Route credentials rather than in `~/.agentworkforce/relay/cloud-auth.json`. Leaving `AGENT_RELAY_HOME` unset or whitespace-only keeps using `~/.agentworkforce/relay/cloud-auth.json`.
+
+**Recovering an existing custom home after upgrading:** older CLI releases always stored `cloud-auth.json` under `~/.agentworkforce/relay/cloud-auth.json` even when `AGENT_RELAY_HOME` was set. After upgrading, Relay intentionally does **not** fall back to reading `~/.agentworkforce/relay/cloud-auth.json` when `$AGENT_RELAY_HOME/cloud-auth.json` is absent, so a custom home never silently adopts or rotates another profile's credentials.
+
+To continue using your existing custom home without switching to another profile:
+
+1. Keep `AGENT_RELAY_HOME` exported to your existing custom directory (preserving existing `workspaces.json`, fleet enrollments, and worker state).
+2. Re-authenticate once for that home:
+   ```bash
+   AGENT_RELAY_HOME=/path/to/your/relay-home agent-relay cloud login
+   # On a headless or SSH machine:
+   AGENT_RELAY_HOME=/path/to/your/relay-home agent-relay cloud login --device
+   ```
+3. Confirm the session uses your custom home's token file:
+   ```bash
+   AGENT_RELAY_HOME=/path/to/your/relay-home agent-relay cloud whoami
+   ```
+   Check that `Token file:` points to `$AGENT_RELAY_HOME/cloud-auth.json`.
+
+Do **not** copy `cloud-auth.json` from `~/.agentworkforce/relay` or another profile into `$AGENT_RELAY_HOME`; sharing a refresh token across homes causes rotation collisions and can mix profiles. Repository `.env` files cannot override `AGENT_RELAY_HOME` or `CLOUD_API_*` settings for CLI commands, and workflow code-sync archives exclude `cloud-auth.json`, `.agentworkforce/relay`, and an enclosing `AGENT_RELAY_HOME` directory.
 
 ## Cloud integrations
 

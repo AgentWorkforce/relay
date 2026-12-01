@@ -37,7 +37,7 @@ use crate::relay::sessions::{
 };
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use crate::relay::workspace;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -94,6 +94,7 @@ pub struct LocalConfig {
     /// Cursor hooks drain.
     pub cursor: CursorConfig,
     pub copilot: crate::relay::copilot::CopilotConfig,
+    pub antigravity: crate::relay::antigravity::AntigravityConfig,
     /// What the build knows about sessions beyond this computer's discovery.
     pub sources: crate::relay::session_sources::SessionSources,
     /// The person's local OpenClaw Gateway and this core's state for it;
@@ -103,6 +104,9 @@ pub struct LocalConfig {
     /// The person's Hermes home and this core's state for it; `None` until
     /// `plugins_with` sets it, and while `AGENT_RELAY_ENABLE_HERMES=0`.
     pub hermes: Option<crate::relay::hermes::HermesConfig>,
+    /// Whether this core is an Agent Relay Dev build; used only for
+    /// backwards-compatible lookup of pre-upgrade `spawned-dev` runtimes.
+    pub(crate) development_build: bool,
 }
 
 impl LocalConfig {
@@ -144,9 +148,11 @@ impl LocalConfig {
             devin: DevinConfig::from_env(env, home),
             cursor: CursorConfig::from_env(env, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(env, home),
+            antigravity: crate::relay::antigravity::AntigravityConfig::from_env(env, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
         }
     }
 }
@@ -448,11 +454,49 @@ impl LocalSessions {
         if !locks.contains(thread) {
             return false;
         }
-        let Some(rollouts) = transcript::held_rollouts(&locks, &open) else {
-            crate::relay::diagnostics::write(format_args!(
-                "codex transcript witness: refused {thread}: a held chat has no open rollout"
-            ));
-            return false;
+        let history = |threads: &BTreeSet<String>| {
+            // The app-server may use a different CODEX_HOME or
+            // CODEX_SQLITE_HOME from the relay. Only its own inspectable
+            // stores can prove that these locked chats have no durable
+            // history requiring another pending-call check.
+            let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server.pid, None)
+            else {
+                return codex::rollout::DurableHistory::Uninspectable;
+            };
+            let Ok(sqlite_home) =
+                codex::stop_hook::trust::live::sqlite_home(table, app_server.pid, &home)
+            else {
+                return codex::rollout::DurableHistory::Uninspectable;
+            };
+            let config = CodexConfig {
+                home,
+                sqlite_home,
+                ..self.config.codex.clone()
+            };
+            codex::rollout::durable_history(&config, threads)
+        };
+        let held = match transcript::held_rollouts(&locks, &open, history) {
+            Ok(held) => held,
+            Err(refusal) => {
+                let detail = match refusal {
+                    transcript::HeldRolloutsRefusal::ConflictingRollouts => {
+                        "the open rollouts disagree"
+                    }
+                    transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof => {
+                        "a held chat has no rollout and store absence cannot prove shutdown"
+                    }
+                    transcript::HeldRolloutsRefusal::RecordedWithoutRollout => {
+                        "a recorded held chat has no open rollout"
+                    }
+                    transcript::HeldRolloutsRefusal::UninspectableStore => {
+                        "a held chat has no rollout and its Codex stores cannot prove it empty"
+                    }
+                };
+                crate::relay::diagnostics::write(format_args!(
+                    "codex transcript witness: refused {thread}: {detail}"
+                ));
+                return false;
+            }
         };
         // Linux reads its boot time in whole seconds, so a process's start
         // there can show up to a second early or late.
@@ -461,15 +505,15 @@ impl LocalSessions {
             crate::relay::process::StartClock::Micros
             | crate::relay::process::StartClock::Windows => 50,
         };
-        let held = |open: &[crate::relay::process::OpenedFile]| {
+        let reread = |open: &[crate::relay::process::OpenedFile]| {
             let locks: std::collections::BTreeSet<String> = open
                 .iter()
                 .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
                 .collect();
-            transcript::held_rollouts(&locks, open)
+            transcript::held_rollouts(&locks, open, history)
         };
         match transcript::vouch(
-            &rollouts,
+            held.rollouts(),
             thread,
             spawned,
             slack_ms,
@@ -477,7 +521,7 @@ impl LocalSessions {
         ) {
             // The chats the app-server holds must be the ones read: a chat
             // that opened meanwhile was never checked.
-            Ok(()) if held(&table.opened_files(app_server.pid)).as_ref() == Some(&rollouts) => true,
+            Ok(()) if reread(&table.opened_files(app_server.pid)).as_ref() == Ok(&held) => true,
             Ok(()) => {
                 crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: the held chats changed while reading"
@@ -586,6 +630,19 @@ impl LocalSessions {
                 pi_caller::caller(&self.config, table, current, process, below.as_ref())
             {
                 return caller;
+            }
+            if own && crate::relay::antigravity::proof::is_antigravity_process(table, current, uid)
+            {
+                return crate::relay::antigravity::caller::identify(
+                    &self.config.antigravity,
+                    table,
+                    uid,
+                    pid,
+                    process,
+                    below,
+                )
+                .map(|id| Target::new(SessionKind::Antigravity, id))
+                .ok_or(CallerMiss::Unattributed);
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;
@@ -1333,6 +1390,13 @@ impl LocalInjector {
                     .is_some_and(|session| session.can_reply())
             }
             SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            SessionKind::Antigravity => crate::relay::antigravity::session(
+                &self.config.antigravity,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            )
+            .is_some(),
             SessionKind::OpenCode => self.managed.as_ref().is_some_and(|managed| {
                 crate::relay::opencode::managed::can_reply(
                     managed,
@@ -1880,6 +1944,9 @@ impl Injector for LocalInjector {
             SessionKind::Copilot => InjectOutcome::Refused(
                 "A Copilot chat takes messages only through its registered Relay identity.".into(),
             ),
+            SessionKind::Antigravity => InjectOutcome::Refused(
+                "An Antigravity conversation takes messages only through its registered Relay identity.".into(),
+            ),
             SessionKind::Droid | SessionKind::Devin | SessionKind::CursorCli => {
                 lock_held::inject(&self.config, &*self.table, target, message_id, text)
             }
@@ -2020,6 +2087,11 @@ impl Injector for LocalInjector {
             SessionKind::Copilot => {
                 crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)
             }
+            SessionKind::Antigravity => crate::relay::antigravity::final_answer(
+                &self.config.antigravity,
+                &target.id,
+                message_ref,
+            ),
             SessionKind::OpenClaw | SessionKind::Hermes => self.gateway_answer(target, message_ref),
             SessionKind::Codex if is_uuid(&target.id) => {
                 codex::final_answer(&self.config.codex, &target.id, message_ref)
@@ -2401,9 +2473,11 @@ mod tests {
             devin: DevinConfig::from_env(&|_| None, home),
             cursor: CursorConfig::from_env(&|_| None, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(&|_| None, home),
+            antigravity: crate::relay::antigravity::AntigravityConfig::from_env(&|_| None, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
         };
         World {
             sessions: LocalSessions::new(config, table.clone()),
@@ -3298,6 +3372,87 @@ mod tests {
                 ..process(1, 130)
             },
         );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+
+        // A different app-server CODEX_HOME cannot borrow the relay's store
+        // verdict. Even once every durable record is absent, that does not
+        // prove whether this is a never-written chat or a delete whose
+        // runtime shutdown timed out or failed to submit.
+        let ghost = "019a0000-0000-7000-8000-0000000000d3";
+        let relay_db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        relay_db
+            .execute_batch("create table if not exists threads (id text primary key)")
+            .unwrap();
+        assert_eq!(
+            codex::rollout::durable_history(
+                &world.sessions.config.codex,
+                &BTreeSet::from([ghost.to_string()]),
+            ),
+            codex::rollout::DurableHistory::Absent
+        );
+        let other_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();
+        let other_db =
+            rusqlite::Connection::open(other_home.path().join("state_5.sqlite")).unwrap();
+        other_db
+            .execute_batch("create table threads (id text primary key)")
+            .unwrap();
+        other_db
+            .execute("insert into threads (id) values (?1)", [ghost])
+            .unwrap();
+        world.table.remove(411);
+        world.table.remove(420);
+        world.table.remove(430);
+        world.table.remove(440);
+        write(THREAD, &[("call_stdio_own", script)]);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                environment: [(
+                    "CODEX_HOME".to_string(),
+                    other_home.path().to_string_lossy().into_owned(),
+                )]
+                .into(),
+                open_files: vec![lock(THREAD), rollout(THREAD), lock(ghost)],
+                ..process(1, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        other_db.execute("delete from threads", []).unwrap();
+        let archive = other_home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-25T16-29-28-{ghost}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archived).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archive).unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        world
+            .table
+            .unreadable_environment
+            .lock()
+            .unwrap()
+            .insert(400);
         assert!(matches!(
             world.sessions.caller(410),
             Err(CallerMiss::Unattributed)

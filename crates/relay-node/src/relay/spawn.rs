@@ -61,6 +61,7 @@ pub mod resources;
 mod restore_origin;
 pub mod settings;
 mod unanswered;
+pub mod usage;
 pub mod wire;
 
 pub use claim::OWNED_BY_OTHER;

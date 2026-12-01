@@ -1767,4 +1767,100 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
     expect(await readStoredAuth(devEnv)).toBeNull();
     expect(await readStoredAuth(prodEnv)).toEqual(prodAuth);
   });
+
+  it('fails closed without adopting default-home credentials after upgrading an existing custom home, and recovers via fresh login', async () => {
+    const customHome = '/tmp/relay-upgraded-custom-home';
+    const customEnv: NodeJS.ProcessEnv = { AGENT_RELAY_HOME: customHome };
+    const customAuthPath = authFilePath(customEnv);
+    const customWorkspacesPath = path.join(customHome, 'workspaces.json');
+
+    const defaultProfileAuth: StoredAuth = {
+      apiUrl: 'https://default.agentrelay.test',
+      accessToken: 'synthetic-default-profile-access',
+      refreshToken: 'synthetic-default-profile-refresh',
+      accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+    };
+    const existingCustomWorkspaces = JSON.stringify({
+      active: 'custom-team',
+      workspaces: { 'custom-team': { key: 'rk_live_synthetic_custom' } },
+    });
+
+    const files = new Map<string, string>([
+      [AUTH_FILE_PATH, JSON.stringify(defaultProfileAuth)],
+      [customWorkspacesPath, existingCustomWorkspaces],
+    ]);
+    fsMocks.readFile.mockImplementation(async (file: string) => {
+      const value = files.get(file);
+      if (value === undefined) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return value;
+    });
+    fsMocks.writeFile.mockImplementation(async (file: string, body: string) => {
+      files.set(file, body);
+    });
+    fsMocks.rename.mockImplementation(async (src: string, dest: string) => {
+      const body = files.get(src);
+      if (body !== undefined) {
+        files.set(dest, body);
+        files.delete(src);
+      }
+    });
+
+    const fetchSpy = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/auth/device/start')) {
+        return new Response(
+          JSON.stringify({
+            device_code: 'cld_dc_upgrade_recovery',
+            user_code: 'WXYZ-1234',
+            verification_uri: 'https://custom.agentrelay.test/cloud/device',
+            expires_in: 600,
+            interval: 1,
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/device/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'synthetic-recovered-custom-access',
+            refresh_token: 'synthetic-recovered-custom-refresh',
+            access_token_expires_at: '2999-01-01T00:00:00.000Z',
+            refresh_token_expires_at: '2999-04-01T00:00:00.000Z',
+            api_url: 'https://custom.agentrelay.test/cloud',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 500 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    // Before recovery: upgrading does not silently adopt default-home credentials.
+    expect(await readStoredAuth(customEnv)).toBeNull();
+    await expect(ensureCloudSession({ env: customEnv, interactive: false })).rejects.toMatchObject({
+      code: 'AUTH_BROWSER_REQUIRED',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Recovery: re-authenticating inside AGENT_RELAY_HOME writes only customHome/cloud-auth.json
+    // while keeping existing custom-home state and default-home credentials untouched.
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await loginWithDevice('https://custom.agentrelay.test/cloud', { env: customEnv });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    const recoveredSession = await ensureCloudSession({ env: customEnv, interactive: false });
+    expect(recoveredSession.auth).toMatchObject({
+      apiUrl: 'https://custom.agentrelay.test/cloud',
+      accessToken: 'synthetic-recovered-custom-access',
+      refreshToken: 'synthetic-recovered-custom-refresh',
+    });
+    expect(files.has(customAuthPath)).toBe(true);
+    expect(files.get(customWorkspacesPath)).toBe(existingCustomWorkspaces);
+    expect(await readStoredAuth({})).toEqual(defaultProfileAuth);
+  });
 });

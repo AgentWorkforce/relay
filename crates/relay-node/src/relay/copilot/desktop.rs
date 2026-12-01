@@ -2,7 +2,7 @@
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use std::path::Path;
 
-/// Desktop 1.4.2 starts `copilot-runtime --server --stdio` directly. Each
+/// Copilot desktop starts `copilot-runtime --server --stdio` directly. Each
 /// runtime can hold several native chats; the usual held-inode check still
 /// selects the chat, never the process alone.
 pub(super) fn runtime(
@@ -20,15 +20,7 @@ fn runtime_with_home(
     exe: &Path,
     home: &Path,
 ) -> Option<ProcessInfo> {
-    let relative = exe
-        .strip_prefix(home.join("Library/Caches/github-copilot-sdk/cli"))
-        .ok()?;
-    let parts: Vec<_> = relative.iter().collect();
-    if parts.len() != 2
-        || !parts[0].to_str()?.starts_with("copilot-sdk-runtime-")
-        || parts[1] != "copilot-runtime"
-        || !table.is_trusted_copilot(process.pid, exe)
-    {
+    if !runtime_cache_path(exe, home) || !table.is_trusted_copilot(process.pid, exe) {
         return None;
     }
     let args = table.arguments(process.pid);
@@ -55,10 +47,67 @@ fn runtime_with_home(
     .then_some(process)
 }
 
+fn runtime_cache_path(exe: &Path, home: &Path) -> bool {
+    let layouts = [
+        (
+            "Library/Caches/github-copilot-sdk/cli",
+            "copilot-sdk-runtime-",
+        ),
+        ("Library/Caches/copilot-sdk/cli", ""),
+    ];
+    layouts.iter().any(|(root, prefix)| {
+        let Ok(relative) = exe.strip_prefix(home.join(root)) else {
+            return false;
+        };
+        let parts: Vec<_> = relative.iter().collect();
+        parts.len() == 2
+            && parts[1] == "copilot-runtime"
+            && parts[0].to_str().is_some_and(|version| {
+                let version = version.strip_prefix(prefix).unwrap_or("");
+                !version.is_empty()
+                    && version.starts_with(|c: char| c.is_ascii_digit())
+                    && version
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::relay::copilot::proof;
     use crate::relay::process::{FakeProcesses, ProcessInfo, ProcessTable};
+
+    #[test]
+    fn current_and_previous_signed_runtime_cache_layouts() {
+        let home = crate::relay::paths::home().unwrap();
+        for relative in [
+            "Library/Caches/github-copilot-sdk/cli/copilot-sdk-runtime-1.0.106/copilot-runtime",
+            "Library/Caches/copilot-sdk/cli/1.0.115-7/copilot-runtime",
+        ] {
+            let (_temp, _config, table) = fixture();
+            let path = home.join(relative);
+            table.trusted_copilot.lock().unwrap().insert(path.clone());
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&102)
+                .unwrap()
+                .executable = Some(path);
+            assert!(proof::runtime(&table, 102, 501).is_some(), "{relative}");
+        }
+        for relative in [
+            "Library/Caches/copilot-sdk/cli/latest/copilot-runtime",
+            "Library/Caches/copilot-sdk/cli/1.0.115-7/sub/copilot-runtime",
+            "Library/Caches/other-sdk/cli/1.0.115-7/copilot-runtime",
+        ] {
+            assert!(
+                !super::runtime_cache_path(&home.join(relative), &home),
+                "{relative}"
+            );
+        }
+    }
 
     #[test]
     fn a_host_renamed_during_bundle_validation_is_not_the_checked_install() {

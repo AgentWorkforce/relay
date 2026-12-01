@@ -349,7 +349,7 @@ behind skips the backlog: if subscribed to `status`, it receives one fresh
 | `messages.history`                           | `{"endpoint","before"?}`                                                                                                             | `{"identity","messages":[{"id","sender","sender_id","sender_address","text","created_at","thread_id","mine"}]}` in reading order (replies beneath their parent); exact-address history fails closed without immutable proof                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 2a       |
 | `messages.send`                              | `{"to"\|"address","text","reply_to"?}`                                                                                               | `{"message_id","conversation_id","to","recipient":{…roster.get's answer for this message}}`, read just after the send; no agent at the name or address is `not_found`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | 2a       |
 | `messages.inbox`                             | —      | `{"identity","unread":[{"conversation_id","peer","unread_count","last_message":{"id","text","created_at"}\|null}],"unread_channels":[{"channel","unread_count"}]}`: Relaycast's own read state (`GET /v1/inbox`), shared by every device; counts only the other side's messages after your read position | 2a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `messages.mark_read`                         | `{"message_id"}` | `{}`; reads that message and everything before it in its conversation on every device (`POST /v1/messages/{id}/read`), then raises `invalidated` `messages`; `not_found` for a message in none of your conversations | 2a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `messages.mark_read`                         | `{"message_id"}` | `{}`; reads that message and everything before it in its conversation on every device (`POST /v1/messages/{id}/read`), then raises `invalidated` `messages` and acknowledges that conversation's deliveries up to it; `not_found` for a message in none of your conversations | 2a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `people.list`                                | —                                                                                                                                    | `{"people":[{"name","avatar_url","identity_hash","is_self"}]}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 2a       |
 
 `people.list` returns the avatar's https URL rather than a cached file: a
@@ -363,33 +363,32 @@ dashboard) fans `message.read` out on the person identity's push socket
 as a `deliver` frame, which raises `invalidated` `messages` here, as a
 reply does; clients then read `messages.inbox` again. Relaycast sends it
 best effort, only while the socket is up, and a socket that comes back up
-raises the invalidation too. On Relaycast acknowledging a delivery is also
-a read, so `messages.history` acknowledges only the deliveries of the
-conversation it read, up to its newest message; the others stay queued and
-unread until their own conversation is read.
+raises the invalidation too.
 
-`messages.history` returns its page first and reads the conversation on
-Relaycast afterwards, in the background, one conversation at a time per
-identity, so acknowledging never delays the answer. Reading the newest page
-(no `before`) also marks its newest message read
-(`POST /v1/messages/{id}/read`), so a conversation whose deliveries expired
-is read too. The delivery queue is listed after the page, so a reply that
-arrived during the read is acknowledged with it. The background read honours
-the workspace's Relaycast pause: it sends nothing while a pause lasts, waits
-it out and starts over (three tries at most). What it leaves queued is
-acknowledged by the conversation's next read.
+`messages.history` reads nothing on Relaycast: it neither moves your read
+position nor acknowledges a delivery, so an app that follows a conversation
+in the background leaves it unread on your phone. A client marks a
+conversation read with `messages.mark_read` when the person has seen it.
+On Relaycast acknowledging a delivery is also a read, so `messages.mark_read`
+then acknowledges only the deliveries of that message's conversation, up to
+it; the others stay queued and unread until their own conversation is marked
+read. If message details do not identify the channel, the worker can
+acknowledge only the marked message's delivery. That runs after the answer,
+in the background, one conversation at a
+time per identity. It honours the workspace's Relaycast pause: it sends
+nothing while a pause lasts, waits it out and starts over (three tries at
+most). What it leaves queued is acknowledged by the conversation's next
+mark.
 
 Limit: `GET /v1/deliveries` lists only your 200 oldest pending deliveries,
 with no cursor or channel filter. Acknowledged ones leave the list, so the
 core lists it again (20 times at most), but when all 200 belong to other
 conversations, the open conversation's deliveries cannot be reached without
-reading those others. They then stay queued and Relaycast keeps redriving
-them, while, on a newest-page read (no `before`), the conversation itself
-is still marked read by its newest message. An older-page read (`before`)
-moves no read position. A client that must read a conversation at a given
-message, for example from a notification, calls `messages.mark_read` with
-it, which reads it whatever the queue holds. Closing the limit needs a `channel_id`
-filter or a cursor on `GET /v1/deliveries` in Relaycast.
+reading those others. Relaycast keeps redriving the queued deliveries.
+`messages.mark_read` advances the conversation's read position even when
+the worker cannot reach its deliveries. Loading any page of history leaves
+the read position alone. Closing the queue limit needs a `channel_id` filter
+or a cursor on `GET /v1/deliveries` in Relaycast.
 
 **Platform services**
 
@@ -1222,6 +1221,24 @@ agent-relay-node call spawn.targets --json
 agent-relay-node call spawn.status --params '{"caller_name":"my-local-agent","action":"spawn","invocation_id":"invocation_id_from_receipt"}' --json
 ```
 
+### Subscription usage on spawn advertisements
+
+A spawn node can tell requesters how much of each harness's subscription
+this computer's login has left, so an agent can spawn where a Claude or
+Codex plan still has room. The core reads no credential and calls no
+vendor: the host's `Plugins::subscription_usage` (`spawn::usage`) keeps a
+snapshot per harness, refreshed on its own schedule, and each heartbeat
+reads it from memory and sends it under `metadata.live.usage` of that
+harness's `spawn:<harness>` capability: per limit window the percent used,
+reset time and length, then the fullest window (`used_percent`), whether one
+is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque
+account id (never an email address), `observed_at`, `source`, and `error`
+when the reading failed. A window whose reset has passed counts as unused. A
+harness with no reading carries no `usage`. **Share subscription usage**
+(`spawn_share_usage`, on unless turned off; an agent may turn it off, only
+the person turns it on) turns it off: no reading is asked for or sent, and
+the change goes out in a heartbeat at once.
+
 ### Who asked for a spawn
 
 At a spawn the core reads the invocation back from Relaycast
@@ -1260,7 +1277,17 @@ included. Otherwise the line keeps its limits: within the task, nothing
 destructive, and no such changes. Either line is only ever written by the
 core, on the second line of the message; a body that copies it is still the
 body. Who may answer the session's permission requests is separate
-(`spawn_requester_approvals`). Ids
+(`spawn_requester_approvals`). Who is sent a request's approval DM follows
+what each may answer. When the spawning agent may answer, an approvable
+request (a permission prompt it may `approve` or `deny`) goes to it alone:
+the signed-in person is not sent one, though they can still answer from the
+session, and an unanswered one expires as a refusal. A request that is not
+approvable (a choice, form, input, dialog or local verification, where
+`choose` or input is the owner's alone) keeps the owner's copy beside the
+spawning agent's. With no spawning agent, or one that may not answer, the DM
+goes to the signed-in person. A spawning agent whose saved name Relaycast now
+gives another id cannot answer, so the owner is sent it instead; a name
+lookup that fails is tried again. Ids
 are compared, never names. Release ownership and fork authorization accept
 either id too.
 
@@ -1395,7 +1422,7 @@ What the exclusions cover, and what they do not:
 
 With the setting on, each approvable request's approval DM also goes to
 every listed leader (not the session, nor the requester, which has its own
-copy, nor the signed-in person, who has the owner's) while Relaycast still
+copy, nor the signed-in person) while Relaycast still
 gives the leader's listed name its listed id, under the same per-recipient
 idempotency key. Each leader's copy is the owner's text, with the MCP
 server, tool and argument names where the owner's copy has them. The notice

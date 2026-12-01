@@ -369,6 +369,10 @@ pub struct Plugins {
     /// The session-history library release this build carries, which
     /// `status.get` reports as `history_version`; none without one.
     pub history_version: Option<&'static str>,
+    /// How much of each harness's subscription this computer's login has
+    /// left, attached to its spawn advertisement (`spawn::usage`); none
+    /// advertises no usage.
+    pub subscription_usage: Option<Arc<dyn crate::relay::spawn::usage::SubscriptionUsage>>,
 }
 
 impl Default for Plugins {
@@ -390,6 +394,7 @@ impl Default for Plugins {
             trusted: None,
             processes: crate::relay::process::ProcessSnapshot::system(),
             history_version: None,
+            subscription_usage: None,
         }
     }
 }

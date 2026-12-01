@@ -60,6 +60,23 @@ type PrepareWorkflowResponse = {
 
 const PREPARED_RUN_ID_MARKER = 'AGENT_RELAY_CLOUD_PREPARED_RUN_ID=';
 
+const RELAY_CREDENTIAL_SYNC_EXCLUDES = [
+  '.agentworkforce/relay',
+  '.agentworkforce/relay/**',
+  'cloud-auth.json',
+  'cloud-auth.json.*',
+  '.cloud-auth.json.*',
+  'cloud-identity.json',
+  'workspaces.json',
+  'workspaces.json.*',
+  'relaycast-credentials.json',
+  'relaycast-credentials.json.*',
+  'fleet-enrollments.json',
+  'fleet-enrollments.json.*',
+  'workspace-key.json',
+  'workspace-key.json.*',
+];
+
 const CODE_SYNC_EXCLUDES = [
   '.git',
   'node_modules',
@@ -75,6 +92,7 @@ const CODE_SYNC_EXCLUDES = [
   'credentials.json',
   '.aws',
   '.ssh',
+  ...RELAY_CREDENTIAL_SYNC_EXCLUDES,
 ];
 const PATH_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
@@ -1026,7 +1044,42 @@ function createScopedS3Client(s3Credentials: S3Credentials): S3Client {
   });
 }
 
-async function createTarball(rootDir: string): Promise<Buffer> {
+async function resolveRelativeRelayHome(
+  rootDir: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<string | null> {
+  const configured = env.AGENT_RELAY_HOME?.trim();
+  if (!configured) return null;
+
+  const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
+  const realHome = await fs.realpath(configured).catch(() => path.resolve(configured));
+  const rel = path.relative(realRoot, realHome);
+  const normalized = normalizeEntryPath(rel);
+  if (
+    !normalized ||
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    path.isAbsolute(rel)
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+async function addCredentialExcludes(
+  ig: ignore.Ignore,
+  rootDir: string,
+  env: NodeJS.ProcessEnv
+): Promise<void> {
+  ig.add(RELAY_CREDENTIAL_SYNC_EXCLUDES);
+  const relayHomeRel = await resolveRelativeRelayHome(rootDir, env);
+  if (relayHomeRel) {
+    ig.add([relayHomeRel, `${relayHomeRel}/**`]);
+  }
+}
+
+async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.env): Promise<Buffer> {
   const absoluteRoot = path.resolve(rootDir);
 
   try {
@@ -1037,20 +1090,25 @@ async function createTarball(rootDir: string): Promise<Buffer> {
       maxBuffer: 50 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const files = gitFiles.split('\0').filter(Boolean);
-    if (files.length > 0) {
-      const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files);
-      const chunks: Buffer[] = [];
-      for await (const chunk of tarStream) {
-        chunks.push(Buffer.from(chunk as Uint8Array));
+    const rawFiles = gitFiles.split('\0').filter(Boolean);
+    if (rawFiles.length > 0) {
+      const credentialIg = ignore();
+      await addCredentialExcludes(credentialIg, absoluteRoot, env);
+      const files = rawFiles.filter((file) => !credentialIg.ignores(normalizeEntryPath(file)));
+      if (files.length > 0) {
+        const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files);
+        const chunks: Buffer[] = [];
+        for await (const chunk of tarStream) {
+          chunks.push(Buffer.from(chunk as Uint8Array));
+        }
+        return Buffer.concat(chunks);
       }
-      return Buffer.concat(chunks);
     }
   } catch {
     // Not a git repo or git not available — fall back to ignore-based filter
   }
 
-  const ig = await buildIgnoreMatcher(absoluteRoot);
+  const ig = await buildIgnoreMatcher(absoluteRoot, env);
   const tarStream = tar.create(
     {
       gzip: true,
@@ -1073,9 +1131,13 @@ async function createTarball(rootDir: string): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-async function buildIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {
+async function buildIgnoreMatcher(
+  rootDir: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<ignore.Ignore> {
   const ig = ignore();
   ig.add(CODE_SYNC_EXCLUDES);
+  await addCredentialExcludes(ig, rootDir, env);
 
   try {
     const gitignoreContent = await fs.readFile(path.join(rootDir, '.gitignore'), 'utf-8');
