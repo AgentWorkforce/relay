@@ -242,6 +242,9 @@ struct Harness {
     serve: bool,
     agent_led_defaults_at_start: bool,
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    /// A gate-only install's Cloud: its device token can be changed.
+    #[allow(dead_code)]
+    gate_cloud: Option<Arc<support::bridge::FakeCloud>>,
 }
 
 impl Harness {
@@ -393,6 +396,11 @@ impl Harness {
         // Exercise shell quoting even when the host's temporary path has no spaces.
         let relay_socket = home.join("r s/relay.sock");
         let injector = Arc::new(FakeInjector::default());
+        let gate_cloud = gate.then(|| {
+            let cloud = support::bridge::FakeCloud::new("user-1");
+            *cloud.device_token.lock().unwrap() = Some(Secret::new("sh_at_test_device_session"));
+            Arc::new(cloud)
+        });
         let plugins = Plugins {
             injector: injector.clone(),
             sessions: sessions.clone(),
@@ -407,13 +415,9 @@ impl Harness {
                 serving: serving.clone(),
                 agent_led_defaults_at_start,
             }),
-            cloud: if gate {
-                let cloud = support::bridge::FakeCloud::new("user-1");
-                *cloud.device_token.lock().unwrap() =
-                    Some(Secret::new("sh_at_test_device_session"));
-                Arc::new(cloud)
-            } else {
-                Plugins::default().cloud
+            cloud: match &gate_cloud {
+                Some(cloud) => cloud.clone(),
+                None => Plugins::default().cloud,
             },
             ..Plugins::default()
         };
@@ -445,6 +449,7 @@ impl Harness {
             serve,
             agent_led_defaults_at_start,
             task: Some(task),
+            gate_cloud,
         };
         if serve {
             eventually("the relay-send socket", || socket_up(&h.relay_socket)).await;

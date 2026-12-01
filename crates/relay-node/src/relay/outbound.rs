@@ -1490,6 +1490,8 @@ impl Outbound {
                 .await
             }
         };
+        // One Gate registration renewal per /send, whichever phase needs it.
+        let mut registration_renewed = false;
         let (protected_op, _ordinary_admission) = match admit(token.clone()).await {
             Ok(admitted) => admitted,
             // relaygate refused the gate agent's bearer while binding it to
@@ -1505,6 +1507,7 @@ impl Outbound {
                 {
                     return Err(error);
                 }
+                registration_renewed = true;
                 token = gate_token()?;
                 admit(token.clone()).await.map_err(|(error, _)| error)?
             }
@@ -1611,6 +1614,7 @@ impl Outbound {
                 // and send the identical frozen request with it. If either
                 // step fails, the operation stays pending and in doubt.
                 if registration.gate.is_some()
+                    && !registration_renewed
                     && matches!(
                         result,
                         Err(SendError::Refused(Refusal::Unauthorized)

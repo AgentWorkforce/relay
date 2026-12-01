@@ -1133,3 +1133,658 @@ async fn an_invalid_request_never_renews_a_binding() {
     assert_eq!(sender_state(&private, &agent), before.1);
     h.stop().await;
 }
+
+// A /send renews the Gate registration at most once: here the token is
+// refused while binding (one renewal), and the renewed token is refused
+// again on the send itself. No second registration: in doubt.
+#[tokio::test]
+async fn one_send_renews_the_gate_registration_at_most_once() {
+    let (h, model, _, seen, _, _fake) = gate_over_https().await;
+    h.core
+        .store
+        .update(|s| {
+            s.tokens.insert(
+                "codex-api".into(),
+                crate::relay::workspace::Secret::new("rg_codex-api_expired"),
+            );
+        })
+        .unwrap();
+    model.state.lock().unwrap().expire_after_binding = true;
+    let doubt = socket_send(&h, json!({"to": "alice", "text": "x"}), "budget")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal");
+    assert_eq!(requests(&seen, "/v1/dm", Some("budget")).len(), 1);
+    h.stop().await;
+}
+
+// MARK: Actual relaygate + Engine through an external sidecar (manual)
+
+/// The sidecar's manifest (`OP_ACTUAL_GATE_MANIFEST`): a loopback HTTPS
+/// origin serving the actual pinned relaygate and Engine apps with FAKE
+/// Control and device introspection, its PUBLIC TEST CA, and the header
+/// its `/__op_test/*` routes need. Test authority only.
+struct BridgeManifest {
+    origin: String,
+    ca_der: Vec<u8>,
+    control_header: (String, String),
+    pins: Value,
+}
+
+fn hex40(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+impl BridgeManifest {
+    /// Reads and validates the manifest; any problem fails the test (a
+    /// missing manifest is never a pass).
+    fn load() -> BridgeManifest {
+        let path = std::env::var_os("OP_ACTUAL_GATE_MANIFEST")
+            .expect("OP_ACTUAL_GATE_MANIFEST must name the sidecar's manifest");
+        let path = std::path::PathBuf::from(path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(&path).expect("the manifest");
+            assert_eq!(
+                meta.mode() & 0o077,
+                0,
+                "the manifest must be private (0600)"
+            );
+            assert_eq!(
+                meta.uid(),
+                crate::relay::peer::current_uid(),
+                "an owned manifest"
+            );
+        }
+        let raw = std::fs::read(&path).expect("the manifest");
+        assert!(raw.len() < 64 * 1024);
+        let m: Value = serde_json::from_slice(&raw).expect("a JSON manifest");
+        assert_eq!(m["test_only"], true, "a test-only manifest");
+        let origin = m["origin"].as_str().expect("origin").to_string();
+        let url = url::Url::parse(&origin).expect("an origin URL");
+        assert_eq!(url.scheme(), "https", "HTTPS only");
+        assert!(
+            matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+            "loopback only"
+        );
+        assert!(url.port().is_some() && url.origin().ascii_serialization() == origin);
+        let ca_path = std::path::PathBuf::from(m["ca_der"].as_str().expect("ca_der"));
+        assert!(ca_path.is_absolute());
+        let ca_der = std::fs::read(&ca_path).expect("the test CA");
+        assert!(!ca_der.is_empty() && ca_der.len() < 16 * 1024);
+        let header = m["control_header"].as_object().expect("control_header");
+        assert_eq!(header.len(), 1);
+        let (name, value) = header.iter().next().unwrap();
+        let value = value.as_str().expect("a header value").to_string();
+        assert!(name.starts_with("x-op-test-") && value.contains("PUBLIC-TEST"));
+        let pins = m["pins"].clone();
+        for pin in ["gate", "publishedGate", "engine"] {
+            assert!(hex40(&pins[pin]), "pin {pin}");
+        }
+        assert_eq!(
+            pins["publishedGate"],
+            "51a41b02ab11e9151b12645c9c84e09a71873020"
+        );
+        assert_eq!(pins["engine"], "f021046763f51f5587f7a0030591237e428add01");
+        BridgeManifest {
+            origin,
+            ca_der,
+            control_header: (name.clone(), value),
+            pins,
+        }
+    }
+}
+
+/// The sidecar's test-control routes, over the same origin, trusting only
+/// its CA (registered for that origin by the caller).
+struct BridgeControl {
+    client: reqwest::Client,
+    origin: String,
+    header: (String, String),
+}
+
+impl BridgeControl {
+    fn new(m: &BridgeManifest) -> BridgeControl {
+        let tls = crate::relay::test_tls::for_origin(&m.origin).expect("trust registered");
+        BridgeControl {
+            client: reqwest::Client::builder()
+                .use_preconfigured_tls((*tls).clone())
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            origin: m.origin.clone(),
+            header: m.control_header.clone(),
+        }
+    }
+
+    async fn call(&self, path: &str, body: Option<Value>) -> Value {
+        let url = format!("{}/__op_test/{path}", self.origin);
+        let request = match body {
+            Some(body) => self.client.post(url).json(&body),
+            None => self.client.get(url),
+        };
+        let response = request
+            .header(self.header.0.as_str(), self.header.1.as_str())
+            .send()
+            .await
+            .expect("the sidecar");
+        let status = response.status().as_u16();
+        let value: Value = response.json().await.expect("a JSON answer");
+        assert!(
+            (200..300).contains(&status),
+            "test control {path}: {status}"
+        );
+        value
+    }
+
+    /// The sidecar's sanitized protected-route events (no bearer, body or
+    /// raw proof: hashes and public ids only).
+    async fn events(&self) -> Vec<Value> {
+        let state = self.call("state", None).await;
+        assert_eq!(state["test_only"], true);
+        state["events"].as_array().cloned().unwrap_or_default()
+    }
+}
+
+/// A public message id, whether the answer gave it as text or a number.
+fn id_of(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| value.as_u64().map(|n| n.to_string()))
+}
+
+fn is_send(event: &Value) -> bool {
+    event["method"] == "POST"
+        && event["path"].as_str().is_some_and(|p| {
+            p == "/v1/dm" || (p.starts_with("/v1/messages/") && p.ends_with("/replies"))
+        })
+}
+
+/// Events that are part of OP or registration (not delivery polling).
+fn op_events(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|e| {
+            is_send(e)
+                || e["path"].as_str().is_some_and(|p| {
+                    p == "/v1/register" || p.starts_with("/v1/agent/sender-incarnation")
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+fn sends_for<'a>(events: &'a [Value], key: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|e| is_send(e) && e["request_key"] == key)
+        .collect()
+}
+
+fn accepted(events: &[&Value]) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            e["status"]
+                .as_u64()
+                .is_some_and(|s| (200..300).contains(&s))
+        })
+        .count()
+}
+
+/// Core (this successor) through the actual session socket against the
+/// actual relaygate 51a and Engine f021 apps behind an external loopback
+/// HTTPS sidecar, with FAKE canonical Control and device introspection.
+/// Manual only:
+///
+/// ```sh
+/// OP_ACTUAL_GATE_MANIFEST=<owned-manifest> cargo test -p agent-relay-node --lib \
+///   relay::op_sender::socket_tests::actual_gate_engine_external_bridge \
+///   -- --ignored --exact --nocapture --test-threads=1
+/// ```
+///
+/// Never prints a bearer, key, raw proof or message text.
+#[tokio::test]
+#[ignore = "manual: needs the external actual Gate+Engine sidecar (OP_ACTUAL_GATE_MANIFEST)"]
+async fn actual_gate_engine_external_bridge() {
+    use super::{http, KeyStore, Operation, SenderStates};
+    use crate::relay::store::{Destination, Reply};
+    let m = BridgeManifest::load();
+    // The sidecar's CA, for its exact origin only, while this test runs.
+    let _trust = crate::relay::test_tls::trust(&m.origin, &m.ca_der);
+    let control = BridgeControl::new(&m);
+    let boot = control.call("bootstrap", None).await;
+    assert_eq!(boot["test_only"], true);
+    assert_eq!(boot["pins"], m.pins, "the manifest's pins");
+    let s = |k: &str| {
+        boot[k]
+            .as_str()
+            .unwrap_or_else(|| panic!("bootstrap {k}"))
+            .to_string()
+    };
+    let (gate_agent, gate_token, device, recovery) = (
+        s("gate_agent_id"),
+        s("gate_token"),
+        s("device_token"),
+        s("recovery"),
+    );
+    let (workspace, engine_actor, approved_ref) = (
+        s("workspace_id"),
+        s("engine_actor_id"),
+        s("approved_enrollment_ref"),
+    );
+    let (sender, recipient) = (s("sender_name"), s("recipient_name"));
+    assert!(
+        engine_actor.bytes().all(|b| b.is_ascii_digit()),
+        "a numeric Engine actor"
+    );
+    assert_ne!(
+        gate_agent, engine_actor,
+        "the Gate id is not the Engine actor"
+    );
+    assert!(gate_token.starts_with("rg_") && device.starts_with("sh_at_"));
+
+    // A test-owned Core registration for the manifest's actor: its Gate id,
+    // the sidecar origin, its Gate token and recovery, and the sidecar's
+    // test device credential for Gate renewal.
+    let h = Harness::start_gate().await;
+    *h.gate_cloud.as_ref().unwrap().device_token.lock().unwrap() =
+        Some(crate::relay::workspace::Secret::new(device.clone()));
+    h.register(IN_CODEX, json!({"name": sender})).await;
+    {
+        let (sender, origin, gate_agent, token, recovery) = (
+            sender.clone(),
+            m.origin.clone(),
+            gate_agent.clone(),
+            gate_token.clone(),
+            recovery.clone(),
+        );
+        h.core
+            .store
+            .update(move |st| {
+                for r in st.registrations.iter_mut().filter(|r| r.name == sender) {
+                    r.agent_id = gate_agent.clone();
+                    r.base_url = origin.clone();
+                    let gate = r.gate.as_mut().expect("a gate registration");
+                    gate.recovery = Some(crate::relay::workspace::Secret::new(recovery.clone()));
+                    gate.expires_at = "2099-01-01T00:00:00Z".into();
+                    gate.renew_at = "2099-01-01T00:00:00Z".into();
+                }
+                st.tokens.insert(
+                    sender.clone(),
+                    crate::relay::workspace::Secret::new(token.clone()),
+                );
+            })
+            .unwrap();
+    }
+    let agent = gate_agent.clone();
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+
+    // Opt in; create the runtime key in Core's own test state and have the
+    // FAKE Control approve only its PUBLIC half; enroll with the Gate token.
+    SenderStates::new(&private)
+        .set_approved_ref(&agent, Some(&approved_ref))
+        .unwrap();
+    let public_key = KeyStore::new(&private).create(&agent).unwrap().public_key();
+    control
+        .call("approve", Some(json!({"runtime_public_key": public_key})))
+        .await;
+    let (dir, a, origin, token) = (
+        private.clone(),
+        agent.clone(),
+        m.origin.clone(),
+        gate_token.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let client = http::Client::new(&origin, &token).unwrap();
+        super::run(
+            &SenderStates::new(&dir),
+            &KeyStore::new(&dir),
+            &a,
+            Operation::Enroll,
+            &client,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("enrollment through the actual Gate");
+    let enrolled = sender_state(&private, &agent)
+        .incarnation
+        .expect("an incarnation");
+    assert_eq!(enrolled.workspace_id, workspace);
+    assert_eq!(
+        enrolled.agent_id, engine_actor,
+        "the signed intent names the Engine actor"
+    );
+    assert_eq!(enrolled.runtime_public_key, public_key);
+    let epoch = enrolled.id.clone();
+
+    // 1. A protected DM: its Engine id, a qualified send with the epoch.
+    let dm = json!({"to": recipient, "text": "PUBLIC TEST protected DM"});
+    let sent = socket_send(&h, dm.clone(), "bridge-dm")
+        .await
+        .expect("a protected DM");
+    let dm_id = sent["message_id"].as_str().unwrap().to_string();
+    let events = control.events().await;
+    let dms = sends_for(&events, "bridge-dm");
+    assert_eq!(dms.len(), 1);
+    assert_eq!(dms[0]["qualified"], true);
+    assert_eq!(dms[0]["incarnation"], epoch.as_str());
+    assert_eq!(id_of(&dms[0]["message_id"]), Some(dm_id.clone()));
+    // Replay: the journal's answer, no request.
+    let before = op_events(&control.events().await).len();
+    let again = socket_send(&h, dm, "bridge-dm").await.unwrap();
+    assert_eq!(again["message_id"], dm_id.as_str());
+    assert_eq!(
+        op_events(&control.events().await).len(),
+        before,
+        "no request"
+    );
+
+    // 2. An exact-parent reply beneath an actual Gate DM to this actor, with
+    //    an eligible unclaimed automatic answer; its replay claims nothing.
+    let parent = control.call("parent", Some(json!({}))).await;
+    let parent = id_of(&parent["data"]["id"]).expect("an actual parent id");
+    let seed = |claimed: Option<bool>| {
+        let (agent, parent, recipient) = (agent.clone(), parent.clone(), recipient.clone());
+        h.core
+            .store
+            .update(move |st| {
+                st.record_reply_route(&agent, &parent);
+                let replies = st.replies.get_or_insert_with(Vec::new);
+                replies.retain(|x| x.message_id != parent);
+                replies.push(Reply {
+                    agent_id: agent.clone(),
+                    message_id: parent.clone(),
+                    destination: Destination::thread(&parent),
+                    claimed,
+                    sender_name: Some(recipient.clone()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                });
+            })
+            .unwrap();
+    };
+    let claim = || {
+        h.core.store.read(|st| {
+            st.replies
+                .iter()
+                .flatten()
+                .find(|r| r.message_id == parent)
+                .and_then(|r| r.claimed)
+        })
+    };
+    seed(None);
+    let reply = json!({"to": recipient, "text": "PUBLIC TEST reply", "reply_to": parent});
+    let replied = socket_send(&h, reply.clone(), "bridge-reply")
+        .await
+        .expect("a protected reply");
+    let events = control.events().await;
+    let replies = sends_for(&events, "bridge-reply");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["path"], format!("/v1/messages/{parent}/replies"));
+    assert_eq!(replies[0]["qualified"], true);
+    seed(None);
+    let before = op_events(&events).len();
+    let cached = socket_send(&h, reply, "bridge-reply").await.unwrap();
+    assert_eq!(cached["message_id"], replied["message_id"]);
+    assert_eq!(
+        op_events(&control.events().await).len(),
+        before,
+        "no request"
+    );
+    assert_eq!(claim(), None, "a completed replay claims nothing");
+
+    // 3. The Gate token revoked: one actual Gate registration renewal with
+    //    the device credential, a same-key runtime renewal binding the new
+    //    token (same epoch and key), and the identical frozen request.
+    control.call("revoke_bearer", Some(json!({}))).await;
+    let registers = |events: &[Value]| {
+        events
+            .iter()
+            .filter(|e| e["path"] == "/v1/register")
+            .count()
+    };
+    let before = control.events().await;
+    let renewed = socket_send(
+        &h,
+        json!({"to": recipient, "text": "PUBLIC TEST after revoke"}),
+        "bridge-renew",
+    )
+    .await
+    .expect("sent after renewal");
+    assert!(renewed["message_id"].is_string());
+    let after = control.events().await;
+    assert_eq!(
+        registers(&after),
+        registers(&before) + 1,
+        "one registration renewal"
+    );
+    let attempts = sends_for(&after, "bridge-renew");
+    assert!(
+        attempts.len() >= 2 && attempts[0]["status"] == 401,
+        "refused, then resent"
+    );
+    assert_eq!(accepted(&attempts), 1);
+    for e in &attempts {
+        assert_eq!(e["body_sha256"], attempts[0]["body_sha256"]);
+        assert_eq!(e["proof_sha256"], attempts[0]["proof_sha256"]);
+        assert_eq!(e["incarnation"], epoch.as_str());
+        assert_eq!(e["qualified"], true);
+    }
+    let state = sender_state(&private, &agent);
+    assert_eq!(
+        state.incarnation.as_ref().unwrap().id,
+        epoch,
+        "the same epoch"
+    );
+    assert_eq!(
+        state.incarnation.as_ref().unwrap().runtime_public_key,
+        public_key,
+        "the same key"
+    );
+    let new_token = h
+        .core
+        .store
+        .read(|st| st.tokens.get(&sender).cloned())
+        .unwrap();
+    assert_ne!(new_token.expose(), gate_token, "a renewed Gate token");
+    assert_eq!(
+        state.bound_bearer_sha256,
+        Some(super::sha256_hex(new_token.expose().as_bytes()))
+    );
+
+    // 4. Accepted, its answer lost: the same key's original receipt.
+    control.call("drop_next_success", Some(json!({}))).await;
+    let lost = socket_send(
+        &h,
+        json!({"to": recipient, "text": "PUBLIC TEST lost answer"}),
+        "bridge-lost",
+    )
+    .await
+    .expect("the original receipt");
+    let events = control.events().await;
+    let attempts = sends_for(&events, "bridge-lost");
+    assert_eq!(accepted(&attempts), 1, "one accepted message");
+    let original = attempts
+        .iter()
+        .find(|e| {
+            e["status"]
+                .as_u64()
+                .is_some_and(|s| (200..300).contains(&s))
+        })
+        .and_then(|e| id_of(&e["message_id"]));
+    assert_eq!(
+        id_of(&lost["message_id"]),
+        original,
+        "the original message's id"
+    );
+
+    // 5. FAKE Control refuses the authority: nothing accepted, in doubt.
+    //    A retry at another origin makes no request; restored and approved
+    //    again, the same key sends the same frozen request once.
+    control
+        .call("authority", Some(json!({"active": false})))
+        .await;
+    let held = json!({"to": recipient, "text": "PUBLIC TEST held"});
+    let doubt = socket_send(&h, held.clone(), "bridge-auth")
+        .await
+        .expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(
+        accepted(&sends_for(&control.events().await, "bridge-auth")),
+        0
+    );
+    let moved = "https://127.0.0.1:9".to_string();
+    let set_origin = |origin: String| {
+        let sender = sender.clone();
+        h.core
+            .store
+            .update(move |st| {
+                for r in st.registrations.iter_mut().filter(|r| r.name == sender) {
+                    r.base_url = origin.clone();
+                }
+            })
+            .unwrap();
+    };
+    set_origin(moved);
+    let before = op_events(&control.events().await).len();
+    let elsewhere = socket_send(&h, held.clone(), "bridge-auth")
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (elsewhere.status, elsewhere.code.as_str()),
+        (504, "send_in_doubt")
+    );
+    assert_eq!(
+        op_events(&control.events().await).len(),
+        before,
+        "no request"
+    );
+    set_origin(m.origin.clone());
+    control
+        .call("authority", Some(json!({"active": true})))
+        .await;
+    socket_send(&h, held, "bridge-auth")
+        .await
+        .expect("sent once approved");
+    let attempts = sends_for(&control.events().await, "bridge-auth")
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let attempts: Vec<&Value> = attempts.iter().collect();
+    assert_eq!(accepted(&attempts), 1);
+    assert!(attempts
+        .iter()
+        .all(|e| e["proof_sha256"] == attempts[0]["proof_sha256"]
+            && e["body_sha256"] == attempts[0]["body_sha256"]));
+
+    // One more operation left pending (Control refusing) for step 7.
+    control
+        .call("authority", Some(json!({"active": false})))
+        .await;
+    let pending = json!({"to": recipient, "text": "PUBLIC TEST pending"});
+    assert_eq!(
+        code(socket_send(&h, pending.clone(), "bridge-pend").await),
+        (504, "send_in_doubt".into())
+    );
+    control
+        .call("authority", Some(json!({"active": true})))
+        .await;
+
+    // 6. A signed retirement through the actual Gate; afterwards a new
+    //    protected send is refused locally, with no request and no
+    //    unsigned fallback.
+    let (dir, a, origin, token) = (
+        private.clone(),
+        agent.clone(),
+        m.origin.clone(),
+        new_token.expose().to_string(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let client = http::Client::new(&origin, &token).unwrap();
+        super::run(
+            &SenderStates::new(&dir),
+            &KeyStore::new(&dir),
+            &a,
+            Operation::Retire,
+            &client,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("a signed retirement");
+    assert!(sender_state(&private, &agent).incarnation.is_none());
+    let before = op_events(&control.events().await).len();
+    assert_eq!(
+        code(
+            socket_send(
+                &h,
+                json!({"to": recipient, "text": "PUBLIC TEST retired"}),
+                "bridge-retired"
+            )
+            .await
+        ),
+        (409, "sender_proof_unconfigured".into())
+    );
+    assert_eq!(
+        op_events(&control.events().await).len(),
+        before,
+        "no request"
+    );
+
+    // 7. The device credential refused while the bearer is revoked: the
+    //    pending operation's outcome lookup is refused, the registration
+    //    renewal fails, and it stays in doubt; nothing is sent.
+    control.call("device", Some(json!({"active": false}))).await;
+    control.call("revoke_bearer", Some(json!({}))).await;
+    let before = control.events().await;
+    assert_eq!(
+        code(socket_send(&h, pending, "bridge-pend").await),
+        (504, "send_in_doubt".into())
+    );
+    let after = control.events().await;
+    assert_eq!(
+        sends_for(&after, "bridge-pend").len(),
+        sends_for(&before, "bridge-pend").len(),
+        "nothing resent"
+    );
+    assert!(after[before.len()..]
+        .iter()
+        .filter(|e| e["path"] == "/v1/register")
+        .all(|e| e["status"].as_u64().is_some_and(|s| s >= 400)));
+
+    // Throughout: every protected send was qualified, and no operation was
+    // accepted twice. Nothing reached the ordinary (HTTP fake) Relaycast.
+    let all = control.events().await;
+    assert!(
+        all.iter()
+            .filter(|e| is_send(e))
+            .all(|e| e["qualified"] == true),
+        "never unsigned"
+    );
+    let mut keys: Vec<String> = all
+        .iter()
+        .filter(|e| is_send(e))
+        .filter_map(|e| e["request_key"].as_str().map(str::to_string))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        assert!(
+            accepted(&sends_for(&all, &key)) <= 1,
+            "one acceptance per operation"
+        );
+    }
+    assert!(
+        h.fake.calls("POST", "/v1/dm").is_empty(),
+        "never through the ordinary path"
+    );
+    h.stop().await;
+}

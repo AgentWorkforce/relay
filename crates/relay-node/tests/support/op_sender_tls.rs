@@ -254,6 +254,8 @@ pub struct GateState {
     pub expire_on_accept: bool,
     /// Keys refused with a plain 403 (no documented code).
     pub forbid: std::collections::HashSet<String>,
+    /// A token stops being accepted as soon as a renewal has bound it.
+    pub expire_after_binding: bool,
     /// Keys refused for good (409 `sender_incarnation_stale`).
     pub stale: std::collections::HashSet<String>,
     /// Run when a registration is issued (fault injection).
@@ -315,7 +317,13 @@ impl GateModel {
                 if !g.renew_changes_epoch || !renew {
                     g.epoch = Some(epoch.clone());
                     g.runtime_key = public_key;
-                    g.bindings.insert(bearer, epoch.clone());
+                    g.bindings.insert(bearer.clone(), epoch.clone());
+                    if renew && g.expire_after_binding {
+                        g.valid.remove(&bearer);
+                        // Longer than Core's spacing between renewals, so
+                        // only the per-send budget can stop a second one.
+                        std::thread::sleep(Duration::from_millis(1_200));
+                    }
                 }
                 ok(serde_json::json!({"sender_incarnation": {
                     "id": epoch, "issued_at": "2026-12-01T09:00:00.000Z",
