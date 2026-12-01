@@ -1507,6 +1507,34 @@ impl Core {
             return;
         };
         let registration = &current;
+        if registration.target.kind == SessionKind::Antigravity
+            && !self
+                .antigravity_owner_verified(registration, delivery, token)
+                .await
+        {
+            let reason = crate::relay::antigravity::ownership::REFUSAL;
+            if self
+                .store
+                .remember(|store| {
+                    store.queue_refusal_with_reason(
+                        &delivery.id,
+                        &registration.agent_id,
+                        Some(reason),
+                    );
+                })
+                .is_ok()
+            {
+                self.settle_refused_delivery(registration, token, &delivery.id)
+                    .await;
+            }
+            self.record(
+                registration,
+                delivery,
+                DeliveryOutcome::Failed,
+                Some(reason.into()),
+            );
+            return;
+        }
         // The owner's reply to a live app-server request is a protocol
         // answer, not a new user turn (`spawn::drive`).
         if self

@@ -162,6 +162,10 @@ impl Core {
                 .await;
             return Vec::new();
         }
+        // Antigravity authorizes each pending message separately.
+        if registration.target.kind == crate::relay::store::SessionKind::Antigravity {
+            return posts;
+        }
         let (ready, mut others): (Vec<_>, Vec<_>) = posts
             .into_iter()
             .partition(|post| self.post_ready(post, &registration));
@@ -317,6 +321,23 @@ impl Core {
         pin: Pin,
         members: Vec<Delivery>,
     ) {
+        // A batch pinned by an older core can include authors no longer in
+        // the queue. Its saved text cannot be authorized as a single message.
+        if registration.target.kind == crate::relay::store::SessionKind::Antigravity {
+            let workspace = self.relaycast_registration_scope(registration, token);
+            let settle = Settle {
+                routes: &pin.routes,
+                pin_key: Some(&pin.key),
+                members: &pin.members,
+                ..Settle::new(registration, token, &workspace, &members)
+            };
+            self.settle_posts(
+                &settle,
+                InjectOutcome::Refused(crate::relay::antigravity::ownership::REFUSAL.into()),
+            )
+            .await;
+            return;
+        }
         for route in &pin.routes {
             self.authorize_reply_parent(registration, route);
         }
