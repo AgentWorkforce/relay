@@ -27,6 +27,13 @@ fn test_injector(home: &std::path::Path, table: Arc<FakeProcesses>) -> LocalInje
     )
 }
 
+fn wake_msg(id: &str, text: &str, framing: FramingPolicy) -> OutboundMessage {
+    OutboundMessage {
+        payload: MessagePayload::new(id, text),
+        intent: MessageIntent::Wake { framing },
+    }
+}
+
 fn registration(kind: SessionKind, id: &str) -> Registration {
     serde_json::from_value(json!({
         "name": "agent",
@@ -76,6 +83,8 @@ fn registry_covers_every_session_kind_with_expected_runtime_order() {
     );
 
     // Every SessionKind resolves to a matching MessagingHarness and reports capabilities.
+    // Hook-only runtimes whose shared inbox drains on PostToolUse mid-turn honestly
+    // report `queue_next_message` as unsupported until stop-only queueing is wired.
     for kind in [
         SessionKind::ClaudeTerminal,
         SessionKind::ClaudeCloud,
@@ -107,9 +116,17 @@ fn registry_covers_every_session_kind_with_expected_runtime_order() {
             "{} should advertise wake support",
             kind.as_str()
         );
-        assert!(
+        let expects_queue = !matches!(
+            kind,
+            SessionKind::Devin
+                | SessionKind::CursorCli
+                | SessionKind::Copilot
+                | SessionKind::Antigravity
+        );
+        assert_eq!(
             caps.queue_next_message.is_supported(),
-            "{} should advertise queue_next_message support",
+            expects_queue,
+            "unexpected queue_next_message support for {}",
             kind.as_str()
         );
     }
@@ -201,7 +218,7 @@ fn claude_runtime_selection_distinguishes_desktop_local_and_terminal() {
         std::fs::create_dir_all(&logs).unwrap();
         let fifo = crate::relay::harness::claude::channel::input_path(&logs, session_id);
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
-        injector.config.spawn_logs = Some(logs);
+        Arc::make_mut(&mut injector.config).spawn_logs = Some(logs);
 
         let registry = injector.messaging();
         assert_eq!(
@@ -212,18 +229,68 @@ fn claude_runtime_selection_distinguishes_desktop_local_and_terminal() {
         assert!(spawned_caps.wake.is_non_peer());
         assert!(spawned_caps.queue_next_message.is_non_peer());
 
-        // NonPeerOnly wake routes to the native FIFO path (returns Waiting when no reader).
+        // NonPeerOnly wake routes strictly to the native FIFO path (Waiting when no reader).
         assert_eq!(
             registry.deliver(
                 &target,
-                &OutboundMessage {
-                    payload: MessagePayload::new("m2", "native ping"),
-                    intent: MessageIntent::Wake {
-                        framing: FramingPolicy::NonPeerOnly,
-                    },
-                }
+                &wake_msg("m2", "native ping", FramingPolicy::NonPeerOnly)
             ),
             InjectOutcome::Waiting("Claude is not running".into())
+        );
+
+        // PreferNonPeer falls back to the peer inbox when no FIFO reader is attached.
+        let peer_inbox_retry =
+            InjectOutcome::Retry("could not read that Claude Code session's inbox key".into());
+        assert_eq!(
+            registry.deliver(
+                &target,
+                &wake_msg("m3", "prefer native", FramingPolicy::PreferNonPeer)
+            ),
+            peer_inbox_retry
+        );
+
+        // With a live FIFO reader, PreferNonPeer stays on the native stream-json FIFO
+        // (waiting for idle without falling back to the peer inbox, then writing natively).
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert_eq!(
+            registry.deliver(
+                &target,
+                &wake_msg("m4a", "wait for idle", FramingPolicy::PreferNonPeer)
+            ),
+            InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into())
+        );
+        let log_path = crate::relay::harness::claude::channel::log_path(
+            injector.config.spawn_logs.as_deref().unwrap(),
+            session_id,
+        );
+        std::fs::write(&log_path, "{\"type\":\"result\"}\n").unwrap();
+        assert_eq!(
+            registry.deliver(
+                &target,
+                &wake_msg("m4", "native over fifo", FramingPolicy::PreferNonPeer)
+            ),
+            InjectOutcome::Delivered
+        );
+        let mut written = String::new();
+        let _ = reader.read_to_string(&mut written);
+        assert!(
+            written.contains("native over fifo"),
+            "expected PreferNonPeer to write to stream-json FIFO, got: {written:?}"
+        );
+
+        // FramingPolicy::Any (non-native payload) keeps peer inbox delivery even with a live FIFO.
+        assert_eq!(
+            registry.deliver(
+                &target,
+                &wake_msg("m5", "peer agent msg", FramingPolicy::Any)
+            ),
+            peer_inbox_retry
         );
     }
 }
@@ -354,5 +421,105 @@ fn registration_and_route_bound_harnesses_enforce_authority() {
             .unwrap()
             .support_for(MessageKind::Wake),
         &DeliverySupport::native("claude --print --cloud")
+    );
+}
+
+#[test]
+fn mid_turn_hook_runtimes_refuse_queue_next_message() {
+    let home = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let injector = test_injector(home.path(), table);
+    let registry = injector.messaging();
+
+    for kind in [
+        SessionKind::Devin,
+        SessionKind::CursorCli,
+        SessionKind::Copilot,
+        SessionKind::Antigravity,
+    ] {
+        let target = Target::new(kind, "44444444-4444-4444-8444-444444444444");
+        let outcome = registry.deliver(
+            &target,
+            &OutboundMessage {
+                payload: MessagePayload::new("m1", "after this turn"),
+                intent: MessageIntent::QueueNextMessage {
+                    framing: FramingPolicy::Any,
+                },
+            },
+        );
+        assert!(
+            matches!(outcome, InjectOutcome::Refused(ref reason) if reason.contains("mid-turn")),
+            "{} should refuse queue_next_message while shared inbox drains mid-turn, got {:?}",
+            kind.as_str(),
+            outcome
+        );
+    }
+}
+
+#[test]
+fn native_owner_route_still_reaches_peer_framed_claude_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let injector = test_injector(home.path(), table);
+    let reg = registration(
+        SessionKind::ClaudeTerminal,
+        "55555555-5555-4555-8555-555555555555",
+    );
+    let route = DeliveryRoute {
+        delivery_id: "d1",
+        message_id: "m1",
+        native: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        injector.inject_routed(&reg, &route, "owner dm"),
+        InjectOutcome::Waiting("that Claude Code session is not running".into())
+    );
+}
+
+#[test]
+fn codex_harness_routes_fleet_targets_through_fleet_router() {
+    use super::super::{FleetCodexBinding, FleetCodexRouter};
+
+    let home = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let injector = test_injector(home.path(), table.clone());
+    let target = Target::new(SessionKind::Codex, "66666666-6666-4666-8666-666666666666");
+
+    injector.fleet_codex.lock().unwrap().insert(
+        target.key(),
+        FleetCodexRouter {
+            binding: FleetCodexBinding {
+                worker_name: "fleet-codex".into(),
+                pid: 777,
+                start: 77,
+                config: injector.config.codex.clone(),
+            },
+            router: injector.codex.clone(),
+        },
+    );
+    table.insert(
+        777,
+        FakeProcess {
+            uid: injector.config.uid,
+            start: 77,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        injector.inject(&target, "m1", "wake fleet"),
+        InjectOutcome::Waiting("The fleet worker registration is temporarily unavailable.".into())
+    );
+    assert_eq!(
+        injector.messaging().deliver(
+            &target,
+            &OutboundMessage {
+                payload: MessagePayload::new("m2", "queue fleet"),
+                intent: MessageIntent::QueueNextMessage {
+                    framing: FramingPolicy::Any,
+                },
+            }
+        ),
+        InjectOutcome::Waiting("The fleet worker registration is temporarily unavailable.".into())
     );
 }

@@ -1,42 +1,48 @@
 //! Local session messaging runtimes: Codex, Devin, Cursor CLI, Factory Droid,
 //! Copilot, Antigravity, Pi, and Oh My Pi.
 
-use super::super::LocalInjector;
+use super::super::{FleetCodexResolutionRouter, LocalInjector};
 use crate::relay::harness::messaging::{
     DeliverySupport, FramingPolicy, MessagePayload, MessagingCapabilities, MessagingHarness,
 };
 use crate::relay::inject::InjectOutcome;
 use crate::relay::store::{SessionKind, Target};
 use crate::relay::{cursor_cli, devin};
+use std::sync::Arc;
 
 const NO_SCHEDULER: &str = "scheduled delivery requires a daemon MessageScheduler";
 
-fn native_turn_capabilities(
+fn capabilities_with_queue(
     wake_mechanism: &'static str,
-    queue_mechanism: &'static str,
+    queue_support: DeliverySupport,
     interrupt_reason: &'static str,
     pre_tool_reason: &'static str,
 ) -> MessagingCapabilities {
     MessagingCapabilities {
         wake: DeliverySupport::native(wake_mechanism),
-        queue_next_message: DeliverySupport::native(queue_mechanism),
+        queue_next_message: queue_support,
         interrupt: DeliverySupport::unsupported(interrupt_reason),
         pre_next_tool_use: DeliverySupport::unsupported(pre_tool_reason),
         at_a_specific_time: DeliverySupport::unsupported(NO_SCHEDULER),
     }
 }
 
-/// Codex terminal, app-server, desktop window, and spawned-Codex sessions.
+/// Codex terminal, app-server, desktop window, fleet worker, and spawned-Codex sessions.
 pub(super) struct CodexHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl CodexHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
-    fn deliver_codex(&self, target: &Target, payload: &MessagePayload) -> InjectOutcome {
+    fn deliver_codex(
+        &self,
+        target: &Target,
+        payload: &MessagePayload,
+        hooks: bool,
+    ) -> InjectOutcome {
         let spawned = payload.registration().is_some_and(|registration| {
             registration
                 .spawn
@@ -44,18 +50,39 @@ impl CodexHarness {
                 .is_some_and(|spawn| spawn.harness == "codex" && spawn.taken_over_at.is_none())
         });
         if spawned {
-            return self
-                .injector
-                .codex
-                .inject_spawned(&target.id, &payload.id, &payload.text);
+            return if hooks {
+                self.injector
+                    .codex
+                    .inject_spawned(&target.id, &payload.id, &payload.text)
+            } else {
+                self.injector.codex.inject_queued(
+                    &target.id,
+                    &payload.id,
+                    &payload.text,
+                    &|| None,
+                    true,
+                )
+            };
         }
         let pointer = || {
             self.injector
                 .terminal_pointer(target, &payload.id, &payload.text, false)
         };
-        self.injector
-            .codex
-            .inject_with(&target.id, &payload.id, &payload.text, &pointer)
+        let router = match self.injector.fleet_codex_router(target) {
+            FleetCodexResolutionRouter::Bound(router) => router,
+            FleetCodexResolutionRouter::Unavailable(reason) => {
+                return InjectOutcome::Waiting(reason);
+            }
+            FleetCodexResolutionRouter::Refused(reason) => {
+                return InjectOutcome::Refused(reason);
+            }
+            FleetCodexResolutionRouter::NotManaged => self.injector.codex.clone(),
+        };
+        if hooks {
+            router.inject_with(&target.id, &payload.id, &payload.text, &pointer)
+        } else {
+            router.inject_queued(&target.id, &payload.id, &payload.text, &pointer, false)
+        }
     }
 }
 
@@ -69,9 +96,9 @@ impl MessagingHarness for CodexHarness {
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
-        native_turn_capabilities(
+        capabilities_with_queue(
             "Codex router (app-server / desktop window / queue)",
-            "Codex FIFO queue / app-server",
+            DeliverySupport::native("Codex FIFO queue / app-server (no mid-turn hook)"),
             "Codex interrupt is reserved for stall recovery",
             "Codex PreToolUse only escalates user questions",
         )
@@ -83,7 +110,7 @@ impl MessagingHarness for CodexHarness {
         payload: &MessagePayload,
         _framing: FramingPolicy,
     ) -> InjectOutcome {
-        self.deliver_codex(target, payload)
+        self.deliver_codex(target, payload, true)
     }
 
     fn queue_next_message(
@@ -92,17 +119,17 @@ impl MessagingHarness for CodexHarness {
         payload: &MessagePayload,
         _framing: FramingPolicy,
     ) -> InjectOutcome {
-        self.deliver_codex(target, payload)
+        self.deliver_codex(target, payload, false)
     }
 }
 
 /// Devin CLI (local lock-held inbox + hooks) with remote cloud fallback.
 pub(super) struct DevinHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl DevinHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -138,9 +165,11 @@ impl MessagingHarness for DevinHarness {
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
-        native_turn_capabilities(
+        capabilities_with_queue(
             "Devin inbox hooks / remote cloud",
-            "Devin inbox hooks (PostToolUse / Stop)",
+            DeliverySupport::unsupported(
+                "Devin's shared inbox drains on PostToolUse mid-turn; stop-only queueing is not wired yet",
+            ),
             "Devin sessions have no direct interrupt route",
             "Devin PreToolUse only escalates AskUserQuestion",
         )
@@ -154,24 +183,15 @@ impl MessagingHarness for DevinHarness {
     ) -> InjectOutcome {
         self.deliver_devin(target, payload)
     }
-
-    fn queue_next_message(
-        &self,
-        target: &Target,
-        payload: &MessagePayload,
-        _framing: FramingPolicy,
-    ) -> InjectOutcome {
-        self.deliver_devin(target, payload)
-    }
 }
 
 /// Cursor CLI and Cursor editor sessions (store.db lock + `postToolUse`/`stop` hooks).
 pub(super) struct CursorCliHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl CursorCliHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -197,9 +217,11 @@ impl MessagingHarness for CursorCliHarness {
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
-        native_turn_capabilities(
+        capabilities_with_queue(
             "Cursor waiting stop hook",
-            "Cursor postToolUse / stop hooks",
+            DeliverySupport::unsupported(
+                "Cursor's shared inbox drains on postToolUse mid-turn; stop-only queueing is not wired yet",
+            ),
             "Cursor CLI sessions have no direct interrupt route",
             "Cursor CLI delivers via postToolUse / stop hooks",
         )
@@ -213,24 +235,15 @@ impl MessagingHarness for CursorCliHarness {
     ) -> InjectOutcome {
         self.deliver_cursor(target, payload)
     }
-
-    fn queue_next_message(
-        &self,
-        target: &Target,
-        payload: &MessagePayload,
-        _framing: FramingPolicy,
-    ) -> InjectOutcome {
-        self.deliver_cursor(target, payload)
-    }
 }
 
 /// Persistent Relay-owned Factory Droid JSON-RPC session.
 pub(super) struct DroidHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl DroidHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -258,9 +271,9 @@ impl MessagingHarness for DroidHarness {
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
-        native_turn_capabilities(
+        capabilities_with_queue(
             "Factory Droid JSON-RPC",
-            "Factory Droid JSON-RPC",
+            DeliverySupport::native("Factory Droid JSON-RPC"),
             "Factory Droid sessions have no direct interrupt route",
             "Factory Droid sessions run no PreToolUse steering hook",
         )
@@ -287,11 +300,11 @@ impl MessagingHarness for DroidHarness {
 
 /// Copilot chat in VS Code / desktop (verified hooks, requires registration identity).
 pub(super) struct CopilotHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl CopilotHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -323,9 +336,11 @@ impl MessagingHarness for CopilotHarness {
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
-        native_turn_capabilities(
+        capabilities_with_queue(
             "Copilot waiting stop hook",
-            "Copilot postToolUse / agentStop hooks",
+            DeliverySupport::unsupported(
+                "Copilot's shared inbox drains on postToolUse mid-turn; stop-only queueing is not wired yet",
+            ),
             "Copilot chats have no direct interrupt route",
             "Copilot preToolUse only escalates ask_user",
         )
@@ -339,24 +354,15 @@ impl MessagingHarness for CopilotHarness {
     ) -> InjectOutcome {
         self.deliver_copilot(target, payload)
     }
-
-    fn queue_next_message(
-        &self,
-        target: &Target,
-        payload: &MessagePayload,
-        _framing: FramingPolicy,
-    ) -> InjectOutcome {
-        self.deliver_copilot(target, payload)
-    }
 }
 
 /// Antigravity desktop conversation (verified hooks, requires registration identity).
 pub(super) struct AntigravityHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl AntigravityHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -389,9 +395,11 @@ impl MessagingHarness for AntigravityHarness {
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
-        native_turn_capabilities(
+        capabilities_with_queue(
             "Antigravity waiting stop hook",
-            "Antigravity lifecycle hooks",
+            DeliverySupport::unsupported(
+                "Antigravity's shared inbox drains on mid-turn hooks; stop-only queueing is not wired yet",
+            ),
             "Antigravity conversations have no direct interrupt route",
             "Antigravity delivers via tool/stop lifecycle hooks",
         )
@@ -405,25 +413,16 @@ impl MessagingHarness for AntigravityHarness {
     ) -> InjectOutcome {
         self.deliver_antigravity(target, payload)
     }
-
-    fn queue_next_message(
-        &self,
-        target: &Target,
-        payload: &MessagePayload,
-        _framing: FramingPolicy,
-    ) -> InjectOutcome {
-        self.deliver_antigravity(target, payload)
-    }
 }
 
 /// Pi (`pi`) and Oh My Pi (`omp`) sessions connected through the bundled extension.
 pub(super) struct PiExtensionHarness {
     kind: SessionKind,
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl PiExtensionHarness {
-    pub(super) fn new(kind: SessionKind, injector: LocalInjector) -> Self {
+    pub(super) fn new(kind: SessionKind, injector: Arc<LocalInjector>) -> Self {
         Self { kind, injector }
     }
 
@@ -457,9 +456,9 @@ impl MessagingHarness for PiExtensionHarness {
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
-        native_turn_capabilities(
+        capabilities_with_queue(
             "Pi extension inbox",
-            "Pi extension inbox",
+            DeliverySupport::native("Pi extension inbox"),
             "Pi extension sessions have no direct interrupt route",
             "Pi extension delivers only as a new user turn",
         )

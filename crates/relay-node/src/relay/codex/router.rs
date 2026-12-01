@@ -403,6 +403,19 @@ impl CodexRouter {
         self.inject_using(thread, message_id, text, &|| None, true, true)
     }
 
+    /// Queues `text` for `thread`'s next turn boundary without letting a
+    /// running turn's hook drain it mid-turn.
+    pub fn inject_queued(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        pointer: &dyn Fn() -> Option<String>,
+        spawned: bool,
+    ) -> InjectOutcome {
+        self.inject_using(thread, message_id, text, pointer, spawned, false)
+    }
+
     fn inject_using(
         &self,
         thread: &str,

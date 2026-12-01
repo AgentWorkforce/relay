@@ -892,7 +892,7 @@ type GrokInspect = Arc<
 /// Each session kind's route in, reply command and final answer.
 #[derive(Clone)]
 pub struct LocalInjector {
-    config: LocalConfig,
+    config: Arc<LocalConfig>,
     table: Arc<dyn ProcessTable>,
     codex: Arc<CodexRouter>,
     grok_inspect: GrokInspect,
@@ -1179,7 +1179,7 @@ impl LocalInjector {
         serving: ServingPath,
     ) -> LocalInjector {
         LocalInjector {
-            config,
+            config: Arc::new(config),
             table,
             codex: Arc::new(codex),
             grok_inspect: Arc::new(|binding, authority| {

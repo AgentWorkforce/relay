@@ -8,6 +8,7 @@ use crate::relay::harness::messaging::{
 };
 use crate::relay::inject::InjectOutcome;
 use crate::relay::store::{SessionKind, Target};
+use std::sync::Arc;
 
 const NO_SCHEDULER: &str = "scheduled delivery requires a daemon MessageScheduler";
 
@@ -27,11 +28,11 @@ fn simple_capabilities(
 
 /// Probe-managed Grok ACP session (`SessionKind::Grok`).
 pub(super) struct GrokHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl GrokHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -84,11 +85,11 @@ impl MessagingHarness for GrokHarness {
 
 /// Already-open Grok ACP session pinned by `route_binding` (`SessionKind::GrokOpen`).
 pub(super) struct GrokOpenHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl GrokOpenHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -152,11 +153,11 @@ impl MessagingHarness for GrokOpenHarness {
 
 /// Probe-managed OpenCode server session (`SessionKind::OpenCode`).
 pub(super) struct OpenCodeHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl OpenCodeHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -204,11 +205,11 @@ impl MessagingHarness for OpenCodeHarness {
 
 /// Open OpenCode TUI session reached through Agent Relay's plugin socket (`SessionKind::OpenCodeOpen`).
 pub(super) struct OpenCodeOpenHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl OpenCodeOpenHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -274,11 +275,11 @@ impl MessagingHarness for OpenCodeOpenHarness {
 
 /// Open Muse session reached via a probe-owned courier (`SessionKind::MuseOpen`).
 pub(super) struct MuseOpenHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl MuseOpenHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -345,11 +346,11 @@ impl MessagingHarness for MuseOpenHarness {
 
 /// OpenClaw Gateway agent (`SessionKind::OpenClaw`, per-sender session via `DeliveryRoute`).
 pub(super) struct OpenClawHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl OpenClawHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -420,11 +421,11 @@ impl MessagingHarness for OpenClawHarness {
 
 /// Hermes Gateway agent (`SessionKind::Hermes`, per-sender session via `DeliveryRoute`).
 pub(super) struct HermesHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl HermesHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 

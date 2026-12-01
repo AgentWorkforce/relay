@@ -14,6 +14,7 @@ use crate::relay::harness::messaging::{
 use crate::relay::inject::InjectOutcome;
 use crate::relay::store::{SessionKind, Target};
 use std::path::Path;
+use std::sync::Arc;
 
 const NO_SCHEDULER: &str = "scheduled delivery requires a daemon MessageScheduler";
 
@@ -50,15 +51,20 @@ fn peer_inbox_capabilities(interrupt_reason: &'static str) -> MessagingCapabilit
 
 /// Daemon-spawned Claude Code (`claude -p --input-format stream-json`).
 ///
-/// Native turns (`FramingPolicy::NonPeerOnly` or `payload.is_native()`) write
-/// directly into the session's `stream-json` stdin FIFO; peer/agent messages
-/// use the session's peer inbox socket.
+/// Framing selection:
+/// - `NonPeerOnly` or `payload.is_native()`: writes only to the `stream-json`
+///   stdin FIFO (never falls back to the peer inbox).
+/// - `PreferNonPeer`: uses the `stream-json` stdin FIFO whenever it has a live
+///   reader, falling back to the peer inbox only before any native write when
+///   no FIFO reader is available.
+/// - `Any`: preserves peer-framed delivery via the session's peer inbox socket
+///   (keeping cross-session consent rules for ordinary agent messages).
 pub(super) struct ClaudeSpawnedHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl ClaudeSpawnedHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -79,6 +85,22 @@ impl ClaudeSpawnedHarness {
                 );
             };
             return claude_harness::deliver_native(logs, &target.id, &payload.text, &payload.id);
+        }
+        if framing == FramingPolicy::PreferNonPeer {
+            if let Some(logs) = self
+                .spawn_logs()
+                .filter(|logs| claude_harness::channel::reading(logs, &target.id))
+            {
+                // Never fall back to the peer inbox after attempting a native
+                // FIFO write, so an in-doubt or turn-waiting native turn cannot
+                // double-deliver.
+                return claude_harness::deliver_native(
+                    logs,
+                    &target.id,
+                    &payload.text,
+                    &payload.id,
+                );
+            }
         }
         send_peer_inbox(&self.injector, target, payload)
     }
@@ -134,11 +156,11 @@ impl MessagingHarness for ClaudeSpawnedHarness {
 /// The host app owns `stream-json` input, so `$.prompt.submit` is unavailable
 /// and messages arrive over the local peer inbox socket.
 pub(super) struct ClaudeDesktopLocalHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl ClaudeDesktopLocalHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 }
@@ -196,11 +218,11 @@ impl MessagingHarness for ClaudeDesktopLocalHarness {
 
 /// Interactive terminal Claude Code session (fallback for `SessionKind::ClaudeTerminal`).
 pub(super) struct ClaudeTerminalHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl ClaudeTerminalHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 }
@@ -241,11 +263,11 @@ impl MessagingHarness for ClaudeTerminalHarness {
 
 /// Anthropic-hosted Claude Desktop cloud / `claude.ai/code` session.
 pub(super) struct ClaudeCloudHarness {
-    injector: LocalInjector,
+    injector: Arc<LocalInjector>,
 }
 
 impl ClaudeCloudHarness {
-    pub(super) fn new(injector: LocalInjector) -> Self {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 }
