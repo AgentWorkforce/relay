@@ -785,6 +785,13 @@ impl FakeRelaycast {
         self.shared.lock().unwrap().world.gate.lose_register_replies = lose;
     }
 
+    /// Invalidates the old fixture token without changing the agent's identity.
+    pub fn expire_agent_token(&self, name: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        let agent = shared.world.agents.get_mut(name).unwrap();
+        agent.token.push_str("-rotated");
+    }
+
     /// Expires `name`'s current `rg_` token now, as if its lifetime ran out.
     pub fn expire_gate_token(&self, name: &str) {
         let mut shared = self.shared.lock().unwrap();

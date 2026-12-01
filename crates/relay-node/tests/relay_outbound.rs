@@ -2406,6 +2406,28 @@ async fn sent_deliveries_survive_renames_and_reconnect_without_foreign_access() 
 }
 
 #[tokio::test]
+async fn sent_deliveries_recover_original_message_after_alias_token_expires() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "original"})).await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let (delivery_id, message_id) = h.fake.send_dm("original", "peer", "before rename");
+    h.register(IN_CODEX, json!({"name": "current"})).await;
+    let expired = h.fake.agent("current").unwrap().token;
+    h.fake.expire_agent_token("current");
+
+    let result = h
+        .call(IN_CODEX, "GET", &format!("/messages?sent_message_id={message_id}"), Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(result["deliveries"][0]["id"], delivery_id);
+    let requests = h.fake.calls("GET", &format!("/v1/messages/{message_id}/deliveries"));
+    let expired_bearer = format!("Bearer {expired}");
+    assert_eq!(requests[0].authorization.as_deref(), Some(expired_bearer.as_str()));
+    assert_eq!(requests.len(), 2);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn only_this_users_registered_sessions_may_send() {
     let h = Harness::start().await;
     let send = json!({"to": "alice", "text": "hi"});
