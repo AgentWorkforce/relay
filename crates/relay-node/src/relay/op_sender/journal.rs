@@ -38,6 +38,9 @@ enum Status {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
     agent: String,
+    /// The normalized HTTPS origin the request was frozen for. A retry over
+    /// any other origin makes no HTTP call at all.
+    origin: String,
     approved_enrollment_ref: String,
     incarnation_id: String,
     path: String,
@@ -139,7 +142,11 @@ impl Outbox {
         client: &Client,
     ) -> Result<Receipt, SendError> {
         let owner = lock_actor(states, agent)?;
+        // Everything read below must be durable, not merely visible: the
+        // journal, the actor's state and its keys.
         settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
+        states.settle().map_err(|_| SendError::Storage)?;
+        keys.settle().map_err(|_| SendError::Storage)?;
         let file = self.path(agent, request_key)?;
         let body_bytes = serde_json::to_vec(body).expect("body always serializes");
         let mut entry = match self.load(&file)? {
@@ -148,10 +155,19 @@ impl Outbox {
                 if entry.path != path || STANDARD.decode(&entry.body).ok() != Some(body_bytes) {
                     return Err(SendError::Refused(Refusal::IdempotencyReused));
                 }
+                if entry.origin != client.origin() || entry.agent != agent {
+                    // Frozen for another origin or actor: never sent here,
+                    // nor asked about here.
+                    return Err(SendError::Unconfigured);
+                }
                 match &entry.status {
                     Status::Accepted { receipt } => return Ok(receipt.clone()),
                     Status::Refused { refusal } => {
-                        return Err(SendError::Refused(refusal_from(refusal)))
+                        // The same error as when it was first learned.
+                        return Err(match refusal_from(refusal) {
+                            Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
+                            other => SendError::Refused(other),
+                        });
                     }
                     Status::Pending => entry,
                 }
@@ -169,6 +185,7 @@ impl Outbox {
                 )?;
                 let entry = Entry {
                     agent: agent.to_string(),
+                    origin: client.origin().to_string(),
                     approved_enrollment_ref: state.approved_enrollment_ref.unwrap_or_default(),
                     incarnation_id: frozen.intent.incarnation_id.clone(),
                     path: frozen.path.clone(),
@@ -198,8 +215,11 @@ impl Outbox {
         let still_bound = state.pending.is_none()
             && state.approved_enrollment_ref.as_deref()
                 == Some(entry.approved_enrollment_ref.as_str())
-            && state.incarnation.as_ref().map(|i| i.id.as_str())
-                == Some(entry.incarnation_id.as_str());
+            && state.incarnation.as_ref().is_some_and(|i| {
+                i.id == entry.incarnation_id
+                    && i.workspace_id == entry.intent.workspace_id
+                    && i.agent_id == entry.intent.agent_id
+            });
         let result = if still_bound {
             frozen.send(client)
         } else {
@@ -216,6 +236,10 @@ impl Outbox {
                 };
                 self.save(&file, &entry)?;
                 Ok(receipt)
+            }
+            // Rate limited: nothing was accepted; stay pending for an exact retry.
+            Err(SendError::Refused(Refusal::RateLimited)) => {
+                Err(SendError::Refused(Refusal::RateLimited))
             }
             Err(SendError::Refused(refusal)) => {
                 entry.status = Status::Refused {
@@ -453,5 +477,192 @@ mod tests {
             assert!(!text.contains("at_test"), "bearer in journal");
             assert!(!text.contains(&key_b64), "private key in journal");
         }
+    }
+
+    #[test]
+    fn an_entry_is_never_sent_or_asked_about_over_another_origin() {
+        let drop = Arc::new(Mutex::new(true));
+        let (url, _seen, _created) = engine(drop.clone(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert!(outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-7", &client)
+            .is_err());
+        // A second server on another origin: it must see nothing at all.
+        let (other_url, other_seen, _c) = engine(Arc::default(), true);
+        let other = Client::loopback_for_tests(&other_url, "at_test");
+        assert_ne!(other.origin(), client.origin());
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-7", &other),
+            Err(SendError::Unconfigured)
+        );
+        assert!(
+            other_seen.lock().unwrap().is_empty(),
+            "no HTTP to another origin"
+        );
+    }
+
+    #[test]
+    fn a_rate_limited_send_stays_pending_and_is_accepted_once_after_a_restart() {
+        let limited = Arc::new(Mutex::new(true));
+        let created: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let (l, made) = (limited.clone(), created.clone());
+        let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" if *l.lock().unwrap() => fail(429, "rate_limited"),
+            "/v1/dm" => {
+                let key = r.header("Idempotency-Key").unwrap().to_string();
+                let mut made = made.lock().unwrap();
+                let next = format!("80000000000000000{}", made.len() + 1);
+                let id = made.entry(key).or_insert(next).clone();
+                Some((
+                    201,
+                    serde_json::json!({"ok": true, "data": {"id": id}}).to_string(),
+                ))
+            }
+            _ => enrollment_answer(r),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-8", &client),
+            Err(SendError::Refused(Refusal::RateLimited))
+        );
+        *limited.lock().unwrap() = false;
+        let (states2, keys2, outbox2) = (
+            SenderStates::new(folder.path()),
+            KeyStore::new(folder.path()),
+            Outbox::new(folder.path()),
+        );
+        let receipt = outbox2
+            .send(
+                &states2,
+                &keys2,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "op-8",
+                &client,
+            )
+            .unwrap();
+        let sent = dm_requests(&seen);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body, sent[1].body, "the same frozen request");
+        assert_eq!(created.lock().unwrap().len(), 1, "accepted once");
+        assert_eq!(
+            outbox2
+                .send(
+                    &states2,
+                    &keys2,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "op-8",
+                    &client
+                )
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(dm_requests(&seen).len(), 2);
+    }
+
+    thread_local! {
+        static FAIL_STATE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// State-directory syncs still allowed once failing is switched on.
+        static STATE_SYNCS_ALLOWED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    fn state_sync(dir: &Path) -> std::io::Result<()> {
+        if FAIL_STATE_SYNC.with(std::cell::Cell::get)
+            && dir.file_name().is_some_and(|n| n == "op-sender-state")
+        {
+            let allowed = STATE_SYNCS_ALLOWED.with(std::cell::Cell::get);
+            if allowed == 0 {
+                return Err(std::io::Error::other("injected"));
+            }
+            STATE_SYNCS_ALLOWED.with(|n| n.set(allowed - 1));
+        }
+        sync_dir(dir)
+    }
+
+    #[test]
+    fn a_visible_but_unsynced_re_enabled_ref_never_leads_to_a_resend() {
+        let drop = Arc::new(Mutex::new(true));
+        let (url, seen, _created) = engine(drop.clone(), true);
+        let (folder, _states, keys, client) = enrolled(&url);
+        let states = SenderStates::with_sync(folder.path(), state_sync);
+        let outbox = Outbox::new(folder.path());
+        assert!(outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-9", &client)
+            .is_err());
+        *drop.lock().unwrap() = false;
+        // The operator disables the ref durably, then re-enables it, but the
+        // state directory sync after that rename fails: visible, not durable.
+        states.set_approved_ref("local-1", None).unwrap();
+        // Its save syncs the temp file's directory (allowed), renames, then
+        // the sync after the rename fails.
+        STATE_SYNCS_ALLOWED.with(|n| n.set(1));
+        FAIL_STATE_SYNC.with(|f| f.set(true));
+        assert!(states
+            .set_approved_ref("local-1", Some("enrollment-test"))
+            .is_err());
+        assert_eq!(
+            states
+                .load("local-1")
+                .unwrap()
+                .approved_enrollment_ref
+                .as_deref(),
+            Some("enrollment-test"),
+            "visible after the failed sync"
+        );
+        let before = seen.lock().unwrap().len();
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-9", &client),
+            Err(SendError::Storage)
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "no HTTP while it cannot be settled"
+        );
+        FAIL_STATE_SYNC.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn a_cached_original_unavailable_is_the_same_error_as_when_first_learned() {
+        let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+            "/v1/messages/8/replies" => fail(410, "sender_original_unavailable"),
+            _ => enrollment_answer(r),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let reply = serde_json::json!({"text": "x"});
+        let first = outbox.send(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/messages/8/replies",
+            &reply,
+            "op-10",
+            &client,
+        );
+        assert_eq!(first, Err(SendError::OriginalUnavailable));
+        let sends = seen.lock().unwrap().len();
+        assert_eq!(
+            outbox.send(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/messages/8/replies",
+                &reply,
+                "op-10",
+                &client
+            ),
+            first
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            sends,
+            "answered from the journal"
+        );
     }
 }

@@ -63,6 +63,11 @@ impl Client {
         Client::build(url.origin().ascii_serialization(), bearer)
     }
 
+    /// The normalized origin this client sends to (never its bearer).
+    pub fn origin(&self) -> &str {
+        &self.base_url
+    }
+
     fn build(base_url: String, bearer: &str) -> Client {
         Client {
             base_url,
