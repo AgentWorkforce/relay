@@ -5,6 +5,7 @@
 mod support {
     pub mod bridge;
     pub mod fake_relaycast;
+    pub mod op_sender_tls;
 }
 
 include!("support/outbound_harness.rs");
@@ -3214,6 +3215,501 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
         .await
         .unwrap();
     assert!(sent["message_id"].is_string());
+    h.stop().await;
+}
+
+/// An opted-in agent ("codex-api") with a test-owned enrollment at an
+/// HTTPS fake Engine, which is also its Relaycast origin. The fake's TEST CA
+/// is trusted only by this test build (`op_sender::http::trust_test_root`).
+/// Returns the harness, the agent's id, its private directory and the fake's
+/// request log.
+async fn opted_in_over_https(
+    gate: bool,
+    responder: support::op_sender_tls::Responder,
+) -> (
+    Harness,
+    String,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+) {
+    use agent_relay_node::relay::op_sender::{self, http, KeyStore, Operation, SenderStates};
+    use support::op_sender_tls as tls;
+    http::trust_test_root(tls::CA_DER);
+    let (engine, seen) = tls::start(responder);
+    let h = if gate {
+        Harness::start_gate().await
+    } else {
+        Harness::start().await
+    };
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    let agent_id = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    SenderStates::new(&private)
+        .set_approved_ref(&agent_id, Some("approved-tls"))
+        .unwrap();
+    let (dir, agent, url) = (private.clone(), agent_id.clone(), engine.clone());
+    tokio::task::spawn_blocking(move || {
+        let client = http::Client::new(&url, "at_enroll").unwrap();
+        op_sender::run(
+            &SenderStates::new(&dir),
+            &KeyStore::new(&dir),
+            &agent,
+            Operation::Enroll,
+            &client,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    h.core
+        .store
+        .update(|s| {
+            for r in s.registrations.iter_mut().filter(|r| r.name == "codex-api") {
+                r.base_url = engine.clone();
+            }
+        })
+        .unwrap();
+    (h, agent_id, private, seen)
+}
+
+/// The fake Engine's sends: each key's message gets one id, kept for
+/// that key (Relaycast's idempotency).
+fn engine_sends() -> impl Fn(&support::op_sender_tls::Seen) -> Option<(u16, String)> {
+    let ids: Mutex<std::collections::HashMap<String, String>> = Mutex::default();
+    move |r| {
+        let key = r.header("Idempotency-Key").unwrap_or_default().to_string();
+        let mut ids = ids.lock().unwrap();
+        let next = format!("5000000000000000{:02}", ids.len() + 1);
+        let id = ids.entry(key).or_insert(next).clone();
+        Some((
+            201,
+            json!({"ok": true, "data": {"id": id, "message": {"id": id}}}).to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
+    // OP#106 positive path through the real Core socket /send.
+    use agent_relay_node::relay::store::{Destination, Reply};
+    use support::op_sender_tls as tls;
+    let sends = engine_sends();
+    let (h, agent_id, _, seen) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" | "/v1/messages/888/replies" => {
+                if r.header("Idempotency-Key") == Some("reply-refused") {
+                    return tls::fail(409, "sender_incarnation_stale");
+                }
+                sends(r)
+            }
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    let count = |path: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == path)
+            .count()
+    };
+
+    // A protected DM: signed, keyed, journaled, and its id returned.
+    let sent = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "protected hello"}),
+            "dm-1",
+        )
+        .await
+        .unwrap();
+    let dm_id = sent["message_id"].as_str().unwrap().to_string();
+    assert_eq!(dm_id, "500000000000000001", "the Engine's own id");
+    let dm = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.path == "/v1/dm")
+        .unwrap()
+        .clone();
+    assert_eq!(dm.header("Idempotency-Key"), Some("dm-1"));
+    assert_eq!(dm.header("Relay-Sender-Incarnation"), Some("si_tls_1"));
+    assert!(dm
+        .header("Relay-Sender-Proof")
+        .is_some_and(|p| !p.is_empty()));
+    assert!(dm.header("Authorization").is_some());
+    let body: Value = serde_json::from_slice(&dm.body).unwrap();
+    assert_eq!(
+        body,
+        json!({"to": "alice", "text": "protected hello", "mode": "wait"})
+    );
+    // Same key again: the original receipt from the journal, no new request.
+    let again = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "protected hello"}),
+            "dm-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["message_id"], dm_id.as_str());
+    assert_eq!(count("/v1/dm"), 1);
+
+    // A protected reply beneath a parent that has an eligible, unclaimed
+    // automatic answer.
+    let reply = |claimed: Option<bool>| Reply {
+        agent_id: agent_id.clone(),
+        message_id: "888".into(),
+        destination: Destination::thread("888"),
+        claimed,
+        sender_name: Some("alice".into()),
+        sender_address: None,
+        channel_id: None,
+        routing_version: Some(1),
+    };
+    let set_claim = |claimed: Option<bool>| {
+        let r = reply(claimed);
+        h.core
+            .store
+            .update(move |s| {
+                s.record_reply_route(&r.agent_id, "888");
+                let replies = s.replies.get_or_insert_with(Vec::new);
+                replies.retain(|x| x.message_id != "888");
+                replies.push(r);
+            })
+            .unwrap();
+    };
+    let claim = || {
+        h.core.store.read(|s| {
+            s.replies
+                .iter()
+                .flatten()
+                .find(|r| r.message_id == "888")
+                .and_then(|r| r.claimed)
+        })
+    };
+    set_claim(None);
+    let replied = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "protected reply", "reply_to": "888"}),
+            "reply-1",
+        )
+        .await
+        .unwrap();
+    assert!(replied["message_id"].is_string());
+    assert_eq!(count("/v1/messages/888/replies"), 1);
+    let reply_req = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.path == "/v1/messages/888/replies")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply_req.body).unwrap(),
+        json!({"text": "protected reply"})
+    );
+
+    // A cached acceptance: the original receipt, no request, and the
+    // eligible automatic answer stays unclaimed.
+    set_claim(None);
+    let cached = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "protected reply", "reply_to": "888"}),
+            "reply-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached["message_id"], replied["message_id"]);
+    assert_eq!(count("/v1/messages/888/replies"), 1);
+    assert_eq!(claim(), None, "a cached acceptance claims nothing");
+
+    // A refusal is recorded; replayed, it is the same refusal with no
+    // request, and the eligible automatic answer stays unclaimed.
+    set_claim(None);
+    let body = json!({"to": "alice", "text": "refused", "reply_to": "888"});
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "reply-refused")
+                .await
+        ),
+        (409, "sender_proof_refused".into())
+    );
+    let attempts = count("/v1/messages/888/replies");
+    set_claim(None);
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body, "reply-refused")
+                .await
+        ),
+        (409, "sender_proof_refused".into())
+    );
+    assert_eq!(
+        count("/v1/messages/888/replies"),
+        attempts,
+        "no new request"
+    );
+    assert_eq!(claim(), None, "a cached refusal claims nothing");
+    h.stop().await;
+}
+
+/// relaygate's register for the renewal of `agent`: a new `rg_` token for
+/// the same agent, or 503 while `down`.
+fn gate_renewal(
+    agent: Arc<Mutex<String>>,
+    down: bool,
+) -> impl Fn(&support::op_sender_tls::Seen) -> Option<(u16, String)> {
+    move |_| {
+        if down {
+            return support::op_sender_tls::fail(503, "unavailable");
+        }
+        support::op_sender_tls::ok(json!({
+            "token": "rg_codex-api_renewed", "expires_at": "2099-01-01T00:00:00Z",
+            "gid": 4201, "agent_id": agent.lock().unwrap().clone(), "user_id": "user_fake",
+        }))
+    }
+}
+
+// relaygate refuses a gate agent's protected send with 401: the agent
+// registers again once, and the identical frozen request (same bytes, key,
+// incarnation and proof) goes again with the renewed bearer. Nothing is
+// claimed twice and nothing is sent unsigned.
+#[tokio::test]
+async fn a_gate_agent_protected_send_renews_once_and_resends_the_frozen_request() {
+    use support::op_sender_tls as tls;
+    let agent = Arc::new(Mutex::new(String::new()));
+    let renew = gate_renewal(agent.clone(), false);
+    let sends = engine_sends();
+    let (h, agent_id, _, seen) = opted_in_over_https(
+        true,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/register" => renew(r),
+            "/v1/dm" if r.header("Authorization") != Some("Bearer rg_codex-api_renewed") => {
+                tls::fail(401, "relaygate_unauthenticated")
+            }
+            "/v1/dm" => sends(r),
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    *agent.lock().unwrap() = agent_id;
+    let stale = h
+        .core
+        .store
+        .read(|s| s.tokens.get("codex-api").cloned())
+        .unwrap();
+    let sent = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "after expiry"}),
+            "gate-dm",
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000001");
+    let log = seen.lock().unwrap().clone();
+    let dms: Vec<_> = log.iter().filter(|r| r.path == "/v1/dm").collect();
+    assert_eq!(dms.len(), 2, "one refused send and one resend");
+    assert_eq!(log.iter().filter(|r| r.path == "/v1/register").count(), 1);
+    assert_eq!(
+        dms[0].header("Authorization"),
+        Some(format!("Bearer {}", stale.expose()).as_str())
+    );
+    assert_eq!(
+        dms[1].header("Authorization"),
+        Some("Bearer rg_codex-api_renewed")
+    );
+    for name in [
+        "Idempotency-Key",
+        "Relay-Sender-Incarnation",
+        "Relay-Sender-Proof",
+    ] {
+        assert!(dms[0].header(name).is_some(), "{name}");
+        assert_eq!(dms[0].header(name), dms[1].header(name), "{name}");
+    }
+    assert_eq!(dms[0].body, dms[1].body, "the identical frozen request");
+    assert_eq!(
+        h.core
+            .store
+            .read(|s| s.tokens.get("codex-api").cloned())
+            .unwrap()
+            .expose(),
+        "rg_codex-api_renewed"
+    );
+    // Nothing reached the ordinary Relaycast send path unsigned.
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+// The renewal fails: the protected send is refused (nothing was accepted),
+// with one send and one renewal attempt, and its journal entry stays
+// pending, so the same key later sends the identical frozen request.
+#[tokio::test]
+async fn a_gate_agent_protected_send_whose_renewal_fails_stays_recoverable() {
+    use support::op_sender_tls as tls;
+    let agent = Arc::new(Mutex::new(String::new()));
+    let renew = gate_renewal(agent.clone(), true);
+    let sends = engine_sends();
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let refusing = refuse.clone();
+    let (h, agent_id, _, seen) = opted_in_over_https(
+        true,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/register" => renew(r),
+            "/v1/dm" if refusing.load(std::sync::atomic::Ordering::SeqCst) => {
+                tls::fail(401, "relaygate_unauthenticated")
+            }
+            "/v1/dm" => sends(r),
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    *agent.lock().unwrap() = agent_id;
+    let body = json!({"to": "alice", "text": "renewal down"});
+    assert_eq!(
+        code(
+            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "gate-down")
+                .await
+        ),
+        (409, "sender_proof_refused".into())
+    );
+    let count = |path: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == path)
+            .count()
+    };
+    assert_eq!(count("/v1/dm"), 1, "no resend without a renewed bearer");
+    assert_eq!(count("/v1/register"), 1, "one renewal attempt");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty(), "never unsigned");
+    // The bearer is accepted again: the same key sends the same request.
+    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    let sent = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "gate-down")
+        .await
+        .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000001");
+    let log = seen.lock().unwrap().clone();
+    let dms: Vec<_> = log.iter().filter(|r| r.path == "/v1/dm").collect();
+    assert_eq!(dms.len(), 2);
+    assert_eq!(dms[0].body, dms[1].body);
+    assert_eq!(
+        dms[0].header("Relay-Sender-Proof"),
+        dms[1].header("Relay-Sender-Proof")
+    );
+    h.stop().await;
+}
+
+// Storage faults through /send, worded for their phase: before anything is
+// sent, "nothing was sent" and no request; after Relaycast accepted, "may
+// have been accepted", and the same key recovers the original receipt.
+#[tokio::test]
+async fn an_opted_in_agent_reports_storage_faults_by_phase() {
+    use support::op_sender_tls as tls;
+    // The journal directory replaced by a file: nothing can be saved in it.
+    fn jam(dir: &std::path::Path) {
+        std::fs::rename(dir, dir.with_extension("aside")).unwrap();
+        std::fs::write(dir, b"not a directory").unwrap();
+    }
+    fn unjam(dir: &std::path::Path) {
+        std::fs::remove_file(dir).unwrap();
+        std::fs::rename(dir.with_extension("aside"), dir).unwrap();
+    }
+    let outbox: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
+    let jam_on_accept = outbox.clone();
+    let sends = engine_sends();
+    let (h, _, private, seen) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" => {
+                // Accept, but first make the acceptance unrecordable.
+                if let Some(dir) = jam_on_accept.lock().unwrap().take() {
+                    jam(&dir);
+                }
+                sends(r)
+            }
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    let dir = private.join("op-sender-outbox");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dms = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/v1/dm")
+            .count()
+    };
+
+    // Before the send: the journal cannot be written.
+    jam(&dir);
+    let refused = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "unsaved"}),
+            "before-send",
+        )
+        .await
+        .expect_err("refused");
+    unjam(&dir);
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (503, "save_failed")
+    );
+    assert!(
+        refused.message.contains("nothing was sent"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(dms(), 0, "nothing was sent");
+
+    // After acceptance: the receipt cannot be recorded.
+    *outbox.lock().unwrap() = Some(dir.clone());
+    let body = json!({"to": "alice", "text": "accepted"});
+    let doubt = h
+        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "after-accept")
+        .await
+        .expect_err("in doubt");
+    unjam(&dir);
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        doubt.message.contains("may have been accepted"),
+        "{}",
+        doubt.message
+    );
+    assert!(!doubt.message.contains("nothing was sent"));
+    assert_eq!(dms(), 1);
+    // The same key recovers the original message, not a second one.
+    let recovered = h
+        .call_with_key(IN_CODEX, "POST", "/send", body, "after-accept")
+        .await
+        .unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000001");
     h.stop().await;
 }
 

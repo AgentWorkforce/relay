@@ -50,7 +50,32 @@ pub fn connector() -> Connector {
 /// chains and hostnames retain rustls's normal verification.
 pub fn client_config() -> Arc<rustls::ClientConfig> {
     static SHARED: Shared = Shared::new();
+    #[cfg(any(test, feature = "test-tls-trust"))]
+    if let Some(ca_der) = TEST_ROOT.get() {
+        static WITH_TEST_ROOT: Shared = Shared::new();
+        return WITH_TEST_ROOT.config(|| {
+            let mut roots = native_roots();
+            roots
+                .store
+                .add(rustls::pki_types::CertificateDer::from(ca_der.clone()))
+                .expect("a test CA");
+            roots
+        });
+    }
     SHARED.config(native_roots)
+}
+
+/// Tests only: one extra root beside the platform's, for a local HTTPS fake.
+/// `cfg(test)` or the `test-tls-trust` feature, which only this crate's own
+/// dev-dependency enables: absent from every production build.
+#[cfg(any(test, feature = "test-tls-trust"))]
+static TEST_ROOT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Tests only: the shared clients built afterwards also trust `ca_der`. The
+/// platform roots and every certificate and hostname check are unchanged.
+#[cfg(any(test, feature = "test-tls-trust"))]
+pub fn trust_test_root(ca_der: &[u8]) {
+    let _ = TEST_ROOT.set(ca_der.to_vec());
 }
 
 /// The shared Cloud HTTP/WebSocket clients never use file-selected roots.
