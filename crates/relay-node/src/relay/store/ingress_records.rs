@@ -1,5 +1,6 @@
 //! Records for native registration incarnations and authenticated pre-wait intake.
 //! Callers must establish authority and persist changes before relying on them.
+use super::{StoreError, StoreHandle};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, hash::Hash};
 
@@ -134,7 +135,7 @@ impl IngressRecords {
         RecordResult::Appended
     }
 
-    pub fn accept(&mut self, record: Acceptance) -> RecordResult {
+    fn accept(&mut self, record: Acceptance) -> RecordResult {
         let Ok(active) = self.scope_state(&record.scope) else {
             return RecordResult::Conflict;
         };
@@ -154,6 +155,18 @@ impl IngressRecords {
 
 }
 
+impl StoreHandle {
+    /// Record verified intake after checking the latest epoch under the store lock.
+    /// A missing journal supplies no authority to accept the event.
+    pub fn record_ingress_acceptance(&self, record: Acceptance) -> Result<RecordResult, StoreError> {
+        self.update_latest(|store| {
+            store.ingress_records.as_mut().map_or(RecordResult::Unavailable, |records| {
+                records.accept(record)
+            })
+        })
+    }
+}
+
 fn distinct<'a, T: Clone + Eq + Hash + 'a>(rows: impl Iterator<Item = &'a T>) -> Vec<T> {
     let mut seen = HashSet::new();
     rows.filter(|row| seen.insert(*row)).cloned().collect()
@@ -162,7 +175,34 @@ fn distinct<'a, T: Clone + Eq + Hash + 'a>(rows: impl Iterator<Item = &'a T>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::store::StoreHandle;
+
+    #[test]
+    fn ingress_acceptance_rejects_retirement_saved_by_another_handle() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fixture-store.json");
+        let writer = StoreHandle::open(path.clone(), "fixture");
+        let (epoch, event) = fixture_records("workspace", "session", "delivery");
+        assert_eq!(
+            writer.update_latest(|store| {
+                store.ingress_records.get_or_insert_with(IngressRecords::default).issue(epoch.clone())
+            }).unwrap(),
+            RecordResult::Appended
+        );
+        let retiring = StoreHandle::open(path.clone(), "fixture");
+        assert_eq!(
+            retiring.update_latest(|store| store.ingress_records.as_mut().unwrap().retire(Retirement {
+                scope: epoch.scope,
+                epoch: epoch.epoch,
+                retired_at: "2026-11-30T23:02:00Z".into(),
+            })).unwrap(),
+            RecordResult::Appended
+        );
+        assert_eq!(writer.record_ingress_acceptance(event.clone()).unwrap(), RecordResult::Unavailable);
+        drop(writer);
+        drop(retiring);
+        let reopened = StoreHandle::open(path, "fixture");
+        assert_eq!(reopened.record_ingress_acceptance(event).unwrap(), RecordResult::Unavailable);
+    }
 
     #[test]
     fn ingress_records_preserve_the_original_event_through_epoch_retirement() {

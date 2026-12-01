@@ -1036,7 +1036,9 @@ pub struct Store {
     /// None means an older store writer omitted the journal.
     #[serde(rename = "pendingNativeSettlements", default, skip_serializing_if = "Option::is_none")]
     pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
-    /// Append-only host observations. Legacy store writers can omit this field.
+    /// Append-only host observations. Merge preserves history present in any snapshot.
+    /// An offline rewrite that removes this field can erase history; an absent
+    /// journal cannot authorize acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_records: Option<ingress_records::IngressRecords>,
     /// The organization's workspace policy for this computer's settings,
