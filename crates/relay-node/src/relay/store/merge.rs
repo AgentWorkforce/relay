@@ -18,6 +18,8 @@ impl Store {
             (base.refused_delivery_ids.is_empty() || !side.refused_delivery_ids.is_empty())
                 && (base.pending_refusal_settlements.is_none()
                     || side.pending_refusal_settlements.is_some())
+                && (base.pending_native_settlements.is_none()
+                    || side.pending_native_settlements.is_some())
                 && (base.auto_activation_failures.is_none()
                     || side.auto_activation_failures.is_some())
         };
@@ -278,6 +280,29 @@ impl Store {
                         .or(base.pending_refusal_settlements.as_deref())
                         .unwrap_or_default(),
                     |pending| pending.delivery_id.clone(),
+                ))
+            },
+            pending_native_settlements: if base.pending_native_settlements.is_none()
+                && ours.pending_native_settlements.is_none()
+                && theirs.pending_native_settlements.is_none()
+            {
+                None
+            } else {
+                Some(merge_keyed(
+                    base.pending_native_settlements.as_deref().unwrap_or_default(),
+                    ours.pending_native_settlements
+                        .as_deref()
+                        .or(base.pending_native_settlements.as_deref())
+                        .unwrap_or_default(),
+                    theirs.pending_native_settlements
+                        .as_deref()
+                        .or(base.pending_native_settlements.as_deref())
+                        .unwrap_or_default(),
+                    |pending| (
+                        pending.base_url.clone(),
+                        pending.recipient_id.clone(),
+                        pending.delivery_id.clone(),
+                    ),
                 ))
             },
             in_doubt_delivery_ids: merge_keyed(

@@ -219,6 +219,54 @@ impl Core {
             cloud_deadline.min(voice_started_at + std::time::Duration::from_secs(5))
         });
         let injector = self.plugins.injector.clone();
+        let pinned = self.native_settlement_reservation(registration, &delivery.id);
+        if let Some(saved) = &pinned {
+            if !saved.ready_to_submit
+                || saved.session_id != canonical.target.id
+                || saved.message_id != delivery.message_id
+                || !injector.native_turn_receipts(&canonical)
+            {
+                return InjectOutcome::Waiting(
+                    "The pinned native settlement is unresolved.".into(),
+                );
+            }
+        }
+        let settlement = if injector.native_turn_receipts(&canonical) {
+            let credential = self
+                .store
+                .read(|store| store.credential_for_agent_id(&registration.agent_id));
+            let Some((registered, token)) = credential else {
+                return InjectOutcome::Waiting("Waiting for the recipient credential.".into());
+            };
+            if registered.base_url != registration.base_url || registered.target != canonical.target
+            {
+                return InjectOutcome::Waiting("The recipient binding changed.".into());
+            }
+            let discovery = async {
+                let http = crate::relay::sdk_gaps::http(&registered.base_url, &token)?;
+                crate::relay::sdk_gaps::supports_delivery_settlement(&http).await
+            }
+            .await;
+            let scope = self.relaycast_registration_scope(&registered, &token);
+            self.observe_relaycast_result(&scope, &discovery);
+            match discovery {
+                Ok(false) if pinned.is_some() => {
+                    return InjectOutcome::Waiting(
+                        "Waiting for the pinned native settlement capability.".into(),
+                    )
+                }
+                Ok(supported) => supported,
+                Err(_) => {
+                    return InjectOutcome::Waiting(
+                        "Waiting to discover native settlement support.".into(),
+                    )
+                }
+            }
+        } else {
+            false
+        };
+        let recipient_id = registration.agent_id.clone();
+        let base_url = registration.base_url.clone();
         let delivery = delivery.clone();
         let Some(core) = self.arc() else {
             return InjectOutcome::Refused("Native continuation is stopping.".into());
@@ -244,19 +292,112 @@ impl Core {
             }
             // Adapter revalidates its pinned runtime and durable receipt. It
             // must never fall back to a different route or peer submission.
-            injector.inject_native(
-                &canonical,
-                &DeliveryRoute::of(&delivery)
-                    .native(true)
-                    .voice_fast_until(voice_fast_until),
-                &text,
-                &|| {
-                    core.native_managed_binding_current(&canonical)
-                        && core.native_account_current(&account)
-                        && core.native_continuation_registration(&canonical).as_ref()
-                            == Some(&canonical)
-                },
-            )
+            let route = DeliveryRoute::of(&delivery)
+                .native(true)
+                .voice_fast_until(voice_fast_until);
+            let admit = || {
+                core.native_managed_binding_current(&canonical)
+                    && core.native_account_current(&account)
+                    && core.native_continuation_registration(&canonical).as_ref()
+                        == Some(&canonical)
+            };
+            if !settlement {
+                return injector.inject_native(&canonical, &route, &text, &admit);
+            }
+            let reservation = crate::relay::store::PendingNativeSettlement {
+                delivery_id: delivery.id.clone(),
+                recipient_id,
+                base_url,
+                session_id: canonical.target.id.clone(),
+                message_id: delivery.message_id.clone(),
+                confirmed: false,
+                ready_to_submit: false,
+                acceptance: None,
+            };
+            if !matches!(
+                core.store
+                    .update(|store| store.record_native_settlement(reservation.clone())),
+                Ok(true)
+            ) {
+                return InjectOutcome::Waiting(
+                    "Waiting to save the native settlement mode.".into(),
+                );
+            }
+            let saved = std::sync::atomic::AtomicBool::new(false);
+            let accepted = |receipt: crate::relay::codex::TurnReceipt| {
+                if receipt.thread_id != canonical.target.id
+                    || receipt.client_message_id != delivery.message_id
+                    || receipt.turn_id.is_empty()
+                {
+                    return;
+                }
+                let mut attempt = reservation.clone();
+                attempt.acceptance = Some(crate::relay::sdk_gaps::NativeDeliveryAcceptance {
+                    message_id: receipt.client_message_id,
+                    evidence_id: crate::relay::store::random_uuid(),
+                    adapter: "codex".into(),
+                    session_id: receipt.thread_id,
+                    turn_id: Some(receipt.turn_id),
+                    source_at: None,
+                    source_authority: None,
+                    observed_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                });
+                if matches!(
+                    core.store
+                        .remember(|store| store.record_native_settlement(attempt)),
+                    Ok(true)
+                ) {
+                    saved.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            let outcome =
+                injector.inject_native_with_receipt(&canonical, &route, &text, &admit, &accepted);
+            if !saved.load(std::sync::atomic::Ordering::Relaxed)
+                && matches!(
+                    &outcome,
+                    InjectOutcome::Retry(_) | InjectOutcome::Waiting(_)
+                )
+                && core
+                    .store
+                    .remember(|store| {
+                        if let Some(pending) = store.pending_native_settlements.as_mut() {
+                            if let Some(attempt) =
+                                pending.iter_mut().find(|attempt| **attempt == reservation)
+                            {
+                                attempt.ready_to_submit = true;
+                            }
+                        }
+                    })
+                    .is_err()
+            {
+                return InjectOutcome::Waiting(
+                    "Waiting to save the unsubmitted native reservation.".into(),
+                );
+            }
+            if matches!(&outcome, InjectOutcome::Refused(_))
+                && !saved.load(std::sync::atomic::Ordering::Relaxed)
+                && !core.remove_unsubmitted_native_reservation(&reservation)
+            {
+                let _ = core.store.remember(|store| {
+                    if let Some(pending) = store.pending_native_settlements.as_mut() {
+                        if let Some(attempt) =
+                            pending.iter_mut().find(|attempt| **attempt == reservation)
+                        {
+                            attempt.ready_to_submit = true;
+                        }
+                    }
+                });
+                return InjectOutcome::Waiting("Waiting to save the native refusal.".into());
+            }
+            if outcome == InjectOutcome::Delivered
+                && !saved.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return InjectOutcome::InDoubt(
+                    "Codex did not provide a durable exact-turn receipt.".into(),
+                );
+            }
+            outcome
         })
         .await
         .unwrap_or_else(|_| {

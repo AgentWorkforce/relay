@@ -81,6 +81,35 @@ fn cloud_deadline_is_forwarded_to_the_exact_native_host() {
 }
 
 #[test]
+fn cloud_deadline_keeps_the_exact_native_acceptance_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(temp.path());
+    let router = CodexRouter::new(fake.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let receipts = Mutex::new(Vec::new());
+    assert_eq!(
+        router.inject_native_existing_fast_guarded_until_with_receipt(
+            THREAD,
+            "voice-with-receipt",
+            "spoken",
+            &|| true,
+            deadline,
+            &|receipt| receipts.lock().unwrap().push(receipt),
+        ),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*fake.fast_deadlines.lock().unwrap(), [deadline]);
+    assert_eq!(fake.fast_native.lock().unwrap().len(), 1);
+    assert_eq!(
+        *receipts.lock().unwrap(),
+        [
+            crate::relay::codex::TurnReceipt::new(THREAD, "turn-native-1", "voice-with-receipt")
+                .unwrap()
+        ]
+    );
+}
+
+#[test]
 fn coordination_notice_cannot_find_or_change_an_existing_native_message_choice() {
     let temp = tempfile::tempdir().unwrap();
     let fake = Fake::new(temp.path());
@@ -179,6 +208,21 @@ impl CodexRoutes for Fake {
             .push((text.into(), id.into(), owner.into()));
         self.result.lock().unwrap().clone()
     }
+    fn native_window_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        let result = self.native_window(thread, text, id, owner, admit);
+        if result == Ok(true) {
+            accepted(super::super::super::TurnReceipt::new(thread, "turn-native-1", id).unwrap());
+        }
+        result
+    }
     fn native_window_fast(
         &self,
         _: &str,
@@ -207,6 +251,19 @@ impl CodexRoutes for Fake {
     ) -> Result<bool, TurnError> {
         self.fast_deadlines.lock().unwrap().push(deadline);
         self.native_window_fast(thread, text, id, owner, admit)
+    }
+    fn native_window_fast_until_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+        accepted: &(dyn Fn(super::super::super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        self.fast_deadlines.lock().unwrap().push(deadline);
+        self.native_window_fast_with_receipt(thread, text, id, owner, admit, accepted)
     }
     fn native_window_fast_with_receipt(
         &self,
@@ -314,6 +371,37 @@ fn native_codex_raw_turn_is_correlated_and_never_replayed_after_restart_or_optou
         restarted.inject_native_existing(THREAD, "mobile-1", "changed text"),
         InjectOutcome::InDoubt(_)
     ));
+}
+
+#[test]
+fn native_receipt_busy_wait_submits_once_when_the_window_is_idle() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(temp.path());
+    let router = CodexRouter::new(fake.clone());
+    let receipts = Mutex::new(Vec::new());
+    let send = || {
+        router.inject_native_existing_guarded_with_receipt(
+            THREAD,
+            "busy-receipt",
+            "hello",
+            &|| true,
+            &|receipt| receipts.lock().unwrap().push(receipt),
+        )
+    };
+    fake.idle.store(false, Ordering::SeqCst);
+    assert!(matches!(send(), InjectOutcome::Waiting(_)));
+    assert!(fake.native.lock().unwrap().is_empty());
+    assert!(receipts.lock().unwrap().is_empty());
+
+    fake.idle.store(true, Ordering::SeqCst);
+    assert_eq!(send(), InjectOutcome::Delivered);
+    assert_eq!(send(), InjectOutcome::Delivered);
+    assert_eq!(fake.native.lock().unwrap().len(), 1);
+    assert!(fake.fast_native.lock().unwrap().is_empty());
+    assert_eq!(
+        *receipts.lock().unwrap(),
+        [crate::relay::codex::TurnReceipt::new(THREAD, "turn-native-1", "busy-receipt").unwrap()]
+    );
 }
 
 #[test]
@@ -524,8 +612,9 @@ fn exact_window_checks_fast_deadline_after_owner_discovery() {
     });
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let fresh = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let receipts = Mutex::new(Vec::new());
     assert_eq!(
-        hosts::window_native_turn_fast_until(
+        hosts::window_native_turn_fast_until_with_receipt(
             &socket,
             THREAD,
             "old request",
@@ -533,11 +622,12 @@ fn exact_window_checks_fast_deadline_after_owner_discovery() {
             "owner-1",
             &|| true,
             expired,
+            &|receipt| receipts.lock().unwrap().push(receipt),
         ),
         Ok(true)
     );
     assert_eq!(
-        hosts::window_native_turn_fast_until(
+        hosts::window_native_turn_fast_until_with_receipt(
             &socket,
             THREAD,
             "fresh request",
@@ -545,6 +635,7 @@ fn exact_window_checks_fast_deadline_after_owner_discovery() {
             "owner-1",
             &|| true,
             fresh,
+            &|receipt| receipts.lock().unwrap().push(receipt),
         ),
         Ok(true)
     );
@@ -557,6 +648,13 @@ fn exact_window_checks_fast_deadline_after_owner_discovery() {
     assert_eq!(
         requests[1]["params"]["turnStart"]["request"]["serviceTierForTurn"],
         "fast"
+    );
+    assert_eq!(
+        *receipts.lock().unwrap(),
+        [
+            crate::relay::codex::TurnReceipt::new(THREAD, "turn-1", "old-id").unwrap(),
+            crate::relay::codex::TurnReceipt::new(THREAD, "turn-1", "fresh-id").unwrap(),
+        ]
     );
 }
 

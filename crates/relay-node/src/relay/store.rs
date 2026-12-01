@@ -1179,6 +1179,9 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub pending_refusal_settlements: Option<Vec<PendingRefusal>>,
+    /// None means an older store writer omitted the journal.
+    #[serde(rename = "pendingNativeSettlements", default, skip_serializing_if = "Option::is_none")]
+    pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
     /// The organization's workspace policy for this computer's settings,
     /// as the account last gave it, and the defaults it already applied
     /// (`relay::settings_policy`). Kept so a locked setting stays locked
@@ -1273,6 +1276,21 @@ pub struct PendingRefusal {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// A confirmed native handoff committed to the v1 protocol before any HTTP write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingNativeSettlement {
+    pub delivery_id: String,
+    pub recipient_id: String,
+    pub base_url: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub acceptance: Option<crate::relay::sdk_gaps::NativeDeliveryAcceptance>,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub ready_to_submit: bool,
 }
 
 impl fmt::Debug for Store {
@@ -1459,6 +1477,37 @@ impl Store {
         self.was_injected(delivery_id)
             || self.was_in_doubt(delivery_id)
             || self.was_refused(delivery_id)
+    }
+
+    /// Persist the exact attempt and the no-reinjection marker together.
+    pub fn record_native_settlement(&mut self, attempt: PendingNativeSettlement) -> bool {
+        let pending = self.pending_native_settlements.get_or_insert_with(Vec::new);
+        if let Some(existing) = pending.iter_mut().find(|existing| {
+            existing.delivery_id == attempt.delivery_id
+                && existing.recipient_id == attempt.recipient_id
+                && existing.base_url == attempt.base_url
+        }) {
+            if existing.session_id != attempt.session_id || existing.message_id != attempt.message_id {
+                return false;
+            }
+            if existing.ready_to_submit && attempt.acceptance.is_none() {
+                existing.ready_to_submit = false;
+                return true;
+            }
+            if existing.acceptance.is_none() && attempt.acceptance.is_some() {
+                existing.acceptance = attempt.acceptance;
+                self.record_injected(&attempt.delivery_id);
+                return true;
+            }
+            return existing == &attempt;
+        }
+        let delivery_id = attempt.delivery_id.clone();
+        let accepted = attempt.acceptance.is_some();
+        pending.push(attempt);
+        if accepted {
+            self.record_injected(&delivery_id);
+        }
+        true
     }
 
     pub fn record_injected(&mut self, delivery_id: &str) {

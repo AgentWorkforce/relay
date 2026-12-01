@@ -31,6 +31,28 @@ pub(super) fn window_native_turn(
     )
 }
 
+pub(super) fn window_native_turn_with_receipt(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        false,
+        None,
+        Some(accepted),
+    )
+}
+
 /// Staged fast-tier form of the exact native window turn. Callers must verify
 /// the Cloud-issued binding before selecting it.
 #[allow(dead_code)]
@@ -76,6 +98,29 @@ pub(super) fn window_native_turn_fast_until(
         true,
         Some(deadline),
         None,
+    )
+}
+
+pub(super) fn window_native_turn_fast_until_with_receipt(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    deadline: std::time::Instant,
+    accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        true,
+        Some(deadline),
+        Some(accepted),
     )
 }
 
