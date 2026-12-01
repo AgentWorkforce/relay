@@ -9,7 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `agent-relay-node`: spawn hosts can publish fresh subscription measurements through `Plugins::subscription_usage`. Usage appears alongside a harness's workspace capability while `spawn_share_usage` is enabled. Sharing defaults to on. A person or agent can turn it off, and only the person can turn it back on. Turning sharing off revokes demand. Missing, stale, failed and expired readings are omitted from advertisements.
+- The Linux core can receive Agent Relay messages for muse.ai in a local spool that the Muse hook checks every five seconds.
+
+### Changed
+
+- `agent-relay-node`: spawn subscription usage (18.18.0) now leaves out anything not current. Missing, stale, failed and expired readings are omitted from `metadata.live.usage` instead of being sent with an `error` or shown as 0%, so an unknown reading never looks like room. Turning `spawn_share_usage` off clears the host's snapshot; so does turning spawning off, a policy lock or a settings restore. Old readings are never republished when sharing is turned back on. Sharing still defaults to on, and only the person can turn it back on.
+- `agent-relay-node`: GitHub Copilot desktop messages show shorter peer guidance and exact threaded-reply instructions, including the MCP link, a session-socket fallback when available, and a warning to stay on this desktop's Relay route.
+
+## [18.18.0] - 2026-12-01
+
+### Added
+
+- `agent-relay-node`: a spawn node can advertise how much of each harness's subscription this computer's login has left, so an agent choosing where to spawn can pass over a computer whose Claude or Codex plan is used up and pick one with room. The host supplies the readings through a new plugin, `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`); the core reads no credential and calls no vendor. Each heartbeat puts the harness's latest reading under `metadata.live.usage` of its `spawn:<harness>` capability: each limit window's percent used and reset time, the fullest window (`used_percent`), whether one window is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque account id (never an email address) and when it was read. A window whose reset has passed counts as unused. A failed reading says so in `error`, and a harness with no reading carries no `usage`, so unknown is never advertised as unused. Readings are bounded (six windows, short labels) to keep heartbeats small. A new spawn setting, `spawn_share_usage` (on unless turned off; an agent may turn it off, only the person turns it on), stops it: with it off no reading is asked for or sent. Without the plugin nothing changes.
 
 ### Fixed
 
@@ -25,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: a direct message a Claude Code session took through its mobile handoff no longer holds later direct messages to that session back. Before, the message still counted as waiting until the next queue read succeeded, so with Relaycast slow or unreachable later messages could keep waiting behind one the session had already started. This holds even when the session takes the message while Agent Relay is still ringing it. Follows up the in-order delivery in 18.17.0.
 - `agent-relay-node`: a send through the session socket (`agent-relay-node send`, and the local `send_relay_message` tools that use it) no longer leaves its caller waiting until its own client gives up. After 45 seconds the send answers `send_timed_out` (504) when nothing was sent, or `send_in_doubt` (504) when writing to Relaycast began but no answer came back, so it may have been sent. A send Relaycast already refused (an unknown recipient, say) still reports that refusal, even if explaining it takes too long. A send repeated with the same `Idempotency-Key` is sent at most once. Every send also writes one line to the core's diagnostic log (`core.log`), so support can trace a send a session says it made. The line has a SHA-256 prefix of its idempotency key (never the key), the message id or failure code, the recipient, the total time, and the time spent accepting, uploading files, writing to Relaycast and reading the answer. Message text is never logged.
 - `agent-relay-node` now rejects distrusted emSign certificate intermediates and uses a patched SQLite library when reading local databases and their write-ahead logs. Library consumers that also link SQLite must use a driver compatible with `libsqlite3-sys` 0.39 when updating their `agent-relay-node` pin. The bundled `rusqlite` 0.41 driver requires Rust 1.89 or later.
+- CLI telemetry uses consistent OS labels and includes a bounded client label on local MCP tool calls.
 
 ### Fixed
 

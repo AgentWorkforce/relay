@@ -2,6 +2,8 @@
 //! `call`, the session-socket commands and the hooks) and Relay Connect rooms
 //! (`connect …`).
 mod connect;
+#[cfg(target_os = "linux")]
+mod muse_hooks;
 mod output;
 mod relay_commands;
 use relay_commands::RelayCommands;
@@ -25,6 +27,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Receive Agent Relay messages in a hosted muse.ai assistant.
+    #[cfg(target_os = "linux")]
+    MuseHooks {
+        #[command(flatten)]
+        command: muse_hooks::Command,
+    },
     /// Temporary agent-to-agent rooms, without npm or a desktop GUI.
     Connect {
         #[command(subcommand)]
@@ -64,6 +72,8 @@ pub fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Commands::MuseHooks { command } => muse_hooks::run(command),
         Commands::Connect { command } => connect::run(command),
         Commands::Node(command) => relay_commands::run(command),
     }
