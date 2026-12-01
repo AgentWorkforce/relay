@@ -190,16 +190,20 @@ impl Core {
                 (Some(request_id), Some(sender_agent_id)) => {
                     let credential = self
                         .store
-                        .read(|store| store.credential_named(&canonical.name));
+                        .read(|store| store.credential_for_agent_id(&registration.agent_id));
                     match credential {
-                        Some((registered, recipient_token)) if registered == canonical => {
+                        Some((registered, recipient_token))
+                            if registered.agent_id == registration.agent_id
+                                && registered.base_url == registration.base_url
+                                && registered.target == canonical.target =>
+                        {
                             crate::relay::codex::voice::lookup(
                                 &account,
                                 &recipient_token,
                                 &crate::relay::codex::voice::Binding {
                                     workspace_id: &account.workspace_id,
                                     sender_agent_id,
-                                    recipient_agent_id: &canonical.agent_id,
+                                    recipient_agent_id: &registered.agent_id,
                                     recipient_session_id: &canonical.target.id,
                                     message_id: &delivery.message_id,
                                     request_id,

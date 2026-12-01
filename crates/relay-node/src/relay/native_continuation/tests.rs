@@ -333,6 +333,57 @@ async fn exact_cloud_attestation_enables_fast_for_the_original_native_codex_mess
 
 #[cfg(unix)]
 #[tokio::test]
+async fn cloud_attestation_for_renamed_alias_enables_fast_on_canonical_native_session() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    let alias = server.seed_agent("native-renamed", "agent", json!({}));
+    core.store
+        .update(|store| {
+            let original = store
+                .registrations
+                .iter_mut()
+                .find(|item| item.agent_id == registration.agent_id)
+                .unwrap();
+            original.alias = Some(crate::relay::store::AgentAlias {
+                name: alias.name.clone(),
+                agent_id: alias.id.clone(),
+                token: Secret::new(alias.token.clone()),
+                registered_at: "2026-10-26T00:01:00Z".into(),
+                gate: None,
+            });
+        })
+        .unwrap();
+    let alias_registration = core
+        .store
+        .read(|store| store.credential_for_agent_id(&alias.id).unwrap().0);
+    delivery.cloud_voice_request_id = Some("request-alias".into());
+    server.set_voice_attestation(json!({
+        "authorized": true,
+        "workspaceId": "workspace",
+        "senderAgentId": delivery.sender_id,
+        "senderUserId": "person",
+        "recipientAgentId": alias.id,
+        "recipientSessionId": registration.target.id,
+        "messageId": delivery.message_id,
+        "requestId": "request-alias",
+        "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+    }));
+    assert_eq!(
+        core.deliver_native_continuation(&alias_registration, &delivery, "spoken words".into())
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(*native.fast_routes.lock().unwrap(), [true]);
+    let requests = server.calls(
+        "POST",
+        "/cloud/api/v1/workspaces/workspace/messaging/voice-attestation",
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["recipientAgentId"], alias.id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn cloud_attested_fast_keeps_native_settlement_receipt() {
     let (_home, server, core, native, registration, mut delivery, _cloud) =
         fixture_kind("codex").await;

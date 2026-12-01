@@ -117,8 +117,9 @@ pub(crate) async fn lookup(
         .as_str()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())?
         .with_timezone(&Utc);
+    let sampled = std::time::Instant::now();
     let remaining = (expires - Utc::now()).to_std().ok()?;
-    std::time::Instant::now().checked_add(remaining)
+    sampled.checked_add(remaining)
 }
 
 #[cfg(test)]

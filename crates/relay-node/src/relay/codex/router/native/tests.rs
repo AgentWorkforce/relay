@@ -600,7 +600,7 @@ fn exact_window_checks_fast_deadline_after_owner_discovery() {
     let started = Arc::new(Mutex::new(Vec::new()));
     let captured = started.clone();
     let server = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (stream, _) = listener.accept().unwrap();
             FakeRouter {
                 owned: vec![THREAD.into()],
@@ -630,6 +630,22 @@ fn exact_window_checks_fast_deadline_after_owner_discovery() {
         hosts::window_native_turn_fast_until_with_receipt(
             &socket,
             THREAD,
+            "expires during admission",
+            "late-id",
+            "owner-1",
+            &|| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                true
+            },
+            std::time::Instant::now() + std::time::Duration::from_millis(10),
+            &|receipt| receipts.lock().unwrap().push(receipt),
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        hosts::window_native_turn_fast_until_with_receipt(
+            &socket,
+            THREAD,
             "fresh request",
             "fresh-id",
             "owner-1",
@@ -641,18 +657,22 @@ fn exact_window_checks_fast_deadline_after_owner_discovery() {
     );
     server.join().unwrap();
     let requests = started.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert!(requests[0]["params"]["turnStart"]["request"]
         .get("serviceTierForTurn")
         .is_none());
+    assert!(requests[1]["params"]["turnStart"]["request"]
+        .get("serviceTierForTurn")
+        .is_none());
     assert_eq!(
-        requests[1]["params"]["turnStart"]["request"]["serviceTierForTurn"],
+        requests[2]["params"]["turnStart"]["request"]["serviceTierForTurn"],
         "fast"
     );
     assert_eq!(
         *receipts.lock().unwrap(),
         [
             crate::relay::codex::TurnReceipt::new(THREAD, "turn-1", "old-id").unwrap(),
+            crate::relay::codex::TurnReceipt::new(THREAD, "turn-1", "late-id").unwrap(),
             crate::relay::codex::TurnReceipt::new(THREAD, "turn-1", "fresh-id").unwrap(),
         ]
     );
