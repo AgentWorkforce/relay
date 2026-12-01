@@ -6374,6 +6374,7 @@ async fn a_gate_agent_reply_during_a_lookup_outage_is_refused_without_renewing()
     h.fake
         .set_api_error("GET /v1/dm/conversations", Some((503, "unavailable")));
     let registers = h.fake.calls("POST", "/v1/register").len();
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations").len();
     assert_eq!(
         code(
             h.call(
@@ -6386,6 +6387,8 @@ async fn a_gate_agent_reply_during_a_lookup_outage_is_refused_without_renewing()
         ),
         (409, "reply_target_unverified".into())
     );
+    // The failing lookup was made, and no renewal followed it.
+    assert!(h.fake.calls("GET", "/v1/dm/conversations").len() > lookups);
     assert_eq!(h.fake.calls("POST", "/v1/register").len(), registers);
     assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
     h.fake.set_api_error("GET /v1/dm/conversations", None);

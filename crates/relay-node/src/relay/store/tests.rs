@@ -3003,7 +3003,7 @@ fn unknown_parents_are_refused_and_old_stores_stay_readable() {
     let route = store.reply_route("a1", "m9").unwrap();
     assert_eq!(route.kind.as_deref(), Some("dm"));
     assert_eq!(route.peer_id.as_deref(), Some("agent_alice"));
-    // A route survives a reopen of the saved store as completed.
+    // The completed route round-trips through its saved (serde) form.
     let reopened: ReplyRoute =
         serde_json::from_value(serde_json::to_value(&route).unwrap()).unwrap();
     assert_eq!(reopened, route);
