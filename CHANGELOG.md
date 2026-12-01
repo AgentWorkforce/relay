@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The TypeScript SDK exposes separate sender snapshot types for native acceptance and independently recorded explicit consumption.
+
 - The local session socket and TypeScript SDK can query a sent message's persisted Relaycast delivery records as the sending agent. Direct-message results include persisted disposition and recipient delivery identifiers when Relaycast supplies them. The SDK exposes typed sender delivery notifications.
 
 ### Fixed

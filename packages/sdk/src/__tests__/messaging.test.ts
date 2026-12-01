@@ -363,6 +363,36 @@ describe('RelaycastMessagingClient', () => {
     expect(get).toHaveBeenCalledWith('/v1/messages/msg_1/deliveries');
     await expect(messaging.messages.sentDeliveries('..')).rejects.toThrow('sent message ID');
     expect(get).toHaveBeenCalledTimes(1);
+    const consume = {
+      ...evidence,
+      kind: 'explicit_consume',
+      evidenceId: 'event_2',
+      consumeTurnId: 'turn_2',
+      sourceAt: '2026-11-30T05:01:00Z',
+      sourceAuthority: 'runtime',
+      observedAt: '2026-11-30T05:01:01Z',
+      recordedAt: '2026-11-30T05:01:02Z',
+    };
+    get.mockResolvedValueOnce({
+      messageId: 'msg_1',
+      deliveries: [{ id: 'delivery_1', agentId: 'recipient_1', explicitConsume: consume }],
+    });
+    const consumed = await messaging.messages.sentDeliveries('msg_1');
+    expect(consumed.deliveries[0]?.explicit_consume).toEqual({
+      message_id: 'msg_1',
+      delivery_id: 'delivery_1',
+      recipient_agent_id: 'recipient_1',
+      evidence_id: 'event_2',
+      adapter: 'codex',
+      session_id: 'session_1',
+      turn_id: 'turn_1',
+      consume_turn_id: 'turn_2',
+      kind: 'explicit_consume',
+      source_at: '2026-11-30T05:01:00Z',
+      source_authority: 'runtime',
+      observed_at: '2026-11-30T05:01:01Z',
+      recorded_at: '2026-11-30T05:01:02Z',
+    });
   });
 
   it('normalizes inherited replay ids and preserves an explicit message session reference', () => {
