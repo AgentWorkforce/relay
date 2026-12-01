@@ -1,0 +1,614 @@
+{
+  "artifact": "OP sender v3 HTTP envelope/status SHAPES",
+  "evidence": "SOURCE-DERIVED, NOT NEW HTTP CAPTURE",
+  "generated_at_utc": "2026-12-01",
+  "pins": {
+    "gate": {
+      "published": "51a41b02ab11e9151b12645c9c84e09a71873020",
+      "local_alias": "c6eaa993aedc14f06b8af359719103544c73cb38",
+      "tree": "74c7fd2181cc3825e32d0049243625ec181492ab",
+      "review": "Root qualified SOURCE PASS; CI254/254+tsc"
+    },
+    "engine": {
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "tree": "b1e0291bd8dd84a441309bc59c4e6076e13d9081",
+      "state": "OLD NONFINAL checkpoint; worktree tracked edits, no harness run/dist load/rebuild"
+    }
+  },
+  "fallback_reason": "Existing source-clean integrity guard would fail because Engine has tracked edits. Used exact committed blobs via git show, not mutable worktree source/dist. No guard bypass.",
+  "numeric_workspace": {
+    "sample": "300000000000000004",
+    "sample_origin": "Synthetic numeric positive fixture from committed Gate test/op-sender.test.ts; NOT the actual previous run ID.",
+    "actual_previous_composition": "Verified actual default numeric workspace in prior composition; exact value was not retained by its summary artifact and cannot honestly be reproduced from the closed in-memory database.",
+    "rule": "Opaque exact explicit Engine-auth ID, visible ASCII1-255; no rw_ prefix or inference."
+  },
+  "prior_actual_composition": {
+    "path": "/Volumes/T7/agent-handoffs/relaygate-engine-op-composition-20261201.json",
+    "sha256": "71bcbd9ff6bf894e55524f7a208bfdc09b34fb794c50faa4d3fd4f728e1de603",
+    "gate_commit": "81fc6d32fcc843ec11d1515e31590a8d915ff6c7",
+    "engine_commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+    "result": "PASS with fake Control; confirms runtime envelope accesses/statuses for challenge/enroll/renew/DM/recovery/reply/error, not full response capture or retire/public/outcome endpoint test coverage."
+  },
+  "consumer_rules": [
+    "Always parse success {ok:true,data}; raw top-level challenge/sender_incarnation/status is wrong.",
+    "Check route-specific HTTP success status and ok:true before data; failed HTTP/envelope must never be accepted as retirement or grant.",
+    "IDs are opaque strings; sample numeric public message IDs are NOT actual accepted message IDs.",
+    "Examples are representative protocol shapes; public receipt extensions/metadata/delivery can vary. Do not exact-match arbitrary dynamic field values.",
+    "Fresh valid challenge, request ID continuity, signatures, Control resolution and timestamps must be injected by real authorized test harnesses. Static examples are expired/non-authoritative.",
+    "No bearer/workspace/private key/HMAC/service credential is included. Public key/challenge are existing PUBLIC TEST vector material.",
+    "Retire confirms data.retired:true; its record intentionally differs from GET public epoch by not including retired_at."
+  ],
+  "fixtures": [
+    {
+      "name": "challenge",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/challenge",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "challenge_id": "sc_SHAPE_ONLY",
+          "challenge": "ERERERERERERERERERERERERERERERERERERERERERE",
+          "expires_at": "2026-12-01T09:01:00.000Z",
+          "workspace_id": "300000000000000004",
+          "agent_id": "300000000000000001"
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome",
+      "request_json": {
+        "operation": "enroll",
+        "enrollment_request_id": "SHAPE-ONLY-persist-before-first-network",
+        "approved_enrollment_ref": "approved-SHAPE-ONLY",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "expected_current_id": null
+      }
+    },
+    {
+      "name": "enroll",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/enroll",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "sender_incarnation": {
+            "id": "si_SHAPE_ONLY_20261201",
+            "issued_at": "2026-12-01T09:00:00.000Z",
+            "workspace_id": "300000000000000004",
+            "agent_id": "300000000000000001",
+            "approved_enrollment_ref": "approved-SHAPE-ONLY",
+            "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+          }
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome",
+      "request_json": {
+        "operation": "enroll",
+        "enrollment_request_id": "SHAPE-ONLY-persist-before-first-network",
+        "approved_enrollment_ref": "approved-SHAPE-ONLY",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "expected_current_id": null,
+        "challenge_id": "sc_SHAPE_ONLY",
+        "signature": "<FRESH_VALID_ED25519_SIGNATURE_64_BYTES_BASE64URL>"
+      }
+    },
+    {
+      "name": "renew_same_epoch",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/enroll",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "sender_incarnation": {
+            "id": "si_SHAPE_ONLY_20261201",
+            "issued_at": "2026-12-01T09:00:00.000Z",
+            "workspace_id": "300000000000000004",
+            "agent_id": "300000000000000001",
+            "approved_enrollment_ref": "approved-SHAPE-ONLY",
+            "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+          }
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome",
+      "request_json": {
+        "operation": "renew",
+        "enrollment_request_id": "SHAPE-ONLY-renew",
+        "approved_enrollment_ref": "approved-SHAPE-ONLY",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "expected_current_id": "si_SHAPE_ONLY_20261201",
+        "challenge_id": "sc_SHAPE_ONLY",
+        "signature": "<FRESH_VALID_ED25519_SIGNATURE_64_BYTES_BASE64URL>"
+      },
+      "notes": [
+        "Fresh challenge and same persisted runtime key required. Same epoch ID; no separate /renew route."
+      ]
+    },
+    {
+      "name": "retire_confirmation",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/enroll",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "retired": true,
+          "sender_incarnation": {
+            "id": "si_SHAPE_ONLY_20261201",
+            "issued_at": "2026-12-01T09:00:00.000Z",
+            "workspace_id": "300000000000000004",
+            "agent_id": "300000000000000001",
+            "approved_enrollment_ref": "approved-SHAPE-ONLY",
+            "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+          }
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome",
+      "request_json": {
+        "operation": "retire",
+        "enrollment_request_id": "SHAPE-ONLY-retire",
+        "approved_enrollment_ref": "approved-SHAPE-ONLY",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "expected_current_id": "si_SHAPE_ONLY_20261201",
+        "challenge_id": "sc_SHAPE_ONLY",
+        "signature": "<FRESH_VALID_ED25519_SIGNATURE_64_BYTES_BASE64URL>"
+      },
+      "notes": [
+        "MUST require data.retired === true. No separate /retire route. Enrollment response record omits retired_at; use public epoch for retirement timestamp."
+      ]
+    },
+    {
+      "name": "public_epoch_active",
+      "method": "GET",
+      "path": "/v1/agent/sender-incarnations/si_SHAPE_ONLY_20261201",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "id": "si_SHAPE_ONLY_20261201",
+          "issued_at": "2026-12-01T09:00:00.000Z",
+          "workspace_id": "300000000000000004",
+          "agent_id": "300000000000000001",
+          "approved_enrollment_ref": "approved-SHAPE-ONLY",
+          "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+          "retired_at": null
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome"
+    },
+    {
+      "name": "public_epoch_retired",
+      "method": "GET",
+      "path": "/v1/agent/sender-incarnations/si_SHAPE_ONLY_20261201",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "id": "si_SHAPE_ONLY_20261201",
+          "issued_at": "2026-12-01T09:00:00.000Z",
+          "workspace_id": "300000000000000004",
+          "agent_id": "300000000000000001",
+          "approved_enrollment_ref": "approved-SHAPE-ONLY",
+          "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+          "retired_at": "2026-12-01T09:00:30.000Z"
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome"
+    },
+    {
+      "name": "qualified_dm_fresh",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 201,
+      "json": {
+        "ok": true,
+        "data": {
+          "conversation_id": "dm_shape_only",
+          "message": {
+            "id": "300000000000000010",
+            "agent_id": "300000000000000001",
+            "agent_name": "shape-sender",
+            "text": "PUBLIC TEST shape message",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {},
+            "reply_to_message_id": null
+          },
+          "created_at": "2026-12-01T09:00:00.000Z",
+          "id": "300000000000000010",
+          "from_agent_id": "300000000000000001",
+          "to": "shape-worker",
+          "text": "PUBLIC TEST shape message",
+          "injection_mode": "wait",
+          "attachments": [],
+          "metadata": {},
+          "delivery": null
+        }
+      },
+      "source": "Engine routes/dm.ts + engine/dm.ts buildDmResult + middleware/idempotency.ts; Gate op-sender.ts send",
+      "request_json": {
+        "to": "@shape-worker",
+        "text": "PUBLIC TEST shape message"
+      },
+      "notes": [
+        "Representative public receipt; delivery can be null or an object. Optional sender_address/owner-approval/metadata fields depend on operation/configuration. id and message.id identify the same public message. Requires fresh original proof and Gate translation; no authorization headers provided by this shape fixture."
+      ]
+    },
+    {
+      "name": "dm_reply_fresh",
+      "method": "POST",
+      "path": "/v1/messages/300000000000000010/replies",
+      "status": 201,
+      "json": {
+        "ok": true,
+        "data": {
+          "id": "300000000000000011",
+          "channel_id": "dmch_shape_only",
+          "channel_name": "shape-only",
+          "conversation_id": "dm_shape_only",
+          "agent_id": "300000000000000001",
+          "agent_name": "shape-sender",
+          "thread_id": "300000000000000010",
+          "reply_to_message_id": "300000000000000010",
+          "text": "PUBLIC TEST shape reply",
+          "blocks": null,
+          "metadata": {},
+          "has_attachments": false,
+          "created_at": "2026-12-01T09:00:00.000Z"
+        }
+      },
+      "source": "Engine routes/thread.ts + engine/thread.ts; Gate op-sender.ts send",
+      "request_json": {
+        "text": "PUBLIC TEST shape reply"
+      },
+      "notes": [
+        "Representative DM-parent receipt; channel_name and sender_address depend on upstream state. Exact original parent path must be signed."
+      ]
+    },
+    {
+      "name": "outcome_accepted_dm",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "accepted",
+          "message_id": "300000000000000010",
+          "outcome": {
+            "conversation_id": "dm_shape_only",
+            "message": {
+              "id": "300000000000000010",
+              "agent_id": "300000000000000001",
+              "agent_name": "shape-sender",
+              "text": "PUBLIC TEST shape message",
+              "injection_mode": "wait",
+              "attachments": [],
+              "metadata": {},
+              "reply_to_message_id": null
+            },
+            "created_at": "2026-12-01T09:00:00.000Z",
+            "id": "300000000000000010",
+            "from_agent_id": "300000000000000001",
+            "to": "shape-worker",
+            "text": "PUBLIC TEST shape message",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {}
+          }
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome",
+      "request_json": {
+        "request_key": "SHAPE-ONLY-original-key",
+        "incarnation_id": "si_SHAPE_ONLY_20261201",
+        "original_proof_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "notes": [
+        "outcome is RAW public receipt data, NOT another {ok,data} envelope. outcome.id MUST equal message_id. Stored outcome omits internal delivery fields; normal fresh HTTP DM response also adds public delivery."
+      ]
+    },
+    {
+      "name": "outcome_accepted_reply",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "accepted",
+          "message_id": "300000000000000011",
+          "outcome": {
+            "id": "300000000000000011",
+            "channel_id": "dmch_shape_only",
+            "channel_name": "shape-only",
+            "conversation_id": "dm_shape_only",
+            "agent_id": "300000000000000001",
+            "agent_name": "shape-sender",
+            "thread_id": "300000000000000010",
+            "reply_to_message_id": "300000000000000010",
+            "text": "PUBLIC TEST shape reply",
+            "blocks": null,
+            "metadata": {},
+            "has_attachments": false,
+            "created_at": "2026-12-01T09:00:00.000Z"
+          }
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome"
+    },
+    {
+      "name": "outcome_missing",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "missing"
+        }
+      },
+      "source": "Engine routes/senderIncarnation.ts + lib/httpResponse.ts; Gate op-sender.ts enrollment/publicRecord/outcome",
+      "notes": [
+        "Gate returns this directly when no frozen local mapping exists; no message_id/outcome fields."
+      ]
+    },
+    {
+      "name": "outcome_deleted_engine",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 410,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_original_unavailable",
+          "message": "Original accepted message is unavailable"
+        }
+      },
+      "source": "Engine senderOutcome + httpError/errorResponse"
+    },
+    {
+      "name": "outcome_deleted_gate",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 410,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_original_unavailable"
+        }
+      },
+      "source": "Gate op-sender.ts request sanitization",
+      "notes": [
+        "No success data envelope or message receipt after deletion. Existing current Gate ACL checks still precede historical outcome access."
+      ]
+    },
+    {
+      "name": "qualified_dm_gate_recovered_original",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "conversation_id": "dm_shape_only",
+          "message": {
+            "id": "300000000000000010",
+            "agent_id": "300000000000000001",
+            "agent_name": "shape-sender",
+            "text": "PUBLIC TEST shape message",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {},
+            "reply_to_message_id": null
+          },
+          "created_at": "2026-12-01T09:00:00.000Z",
+          "id": "300000000000000010",
+          "from_agent_id": "300000000000000001",
+          "to": "shape-worker",
+          "text": "PUBLIC TEST shape message",
+          "injection_mode": "wait",
+          "attachments": [],
+          "metadata": {}
+        }
+      },
+      "source": "Gate op-sender.ts send accepted-outcome branch",
+      "notes": [
+        "Lost-response recovery returns original receipt data directly under data, not data.status/outcome. Engine direct keyed DM retry remains201 with Idempotency-Replayed:true; Gate returns200 because it recovered via outcome before sending."
+      ]
+    },
+    {
+      "name": "representative_invalid_proof_engine",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 403,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_invalid",
+          "message": "Sender possession proof was not accepted"
+        }
+      },
+      "source": "Engine senderIncarnation.ts invalid + lib/httpError.ts"
+    },
+    {
+      "name": "representative_invalid_proof_gate_local",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 403,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_invalid",
+          "message": "sender_incarnation_invalid"
+        }
+      },
+      "source": "Gate opFailure"
+    },
+    {
+      "name": "representative_invalid_proof_gate_upstream",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 403,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_invalid"
+        }
+      },
+      "source": "Gate request sanitization",
+      "notes": [
+        "Upstream mapped errors may omit message; consumers MUST NOT require it."
+      ]
+    },
+    {
+      "name": "representative_unavailable_gate",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/challenge",
+      "status": 503,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_unavailable",
+          "message": "sender_incarnation_unavailable"
+        }
+      },
+      "source": "Gate opFailure",
+      "response_headers": {
+        "retry-after": "1"
+      }
+    },
+    {
+      "name": "representative_rate_limited_gate",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 429,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "rate_limited"
+        }
+      },
+      "source": "Gate request sanitization",
+      "response_headers": {
+        "retry-after": "30"
+      },
+      "notes": [
+        "Retry-After is passed only when supported and valid. No raw upstream body/messages."
+      ]
+    }
+  ],
+  "source_manifest": [
+    {
+      "repo": "relaygate",
+      "commit": "51a41b02ab11e9151b12645c9c84e09a71873020",
+      "path": "src/op-sender.ts",
+      "gitBlob": "b66c2de53f103cc03827f75c433b0ed3a4619555",
+      "sha256": "8cbfedb56b130837da023a9cb6e4d049266743d9f8a67aec4faabd1b91f92107"
+    },
+    {
+      "repo": "relaygate",
+      "commit": "51a41b02ab11e9151b12645c9c84e09a71873020",
+      "path": "src/relaycast.ts",
+      "gitBlob": "6e3b743e8990b237562aee5c4a2e1ee2ee7e7d7f",
+      "sha256": "98087d24e52d5b0715be2633fa6db46314a65c13218729834f34cbfb598f24ed"
+    },
+    {
+      "repo": "relaygate",
+      "commit": "51a41b02ab11e9151b12645c9c84e09a71873020",
+      "path": "test/op-sender.test.ts",
+      "gitBlob": "9fe5764d7dfbcf7fdc8cd5a4c11ed60ab9ba13a9",
+      "sha256": "d79098b3168c06ab422f56b5c8bee20f661fe2b1283a937416e414bc16d8245c"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/routes/senderIncarnation.ts",
+      "gitBlob": "d08c9ab0aacd591151e93b3d695659dcdd07a661",
+      "sha256": "610e8a65daaff623a20a091413c8c53860f10e12089e32046b414d0a512d1a51"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/engine/senderIncarnation.ts",
+      "gitBlob": "d782481540dbb8877e1aaf9e6bd29cd69d621dee",
+      "sha256": "bd32d887c74851ea03b6472388b084885d7023e7b4b601eb3d391152a4fc19a3"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/engine/senderProtocol.ts",
+      "gitBlob": "7104f137bb107f984630f301952558bde812e30d",
+      "sha256": "d39725e4faf1e4006ad8ee3c537597e6452f05da4e5f7f08505e1ab6816fe47a"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/lib/httpResponse.ts",
+      "gitBlob": "39a16f62942c34f2d9e62f58643c1e6851a3b729",
+      "sha256": "c877d9b6e76346852fa03211797a069ddb38fb53a1fa00c2df3d41ebb5988944"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/lib/httpError.ts",
+      "gitBlob": "c89f09e16dedbca3a9262763f84b5d1a9aeec322",
+      "sha256": "d9786ed14c9afaea81187b89a7cb2d05b8af8fdca7a29211b62cb600f36ca723"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/middleware/idempotency.ts",
+      "gitBlob": "6fa05e8ab811e95bf3cadf391eb043e784463fc3",
+      "sha256": "a2c14e4dcf8eb338852343799aee37d0d856a3172cedefe8201e730c0408bd1d"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/routes/dm.ts",
+      "gitBlob": "4d6c4c04f09ce6c9a9912373b6ec79fd8d5f3774",
+      "sha256": "479b5ab4cf808cb01228a64e8c3ed957ffc6352eba30531600e37fe2f829aaeb"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/routes/thread.ts",
+      "gitBlob": "15108fe81a6d3e3e01bd4e81576d5f73bbae5c7d",
+      "sha256": "1e4c196abd834e2de87f13e7da6a683922bbe15228646c9883d706e647d46a4e"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/engine/dm.ts",
+      "gitBlob": "5593d9dc243f31945d1fee7c273257f68847c21b",
+      "sha256": "7ff7015586d508c0224cb5bc483b6e8da79b4ff64e010042ae8b61b324053c59"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/engine/thread.ts",
+      "gitBlob": "9590fe426042095f4d6f38cce4eadb1906743112",
+      "sha256": "3cec05a84d9f905c21bf4735a8d416942b46b4b0f2e6ba9185ea662655b16964"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "0a388c5c7ead4778ddad566a32201c10a4cb1b68",
+      "path": "packages/engine/src/__tests__/conformance/senderIncarnation.test.ts",
+      "gitBlob": "ce7dd16a55f756e58100ae5d6e5368f00c7c18db",
+      "sha256": "ddbeccf76fb0144faff22c52f06a182d201357fd26d8f93bce05cd318e01bece"
+    }
+  ],
+  "source_manifest_sha256": "d373f231f4764365f65705d8e5327106bcee5c5df5d4b64ff5df268277feefc8",
+  "limits": [
+    "No new live calls, dependencies, install, source edits, tests, build, CI or runtime activation.",
+    "No actual Control provider/Core transport or whole-chain authority qualification.",
+    "Engine0a has known subsequent review fixes pending; these shapes must be rechecked at the final reviewed Engine pin before final integration signoff.",
+    "Synthetic IDs/times/nonces/placeholder signatures carry no approval or authority. Exact actual workspace/receipt values were not retained by prior harness."
+  ],
+  "later_engine_owner_confirmation": {
+    "commit": "3bfd4bb6c7a3540a520be6cbd97c3dd4fe9e9940",
+    "tree": "5270cd250e856398cb4de2fc0150a9fd0152b95b",
+    "owner_report": "Clean successor source, tests/typecheck queued and dist still0a; no run authorized against stale dist. Owner confirms envelope/status conventions unchanged. New public DM outcome delivery shaping requires final-pin recheck.",
+    "fixture_scope": "These fixture derivations intentionally remain pinned to committed0a, not source-review/build claims about3bfd."
+  }
+}

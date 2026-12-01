@@ -153,6 +153,7 @@ fn refusal(status: u16, value: &Value) -> TransportError {
         "sender_enrollment_conflict" => TransportError::Refused(Refusal::EnrollmentConflict),
         "idempotency_key_reused" => TransportError::Refused(Refusal::IdempotencyReused),
         "sender_original_unavailable" => TransportError::Refused(Refusal::OriginalUnavailable),
+        "rate_limited" => TransportError::Refused(Refusal::RateLimited),
         _ if status == 410 => TransportError::Refused(Refusal::OriginalUnavailable),
         _ if status == 401 || status == 403 => TransportError::Refused(Refusal::Unauthorized),
         // An unexpected success may have committed; a redirect or server
@@ -175,15 +176,30 @@ fn field(value: &serde_json::Map<String, Value>, name: &str) -> Result<String, T
     }
 }
 
-/// A numeric Engine id, given as a string or a number.
-fn numeric_id(value: Option<&Value>) -> Option<String> {
-    let text = match value? {
-        Value::String(text) => text.clone(),
-        Value::Number(number) if number.is_u64() => number.to_string(),
-        _ => return None,
-    };
-    (!text.is_empty() && text.len() <= 32 && text.bytes().all(|b| b.is_ascii_digit()))
-        .then_some(text)
+/// An opaque Engine message id: a bounded visible-ASCII string.
+fn message_id(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text)
+            if (1..=255).contains(&text.len())
+                && text.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            Some(text.clone())
+        }
+        _ => None,
+    }
+}
+
+/// A receipt's message id: `id`, which a nested `message.id` (a DM receipt)
+/// must repeat.
+fn receipt_id(receipt: &serde_json::Map<String, Value>) -> Option<String> {
+    let id = message_id(receipt.get("id"))?;
+    match receipt.get("message") {
+        None => Some(id),
+        Some(Value::Object(message)) => {
+            (message_id(message.get("id")).as_deref() == Some(id.as_str())).then_some(id)
+        }
+        Some(_) => None,
+    }
 }
 
 impl EnrollmentTransport for Client {
@@ -206,9 +222,10 @@ impl EnrollmentTransport for Client {
         let Some(Value::Object(issued)) = data.get("sender_incarnation") else {
             return Err(TransportError::Unavailable);
         };
-        // A retirement must be explicit: `retired: true` and a retirement time.
-        let retired = matches!(data.get("retired"), Some(Value::Bool(true)))
-            && matches!(issued.get("retired_at"), Some(Value::String(_)));
+        // A retirement must be explicit: `data.retired: true` (its record has
+        // no `retired_at`; only the public epoch read carries that). `run`
+        // also requires exactly the expected incarnation id.
+        let retired = matches!(data.get("retired"), Some(Value::Bool(true)));
         if request.request.operation == Operation::Retire && !retired {
             return Err(TransportError::Unavailable);
         }
@@ -224,7 +241,7 @@ impl EnrollmentTransport for Client {
     }
 }
 
-/// An accepted message: the Engine's numeric id and its receipt as returned.
+/// An accepted message: the Engine's opaque message id and its receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub message_id: String,
@@ -338,7 +355,7 @@ impl ProtectedSend {
             (PROOF_HEADER, self.proof_header.as_str()),
         ];
         match client.post(&self.path, &self.body, &headers, &[200, 201]) {
-            Ok(data) => match numeric_id(data.get("id")) {
+            Ok(data) => match receipt_id(&data) {
                 Some(message_id) => Ok(Receipt {
                     message_id,
                     receipt: data,
@@ -365,11 +382,11 @@ impl ProtectedSend {
             Ok(data) => match data.get("status").and_then(Value::as_str) {
                 Some("accepted") => {
                     let message_id =
-                        numeric_id(data.get("message_id")).ok_or(SendError::InDoubt)?;
+                        message_id(data.get("message_id")).ok_or(SendError::InDoubt)?;
                     let Some(Value::Object(receipt)) = data.get("outcome") else {
                         return Err(SendError::InDoubt);
                     };
-                    if numeric_id(receipt.get("id")).as_deref() != Some(message_id.as_str()) {
+                    if receipt_id(receipt).as_deref() != Some(message_id.as_str()) {
                         return Err(SendError::InDoubt);
                     }
                     Ok(Receipt {
@@ -503,16 +520,13 @@ mod tests {
             })),
             "/v1/agent/sender-incarnation/enroll" => {
                 let retire = body["operation"] == "retire";
-                let mut issued = serde_json::json!({
+                let issued = serde_json::json!({
                     "id": body["expected_current_id"].as_str().unwrap_or("si_1"),
                     "issued_at": "2026-12-01T09:00:00.000Z",
                     "workspace_id": "4242", "agent_id": "300000000000000001",
                     "approved_enrollment_ref": body["approved_enrollment_ref"],
                     "runtime_public_key": body["runtime_public_key"],
                 });
-                if retire {
-                    issued["retired_at"] = "2026-12-01T10:00:00.000Z".into();
-                }
                 ok(serde_json::json!({"sender_incarnation": issued, "retired": retire}))
             }
             _ => None,
@@ -533,6 +547,109 @@ mod tests {
 
     fn dm() -> Value {
         serde_json::json!({"to": "worker", "text": "approved dev canary", "mode": "wait"})
+    }
+
+    /// Root's source-derived shapes (op-sender-v3-http-envelope-fixtures,
+    /// sha256 532fa655…), replayed by route. Shapes, not captured traffic.
+    fn fixture(name: &str) -> Option<(u16, String)> {
+        let all: Value = serde_json::from_str(include_str!("v3-http-fixtures.json")).unwrap();
+        let f = all["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap_or_else(|| panic!("fixture {name}"))
+            .clone();
+        Some((f["status"].as_u64().unwrap() as u16, f["json"].to_string()))
+    }
+
+    #[test]
+    fn the_shared_fixture_shapes_parse_end_to_end() {
+        let retiring = Arc::new(Mutex::new(false));
+        let lose = Arc::new(Mutex::new(false));
+        let (r, l) = (retiring.clone(), lose.clone());
+        let (url, _seen) = fake_engine(Box::new(move |req| match req.path.as_str() {
+            "/v1/agent/sender-incarnation/challenge" => fixture("challenge"),
+            "/v1/agent/sender-incarnation/enroll" if *r.lock().unwrap() => {
+                fixture("retire_confirmation")
+            }
+            "/v1/agent/sender-incarnation/enroll" => fixture("enroll"),
+            "/v1/dm" if *l.lock().unwrap() => None,
+            "/v1/dm" => fixture("qualified_dm_fresh"),
+            "/v1/messages/300000000000000010/replies" => fixture("dm_reply_fresh"),
+            "/v1/agent/sender-incarnation/outcome" => fixture("outcome_accepted_dm"),
+            "/v1/messages/1/replies" => fixture("representative_invalid_proof_gate_upstream"),
+            "/v1/messages/2/replies" => fixture("representative_rate_limited_gate"),
+            _ => None,
+        }));
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::new(folder.path());
+        let keys = KeyStore::new(folder.path());
+        // The fixtures carry the public TEST vector key; install it as this
+        // actor's runtime key so the issued record matches.
+        let vectors: Value = serde_json::from_str(include_str!("v3-vectors.json")).unwrap();
+        let pkcs8 = base64::engine::general_purpose::STANDARD
+            .decode(vectors["test_private_key_pkcs8"].as_str().unwrap())
+            .unwrap();
+        super::super::write_private(
+            &folder.path().join("op-sender-keys"),
+            &folder.path().join("op-sender-keys/local-1.pkcs8"),
+            &pkcs8,
+            super::super::sync_dir,
+        )
+        .unwrap();
+        states
+            .set_approved_ref("local-1", Some("approved-SHAPE-ONLY"))
+            .unwrap();
+        let client = Client::loopback_for_tests(&url, "at_test");
+        let issued = run(&states, &keys, "local-1", Operation::Enroll, &client)
+            .unwrap()
+            .unwrap();
+        assert_eq!(issued.id, "si_SHAPE_ONLY_20261201");
+        assert_eq!(issued.workspace_id, "300000000000000004");
+        // Fresh DM (201, id == message.id) and DM-thread reply (201).
+        let send =
+            ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "fx-1").unwrap();
+        assert_eq!(send.send(&client).unwrap().message_id, "300000000000000010");
+        let reply = ProtectedSend::build(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/messages/300000000000000010/replies",
+            &serde_json::json!({"text": "r"}),
+            "fx-2",
+        )
+        .unwrap();
+        assert_eq!(
+            reply.send(&client).unwrap().message_id,
+            "300000000000000011"
+        );
+        // Lost answer: the accepted outcome (raw receipt under data.outcome).
+        *lose.lock().unwrap() = true;
+        assert_eq!(send.send(&client).unwrap().message_id, "300000000000000010");
+        // Refusals: invalid proof (no message field) and rate limiting.
+        for (path, expected) in [
+            ("/v1/messages/1/replies", Refusal::Invalid),
+            ("/v1/messages/2/replies", Refusal::RateLimited),
+        ] {
+            let r = ProtectedSend::build(
+                &states,
+                &keys,
+                "local-1",
+                path,
+                &serde_json::json!({"text": "x"}),
+                "fx-3",
+            )
+            .unwrap();
+            assert_eq!(r.send(&client), Err(SendError::Refused(expected)), "{path}");
+        }
+        // Retire confirmation (retired: true, no retired_at) is accepted.
+        *retiring.lock().unwrap() = true;
+        assert_eq!(
+            run(&states, &keys, "local-1", Operation::Retire, &client),
+            Ok(None)
+        );
+        assert!(keys.load("local-1").unwrap().is_none());
     }
 
     #[test]

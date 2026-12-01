@@ -126,6 +126,8 @@ pub enum Refusal {
     IdempotencyReused,
     OriginalUnavailable,
     Unauthorized,
+    /// Rate limited: nothing was accepted; the same request may be retried later.
+    RateLimited,
     Other,
 }
 
