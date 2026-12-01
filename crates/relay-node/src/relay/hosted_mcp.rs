@@ -852,14 +852,9 @@ mod tests {
         assert!(!unknown.contains("list_relay_agents"));
         assert!(!unknown.contains(ROUTE_LINE));
 
-        let fallback = copilot_reply_hint(
-            McpAccess::Unknown,
-            "a@m",
-            "42",
-            Some(SOCKET_HINT),
-            "me@mac",
-        )
-        .unwrap();
+        let fallback =
+            copilot_reply_hint(McpAccess::Unknown, "a@m", "42", Some(SOCKET_HINT), "me@mac")
+                .unwrap();
         assert!(fallback.contains("[without MCP: curl -s --unix-socket /s"));
         assert!(fallback.contains("reply_to=\"42\""));
 
