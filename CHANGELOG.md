@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: a Claude Code on the web session can approve its own device sign-in with `approve_relay_device`, so a person no longer approves each new container. `DeviceLogin::begin_with` names the session and the workspace wanted when the sign-in starts, and the sign-in link, `/setup/sign-in` and `/setup/status` report which session it is bound to (`web_session`, a hash, never the id). Sign-in works as before on Cloud without this support; `DeviceLogin::begin` is unchanged.
+
 - The TypeScript SDK exposes separate sender snapshot types for native acceptance and independently recorded explicit consumption.
 
 - The local session socket and TypeScript SDK can query a sent message's persisted Relaycast delivery records as the sending agent. Direct-message results include persisted disposition and recipient delivery identifiers when Relaycast supplies them. The SDK exposes typed sender delivery notifications.
