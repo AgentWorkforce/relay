@@ -793,11 +793,26 @@ pub enum ReplyBinding {
     Unrecorded,
     /// The parent came from someone else, or is a channel thread root.
     Mismatched,
+    /// An exact address was asked for, but the parent's sender has no
+    /// recorded address, so the machine cannot be confirmed.
+    Unverifiable,
 }
 
 impl ReplyRoute {
     fn recorded(&self) -> bool {
         self.peer_name.is_some() || self.peer_address.is_some() || self.kind.is_some()
+    }
+
+    /// Where a reply beneath this parent goes, from why the parent was
+    /// delivered. A thread reply stays in its parent's conversation, which
+    /// may be a DM or a channel; a channel id alone does not tell them apart.
+    pub fn destination(&self) -> &'static str {
+        match self.kind.as_deref() {
+            Some("dm") => "direct",
+            Some("mention") | Some("message") => "channel_thread",
+            Some(_) => "parent_conversation",
+            None => "unknown",
+        }
     }
 
     /// Judges `endpoint` against this parent. A channel root is answered in
@@ -810,6 +825,10 @@ impl ReplyRoute {
         if self.kind.as_deref() == Some("channel") {
             return ReplyBinding::Mismatched;
         }
+        if self.peer_name.is_none() && self.peer_address.is_none() {
+            // A delivery that named no sender: nothing to check against.
+            return ReplyBinding::Unrecorded;
+        }
         let name_of = |address: &str| address.split('@').next().map(str::to_string);
         let matched = match endpoint {
             Endpoint::Name(name) => {
@@ -819,7 +838,8 @@ impl ReplyRoute {
             }
             Endpoint::Address(address) => match &self.peer_address {
                 Some(peer) => peer == address,
-                None => self.peer_name.is_some() && self.peer_name == name_of(address),
+                // A name cannot confirm which machine an address names.
+                None => return ReplyBinding::Unverifiable,
             },
         };
         if matched {
@@ -1697,7 +1717,7 @@ impl Store {
             message_id: delivery.message_id.clone(),
             peer_name: delivery.sender.clone(),
             peer_address: delivery.sender_address.clone(),
-            kind: Some(delivery.reason.clone().unwrap_or_else(|| "dm".into())),
+            kind: Some(delivery.reason.clone().unwrap_or_else(|| "unknown".into())),
             channel_id: delivery.channel_id.clone(),
         });
     }

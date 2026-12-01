@@ -2854,6 +2854,50 @@ fn a_reply_parent_binds_its_sender_and_destination() {
         ReplyBinding::Mismatched
     );
 
+    // A pushed thread reply names its sender but no address: an exact address
+    // cannot be confirmed from a name, while the name itself still matches.
+    let mut pushed = delivery("m3", "thread-reply");
+    pushed.sender_address = None;
+    store.record_reply_route_for("a1", &pushed);
+    let route = store.reply_route("a1", "m3").unwrap();
+    assert_eq!(
+        route.binding(&Endpoint::Address("alice@node-2".into())),
+        ReplyBinding::Unverifiable
+    );
+    assert!(matches!(
+        route.binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Matched { .. }
+    ));
+    assert_eq!(route.destination(), "parent_conversation");
+
+    // A delivery that named no sender is unchecked, not someone else's.
+    let mut anonymous = delivery("m4", "dm");
+    anonymous.sender = None;
+    store.record_reply_route_for("a1", &anonymous);
+    assert_eq!(
+        store
+            .reply_route("a1", "m4")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Unrecorded
+    );
+    // A delivery with no reason is not assumed to be a DM.
+    let mut unexplained = delivery("m5", "dm");
+    unexplained.reason = None;
+    store.record_reply_route_for("a1", &unexplained);
+    assert_eq!(
+        store.reply_route("a1", "m5").unwrap().destination(),
+        "parent_conversation"
+    );
+    assert_eq!(
+        store.reply_route("a1", "m1").unwrap().destination(),
+        "direct"
+    );
+    assert_eq!(
+        store.reply_route("a1", "m2").unwrap().destination(),
+        "channel_thread"
+    );
+
     // A channel thread root is answered with thread_id, never a named reply.
     store.record_channel_reply_route("a1", "root");
     let root = store.reply_route("a1", "root").unwrap();
