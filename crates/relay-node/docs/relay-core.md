@@ -1233,20 +1233,40 @@ agent-relay-node call spawn.status --params '{"caller_name":"my-local-agent","ac
 ### Subscription usage on spawn advertisements
 
 A spawn node can tell requesters how much of each harness's subscription
-this computer's login has left, so an agent can spawn where a Claude or
-Codex plan still has room. The core reads no credential and calls no
-vendor: the host's `Plugins::subscription_usage` (`spawn::usage`) keeps a
-snapshot per harness, refreshed on its own schedule, and each heartbeat
-reads it from memory and sends it under `metadata.live.usage` of that
-harness's `spawn:<harness>` capability: per limit window the percent used,
-reset time and length, then the fullest window (`used_percent`), whether one
-is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque
-account id (never an email address), `observed_at`, `source`, and `error`
-when the reading failed. A window whose reset has passed counts as unused. A
-harness with no reading carries no `usage`. **Share subscription usage**
-(`spawn_share_usage`, on unless turned off; an agent may turn it off, only
-the person turns it on) turns it off: no reading is asked for or sent, and
-the change goes out in a heartbeat at once.
+this computer's login has used, so an agent can spawn where a Claude or Codex
+plan still has room. The core reads no credential and calls no vendor. The
+host's `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`)
+measures; each heartbeat reads its latest reading from memory and sends it
+under `metadata.live.usage` of that harness's `spawn:<harness>` capability.
+
+What is sent: per limit window, the percent used, the reset time and the
+length. Then the fullest window (`used_percent`) and whether one window is
+used up (`exhausted`). When every used-up window has a reset time,
+`limited_until` is the latest of them. Then the plan, an opaque account id
+(never an email address), `observed_at` and `source`. The summary covers every
+window, judged on the raw reading; only the list sent is cut to six windows. A
+window short of 100% never rounds up to 100.
+
+What is left out: a reading that is not current is omitted entirely, never
+sent with an error and never shown as 0%. That covers a reading the host does
+not have, one older than 330 seconds or dated in the future, one that
+failed, one with a window whose reset has passed, and one with an
+out-of-range or unnamed window. A harness with no current reading carries no
+`usage`, so unknown never reads as room.
+
+Demand: each heartbeat calls `set_offered` with the harnesses whose usage may
+be advertised: spawning is on, sharing is on, and the harness is not billed by
+API key. The host measures only those. An empty call revokes demand, and the
+host must drop what it has cached or pending. That happens when sharing or
+spawning is turned off, when a policy locks `spawn_share_usage`, and when a
+failed `settings.set` batch is put back. So a reading taken before sharing
+went off is never published after it comes back on. `set_offered` is
+required, so no host can skip revocation.
+
+**Share subscription usage** (`spawn_share_usage`) is on unless turned off.
+An agent may turn it off; only the person turns it on, and an operator
+widening it needs consent. Turning it off stops usage at once: the next
+heartbeat goes out without it.
 
 ### Who asked for a spawn
 

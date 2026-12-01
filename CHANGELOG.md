@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `agent-relay-node`: spawn subscription usage (18.18.0) now leaves out anything not current. Missing, stale, failed and expired readings are omitted from `metadata.live.usage` instead of being sent with an `error` or shown as 0%, so an unknown reading never looks like room. Turning `spawn_share_usage` off clears the host's snapshot; so does turning spawning off, a policy lock or a settings restore. Old readings are never republished when sharing is turned back on. Sharing still defaults to on, and only the person can turn it back on.
 - `agent-relay-node`: GitHub Copilot desktop messages show shorter peer guidance and exact threaded-reply instructions, including the MCP link, a session-socket fallback when available, and a warning to stay on this desktop's Relay route.
 
 ### Fixed

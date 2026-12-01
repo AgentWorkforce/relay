@@ -576,6 +576,9 @@ impl Core {
                     store.extras.session_send_tokens =
                         send_tokens.or(store.extras.session_send_tokens);
                     spawn.apply(store);
+                    if spawn.share_usage.is_some() || spawn.accept.is_some() {
+                        self.clear_subscription_usage();
+                    }
                     Some(StoreWrite {
                         previous,
                         written: store.clone(),
@@ -660,10 +663,14 @@ impl Core {
                 if send_tokens {
                     put_back!(store, write, extras.session_send_tokens);
                 }
+                let spawning = spawn.restore(store, write);
+                if spawning && (spawn.share_usage.is_some() || spawn.accept.is_some()) {
+                    self.clear_subscription_usage();
+                }
                 (
                     mobile_handoff && put_back!(store, write, mobile_claude_handoff),
                     native_continuation && put_back!(store, write, mobile_native_continuation),
-                    spawn.restore(store, write),
+                    spawning,
                 )
             })
             .map_err(|e| RpcError::store(&e))?;
@@ -709,7 +716,7 @@ mod share_usage_tests {
     use super::*;
 
     #[test]
-    fn usage_is_shared_until_turned_off_and_survives_a_round_trip() {
+    fn subscription_usage_defaults_on_and_survives_a_round_trip() {
         let mut store = Store::default();
         assert_eq!(values(&store, false)["spawn_share_usage"], true);
         assert!(SpawnSettings::of(&store).share_usage);
