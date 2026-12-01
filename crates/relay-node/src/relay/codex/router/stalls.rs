@@ -59,9 +59,6 @@ impl CodexRouter {
         allow_recovery: bool,
     ) -> InjectOutcome {
         let waiting = || InjectOutcome::Waiting(BUSY.into());
-        if !allow_recovery {
-            return waiting();
-        }
         let progress = self.routes.progress(thread);
         let now = (self.now)();
         let (turn, interrupt) = {
@@ -69,7 +66,8 @@ impl CodexRouter {
             let watch = stalls.entry(thread.into()).or_default();
             watch.refresh(progress.clone(), now);
             watch.waiting(message_id, now);
-            if watch.recovering
+            if !allow_recovery
+                || watch.recovering
                 || watch.interrupted
                 || watch.in_doubt
                 || watch.report(now, self.stall_timing.stall).is_none()
