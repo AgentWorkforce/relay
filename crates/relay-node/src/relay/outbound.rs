@@ -1347,7 +1347,8 @@ impl Outbound {
                         let mut seen = PairConversation::Unknown;
                         for attempt in 0..2 {
                             seen = PairConversation::Unknown;
-                            let mut refused_token = false;
+                            // Identities whose token relaygate refused.
+                            let mut refused: Vec<usize> = Vec::new();
                             for (index, (identity, secret)) in identities.iter().enumerate() {
                                 let (answer, unauthenticated) = self
                                     .core
@@ -1358,8 +1359,8 @@ impl Outbound {
                                         Some(&channel),
                                     )
                                     .await;
-                                if index == 0 && unauthenticated {
-                                    refused_token = true;
+                                if unauthenticated {
+                                    refused.push(index);
                                 }
                                 match answer {
                                     PairConversation::Private => {
@@ -1378,23 +1379,68 @@ impl Outbound {
                                 }
                             }
                             // A gate agent's token may have expired or been
-                            // replaced: renew once, under the lock already
-                            // held, and ask again before refusing.
-                            // Only relaygate refusing this session's own token
-                            // is renewed; an outage stays a refusal.
-                            if seen != PairConversation::Private
-                                && seen != PairConversation::Shared
-                                && refused_token
-                                && attempt == 0
-                                && registration.gate.is_some()
-                                && self
-                                    .core
-                                    .renew_gate_locked(&registration.name, Some(&token))
-                                    .await
-                                    == crate::relay::agents::Renewal::Renewed
+                            // replaced: renew each refused one once and ask
+                            // again before refusing. Only relaygate refusing a
+                            // token is renewed; an outage stays a refusal.
+                            if seen == PairConversation::Private
+                                || seen == PairConversation::Shared
+                                || attempt > 0
+                                || refused.is_empty()
                             {
-                                token = gate_token()?;
-                                identities[0].1 = token.clone();
+                                break;
+                            }
+                            let mut renewed = false;
+                            for index in refused {
+                                if index == 0 {
+                                    // This session's sender, under the lock
+                                    // already held.
+                                    if registration.gate.is_some()
+                                        && self
+                                            .core
+                                            .renew_gate_locked(&registration.name, Some(&token))
+                                            .await
+                                            == crate::relay::agents::Renewal::Renewed
+                                    {
+                                        token = gate_token()?;
+                                        identities[0].1 = token.clone();
+                                        renewed = true;
+                                    }
+                                    continue;
+                                }
+                                // An earlier identity of the session: its own
+                                // lock, taken only if free, so two sends never
+                                // wait on each other's locks. A busy lock
+                                // leaves the refusal standing.
+                                let (other, stale) = identities[index].clone();
+                                if other.gate.is_none() {
+                                    continue;
+                                }
+                                let Ok(_other_renewal) =
+                                    self.core.gate_locks.get(&other.name).try_lock_owned()
+                                else {
+                                    continue;
+                                };
+                                if self.core.renew_gate_locked(&other.name, Some(&stale)).await
+                                    != crate::relay::agents::Renewal::Renewed
+                                {
+                                    continue;
+                                }
+                                if let Some(current) = self
+                                    .core
+                                    .store
+                                    .read(|s| s.credential_named(&other.name))
+                                    .filter(|(current, _)| {
+                                        current.agent_id == other.agent_id
+                                            && current.target == other.target
+                                            && current.base_url == other.base_url
+                                            && current.workspace_key == other.workspace_key
+                                    })
+                                {
+                                    identities[index] = current;
+                                    renewed = true;
+                                }
+                            }
+                            if renewed {
                                 continue;
                             }
                             break;

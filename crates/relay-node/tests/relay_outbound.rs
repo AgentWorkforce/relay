@@ -6309,6 +6309,55 @@ async fn a_gate_agent_reply_with_an_expired_token_renews_before_the_privacy_chec
     h.stop().await;
 }
 
+// relay#2332 review: after a rename, the parent's private conversation is
+// the earlier identity's. Its expired gate token is renewed once (with its
+// own proof) before the check, and the reply goes out as the current name.
+#[tokio::test]
+async fn a_renamed_gate_agent_reply_renews_its_earlier_identitys_expired_token() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    h.call(IN_CODEX, "POST", "/register", json!({"name": "reviewer"}))
+        .await
+        .unwrap();
+    let reviewer = h.fake.agent("reviewer").unwrap();
+    let stale = h.fake.agent("codex-api").unwrap().token;
+    h.fake.expire_gate_token("codex-api");
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "Answer.", "reply_to": parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["from"], "reviewer");
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    let renewed = h.fake.agent("codex-api").unwrap().token;
+    assert_ne!(renewed, stale);
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations");
+    assert!(lookups
+        .iter()
+        .any(|call| call.authorization == gate_bearer(&renewed)));
+    let replies = h
+        .fake
+        .calls("POST", &format!("/v1/messages/{parent}/replies"));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].authorization,
+        gate_bearer(&h.fake.agent("reviewer").unwrap().token)
+    );
+    let _ = reviewer;
+    h.stop().await;
+}
+
 // An outage on the conversation lookup is not an expired token: the named
 // reply is refused without renewing the gate agent or sending anything.
 #[tokio::test]
