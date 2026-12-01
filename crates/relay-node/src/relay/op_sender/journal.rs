@@ -53,6 +53,18 @@ struct Entry {
     status: Status,
 }
 
+impl Entry {
+    /// The entry's own fields agree: the incarnation it names, its path and
+    /// body digest, and the header naming the incarnation.
+    fn consistent(&self) -> bool {
+        let body = STANDARD.decode(&self.body).ok();
+        self.intent.incarnation_id == self.incarnation_id
+            && self.incarnation_header == self.incarnation_id
+            && self.intent.path == self.path
+            && body.is_some_and(|b| sha256_hex(&b) == self.intent.body_sha256)
+    }
+}
+
 fn refusal_name(refusal: Refusal) -> &'static str {
     match refusal {
         Refusal::Stale => "stale",
@@ -159,6 +171,20 @@ impl Outbox {
                     // Frozen for another origin or actor: never sent here,
                     // nor asked about here.
                     return Err(SendError::Unconfigured);
+                }
+                if !entry.consistent() {
+                    return Err(SendError::Storage);
+                }
+                // The actor's current (settled) Engine workspace and actor
+                // must be the ones this was frozen with. A known difference
+                // means another actor: no cached receipt, no network.
+                let current = states.load(agent).map_err(|_| SendError::Storage)?;
+                if let Some(incarnation) = &current.incarnation {
+                    if incarnation.workspace_id != entry.intent.workspace_id
+                        || incarnation.agent_id != entry.intent.agent_id
+                    {
+                        return Err(SendError::Unconfigured);
+                    }
                 }
                 match &entry.status {
                     Status::Accepted { receipt } => return Ok(receipt.clone()),
@@ -664,5 +690,85 @@ mod tests {
             sends,
             "answered from the journal"
         );
+    }
+
+    /// Rewrites the actor's stored incarnation (the immutable Engine ids)
+    /// to simulate a different actor or workspace now behind the same id.
+    fn change_engine_ids(folder: &Path, workspace: Option<&str>, actor: Option<&str>) {
+        let file = folder.join("op-sender-state/local-1.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        if let Some(w) = workspace {
+            state["incarnation"]["workspace_id"] = w.into();
+        }
+        if let Some(a) = actor {
+            state["incarnation"]["agent_id"] = a.into();
+        }
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_changed_engine_workspace_or_actor_gets_no_cached_receipt_and_no_network() {
+        for (workspace, actor) in [(Some("9999"), None), (None, Some("300000000000000099"))] {
+            // Accepted entry.
+            let (url, seen, _c) = engine(Arc::default(), true);
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            outbox
+                .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-11", &client)
+                .unwrap();
+            change_engine_ids(folder.path(), workspace, actor);
+            let before = seen.lock().unwrap().len();
+            assert_eq!(
+                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-11", &client),
+                Err(SendError::Unconfigured),
+                "accepted {workspace:?} {actor:?}"
+            );
+            assert_eq!(seen.lock().unwrap().len(), before);
+            // Pending entry: not resent and not asked about either.
+            let drop = Arc::new(Mutex::new(true));
+            let (url, seen, _c) = engine(drop.clone(), true);
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            assert!(outbox
+                .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-12", &client)
+                .is_err());
+            *drop.lock().unwrap() = false;
+            change_engine_ids(folder.path(), workspace, actor);
+            let before = seen.lock().unwrap().len();
+            assert_eq!(
+                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-12", &client),
+                Err(SendError::Unconfigured),
+                "pending {workspace:?} {actor:?}"
+            );
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                before,
+                "no outcome lookup either"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inconsistent_entry_is_a_storage_error_with_no_network() {
+        let (url, seen, _c) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client)
+            .unwrap();
+        let file = std::fs::read_dir(folder.path().join("op-sender-outbox"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .unwrap();
+        let mut entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        entry["incarnation_header"] = "si_other".into();
+        std::fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
+        let before = seen.lock().unwrap().len();
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client),
+            Err(SendError::Storage)
+        );
+        assert_eq!(seen.lock().unwrap().len(), before);
     }
 }
