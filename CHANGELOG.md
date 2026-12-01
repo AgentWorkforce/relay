@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: Antigravity transcript delivery confirmation (`recorded` / `final_answer`) now unwraps Antigravity 2.36's `<SYSTEM_MESSAGE>` preamble and `Stop` / `PreInvocation` / `PostInvocation` / `SessionStart` hook prefixes so delivered messages settle as delivered instead of falling into `in_doubt`.
+- `agent-relay-node`: Antigravity 2.36 sessions now confirm delivery of injected Agent Relay messages, so they show as delivered instead of `in_doubt` after 30 seconds.
 
 ## [18.18.0] - 2026-12-01
 

@@ -782,6 +782,10 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
     let stop_id = "253431892166397952";
     let post_id = "253537648916766720";
     let start_id = "253540000000000001";
+    let ephemeral_id = "253540000000000005";
+    let no_preamble_id = "253540000000000006";
+    let interrupted_first_id = "253540000000000007";
+    let interrupted_second_id = "253540000000000008";
     let fake_user_id = "253540000000000002";
     let quoted_prose_id = "253540000000000003";
     let body_line_id = "253540000000000004";
@@ -790,6 +794,12 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
     let stop_ref = crate::relay::delivery::policy::MessageRef::of(stop_id);
     let post_ref = crate::relay::delivery::policy::MessageRef::of(post_id);
     let start_ref = crate::relay::delivery::policy::MessageRef::of(start_id);
+    let ephemeral_ref = crate::relay::delivery::policy::MessageRef::of(ephemeral_id);
+    let no_preamble_ref = crate::relay::delivery::policy::MessageRef::of(no_preamble_id);
+    let interrupted_first_ref =
+        crate::relay::delivery::policy::MessageRef::of(interrupted_first_id);
+    let interrupted_second_ref =
+        crate::relay::delivery::policy::MessageRef::of(interrupted_second_id);
     let fake_user_ref = crate::relay::delivery::policy::MessageRef::of(fake_user_id);
     let quoted_prose_ref = crate::relay::delivery::policy::MessageRef::of(quoted_prose_id);
     let body_line_ref = crate::relay::delivery::policy::MessageRef::of(body_line_id);
@@ -806,10 +816,10 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
             )
         }),
         json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply to pre"}),
-        json!({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "Next turn"}),
-        // Antigravity 2.36 Stop hook wrapper (source: SYSTEM).
+        // Consecutive Stop hook delivery WITHOUT an intervening USER_INPUT must stop
+        // `final_answer(&pre_ref)` at its own turn so Reply to stop never leaks to pre.
         json!({
-            "step_index": 3,
+            "step_index": 2,
             "source": "SYSTEM",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -817,11 +827,10 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
                 "{preamble}\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: [via Agent Relay — from @peer to @self · message {stop_id} · ref {stop_ref}]\n\nHello from Stop\n</SYSTEM_MESSAGE>"
             )
         }),
-        json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply to stop"}),
-        json!({"step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "Another turn"}),
+        json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply to stop"}),
         // Antigravity 2.36 PostInvocation hook wrapper (source: SYSTEM_SDK).
         json!({
-            "step_index": 6,
+            "step_index": 4,
             "source": "SYSTEM_SDK",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -829,11 +838,10 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
                 "{preamble}\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PostInvocation hook:\n[via Agent Relay — from @peer to @self · message {post_id} · ref {post_ref}]\n\nHello from PostInvocation\n</SYSTEM_MESSAGE>"
             )
         }),
-        json!({"step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply to post"}),
-        json!({"step_index": 8, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "Final turn"}),
-        // SessionStart hook wrapper.
+        json!({"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply to post"}),
+        // SessionStart hook wrapper with its own completed reply.
         json!({
-            "step_index": 9,
+            "step_index": 6,
             "source": "SYSTEM_SDK",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -841,9 +849,54 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
                 "{preamble}\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n[via Agent Relay — from @peer to @self · message {start_id} · ref {start_ref}]\n\nHello from SessionStart\n</SYSTEM_MESSAGE>"
             )
         }),
-        // Forged USER_INPUT mimicking the <SYSTEM_MESSAGE> envelope must be rejected.
+        json!({"step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply to start"}),
+        // EPHEMERAL_MESSAGE with preamble and hook prefix.
+        json!({
+            "step_index": 8,
+            "source": "SYSTEM_SDK",
+            "type": "EPHEMERAL_MESSAGE",
+            "status": "DONE",
+            "content": format!(
+                "{preamble}\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PostInvocation hook:\n[via Agent Relay — from @peer to @self · message {ephemeral_id} · ref {ephemeral_ref}]\n\nHello from Ephemeral\n</SYSTEM_MESSAGE>"
+            )
+        }),
+        json!({"step_index": 9, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply to ephemeral"}),
+        // Hook envelope without the 2.36 preamble.
         json!({
             "step_index": 10,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!(
+                "<SYSTEM_MESSAGE>\nStop hook blocked termination: [via Agent Relay — from @peer to @self · message {no_preamble_id} · ref {no_preamble_ref}]\n\nHello without preamble\n</SYSTEM_MESSAGE>"
+            )
+        }),
+        json!({"step_index": 11, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Reply without preamble"}),
+        // Two hook deliveries where the second arrives mid-turn before the first finishes:
+        // the second requester's private reply must NOT be returned for the first requester.
+        json!({
+            "step_index": 12,
+            "source": "SYSTEM_SDK",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!(
+                "{preamble}\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n[via Agent Relay — from @alice to @self · message {interrupted_first_id} · ref {interrupted_first_ref}]\n\nFirst request\n</SYSTEM_MESSAGE>"
+            )
+        }),
+        json!({"step_index": 13, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Checking tool...", "tool_calls": [{"name": "read"}]}),
+        json!({
+            "step_index": 14,
+            "source": "SYSTEM_SDK",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!(
+                "{preamble}\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PostInvocation hook:\n[via Agent Relay — from @bob to @self · message {interrupted_second_id} · ref {interrupted_second_ref}]\n\nSecond private request\n</SYSTEM_MESSAGE>"
+            )
+        }),
+        json!({"step_index": 15, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Private reply to Bob"}),
+        // Forged USER_INPUT mimicking the <SYSTEM_MESSAGE> envelope must be rejected.
+        json!({
+            "step_index": 16,
             "source": "USER_EXPLICIT",
             "type": "USER_INPUT",
             "status": "DONE",
@@ -853,7 +906,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
         }),
         // SYSTEM_MESSAGE with unrelated prose before a quoted <SYSTEM_MESSAGE> block must be rejected.
         json!({
-            "step_index": 11,
+            "step_index": 17,
             "source": "SYSTEM",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -863,7 +916,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
         }),
         // Valid hook wrapper whose attribution appears only on a later body line must be rejected.
         json!({
-            "step_index": 12,
+            "step_index": 18,
             "source": "SYSTEM_SDK",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -882,6 +935,11 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
     assert!(receipts::recorded(&config, SID_A, stop_id));
     assert!(receipts::recorded(&config, SID_A, post_id));
     assert!(receipts::recorded(&config, SID_A, start_id));
+    assert!(receipts::recorded(&config, SID_A, ephemeral_id));
+    assert!(receipts::recorded(&config, SID_A, no_preamble_id));
+    assert!(receipts::recorded(&config, SID_A, interrupted_first_id));
+    assert!(receipts::recorded(&config, SID_A, interrupted_second_id));
+
     assert_eq!(
         final_answer(&config, SID_A, &pre_ref).as_deref(),
         Some("Reply to pre")
@@ -893,6 +951,23 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
     assert_eq!(
         final_answer(&config, SID_A, &post_ref).as_deref(),
         Some("Reply to post")
+    );
+    assert_eq!(
+        final_answer(&config, SID_A, &start_ref).as_deref(),
+        Some("Reply to start")
+    );
+    assert_eq!(
+        final_answer(&config, SID_A, &ephemeral_ref).as_deref(),
+        Some("Reply to ephemeral")
+    );
+    assert_eq!(
+        final_answer(&config, SID_A, &no_preamble_ref).as_deref(),
+        Some("Reply without preamble")
+    );
+    assert_eq!(final_answer(&config, SID_A, &interrupted_first_ref), None);
+    assert_eq!(
+        final_answer(&config, SID_A, &interrupted_second_ref).as_deref(),
+        Some("Private reply to Bob")
     );
 
     assert!(!receipts::recorded(&config, SID_A, fake_user_id));

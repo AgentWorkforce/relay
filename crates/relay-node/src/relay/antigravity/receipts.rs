@@ -40,27 +40,27 @@ fn strip_hook_prefix(text: &str) -> &str {
     text
 }
 
-fn attributed_system(text: &str, expected_ref: &str) -> bool {
+fn system_receipt_ref(text: &str) -> Option<String> {
     let payload = unwrap_system_message(text).unwrap_or(text);
     let candidate = strip_hook_prefix(payload);
-    MessageRef::in_text(candidate).as_deref() == Some(expected_ref)
+    MessageRef::in_text(candidate)
+}
+
+fn receipt_ref(row: &Value) -> Option<String> {
+    if row["source"].as_str() == Some("MODEL") {
+        return None;
+    }
+    let kind = row["type"].as_str()?;
+    let content = row["content"].as_str()?;
+    match kind {
+        "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" => system_receipt_ref(content),
+        "USER_INPUT" => MessageRef::in_text(content),
+        _ => None,
+    }
 }
 
 fn is_receipt_row(row: &Value, expected_ref: &str) -> bool {
-    if row["source"].as_str() == Some("MODEL") {
-        return false;
-    }
-    let Some(kind) = row["type"].as_str() else {
-        return false;
-    };
-    let Some(content) = row["content"].as_str() else {
-        return false;
-    };
-    match kind {
-        "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" => attributed_system(content, expected_ref),
-        "USER_INPUT" => MessageRef::in_text(content).as_deref() == Some(expected_ref),
-        _ => false,
-    }
+    receipt_ref(row).as_deref() == Some(expected_ref)
 }
 
 fn has_tool_calls(row: &Value) -> bool {
@@ -132,9 +132,15 @@ impl AnswerScan {
         if self.stopped {
             return;
         }
-        if is_receipt_row(row, message_ref) {
-            self.seen = true;
-            self.answer = None;
+        if let Some(found_ref) = receipt_ref(row) {
+            if found_ref == message_ref {
+                self.seen = true;
+                self.answer = None;
+            } else if self.seen {
+                // Another relayed message started a new requester boundary;
+                // stop so its reply is never attributed to `message_ref`.
+                self.stopped = true;
+            }
             return;
         }
         if !self.seen {
