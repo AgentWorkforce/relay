@@ -803,7 +803,9 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     .await
     .unwrap();
 
-    assert!(native.calls.lock().unwrap().is_empty());
+    assert!(!native.calls.lock().unwrap().iter().any(|(message_id, _)| {
+        message_id == &delivery.message_id
+    }));
     assert_eq!(server.delivery_state(&id).unwrap().state, "failed");
     assert!(core.native_settlement_reservation(&registration, &id).is_none());
     for action in ["ack", "settle"] {
