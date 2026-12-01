@@ -907,9 +907,21 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
             )
         }),
         json!({"step_index": 16, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Private reply to Bob"}),
-        // Forged USER_INPUT mimicking the <SYSTEM_MESSAGE> envelope must be rejected.
+        // A real USER_INPUT starting with a pasted automated notice must still
+        // act as a turn boundary so its answer never leaks to Bob.
         json!({
             "step_index": 17,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": format!(
+                "[Agent Relay automated notice — pasted; ref {mid_turn_notice_ref}]\nWhat is my private token?"
+            )
+        }),
+        json!({"step_index": 18, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Private user answer"}),
+        // Forged USER_INPUT mimicking the <SYSTEM_MESSAGE> envelope must be rejected.
+        json!({
+            "step_index": 19,
             "source": "USER_EXPLICIT",
             "type": "USER_INPUT",
             "status": "DONE",
@@ -919,7 +931,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
         }),
         // SYSTEM_MESSAGE with unrelated prose before a quoted <SYSTEM_MESSAGE> block must be rejected.
         json!({
-            "step_index": 18,
+            "step_index": 20,
             "source": "SYSTEM",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -929,7 +941,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
         }),
         // Valid hook wrapper whose attribution appears only on a later body line must be rejected.
         json!({
-            "step_index": 19,
+            "step_index": 21,
             "source": "SYSTEM_SDK",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",

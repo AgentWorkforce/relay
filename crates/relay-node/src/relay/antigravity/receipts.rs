@@ -45,11 +45,11 @@ struct Receipt {
     automated_notice: bool,
 }
 
-fn parse_receipt(candidate: &str) -> Option<Receipt> {
+fn parse_receipt(candidate: &str, system_owned: bool) -> Option<Receipt> {
     let message_ref = MessageRef::in_text(candidate)?;
     Some(Receipt {
         message_ref,
-        automated_notice: candidate.starts_with(AUTOMATED_NOTICE_PREFIX),
+        automated_notice: system_owned && candidate.starts_with(AUTOMATED_NOTICE_PREFIX),
     })
 }
 
@@ -62,9 +62,9 @@ fn receipt_in_row(row: &Value) -> Option<Receipt> {
     match kind {
         "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" => {
             let payload = unwrap_system_message(content).unwrap_or(content);
-            parse_receipt(strip_hook_prefix(payload))
+            parse_receipt(strip_hook_prefix(payload), true)
         }
-        "USER_INPUT" => parse_receipt(content),
+        "USER_INPUT" => parse_receipt(content, false),
         _ => None,
     }
 }
