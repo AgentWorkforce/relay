@@ -1,0 +1,457 @@
+//! A durable journal of protected sends: each frozen request is saved before
+//! its first network call and resolved only by resending exactly it or by
+//! asking for its outcome.
+//!
+//! One file per actor and Idempotency-Key, in the core's private directory,
+//! written under the actor's lock (write, fsync, rename, directory sync). It
+//! holds the exact body bytes, path, intent and proof headers, plus the
+//! actor and enrollment binding they were signed under. It never holds a
+//! bearer, service credential or private key.
+//!
+//! - Pending: no definite answer yet. A later call with the same key
+//!   resends the identical request, or, if the actor's approved enrollment
+//!   or incarnation has changed since, only asks for the original's outcome.
+//! - Accepted: the receipt, saved before anything else; later calls return
+//!   it without any network call.
+//! - Refused: a definite refusal, returned again without resending.
+//!
+//! No new request key, epoch or ref is ever adopted, and a protected send
+//! never falls back to an unsigned one.
+
+use super::enrollment::{Refusal, SenderStates};
+use super::http::{lock_actor, Client, ProtectedSend, Receipt, SendError};
+use super::{local_id, settle_dir, sha256_hex, sync_dir, write_private, Intent, KeyStore, SyncDir};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum Status {
+    Pending,
+    Accepted { receipt: Receipt },
+    Refused { refusal: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Entry {
+    agent: String,
+    approved_enrollment_ref: String,
+    incarnation_id: String,
+    path: String,
+    /// The exact body bytes, base64.
+    body: String,
+    intent: Intent,
+    incarnation_header: String,
+    proof_header: String,
+    #[serde(flatten)]
+    status: Status,
+}
+
+fn refusal_name(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Stale => "stale",
+        Refusal::Invalid => "invalid",
+        Refusal::EnrollmentConflict => "enrollment_conflict",
+        Refusal::IdempotencyReused => "idempotency_reused",
+        Refusal::OriginalUnavailable => "original_unavailable",
+        Refusal::Unauthorized => "unauthorized",
+        Refusal::RateLimited => "rate_limited",
+        Refusal::Other => "other",
+    }
+}
+
+fn refusal_from(name: &str) -> Refusal {
+    match name {
+        "stale" => Refusal::Stale,
+        "invalid" => Refusal::Invalid,
+        "enrollment_conflict" => Refusal::EnrollmentConflict,
+        "idempotency_reused" => Refusal::IdempotencyReused,
+        "original_unavailable" => Refusal::OriginalUnavailable,
+        "unauthorized" => Refusal::Unauthorized,
+        "rate_limited" => Refusal::RateLimited,
+        _ => Refusal::Other,
+    }
+}
+
+/// Journaled protected sends, beside the OP sender state.
+pub struct Outbox {
+    dir: PathBuf,
+    sync: SyncDir,
+}
+
+impl Outbox {
+    pub fn new(private_dir: &Path) -> Outbox {
+        Outbox::with_sync(private_dir, sync_dir)
+    }
+
+    pub fn with_sync(private_dir: &Path, sync: SyncDir) -> Outbox {
+        Outbox {
+            dir: private_dir.join("op-sender-outbox"),
+            sync,
+        }
+    }
+
+    fn path(&self, agent: &str, request_key: &str) -> Result<PathBuf, SendError> {
+        let agent = local_id(agent).map_err(SendError::Proof)?;
+        // The key itself never names a file; its digest does.
+        Ok(self.dir.join(format!(
+            "{agent}-{}.json",
+            &sha256_hex(request_key.as_bytes())[..32]
+        )))
+    }
+
+    fn load(&self, path: &Path) -> Result<Option<Entry>, SendError> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| SendError::Storage),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(SendError::Storage),
+        }
+    }
+
+    /// Durably replaces one entry; only then may the caller go on.
+    fn save(&self, path: &Path, entry: &Entry) -> Result<(), SendError> {
+        let bytes = serde_json::to_vec(entry).expect("entry always serializes");
+        let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
+        write_private(&self.dir, &temp, &bytes, self.sync).map_err(|_| SendError::Storage)?;
+        std::fs::rename(&temp, path).map_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+            SendError::Storage
+        })?;
+        (self.sync)(&self.dir).map_err(|_| SendError::Storage)
+    }
+
+    /// Sends (or resolves) the protected request identified by `agent` and
+    /// `request_key`, journaling it first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send(
+        &self,
+        states: &SenderStates,
+        keys: &KeyStore,
+        agent: &str,
+        path: &str,
+        body: &Value,
+        request_key: &str,
+        client: &Client,
+    ) -> Result<Receipt, SendError> {
+        let owner = lock_actor(states, agent)?;
+        settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
+        let file = self.path(agent, request_key)?;
+        let body_bytes = serde_json::to_vec(body).expect("body always serializes");
+        let mut entry = match self.load(&file)? {
+            Some(entry) => {
+                // Same key, different request: never sent under that key.
+                if entry.path != path || STANDARD.decode(&entry.body).ok() != Some(body_bytes) {
+                    return Err(SendError::Refused(Refusal::IdempotencyReused));
+                }
+                match &entry.status {
+                    Status::Accepted { receipt } => return Ok(receipt.clone()),
+                    Status::Refused { refusal } => {
+                        return Err(SendError::Refused(refusal_from(refusal)))
+                    }
+                    Status::Pending => entry,
+                }
+            }
+            None => {
+                let state = states.load(agent).map_err(|_| SendError::Storage)?;
+                let frozen = ProtectedSend::build_locked(
+                    states,
+                    keys,
+                    agent,
+                    path,
+                    body,
+                    request_key,
+                    &owner,
+                )?;
+                let entry = Entry {
+                    agent: agent.to_string(),
+                    approved_enrollment_ref: state.approved_enrollment_ref.unwrap_or_default(),
+                    incarnation_id: frozen.intent.incarnation_id.clone(),
+                    path: frozen.path.clone(),
+                    body: STANDARD.encode(&frozen.body),
+                    intent: frozen.intent.clone(),
+                    incarnation_header: frozen.incarnation_header.clone(),
+                    proof_header: frozen.proof_header.clone(),
+                    status: Status::Pending,
+                };
+                // Durable before the first network call.
+                self.save(&file, &entry)?;
+                entry
+            }
+        };
+        let frozen = ProtectedSend {
+            path: entry.path.clone(),
+            body: STANDARD
+                .decode(&entry.body)
+                .map_err(|_| SendError::Storage)?,
+            intent: entry.intent.clone(),
+            incarnation_header: entry.incarnation_header.clone(),
+            proof_header: entry.proof_header.clone(),
+        };
+        // The actor's approved enrollment or incarnation changed since this
+        // was signed: never resend it; only learn what became of it.
+        let state = states.load(agent).map_err(|_| SendError::Storage)?;
+        let still_bound = state.pending.is_none()
+            && state.approved_enrollment_ref.as_deref()
+                == Some(entry.approved_enrollment_ref.as_str())
+            && state.incarnation.as_ref().map(|i| i.id.as_str())
+                == Some(entry.incarnation_id.as_str());
+        let result = if still_bound {
+            frozen.send(client)
+        } else {
+            match frozen.outcome(client) {
+                Ok(receipt) => Ok(receipt),
+                Err(SendError::NotAccepted) => Err(SendError::Unconfigured),
+                Err(other) => Err(other),
+            }
+        };
+        match result {
+            Ok(receipt) => {
+                entry.status = Status::Accepted {
+                    receipt: receipt.clone(),
+                };
+                self.save(&file, &entry)?;
+                Ok(receipt)
+            }
+            Err(SendError::Refused(refusal)) => {
+                entry.status = Status::Refused {
+                    refusal: refusal_name(refusal).into(),
+                };
+                self.save(&file, &entry)?;
+                Err(SendError::Refused(refusal))
+            }
+            Err(SendError::OriginalUnavailable) => {
+                entry.status = Status::Refused {
+                    refusal: refusal_name(Refusal::OriginalUnavailable).into(),
+                };
+                self.save(&file, &entry)?;
+                Err(SendError::OriginalUnavailable)
+            }
+            // No definite answer: the entry stays pending for an exact retry.
+            Err(other) => Err(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::enrollment::SenderStates;
+    use super::super::http::tests::{dm, enrolled, enrollment_answer, fail, fake_engine, Seen};
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// A fake Engine whose DM replays by Idempotency-Key, like the real one:
+    /// the same key yields the same message, so duplicates are visible as a
+    /// second distinct id. `drop` loses answers while set.
+    fn engine(
+        drop: Arc<Mutex<bool>>,
+        missing: bool,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<Seen>>>,
+        Arc<Mutex<HashMap<String, String>>>,
+    ) {
+        let created: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let made = created.clone();
+        let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" => {
+                let key = r.header("Idempotency-Key").unwrap().to_string();
+                let mut made = made.lock().unwrap();
+                let next = format!("70000000000000000{}", made.len() + 1);
+                let id = made.entry(key).or_insert(next).clone();
+                if *drop.lock().unwrap() {
+                    return None;
+                }
+                Some((
+                    201,
+                    serde_json::json!({"ok": true, "data": {"id": id, "message": {"id": id}}})
+                        .to_string(),
+                ))
+            }
+            "/v1/agent/sender-incarnation/outcome" if missing => {
+                Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into()))
+            }
+            "/v1/agent/sender-incarnation/outcome" => None,
+            "/v1/messages/9/replies" => fail(409, "sender_incarnation_stale"),
+            _ => enrollment_answer(r),
+        }));
+        (url, seen, created)
+    }
+
+    fn dm_requests(seen: &Arc<Mutex<Vec<Seen>>>) -> Vec<Seen> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/v1/dm")
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_lost_answer_stays_pending_and_resolves_to_exactly_one_message_after_a_restart() {
+        let drop = Arc::new(Mutex::new(true));
+        let (url, seen, created) = engine(drop.clone(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-1", &client),
+            Err(SendError::NotAccepted)
+        );
+        // A restart: fresh handles on the same directory.
+        *drop.lock().unwrap() = false;
+        let (states2, keys2, outbox2) = (
+            SenderStates::new(folder.path()),
+            KeyStore::new(folder.path()),
+            Outbox::new(folder.path()),
+        );
+        let receipt = outbox2
+            .send(
+                &states2,
+                &keys2,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "op-1",
+                &client,
+            )
+            .unwrap();
+        let sent = dm_requests(&seen);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body, sent[1].body, "identical bytes");
+        assert_eq!(
+            sent[0].header(super::super::PROOF_HEADER),
+            sent[1].header(super::super::PROOF_HEADER)
+        );
+        assert_eq!(created.lock().unwrap().len(), 1, "exactly one message");
+        // Accepted: answered from the journal, no network.
+        assert_eq!(
+            outbox2
+                .send(
+                    &states2,
+                    &keys2,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "op-1",
+                    &client
+                )
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(dm_requests(&seen).len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_sent_unless_the_journal_entry_is_durable() {
+        fn failing(dir: &Path) -> std::io::Result<()> {
+            if dir.file_name().is_some_and(|n| n == "op-sender-outbox") {
+                return Err(std::io::Error::other("injected"));
+            }
+            sync_dir(dir)
+        }
+        let (url, seen, _created) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::with_sync(folder.path(), failing);
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-2", &client),
+            Err(SendError::Storage)
+        );
+        assert!(dm_requests(&seen).is_empty());
+    }
+
+    #[test]
+    fn a_changed_enrollment_is_never_resent_only_asked_about() {
+        let drop = Arc::new(Mutex::new(true));
+        let (url, seen, _created) = engine(drop.clone(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert!(outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-3", &client)
+            .is_err());
+        *drop.lock().unwrap() = false;
+        states
+            .set_approved_ref("local-1", Some("another-approval"))
+            .unwrap();
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-3", &client),
+            Err(SendError::Unconfigured)
+        );
+        assert_eq!(
+            dm_requests(&seen).len(),
+            1,
+            "not resent under a changed approval"
+        );
+        let last = seen.lock().unwrap().last().unwrap().path.clone();
+        assert_eq!(last, "/v1/agent/sender-incarnation/outcome");
+    }
+
+    #[test]
+    fn a_reused_key_with_another_body_and_a_definite_refusal_are_not_resent() {
+        let (url, seen, _created) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-4", &client)
+            .unwrap();
+        let other = serde_json::json!({"to": "worker", "text": "different", "mode": "wait"});
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &other, "op-4", &client),
+            Err(SendError::Refused(Refusal::IdempotencyReused))
+        );
+        assert_eq!(dm_requests(&seen).len(), 1);
+        let reply = serde_json::json!({"text": "x"});
+        let stale = outbox.send(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/messages/9/replies",
+            &reply,
+            "op-5",
+            &client,
+        );
+        assert_eq!(stale, Err(SendError::Refused(Refusal::Stale)));
+        let replies = |s: &Arc<Mutex<Vec<Seen>>>| {
+            s.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/v1/messages/9/replies")
+                .count()
+        };
+        assert_eq!(replies(&seen), 1);
+        assert_eq!(
+            outbox.send(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/messages/9/replies",
+                &reply,
+                "op-5",
+                &client
+            ),
+            stale
+        );
+        assert_eq!(replies(&seen), 1, "a recorded refusal is not resent");
+    }
+
+    #[test]
+    fn the_journal_holds_no_bearer_or_private_key() {
+        let (url, _seen, _created) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-6", &client)
+            .unwrap();
+        let key_file = std::fs::read(folder.path().join("op-sender-keys/local-1.pkcs8")).unwrap();
+        let key_b64 = STANDARD.encode(&key_file);
+        for file in std::fs::read_dir(folder.path().join("op-sender-outbox")).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            assert!(!text.contains("at_test"), "bearer in journal");
+            assert!(!text.contains(&key_b64), "private key in journal");
+        }
+    }
+}

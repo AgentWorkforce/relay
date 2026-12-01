@@ -237,8 +237,19 @@ impl EnrollmentTransport for Client {
     }
 }
 
+/// The actor's lock as a send error.
+pub(crate) fn lock_actor(
+    states: &super::SenderStates,
+    agent: &str,
+) -> Result<super::ActorLock, SendError> {
+    states.lock(agent).map_err(|error| match error {
+        super::EnrollError::Busy => SendError::Busy,
+        _ => SendError::Storage,
+    })
+}
+
 /// An accepted message: the Engine's opaque message id and its receipt.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Receipt {
     pub message_id: String,
     pub receipt: serde_json::Map<String, Value>,
@@ -253,8 +264,8 @@ pub struct ProtectedSend {
     pub path: String,
     pub body: Vec<u8>,
     pub intent: Intent,
-    incarnation_header: String,
-    proof_header: String,
+    pub(crate) incarnation_header: String,
+    pub(crate) proof_header: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -296,10 +307,21 @@ impl ProtectedSend {
         request_key: &str,
     ) -> Result<ProtectedSend, SendError> {
         check_path(path).map_err(SendError::Proof)?;
-        let _owner = states.lock(agent).map_err(|error| match error {
-            super::EnrollError::Busy => SendError::Busy,
-            _ => SendError::Storage,
-        })?;
+        let owner = lock_actor(states, agent)?;
+        ProtectedSend::build_locked(states, keys, agent, path, body, request_key, &owner)
+    }
+
+    /// `build` for a caller already holding the actor's lock.
+    pub(crate) fn build_locked(
+        states: &super::SenderStates,
+        keys: &KeyStore,
+        agent: &str,
+        path: &str,
+        body: &Value,
+        request_key: &str,
+        _owner: &super::ActorLock,
+    ) -> Result<ProtectedSend, SendError> {
+        check_path(path).map_err(SendError::Proof)?;
         states.settle().map_err(|_| SendError::Storage)?;
         keys.settle().map_err(|_| SendError::Storage)?;
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
@@ -403,7 +425,7 @@ impl ProtectedSend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::enrollment::{run, EnrollError, Operation, SenderStates};
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -415,14 +437,14 @@ mod tests {
     const SENTINEL: &str = "PRIVATE-SENTINEL-7f3c";
 
     #[derive(Clone, Debug)]
-    struct Seen {
-        path: String,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
+    pub(crate) struct Seen {
+        pub(crate) path: String,
+        pub(crate) headers: Vec<(String, String)>,
+        pub(crate) body: Vec<u8>,
     }
 
     impl Seen {
-        fn header(&self, name: &str) -> Option<&str> {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
             self.headers
                 .iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -430,12 +452,12 @@ mod tests {
         }
     }
 
-    type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
+    pub(crate) type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
 
     /// A fake Engine speaking the real `{"ok", "data"}` / `{"ok": false,
     /// "error": {"code", "message"}}` envelopes. `None` drops the connection
     /// without answering (a lost response).
-    fn fake_engine(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    pub(crate) fn fake_engine(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -490,14 +512,14 @@ mod tests {
         (url, seen)
     }
 
-    fn ok(data: Value) -> Option<(u16, String)> {
+    pub(crate) fn ok(data: Value) -> Option<(u16, String)> {
         Some((
             200,
             serde_json::json!({"ok": true, "data": data}).to_string(),
         ))
     }
 
-    fn fail(status: u16, code: &str) -> Option<(u16, String)> {
+    pub(crate) fn fail(status: u16, code: &str) -> Option<(u16, String)> {
         Some((
             status,
             serde_json::json!({"ok": false, "error": {"code": code, "message": SENTINEL}})
@@ -507,7 +529,7 @@ mod tests {
 
     /// The enrollment routes, like the Engine: the record echoes the
     /// request's key and ref; a retire answer confirms it explicitly.
-    fn enrollment_answer(request: &Seen) -> Option<(u16, String)> {
+    pub(crate) fn enrollment_answer(request: &Seen) -> Option<(u16, String)> {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         match request.path.as_str() {
             "/v1/agent/sender-incarnation/challenge" => ok(serde_json::json!({
@@ -529,7 +551,7 @@ mod tests {
         }
     }
 
-    fn enrolled(url: &str) -> (tempfile::TempDir, SenderStates, KeyStore, Client) {
+    pub(crate) fn enrolled(url: &str) -> (tempfile::TempDir, SenderStates, KeyStore, Client) {
         let folder = tempfile::tempdir().unwrap();
         let states = SenderStates::new(folder.path());
         let keys = KeyStore::new(folder.path());
@@ -541,7 +563,7 @@ mod tests {
         (folder, states, keys, client)
     }
 
-    fn dm() -> Value {
+    pub(crate) fn dm() -> Value {
         serde_json::json!({"to": "worker", "text": "approved dev canary", "mode": "wait"})
     }
 

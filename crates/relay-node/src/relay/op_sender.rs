@@ -20,6 +20,7 @@
 mod enrollment;
 pub use enrollment::*;
 pub mod http;
+pub mod journal;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -80,9 +81,9 @@ fn transcript(parts: &[&str]) -> String {
 
 /// What one protected send signs. Built once per operation and frozen:
 /// a retry reuses it unchanged, and a newer incarnation never replaces it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Intent {
-    /// Relay `rw_` workspace and numeric Engine actor, as enrollment
+    /// The Engine's opaque workspace id and actor id, as enrollment
     /// returned them (never the Gate-local agent id).
     pub workspace_id: String,
     pub agent_id: String,

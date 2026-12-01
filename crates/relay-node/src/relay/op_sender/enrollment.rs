@@ -42,7 +42,7 @@ impl Operation {
 pub struct Incarnation {
     pub id: String,
     pub issued_at: String,
-    /// The Engine's `rw_` workspace and numeric actor, which every send signs.
+    /// The Engine's opaque workspace id and actor id, which every send signs.
     pub workspace_id: String,
     pub agent_id: String,
     pub approved_enrollment_ref: String,
