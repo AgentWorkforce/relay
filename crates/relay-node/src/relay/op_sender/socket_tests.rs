@@ -1230,6 +1230,18 @@ impl BridgeManifest {
             "51a41b02ab11e9151b12645c9c84e09a71873020"
         );
         assert_eq!(pins["engine"], "f021046763f51f5587f7a0030591237e428add01");
+        // The Gate checkout: the published commit, or the reviewed local
+        // commit whose tree (74c7fd21) is the published one's.
+        assert!(
+            matches!(
+                pins["gate"].as_str(),
+                Some(
+                    "51a41b02ab11e9151b12645c9c84e09a71873020"
+                        | "c6eaa993aedc14f06b8af359719103544c73cb38"
+                )
+            ),
+            "the pinned Gate commit"
+        );
         BridgeManifest {
             origin,
             ca_der,

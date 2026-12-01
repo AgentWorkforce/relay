@@ -114,6 +114,7 @@ impl Prepared {
             && pending.expected_current_id.as_deref() == Some(entry.incarnation_id.as_str())
             && pending.approved_enrollment_ref == entry.approved_enrollment_ref
             && pending.runtime_public_key == incarnation.runtime_public_key
+            && incarnation.approved_enrollment_ref == entry.approved_enrollment_ref
             && state.approved_enrollment_ref.as_deref()
                 == Some(entry.approved_enrollment_ref.as_str())
             && incarnation.id == entry.incarnation_id
@@ -175,7 +176,11 @@ impl Outbox {
     fn save(&self, path: &Path, entry: &Entry) -> Result<(), SendError> {
         let bytes = serde_json::to_vec(entry).expect("entry always serializes");
         let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
-        write_private(&self.dir, &temp, &bytes, self.sync).map_err(|_| SendError::Storage)?;
+        if write_private(&self.dir, &temp, &bytes, self.sync).is_err() {
+            // The temporary copy holds the exact body: never left behind.
+            let _ = std::fs::remove_file(&temp);
+            return Err(SendError::Storage);
+        }
         std::fs::rename(&temp, path).map_err(|_| {
             let _ = std::fs::remove_file(&temp);
             SendError::Storage
@@ -247,6 +252,11 @@ impl Outbox {
         let body_bytes = serde_json::to_vec(body).expect("body always serializes");
         let entry = match self.load(&file)? {
             Some(entry) => {
+                // A corrupted entry is a storage failure, never mistaken
+                // for another request under the same key.
+                if !entry.consistent() {
+                    return Err(SendError::Storage);
+                }
                 // Same key, different request: never sent under that key.
                 if entry.path != path || STANDARD.decode(&entry.body).ok() != Some(body_bytes) {
                     return Err(SendError::Refused(Refusal::IdempotencyReused));
@@ -255,9 +265,6 @@ impl Outbox {
                     // Frozen for another origin or actor: never sent here,
                     // nor asked about here.
                     return Err(SendError::Unconfigured);
-                }
-                if !entry.consistent() {
-                    return Err(SendError::Storage);
                 }
                 // The actor's current (settled) Engine workspace and actor
                 // must be the ones this was frozen with. A known difference
@@ -872,14 +879,26 @@ mod tests {
             .map(|e| e.unwrap().path())
             .find(|p| p.extension().is_some_and(|x| x == "json"))
             .unwrap();
-        let mut entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        entry["incarnation_header"] = "si_other".into();
-        std::fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let original = entry.clone();
         let before = seen.lock().unwrap().len();
-        assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client),
-            Err(SendError::Storage)
-        );
+        let corruptions: [&dyn Fn(&mut Value); 3] = [
+            &|e| e["incarnation_header"] = "si_other".into(),
+            // Stored bytes that no longer match their digest: a storage
+            // failure, not "another request under this key".
+            &|e| e["body"] = STANDARD.encode(b"{\"to\":\"worker\"}").into(),
+            // A stored intent that fails Intent's own checks never loads.
+            &|e| e["intent"]["path"] = "/v1/channels/x/messages".into(),
+        ];
+        for corrupt in corruptions {
+            let mut entry = original.clone();
+            corrupt(&mut entry);
+            std::fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
+            assert_eq!(
+                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client),
+                Err(SendError::Storage)
+            );
+        }
         assert_eq!(seen.lock().unwrap().len(), before);
     }
 
@@ -1001,5 +1020,63 @@ mod tests {
                 .message_id,
             "93"
         );
+    }
+
+    #[test]
+    fn a_same_family_renewal_needs_the_incarnation_issued_under_the_frozen_ref() {
+        // A pending operation: its answer lost, its outcome missing.
+        let (url, _seen, _c) = engine(Arc::new(Mutex::new(true)), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert!(outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-17", &client)
+            .is_err());
+        // The actor's own binding renewal of exactly that incarnation, key
+        // and approval is pending.
+        let file = folder.path().join("op-sender-state/local-1.json");
+        let write = |state: &super::super::SenderState| {
+            std::fs::write(&file, serde_json::to_vec(state).unwrap()).unwrap();
+        };
+        let mut state = states.load("local-1").unwrap();
+        let incarnation = state.incarnation.clone().unwrap();
+        state.pending = Some(super::super::Pending {
+            operation: super::super::Operation::Renew,
+            enrollment_request_id: "renew-1".into(),
+            approved_enrollment_ref: incarnation.approved_enrollment_ref.clone(),
+            runtime_public_key: incarnation.runtime_public_key.clone(),
+            expected_current_id: Some(incarnation.id.clone()),
+            challenge: None,
+            signature: None,
+            retired: false,
+        });
+        write(&state);
+        let prepared = |states: &SenderStates| {
+            let lock = states.lock("local-1").unwrap();
+            outbox
+                .prepare_locked(
+                    states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "op-17",
+                    &client,
+                    &lock,
+                )
+                .unwrap()
+        };
+        let current = states.load("local-1").unwrap();
+        assert!(prepared(&states).awaits_same_family_renewal(&current));
+        // The stored incarnation issued under another approval: another
+        // authority, so outcome-only, never resumed.
+        let mut changed = state.clone();
+        changed
+            .incarnation
+            .as_mut()
+            .unwrap()
+            .approved_enrollment_ref = "approved-other".into();
+        write(&changed);
+        let current = states.load("local-1").unwrap();
+        assert!(!prepared(&states).awaits_same_family_renewal(&current));
     }
 }

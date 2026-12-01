@@ -318,6 +318,29 @@ impl SenderStates {
         state.approved_enrollment_ref = reference.map(str::to_string);
         self.save(agent, &state, &owner)
     }
+
+    /// Operator recovery: drops a pending enroll or renew that can never
+    /// complete (refused, or answered with a mismatch), so a new operation
+    /// can start. Nothing is sent. A pending retirement is never dropped
+    /// (the Engine may already have retired the incarnation): only `run`
+    /// finishes it. Returns the dropped operation, if any.
+    pub fn abandon_pending(&self, agent: &str) -> Result<Option<Operation>, EnrollError> {
+        let owner = self.lock(agent)?;
+        self.settle()?;
+        let mut state = self.load(agent)?;
+        match &state.pending {
+            None => Ok(None),
+            Some(pending) if pending.operation == Operation::Retire => {
+                Err(EnrollError::OtherOperationPending(Operation::Retire))
+            }
+            Some(pending) => {
+                let operation = pending.operation;
+                state.pending = None;
+                self.save(agent, &state, &owner)?;
+                Ok(Some(operation))
+            }
+        }
+    }
 }
 
 /// Runs (or resumes) `operation` for the Core-local actor `agent`.
@@ -885,20 +908,28 @@ mod tests {
         states
             .set_approved_ref(AGENT, Some("enrollment-test"))
             .unwrap();
-        // First key: dir created (parent sync) and file written, then the
-        // key directory's sync fails. The key file is visible but not durable.
-        SYNCS_BEFORE_FAILING.with(|n| n.set(1));
+        // First key: dir created (parent sync), written and synced under a
+        // temporary name, published, then the key directory's sync fails.
+        // The key file is visible but not durable.
+        SYNCS_BEFORE_FAILING.with(|n| n.set(2));
         FAIL_SYNC.with(|f| f.set(true));
         assert!(keys.create(AGENT).is_err());
         assert!(
             keys.load(AGENT).unwrap().is_some(),
             "visible after the failed sync"
         );
-        // A run while storage still fails never reaches the Engine with it.
-        let engine = FakeEngine::default();
-        assert!(run(&states, &keys, AGENT, Operation::Enroll, &engine).is_err());
-        assert!(engine.challenges.borrow().is_empty());
+        // A run while the key directory still cannot be synced fails at
+        // settling the keys (state settles fine) and never reaches the
+        // Engine with it.
         FAIL_SYNC.with(|f| f.set(false));
+        FAIL_DIR.with(|f| *f.borrow_mut() = Some("op-sender-keys"));
+        let engine = FakeEngine::default();
+        assert!(matches!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::Proof(ProofError::Key(_)))
+        ));
+        assert!(engine.challenges.borrow().is_empty());
+        FAIL_DIR.with(|f| *f.borrow_mut() = None);
         run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
         // Removing an already-missing key still syncs before reporting success.
         keys.remove(AGENT).unwrap();
@@ -925,11 +956,44 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_can_abandon_a_pending_enroll_or_renew_but_not_a_retirement() {
+        let (_folder, states, keys, engine) = enrolled();
+        // A renewal refused for good stays pending (run never drops it) ...
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Other));
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(
+            states.load(AGENT).unwrap().pending.map(|p| p.operation),
+            Some(Operation::Renew)
+        );
+        assert_eq!(
+            states.set_approved_ref(AGENT, Some("other")),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
+        // ... until an operator abandons it; the incarnation is untouched.
+        let before = states.load(AGENT).unwrap().incarnation;
+        let calls = engine.enrolls.borrow().len();
+        assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
+        assert_eq!(engine.enrolls.borrow().len(), calls, "nothing sent");
+        let state = states.load(AGENT).unwrap();
+        assert_eq!((state.pending, state.incarnation), (None, before));
+        assert_eq!(states.abandon_pending(AGENT), Ok(None));
+        // A pending retirement is only ever finished, never dropped.
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Retire, &engine).is_err());
+        assert_eq!(
+            states.abandon_pending(AGENT),
+            Err(EnrollError::OtherOperationPending(Operation::Retire))
+        );
+    }
+
+    #[test]
     fn a_retirement_whose_key_unlink_fails_is_finished_later_without_the_engine() {
         let (folder, states, keys, engine) = enrolled();
         let key_dir = folder.path().join("op-sender-keys");
+        // A 0500 directory blocks the unlink, except for root (a privileged
+        // runner), where this injection does not apply.
         #[cfg(unix)]
-        {
+        if !nix::unistd::geteuid().is_root() {
             use std::os::unix::fs::PermissionsExt as _;
             // The Engine confirms, then the unlink itself fails.
             let dir = key_dir.clone();
