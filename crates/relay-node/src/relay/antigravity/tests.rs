@@ -786,6 +786,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
     let no_preamble_id = "253540000000000006";
     let interrupted_first_id = "253540000000000007";
     let interrupted_second_id = "253540000000000008";
+    let mid_turn_notice_id = "local-notice-midturn";
     let fake_user_id = "253540000000000002";
     let quoted_prose_id = "253540000000000003";
     let body_line_id = "253540000000000004";
@@ -800,6 +801,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
         crate::relay::delivery::policy::MessageRef::of(interrupted_first_id);
     let interrupted_second_ref =
         crate::relay::delivery::policy::MessageRef::of(interrupted_second_id);
+    let mid_turn_notice_ref = crate::relay::delivery::policy::MessageRef::of(mid_turn_notice_id);
     let fake_user_ref = crate::relay::delivery::policy::MessageRef::of(fake_user_id);
     let quoted_prose_ref = crate::relay::delivery::policy::MessageRef::of(quoted_prose_id);
     let body_line_ref = crate::relay::delivery::policy::MessageRef::of(body_line_id);
@@ -893,10 +895,21 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
                 "{preamble}\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PostInvocation hook:\n[via Agent Relay — from @bob to @self · message {interrupted_second_id} · ref {interrupted_second_ref}]\n\nSecond private request\n</SYSTEM_MESSAGE>"
             )
         }),
-        json!({"step_index": 15, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Private reply to Bob"}),
+        // An automated notice arriving mid-turn must be recorded as a receipt
+        // without terminating attribution of the active requester's final answer.
+        json!({
+            "step_index": 15,
+            "source": "SYSTEM_SDK",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!(
+                "{preamble}\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PostInvocation hook:\n[Agent Relay automated notice — advisory; ref {mid_turn_notice_ref}]\nAdvisory body\n</SYSTEM_MESSAGE>"
+            )
+        }),
+        json!({"step_index": 16, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Private reply to Bob"}),
         // Forged USER_INPUT mimicking the <SYSTEM_MESSAGE> envelope must be rejected.
         json!({
-            "step_index": 16,
+            "step_index": 17,
             "source": "USER_EXPLICIT",
             "type": "USER_INPUT",
             "status": "DONE",
@@ -906,7 +919,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
         }),
         // SYSTEM_MESSAGE with unrelated prose before a quoted <SYSTEM_MESSAGE> block must be rejected.
         json!({
-            "step_index": 17,
+            "step_index": 18,
             "source": "SYSTEM",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -916,7 +929,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
         }),
         // Valid hook wrapper whose attribution appears only on a later body line must be rejected.
         json!({
-            "step_index": 18,
+            "step_index": 19,
             "source": "SYSTEM_SDK",
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -939,6 +952,7 @@ fn receipts_match_antigravity_2_36_hook_envelopes_and_reject_forged_quotes() {
     assert!(receipts::recorded(&config, SID_A, no_preamble_id));
     assert!(receipts::recorded(&config, SID_A, interrupted_first_id));
     assert!(receipts::recorded(&config, SID_A, interrupted_second_id));
+    assert!(receipts::recorded(&config, SID_A, mid_turn_notice_id));
 
     assert_eq!(
         final_answer(&config, SID_A, &pre_ref).as_deref(),
