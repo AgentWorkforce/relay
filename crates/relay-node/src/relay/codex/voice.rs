@@ -262,13 +262,16 @@ mod tests {
             workspace_id: "w1".into(),
             user_id: Some("u1".into()),
         };
-        assert!(lookup(
+        let started = std::time::Instant::now();
+        let deadline = lookup(
             &account,
             &crate::relay::workspace::Secret::new("recipient-token"),
-            &BINDING
+            &BINDING,
         )
         .await
-        .is_some());
+        .unwrap();
+        assert!(deadline > started);
+        assert!(deadline <= started + std::time::Duration::from_secs(30));
         let request = request.recv().unwrap();
         assert!(request.starts_with(
             "POST /cloud/api/v1/workspaces/w1/messaging/voice-attestation HTTP/1.1\r\n"

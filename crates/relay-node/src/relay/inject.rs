@@ -53,8 +53,10 @@ pub struct DeliveryRoute<'a> {
     /// theirs alone, for a spawned agent's own user turn
     /// (`spawn::launch::Message::native`).
     pub native: bool,
-    /// Cloud attested this exact post-send voice message and native session.
-    /// This bit is set by Core, never by sender metadata alone.
+    /// Monotonic deadline until which Cloud permits the Fast tier for this
+    /// exact post-send voice message and native session. `None` means ordinary
+    /// service. Core sets this only after its authenticated Cloud lookup, never
+    /// from sender metadata alone.
     pub voice_fast_until: Option<std::time::Instant>,
 }
 

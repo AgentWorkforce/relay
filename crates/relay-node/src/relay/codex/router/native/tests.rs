@@ -47,7 +47,7 @@ fn native_fast_tier_is_explicit_and_keeps_the_owner_receipt() {
 }
 
 #[test]
-fn cloud_deadline_selects_fast_only_while_current_and_keeps_one_native_receipt() {
+fn cloud_deadline_is_forwarded_to_the_exact_native_host() {
     let temp = tempfile::tempdir().unwrap();
     let fake = Fake::new(temp.path());
     let router = CodexRouter::new(fake.clone());
@@ -73,8 +73,9 @@ fn cloud_deadline_selects_fast_only_while_current_and_keeps_one_native_receipt()
         ),
         InjectOutcome::Delivered
     );
-    assert_eq!(fake.fast_native.lock().unwrap().len(), 1);
-    assert_eq!(fake.native.lock().unwrap().len(), 1);
+    assert_eq!(fake.fast_native.lock().unwrap().len(), 2);
+    assert!(fake.native.lock().unwrap().is_empty());
+    assert_eq!(*fake.fast_deadlines.lock().unwrap(), [future, expired]);
     assert!(router.native_choice(THREAD, "voice-current"));
     assert!(router.native_choice(THREAD, "voice-expired"));
 }
@@ -121,6 +122,7 @@ struct Fake {
     result: Mutex<Result<bool, TurnError>>,
     native: Mutex<Vec<(String, String, String)>>,
     fast_native: Mutex<Vec<(String, String, String)>>,
+    fast_deadlines: Mutex<Vec<std::time::Instant>>,
     peer: AtomicUsize,
 }
 
@@ -141,6 +143,7 @@ impl Fake {
             result: Mutex::new(Ok(true)),
             native: Mutex::new(Vec::new()),
             fast_native: Mutex::new(Vec::new()),
+            fast_deadlines: Mutex::new(Vec::new()),
             peer: AtomicUsize::new(0),
         })
     }
@@ -202,11 +205,8 @@ impl CodexRoutes for Fake {
         admit: &(dyn Fn() -> bool + Send + Sync),
         deadline: std::time::Instant,
     ) -> Result<bool, TurnError> {
-        if std::time::Instant::now() < deadline {
-            self.native_window_fast(thread, text, id, owner, admit)
-        } else {
-            self.native_window(thread, text, id, owner, admit)
-        }
+        self.fast_deadlines.lock().unwrap().push(deadline);
+        self.native_window_fast(thread, text, id, owner, admit)
     }
     fn native_window_fast_with_receipt(
         &self,
@@ -497,6 +497,66 @@ fn exact_window_fast_turn_emits_only_its_confirmed_turn_receipt() {
     assert_eq!(
         *receipts.lock().unwrap(),
         [crate::relay::codex::TurnReceipt::new(THREAD, "turn-1", "relay-message-1").unwrap()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exact_window_checks_fast_deadline_after_owner_discovery() {
+    use crate::relay::codex::ipc::tests::FakeRouter;
+    use std::os::unix::net::UnixListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("router.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let captured = started.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            FakeRouter {
+                owned: vec![THREAD.into()],
+                refuse: None,
+                started: captured.clone(),
+            }
+            .serve(stream);
+        }
+    });
+    let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let fresh = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    assert_eq!(
+        hosts::window_native_turn_fast_until(
+            &socket,
+            THREAD,
+            "old request",
+            "old-id",
+            "owner-1",
+            &|| true,
+            expired,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        hosts::window_native_turn_fast_until(
+            &socket,
+            THREAD,
+            "fresh request",
+            "fresh-id",
+            "owner-1",
+            &|| true,
+            fresh,
+        ),
+        Ok(true)
+    );
+    server.join().unwrap();
+    let requests = started.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]["params"]["turnStart"]["request"]
+        .get("serviceTierForTurn")
+        .is_none());
+    assert_eq!(
+        requests[1]["params"]["turnStart"]["request"]["serviceTierForTurn"],
+        "fast"
     );
 }
 
