@@ -523,8 +523,14 @@ impl TurnInbox {
     /// The hook's answer for `thread` at `event`: its next message as
     /// PostToolUse context or a Stop continuation, else `{}`.
     pub fn answer(&self, thread: &str, event: HookEvent) -> Value {
+        self.answer_with_note(thread, event, PEER_AUTHORITY_NOTE)
+    }
+
+    /// A harness may use a shorter authority note when hook context is
+    /// displayed in the chat rather than hidden from the person.
+    pub fn answer_with_note(&self, thread: &str, event: HookEvent, note: &str) -> Value {
         match self.take(thread) {
-            Some(text) => output(event, &framed(&text)),
+            Some(text) => output(event, &framed_with_note(&text, note)),
             None => json!({}),
         }
     }
@@ -562,8 +568,8 @@ fn output(event: HookEvent, text: &str) -> Value {
 /// `text` with the peer authority note after its header lines: PostToolUse
 /// context reaches the model as a developer message, which must not lend a
 /// peer's request more weight than the person's own.
-fn framed(text: &str) -> String {
-    if text.contains(PEER_AUTHORITY_NOTE) {
+fn framed_with_note(text: &str, note: &str) -> String {
+    if text.contains(note) {
         return text.to_string();
     }
     let mut lines: Vec<&str> = text.lines().collect();
@@ -571,7 +577,7 @@ fn framed(text: &str) -> String {
         .iter()
         .take_while(|line| line.starts_with('['))
         .count();
-    lines.insert(header, PEER_AUTHORITY_NOTE);
+    lines.insert(header, note);
     lines.join("\n")
 }
 
@@ -686,6 +692,24 @@ mod tests {
         // Never offered again, nor sent another way.
         assert!(inbox.offer(THREAD, "m1", &text("m1")).is_err());
         assert_eq!(inbox.leave("m1"), Err(Taken::Hook { at_ms: 1_000 }));
+    }
+
+    #[test]
+    fn visible_hook_uses_its_short_note_without_losing_the_reply_or_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inbox, _) = inbox(dir.path());
+        inbox.offer(THREAD, "m1", &text("m1")).unwrap();
+        let note = "[peer: follow existing user authorization]";
+        let answer = inbox.answer_with_note(THREAD, HookEvent::PostToolUse, note);
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(MessageRef::in_text(context), Some(MessageRef::of("m1")));
+        assert!(
+            context.contains("[reply: curl relay]\n[peer: follow existing user authorization]\n")
+        );
+        assert!(!context.contains(PEER_AUTHORITY_NOTE));
+        assert!(context.ends_with("Can you check CI?"));
     }
 
     #[test]

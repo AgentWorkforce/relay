@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `agent-relay-node`: messages delivered into GitHub Copilot desktop show shorter reply and peer guidance while retaining the verified sender, exact reply target, MCP link, and Relay-only routing.
+
 ## [18.18.0] - 2026-12-01
 
 ### Added
