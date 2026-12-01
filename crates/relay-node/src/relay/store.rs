@@ -809,7 +809,7 @@ impl ReplyRoute {
     pub fn destination(&self) -> &'static str {
         match self.kind.as_deref() {
             Some("dm") => "direct",
-            Some("mention") | Some("message") => "channel_thread",
+            Some("mention") | Some("message") | Some("channel") => "channel_thread",
             Some(_) => "parent_conversation",
             None => "unknown",
         }
@@ -822,7 +822,10 @@ impl ReplyRoute {
         if !self.recorded() {
             return ReplyBinding::Unrecorded;
         }
-        if self.kind.as_deref() == Some("channel") {
+        // A channel root or plain channel post is answered in its thread with
+        // `thread_id`, as its reply instructions say; a named reply beneath it
+        // would publish to the whole channel.
+        if matches!(self.kind.as_deref(), Some("channel") | Some("message")) {
             return ReplyBinding::Mismatched;
         }
         if self.peer_name.is_none() && self.peer_address.is_none() {

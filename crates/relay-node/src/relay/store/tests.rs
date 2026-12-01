@@ -2898,6 +2898,19 @@ fn a_reply_parent_binds_its_sender_and_destination() {
         "channel_thread"
     );
 
+    // A plain channel post, even answered as its own poster, is a channel
+    // thread for everyone: refused as a named reply.
+    let mut post = delivery("m6", "message");
+    post.channel_id = Some("ch_1".into());
+    store.record_reply_route_for("a1", &post);
+    assert_eq!(
+        store
+            .reply_route("a1", "m6")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Mismatched
+    );
+
     // A channel thread root is answered with thread_id, never a named reply.
     store.record_channel_reply_route("a1", "root");
     let root = store.reply_route("a1", "root").unwrap();

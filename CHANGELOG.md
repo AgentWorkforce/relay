@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `agent-relay-node`: a reply sent through the session socket with a recipient and `reply_to` is refused with `reply_target_mismatch` (409) when that parent did not come from the named recipient. Before, the reply still went beneath the parent, into that message's own conversation or channel thread, and reported the requested name as `to`. Nothing is uploaded, claimed or sent on a refusal (relay#2331).
-- `agent-relay-node`: a reply naming a recipient beneath a channel thread root is refused the same way; answer the thread with `thread_id`, as its reply instructions say. A reply to the named sender's mention or thread reply still goes to its thread.
+- `agent-relay-node`: a reply naming a recipient beneath a channel thread root or plain channel post is refused the same way, even when it names the poster, since it would publish to the whole channel; answer the thread with `thread_id`, as its reply instructions say. A reply to the named sender's mention or thread reply still goes to its thread.
 - `agent-relay-node`: a reply naming an exact address is refused with `reply_target_unverified` (409) when the parent's sender has no recorded address, since a name cannot confirm the machine. Replying with the sender's name still works.
 - `agent-relay-node`: a reply's receipt now carries `reply`: the parent, the requested recipient, where the reply went (`direct`, `channel_thread`, `parent_conversation` or `unknown`) and whether the recipient was checked. `to` keeps its value, the requested recipient.
 - `agent-relay-node`: reply parents saved before this change, or delivered without a sender, are still answered and reported with `recipient_checked: false`.
