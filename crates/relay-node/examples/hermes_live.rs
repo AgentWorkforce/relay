@@ -58,6 +58,7 @@ fn main() {
             sender_id: None,
             sender_address: Some(address),
             native: false,
+            verified_voice_fast: false,
         };
         let text = format!("[via Agent Relay from @{name}] {message}");
         println!("session {}", hermes::session_id("live-test", &route));
