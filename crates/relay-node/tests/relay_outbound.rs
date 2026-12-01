@@ -3118,6 +3118,91 @@ async fn a_session_replies_only_beneath_what_it_was_sent() {
 }
 
 #[tokio::test]
+async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels() {
+    // OP#106: once an operator sets an agent's approved enrollment ref, its
+    // DMs and replies go only through the protected path. Here the fake
+    // Relaycast is plain HTTP, so the protected client refuses it: the send
+    // must fail closed, never fall back to an ordinary unsigned DM.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    let agent_id = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    agent_relay_node::relay::op_sender::SenderStates::new(&private)
+        .set_approved_ref(&agent_id, Some("approved-test"))
+        .unwrap();
+    let dms = h.fake.calls("POST", "/v1/dm").len();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x"})
+            )
+            .await
+        ),
+        (409, "sender_proof_unconfigured".into())
+    );
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        dms,
+        "no unsigned fallback"
+    );
+    // Files and channel posts are refused outright, before any upload.
+    let dir = sendable_dir();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, b"hi").unwrap();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "files": [file.to_str().unwrap()]})
+            )
+            .await
+        ),
+        (409, "sender_proof_unsupported".into())
+    );
+    assert!(h.fake.calls("POST", "/v1/files/upload").is_empty());
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"channel": "general", "text": "x"})
+            )
+            .await
+        ),
+        (409, "sender_proof_unsupported".into())
+    );
+    // Opting out restores ordinary messaging.
+    agent_relay_node::relay::op_sender::SenderStates::new(&private)
+        .set_approved_ref(&agent_id, None)
+        .unwrap();
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "back to normal"}),
+        )
+        .await
+        .unwrap();
+    assert!(sent["message_id"].is_string());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn each_session_gets_thirty_requests_a_minute() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;

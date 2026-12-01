@@ -19,6 +19,7 @@
 
 mod enrollment;
 pub use enrollment::*;
+pub mod hook;
 pub mod http;
 pub mod journal;
 

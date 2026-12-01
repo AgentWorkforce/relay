@@ -2428,6 +2428,12 @@ impl HandleState {
 }
 
 impl StoreHandle {
+    /// Where the store file lives; its directory is this core's private
+    /// state directory.
+    pub fn path(&self) -> PathBuf {
+        self.inner.lock().unwrap().file.path().to_path_buf()
+    }
+
     /// Loads (and if need be migrates) the store at `path`.
     pub fn open(path: PathBuf, machine_prefix: &str) -> StoreHandle {
         let mut file = StoreFile::new(path, machine_prefix);
