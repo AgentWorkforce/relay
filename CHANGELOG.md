@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `agent-relay-node`: a Skip voice message can start a native Codex turn with the Fast service tier when Cloud attests the exact delivered message, request and session for the signed-in person. An unavailable or expired attestation uses the ordinary tier. Activation requires the paired Skip client and an updated serving host.
+- `agent-relay-node`: a Claude Code on the web session can approve its own device sign-in with `approve_relay_device`, so a person no longer approves each new container. `DeviceLogin::begin_with` names the session and the workspace wanted when the sign-in starts, and the sign-in link, `/setup/sign-in` and `/setup/status` report which session it is bound to (`web_session`, a hash, never the id). Sign-in works as before on Cloud without this support; `DeviceLogin::begin` is unchanged.
 
 - The TypeScript SDK exposes separate sender snapshot types for native acceptance and independently recorded explicit consumption.
 
