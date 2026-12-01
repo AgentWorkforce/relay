@@ -20,6 +20,8 @@
 //! - `POST /v1/agents`: `CreateAgentRequest` has no `direct_machine_prefix`
 //!   or `auto_join_general`.
 //! - `GET /v1/agents` and `GET /v1/agents/{name}`: `Agent` has no `address`.
+//! - `GET /v1/deliveries/capabilities` and `POST /v1/deliveries/{id}/settle`
+//!   have no public methods for negotiated native acceptance without read.
 //! - `GET /v1/deliveries`: `DeliveryMessage` has no `agent_address` or
 //!   `metadata` (the relayfile path), and requires fields older servers omit.
 //! - `POST /v1/agents/{name}/subscription-channel` and
@@ -107,6 +109,65 @@ pub fn route_http(route: &WorkspaceRoute) -> relaycast::Result<HttpClient> {
 #[allow(clippy::result_large_err)] // the SDK's own error type
 pub fn workspace_http(workspace: &Workspace) -> relaycast::Result<HttpClient> {
     route_http(&workspace.route())
+}
+
+const SETTLEMENT_V1: &str = "delivery.settle_without_read.v1";
+
+/// A successful discovery without the capability, or a server that does not
+/// implement the discovery route. Other failures leave capability unknown.
+pub async fn supports_delivery_settlement(http: &HttpClient) -> relaycast::Result<bool> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Capabilities {
+        capabilities: Vec<String>,
+    }
+    match http
+        .get::<Capabilities>("/v1/deliveries/capabilities", None, None)
+        .await
+    {
+        Ok(data) => Ok(data.capabilities.iter().any(|name| name == SETTLEMENT_V1)),
+        Err(RelayError::Api { status: 404 | 501, .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Attested adapter evidence saved before the first settlement attempt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct NativeDeliveryAcceptance {
+    pub message_id: String,
+    pub evidence_id: String,
+    pub adapter: String,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub source_at: Option<String>,
+    pub source_authority: Option<String>,
+    pub observed_at: String,
+}
+
+/// Settle one delivery as the recipient. The caller must replay the original
+/// saved evidence on retry. A failed response never authorizes a legacy ACK.
+pub async fn settle_native_delivery(
+    http: &HttpClient,
+    delivery_id: &str,
+    acceptance: &NativeDeliveryAcceptance,
+) -> relaycast::Result<Value> {
+    if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
+        return Err(RelayError::InvalidResponse("invalid delivery identifier".into()));
+    }
+    #[derive(serde::Serialize)]
+    struct Settlement<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        acceptance: &'a NativeDeliveryAcceptance,
+    }
+    http.post(
+        &format!("/v1/deliveries/{delivery_id}/settle"),
+        Some(Settlement {
+            kind: "native_accepted",
+            acceptance,
+        }),
+        None,
+    )
+    .await
 }
 
 /// The workspace a key belongs to: `GET /v1/workspace`, read leniently, as

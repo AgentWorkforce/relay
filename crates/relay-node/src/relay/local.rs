@@ -1920,6 +1920,31 @@ impl Injector for LocalInjector {
     ) -> InjectOutcome {
         self.deliver_native_continuation(registration, route, text, admit)
     }
+    fn native_turn_receipts(&self, registration: &crate::relay::store::Registration) -> bool {
+        registration.target.kind == SessionKind::Codex
+            && crate::relay::native_continuation::eligible(registration)
+    }
+
+    fn inject_native_with_receipt(
+        &self,
+        registration: &crate::relay::store::Registration,
+        route: &crate::relay::inject::DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        if route.native && self.native_turn_receipts(registration) {
+            return self.codex.inject_native_existing_guarded_with_receipt(
+                &registration.target.id,
+                route.message_id,
+                text,
+                admit,
+                accepted,
+            );
+        }
+        self.inject_native(registration, route, text, admit)
+    }
+
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         match target.kind {
             SessionKind::Codex | SessionKind::ClaudeTerminal => {
