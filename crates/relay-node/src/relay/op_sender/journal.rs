@@ -340,9 +340,10 @@ impl Outbox {
                 self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                 Ok(receipt)
             }
-            // Rate limited: nothing was accepted; stay pending for an exact retry.
-            Err(SendError::Refused(Refusal::RateLimited)) => {
-                Err(SendError::Refused(Refusal::RateLimited))
+            // Rate limited, or the bearer refused (it may be renewed): nothing
+            // was accepted; stay pending for an exact retry.
+            Err(SendError::Refused(refusal @ (Refusal::RateLimited | Refusal::Unauthorized))) => {
+                Err(SendError::Refused(refusal))
             }
             Err(SendError::Refused(refusal)) => {
                 entry.status = Status::Refused {
@@ -848,5 +849,47 @@ mod tests {
             Err(SendError::Storage)
         );
         assert_eq!(seen.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn an_unauthorized_answer_stays_pending_for_an_exact_retry_with_a_renewed_bearer() {
+        let refuse = Arc::new(Mutex::new(true));
+        let r = refuse.clone();
+        let (url, seen) = fake_engine(Box::new(move |req| match req.path.as_str() {
+            "/v1/dm" if *r.lock().unwrap() => fail(401, "unauthorized"),
+            "/v1/dm" => Some((
+                201,
+                serde_json::json!({"ok": true, "data": {"id": "91"}}).to_string(),
+            )),
+            _ => enrollment_answer(req),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-14", &client),
+            Err(SendError::Refused(Refusal::Unauthorized))
+        );
+        *refuse.lock().unwrap() = false;
+        // The renewed bearer: same origin, new token.
+        let renewed = Client::loopback_for_tests(&url, "at_renewed");
+        assert_eq!(
+            outbox
+                .send(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "op-14",
+                    &renewed
+                )
+                .unwrap()
+                .message_id,
+            "91"
+        );
+        let sent = dm_requests(&seen);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body, sent[1].body, "the identical frozen request");
+        assert_eq!(sent[1].header("Authorization"), Some("Bearer at_renewed"));
     }
 }

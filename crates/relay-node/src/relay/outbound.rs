@@ -450,11 +450,12 @@ fn op_send_error(
 }
 
 impl Outbound {
-    /// OP#106 admission for one `/send` (see `op_sender::hook`). Returns the
-    /// prepared protected operation, or the ordinary admission to hold
-    /// (shared actor lock) until the ordinary send completes.
+    /// OP#106 admission for one `/send` (see `op_sender::hook`), with its
+    /// directory settlement and journal writes off the async runtime.
+    /// Returns the prepared protected operation, or the ordinary admission
+    /// to hold (shared actor lock) until the ordinary send completes.
     #[allow(clippy::too_many_arguments)]
-    fn admit_op_sender(
+    async fn admit_op_sender(
         &self,
         registration: &Registration,
         token: &crate::relay::workspace::Secret,
@@ -473,52 +474,59 @@ impl Outbound {
         OutboundError,
     > {
         use crate::relay::op_sender::hook;
-        let store = self.core.store.path();
-        let Some(dir) = store.parent() else {
+        let Some(dir) = self.core.store.path().parent().map(Path::to_path_buf) else {
             return Ok((None, None));
         };
-        let admission = hook::admit(dir, &registration.agent_id, idempotency_key)
-            .map_err(|error| op_send_error(error, false))?;
-        if admission.mode == hook::Mode::Ordinary {
-            return Ok((None, Some(admission)));
-        }
-        if channel.is_some() || files || owner_approval {
-            return Err(OutboundError::new(
-                409,
-                "sender_proof_unsupported",
-                "This agent sends only protected direct messages and replies: no channel posts, files or owner approvals.",
-            ));
-        }
-        // The caller's own key is the operation's recovery identity.
-        let Some(request_key) = idempotency_key else {
-            return Err(OutboundError::new(
-                400,
-                "idempotency_key_required",
-                "This agent sends only protected messages, which need an Idempotency-Key header so an uncertain send can be recovered.",
-            ));
-        };
+        // 0 name, 1 address, 2 reply; resolved inside the blocking task.
         let target = match (reply_to, endpoint) {
-            (Some(parent), _) => hook::Target::Reply(parent),
-            (None, Some(Endpoint::Name(name))) => hook::Target::Name(name),
-            (None, Some(Endpoint::Address(address))) => hook::Target::Address(address),
-            (None, None) => {
+            (Some(parent), _) => Some((2u8, parent.to_string())),
+            (None, Some(Endpoint::Name(name))) => Some((0, name.clone())),
+            (None, Some(Endpoint::Address(address))) => Some((1, address.clone())),
+            (None, None) => None,
+        };
+        let unsupported = channel.is_some() || files || owner_approval;
+        let (agent, base, bearer, text, key) = (
+            registration.agent_id.clone(),
+            registration.base_url.clone(),
+            token.expose().to_string(),
+            text.to_string(),
+            idempotency_key.map(str::to_string),
+        );
+        tokio::task::spawn_blocking(move || {
+            let admission = hook::admit(&dir, &agent, key.as_deref())
+                .map_err(|error| op_send_error(error, false))?;
+            if admission.mode == hook::Mode::Ordinary {
+                return Ok((None, Some(admission)));
+            }
+            if unsupported {
+                return Err(OutboundError::new(
+                    409,
+                    "sender_proof_unsupported",
+                    "This agent sends only protected direct messages and replies: no channel posts, files or owner approvals.",
+                ));
+            }
+            // The caller's own key is the operation's recovery identity.
+            let Some(request_key) = key else {
                 return Err(OutboundError::new(
                     400,
-                    "invalid_recipient",
-                    "No recipient.",
-                ))
-            }
-        };
-        let op = hook::prepare(
-            admission,
-            &registration.base_url,
-            token.expose(),
-            &target,
-            text,
-            request_key,
-        )
-        .map_err(|error| op_send_error(error, false))?;
-        Ok((Some(op), None))
+                    "idempotency_key_required",
+                    "This agent sends only protected messages, which need an Idempotency-Key header so an uncertain send can be recovered.",
+                ));
+            };
+            let Some((kind, value)) = target else {
+                return Err(OutboundError::new(400, "invalid_recipient", "No recipient."));
+            };
+            let target = match kind {
+                0 => hook::Target::Name(&value),
+                1 => hook::Target::Address(&value),
+                _ => hook::Target::Reply(&value),
+            };
+            let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key)
+                .map_err(|error| op_send_error(error, false))?;
+            Ok((Some(op), None))
+        })
+        .await
+        .map_err(|_| OutboundError::new(500, "send_failed", "The protected send stopped."))?
     }
 
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
@@ -1382,17 +1390,19 @@ impl Outbound {
         // until they finish; a protected one is prepared durably here (every
         // deterministic check included) so the claim below follows a
         // recoverable operation, never a local refusal.
-        let (protected_op, _ordinary_admission) = self.admit_op_sender(
-            &registration,
-            &token,
-            channel.as_deref(),
-            endpoint.as_ref(),
-            reply_to.as_deref(),
-            text,
-            !paths.is_empty(),
-            owner_approval.is_some(),
-            idempotency_key.as_deref(),
-        )?;
+        let (protected_op, _ordinary_admission) = self
+            .admit_op_sender(
+                &registration,
+                &token,
+                channel.as_deref(),
+                endpoint.as_ref(),
+                reply_to.as_deref(),
+                text,
+                !paths.is_empty(),
+                owner_approval.is_some(),
+                idempotency_key.as_deref(),
+            )
+            .await?;
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
@@ -1475,11 +1485,49 @@ impl Outbound {
         send_trace::mark(send_trace::Stage::Writing);
         let mut first = match protected_op {
             Some(op) => {
-                let result = tokio::task::spawn_blocking(move || op.dispatch())
-                    .await
-                    .map_err(|_| {
-                        OutboundError::new(500, "send_failed", "The protected send stopped.")
-                    })?;
+                let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| async move {
+                    tokio::task::spawn_blocking(move || op.dispatch())
+                        .await
+                        .map_err(|_| {
+                            OutboundError::new(500, "send_failed", "The protected send stopped.")
+                        })
+                };
+                let mut result = dispatch(op).await?;
+                // relaygate refused the gate agent's bearer: nothing was
+                // accepted and the journal entry stays pending, so renew
+                // once (under the lock held above) and send the identical
+                // frozen request again with the new bearer.
+                if registration.gate.is_some()
+                    && matches!(
+                        result,
+                        Err(crate::relay::op_sender::http::SendError::Refused(
+                            crate::relay::op_sender::Refusal::Unauthorized
+                        ))
+                    )
+                    && self
+                        .core
+                        .renew_gate_locked(&registration.name, Some(&token))
+                        .await
+                        == crate::relay::agents::Renewal::Renewed
+                {
+                    token = gate_token()?;
+                    let (again, _) = self
+                        .admit_op_sender(
+                            &registration,
+                            &token,
+                            None,
+                            endpoint.as_ref(),
+                            reply_to.as_deref(),
+                            text,
+                            false,
+                            false,
+                            idempotency_key.as_deref(),
+                        )
+                        .await?;
+                    if let Some(again) = again {
+                        result = dispatch(again).await?;
+                    }
+                }
                 match result {
                     Ok(receipt) => Ok(client::Sent {
                         conversation_id: receipt
