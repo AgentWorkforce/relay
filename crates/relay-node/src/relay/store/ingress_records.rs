@@ -177,6 +177,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ingress_acceptance_remains_unavailable_after_an_offline_legacy_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fixture-store.json");
+        let (epoch, event) = fixture_records("workspace", "session", "delivery");
+        let writer = StoreHandle::open(path.clone(), "fixture");
+        writer.update_latest(|store| {
+            assert_eq!(
+                store.ingress_records.get_or_insert_with(IngressRecords::default).issue(epoch),
+                RecordResult::Appended
+            );
+        }).unwrap();
+        assert_eq!(writer.record_ingress_acceptance(event.clone()).unwrap(), RecordResult::Appended);
+        drop(writer);
+
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(legacy.as_object_mut().unwrap().remove("ingress_records").is_some());
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let reopened = StoreHandle::open(path, "fixture");
+        assert!(reopened.read(|store| store.ingress_records.is_none()));
+        assert_eq!(reopened.record_ingress_acceptance(event).unwrap(), RecordResult::Unavailable);
+    }
+
+    #[test]
     fn ingress_acceptance_rejects_retirement_saved_by_another_handle() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("fixture-store.json");
