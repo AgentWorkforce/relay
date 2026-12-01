@@ -84,7 +84,12 @@ function toSnakeKey(key: string): string {
   return key.replace(/[A-Z]/g, (char, index: number) => (index > 0 ? '_' : '') + char.toLowerCase());
 }
 
-/** The pinned Relaycast HTTP client camelizes both snapshot and delivery rows. */
+/**
+ * Convert the Relaycast HTTP client's camelized receipt keys to wire casing.
+ *
+ * @param value - The decoded sender snapshot, including its delivery rows.
+ * @returns The snapshot with wire-cased keys.
+ */
 export function normalizeSentDeliverySnapshot(value: unknown): RelaySentDeliverySnapshot {
   return toWire(value) as RelaySentDeliverySnapshot;
 }
