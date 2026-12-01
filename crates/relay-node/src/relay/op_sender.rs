@@ -19,6 +19,7 @@
 
 mod enrollment;
 pub use enrollment::*;
+pub mod http;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
