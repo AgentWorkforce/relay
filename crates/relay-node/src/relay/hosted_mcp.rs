@@ -267,13 +267,14 @@ pub fn copilot_reply_hint(
     let hint = match access {
         McpAccess::Declared => tools,
         McpAccess::Unknown => {
-            let link = format!(
-                "[link once: {MCP} MCP join_relay desktop_address=\"{}\"]",
-                argument(address)
+            let linked_reply = format!(
+                "[reply: {MCP} MCP join_relay desktop_address=\"{}\" once, then send_relay_message to=\"{}\"{parent}]",
+                argument(address),
+                argument(recipient)
             );
             match socket_hint.and_then(socket_command) {
-                Some(command) => format!("{link}\n{tools}\n[without MCP: {command}]"),
-                None => format!("{link}\n{tools}"),
+                Some(command) => format!("{linked_reply}\n[without those tools: {command}]"),
+                None => linked_reply,
             }
         }
         McpAccess::SocketOnly => socket_hint?.to_string(),
@@ -847,15 +848,18 @@ mod tests {
         let unknown = copilot_reply_hint(McpAccess::Unknown, "a@m", "42", None, "me@mac").unwrap();
         assert!(unknown.contains("send_relay_message to=\"a@m\" reply_to=\"42\""));
         assert!(unknown.contains("join_relay desktop_address=\"me@mac\""));
-        assert!(unknown.starts_with("[link once: agent-relay MCP join_relay"));
+        assert!(unknown.starts_with("[reply: agent-relay MCP join_relay"));
         assert!(unknown.contains("never another connector. If unavailable, report it"));
         assert!(!unknown.contains("list_relay_agents"));
         assert!(!unknown.contains(ROUTE_LINE));
+        let copied = crate::relay::delivery::policy::frame::body(&unknown);
+        assert!(!copied.contains("[reply:"));
+        assert!(!copied.contains("[route:"));
 
         let fallback =
             copilot_reply_hint(McpAccess::Unknown, "a@m", "42", Some(SOCKET_HINT), "me@mac")
                 .unwrap();
-        assert!(fallback.contains("[without MCP: curl -s --unix-socket /s"));
+        assert!(fallback.contains("[without those tools: curl -s --unix-socket /s"));
         assert!(fallback.contains("reply_to=\"42\""));
 
         let declared =
