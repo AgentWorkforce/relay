@@ -1250,30 +1250,6 @@ impl Outbound {
         // recipient against the recorded parent before anything is claimed,
         // uploaded or sent; a route saved before destinations were kept is
         // allowed and reported as unchecked.
-        let reply_binding = match (&reply_to, &endpoint) {
-            (Some((_, route)), Some(endpoint)) => {
-                let binding = route.binding(endpoint);
-                match binding {
-                    crate::relay::store::ReplyBinding::Mismatched => {
-                        return Err(OutboundError::new(
-                            409,
-                            "reply_target_mismatch",
-                            "That reply parent did not come from the requested recipient, so the reply would not reach them. Send a new message without \"reply_to\", or answer a channel thread with \"thread_id\".",
-                        ))
-                    }
-                    crate::relay::store::ReplyBinding::Unverifiable => {
-                        return Err(OutboundError::new(
-                            409,
-                            "reply_target_unverified",
-                            "That reply parent's sender has no recorded address, so the requested address cannot be confirmed. Reply with the sender's name, or send a new message without \"reply_to\".",
-                        ))
-                    }
-                    _ => Some((route.clone(), binding)),
-                }
-            }
-            _ => None,
-        };
-        let reply_to = reply_to.map(|(parent, _)| parent);
         if reply_to.is_some() && !paths.is_empty() {
             // Relaycast thread replies carry no attachments; the files would
             // upload and then silently not arrive.
@@ -1283,6 +1259,92 @@ impl Outbound {
                 "Files cannot be attached to a reply; send them in a message without \"reply_to\".",
             ));
         }
+        let reply_binding = match (&reply_to, &endpoint) {
+            (Some((_, route)), Some(endpoint)) => {
+                use crate::relay::store::ReplyBinding;
+                let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let verified_direct = match route.binding(endpoint) {
+                    ReplyBinding::Mismatched => {
+                        return refuse(
+                            "reply_target_mismatch",
+                            "That reply parent did not come from the requested recipient, so the reply would not reach them. Send a new message without \"reply_to\", or answer a channel thread with \"thread_id\".",
+                        )
+                    }
+                    ReplyBinding::Unrecorded => {
+                        return refuse(
+                            "reply_target_unknown",
+                            "Where that reply parent lives was not recorded, so the reply's destination cannot be established. Send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::Unverifiable => {
+                        return refuse(
+                            "reply_target_unverified",
+                            "The requested recipient cannot be confirmed as this reply parent's only other participant. Reply with the sender's name in a direct conversation, or send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::Thread => false,
+                    ReplyBinding::DirectCandidate { peer_id, channel } => {
+                        use crate::relay::spawn::drive::PairConversation;
+                        // A DM parent may be in a group, or a 1:1 a third
+                        // agent joined: confirm before anything is sent. The
+                        // parent may have reached any of this session's
+                        // agents (a renamed session keeps its earlier ones),
+                        // so each is asked about that one conversation.
+                        let identities: Vec<(Registration, Secret)> = std::iter::once((
+                            registration.clone(),
+                            token.clone(),
+                        ))
+                        .chain(self.core.store.read(|s| s.credentials()).into_iter().filter(
+                            |(other, _)| {
+                                other.target == registration.target
+                                    && other.agent_id != registration.agent_id
+                            },
+                        ))
+                        .collect();
+                        let mut seen = PairConversation::Unknown;
+                        for (identity, secret) in &identities {
+                            match self
+                                .core
+                                .pair_conversation_in(identity, secret, &peer_id, Some(&channel))
+                                .await
+                            {
+                                PairConversation::Private => {
+                                    seen = PairConversation::Private;
+                                    break;
+                                }
+                                PairConversation::Shared => {
+                                    seen = PairConversation::Shared;
+                                    break;
+                                }
+                                other => {
+                                    if seen == PairConversation::Unknown {
+                                        seen = other;
+                                    }
+                                }
+                            }
+                        }
+                        match seen {
+                            PairConversation::Private => true,
+                            PairConversation::Shared => {
+                                return refuse(
+                                    "reply_target_not_direct",
+                                    "That reply parent's conversation has other participants, so the reply would not go only to the requested recipient. Send a new message without \"reply_to\".",
+                                )
+                            }
+                            PairConversation::Absent | PairConversation::Unknown => {
+                                return refuse(
+                                    "reply_target_unverified",
+                                    "The reply parent's conversation could not be confirmed as private to the requested recipient. Send a new message without \"reply_to\".",
+                                )
+                            }
+                        }
+                    }
+                };
+                Some((route.clone(), verified_direct))
+            }
+            _ => None,
+        };
+        let reply_to = reply_to.map(|(parent, _)| parent);
         self.admit(&session.target.key())?;
         // A gate agent's token is read again under its renewal lock, held
         // through the uploads and the send: a renewal revokes the token it
@@ -1441,17 +1503,17 @@ impl Outbound {
                     "message_id": sent.message_id,
                     "conversation_id": sent.conversation_id,
                 });
-                if let (Some(parent), Some((route, binding))) = (&reply_to, &reply_binding) {
+                if let (Some(parent), Some((route, verified_direct))) = (&reply_to, &reply_binding)
+                {
                     answer["reply"] = json!({
                         "parent": parent,
                         "requested_to": endpoint.value(),
-                        "destination": route.destination(),
+                        // Only a conversation Relaycast confirmed private to
+                        // the recipient is direct; otherwise the parent's own.
+                        "destination": if *verified_direct { "direct" } else { route.destination() },
                         "parent_kind": route.kind,
                         "channel_id": route.channel_id,
-                        "recipient_checked": matches!(
-                            binding,
-                            crate::relay::store::ReplyBinding::Matched { .. }
-                        ),
+                        "recipient_checked": verified_direct,
                     });
                 }
                 answer

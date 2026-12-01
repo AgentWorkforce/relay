@@ -756,7 +756,8 @@ impl Reply {
 ///
 /// The parent's own destination is kept with it when known, so a socket
 /// send naming a recipient can be checked against where `reply_to` really
-/// goes (relay#2331). Routes saved before that carry none and stay usable.
+/// goes (relay#2331). Routes saved before that carry none: a named reply
+/// beneath one is refused, since its destination cannot be established.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReplyRoute {
     #[serde(rename = "agentID")]
@@ -773,10 +774,15 @@ pub struct ReplyRoute {
         skip_serializing_if = "Option::is_none"
     )]
     pub peer_address: Option<String>,
+    /// The parent's sender immutable Relaycast agent id.
+    #[serde(rename = "peerID", default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
     /// The delivery reason (`dm`, `mention`, `thread-reply`, `message`), or
-    /// `channel` for a channel thread root answered with `thread_id`.
+    /// `channel` for a channel thread root answered with `thread_id`. `dm`
+    /// covers group conversations too.
     #[serde(rename = "kind", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// The conversation or channel the parent is in (`dmch_<key>` for a DM).
     #[serde(rename = "channelID", default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
 }
@@ -784,31 +790,46 @@ pub struct ReplyRoute {
 /// Where a socket send's `reply_to` goes, judged against its recipient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplyBinding {
-    /// The parent came from the requested recipient.
-    Matched {
-        kind: Option<String>,
-        channel_id: Option<String>,
-    },
-    /// A parent recorded before destinations were kept: not checkable.
+    /// The parent came from the requested recipient in a DM conversation.
+    /// Direct only once Relaycast confirms that conversation has exactly the
+    /// session and this peer (`Core::pair_conversation_in`), before sending.
+    DirectCandidate { peer_id: String, channel: String },
+    /// The parent came from the requested recipient in a channel thread
+    /// (mention, thread reply). The reply goes to that thread, which others
+    /// read: allowed as a thread reply, never reported as direct.
+    Thread,
+    /// No sender was recorded (a parent saved before destinations were
+    /// kept, or a delivery that named none): refused, fail closed.
     Unrecorded,
     /// The parent came from someone else, or is a channel thread root.
     Mismatched,
-    /// An exact address was asked for, but the parent's sender has no
-    /// recorded address, so the machine cannot be confirmed.
+    /// The recipient's exact address or direct conversation cannot be
+    /// established from what was recorded.
     Unverifiable,
 }
 
 impl ReplyRoute {
     fn recorded(&self) -> bool {
-        self.peer_name.is_some() || self.peer_address.is_some() || self.kind.is_some()
+        self.peer_name.is_some()
+            || self.peer_address.is_some()
+            || self.peer_id.is_some()
+            || self.kind.is_some()
     }
 
-    /// Where a reply beneath this parent goes, from why the parent was
-    /// delivered. A thread reply stays in its parent's conversation, which
-    /// may be a DM or a channel; a channel id alone does not tell them apart.
+    /// The DM conversation channel, when the parent is in one.
+    fn dm_channel(&self) -> Option<&str> {
+        self.channel_id
+            .as_deref()
+            .filter(|c| c.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL))
+    }
+
+    /// Where a reply beneath this parent goes, before any check. A thread
+    /// reply stays in its parent's conversation, which may be a DM or a
+    /// channel; `dm` covers group conversations, so it is never `direct`
+    /// here: only a confirmed private conversation is (outbound).
     pub fn destination(&self) -> &'static str {
         match self.kind.as_deref() {
-            Some("dm") => "direct",
+            Some("dm") => "dm_conversation",
             Some("mention") | Some("message") | Some("channel") => "channel_thread",
             Some(_) => "parent_conversation",
             None => "unknown",
@@ -819,9 +840,6 @@ impl ReplyRoute {
     /// its thread with `thread_id`, never as a reply naming a recipient.
     pub fn binding(&self, endpoint: &crate::relay::links::Endpoint) -> ReplyBinding {
         use crate::relay::links::Endpoint;
-        if !self.recorded() {
-            return ReplyBinding::Unrecorded;
-        }
         // A channel root or plain channel post is answered in its thread with
         // `thread_id`, as its reply instructions say; a named reply beneath it
         // would publish to the whole channel.
@@ -829,7 +847,6 @@ impl ReplyRoute {
             return ReplyBinding::Mismatched;
         }
         if self.peer_name.is_none() && self.peer_address.is_none() {
-            // A delivery that named no sender: nothing to check against.
             return ReplyBinding::Unrecorded;
         }
         let name_of = |address: &str| address.split('@').next().map(str::to_string);
@@ -845,13 +862,24 @@ impl ReplyRoute {
                 None => return ReplyBinding::Unverifiable,
             },
         };
-        if matched {
-            ReplyBinding::Matched {
-                kind: self.kind.clone(),
-                channel_id: self.channel_id.clone(),
-            }
-        } else {
-            ReplyBinding::Mismatched
+        if !matched {
+            return ReplyBinding::Mismatched;
+        }
+        let in_dm = self.kind.as_deref() == Some("dm")
+            || (self.kind.as_deref() == Some("thread-reply") && self.dm_channel().is_some());
+        if !in_dm {
+            return match self.kind.as_deref() {
+                Some("mention") | Some("thread-reply") => ReplyBinding::Thread,
+                _ => ReplyBinding::Unverifiable,
+            };
+        }
+        match (&self.peer_id, self.dm_channel()) {
+            (Some(peer_id), Some(channel)) => ReplyBinding::DirectCandidate {
+                peer_id: peer_id.clone(),
+                channel: channel.to_string(),
+            },
+            // A DM whose conversation or sender id is unknown may be a group.
+            _ => ReplyBinding::Unverifiable,
         }
     }
 }
@@ -1720,6 +1748,7 @@ impl Store {
             message_id: delivery.message_id.clone(),
             peer_name: delivery.sender.clone(),
             peer_address: delivery.sender_address.clone(),
+            peer_id: delivery.sender_id.clone(),
             kind: Some(delivery.reason.clone().unwrap_or_else(|| "unknown".into())),
             channel_id: delivery.channel_id.clone(),
         });
