@@ -66,6 +66,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_verdict_cannot_prove_a_different_owner() {
+        // Cloud uses this same response for an unknown and a differently owned sender.
+        let peer = json!({"classification": "peer", "originating_agent_id": "sender", "authorizing_human_id": null});
+        assert!(!same_owner(&peer, "sender", "person"));
+        // Cloud may also return early, before verifying the pending delivery.
+        let early = json!({"classification": "peer", "originating_agent_id": null, "authorizing_human_id": null});
+        assert!(!same_owner(&early, "sender", "person"));
+    }
+
+    #[test]
     fn requires_matching_verified_identity_for_both_ends() {
         let mut answer = json!({"classification": "owner", "originating_agent_id": "sender", "authorizing_human_id": "person"});
         assert!(same_owner(&answer, "sender", "person"));
