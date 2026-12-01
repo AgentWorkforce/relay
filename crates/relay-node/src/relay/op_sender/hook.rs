@@ -144,7 +144,18 @@ pub struct ProtectedOp {
     outbox: Outbox,
     client: Client,
     prepared: Prepared,
-    _lock: ActorLock,
+    /// Set when the operation is outcome-only only because the actor's own
+    /// same-family binding renewal is unfinished (see `dispatch`).
+    resume: Option<Resume>,
+    lock: ActorLock,
+}
+
+struct Resume {
+    private_dir: PathBuf,
+    agent: String,
+    path: String,
+    body: Value,
+    request_key: String,
 }
 
 /// Every local, deterministic check for a protected send, and the durable
@@ -178,8 +189,11 @@ pub fn prepare_with(
     let outbox = Outbox::new(dir);
     let (states, keys) = (SenderStates::new(dir), KeyStore::new(dir));
     // A fresh operation is signed by the current incarnation: a Gate bearer
-    // is bound to it before anything is journaled or sent.
+    // is bound to it before anything is journaled or sent, once the request
+    // itself is known to be a valid protected operation.
     if gate && !admission.journaled {
+        super::check_path(&path).map_err(SendError::Proof)?;
+        super::bounded(request_key, "request_key").map_err(SendError::Proof)?;
         bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
     }
     // The keyed operation is selected and checked first (origin, actor,
@@ -209,11 +223,26 @@ pub fn prepare_with(
     {
         bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
     }
+    let resume = (gate
+        && admission.journaled
+        && prepared.awaits_same_family_renewal(
+            &states
+                .load(&admission.agent)
+                .map_err(|_| SendError::Storage)?,
+        ))
+    .then(|| Resume {
+        private_dir: dir.clone(),
+        agent: admission.agent.clone(),
+        path,
+        body,
+        request_key: request_key.to_string(),
+    });
     Ok(ProtectedOp {
         outbox,
         client,
         prepared,
-        _lock: admission.lock,
+        resume,
+        lock: admission.lock,
     })
 }
 
@@ -246,6 +275,11 @@ fn bind_locked(
     }
     match run_locked(states, keys, agent, Operation::Renew, client, owner) {
         Ok(_) => Ok(()),
+        // relaygate refused the bearer itself (401): the renewal stays
+        // pending, and the caller may renew the Gate registration once.
+        Err(EnrollError::Transport(super::TransportError::Refused(
+            super::Refusal::Unauthorized,
+        ))) => Err(SendError::Refused(super::Refusal::Unauthorized)),
         Err(EnrollError::Busy) => Err(SendError::Busy),
         Err(EnrollError::Unconfigured | EnrollError::NotApplicable) => Err(SendError::Unconfigured),
         // The renewal stays pending (or another operation is): no protected
@@ -263,8 +297,45 @@ impl ProtectedOp {
     }
 
     /// The network part; the actor lock is released when this returns.
+    ///
+    /// An operation awaiting only its actor's own same-family binding
+    /// renewal first asks for its original outcome. Only when the original
+    /// was never accepted is that renewal finished (same key, incarnation and
+    /// approval, still under this lock) and the frozen request sent, after
+    /// it has been prepared and checked again.
     pub fn dispatch(self) -> Result<Receipt, SendError> {
-        self.outbox.dispatch(self.prepared, &self.client)
+        let Some(resume) = self.resume else {
+            return self.outbox.dispatch(self.prepared, &self.client);
+        };
+        match self.outbox.dispatch(self.prepared, &self.client) {
+            // The outcome-only lookup found no accepted original.
+            Err(SendError::Unconfigured) => {
+                let dir = &resume.private_dir;
+                let (states, keys) = (SenderStates::new(dir), KeyStore::new(dir));
+                bind_locked(&states, &keys, &resume.agent, &self.client, &self.lock)?;
+                let again = self.outbox.prepare_locked(
+                    &states,
+                    &keys,
+                    &resume.agent,
+                    &resume.path,
+                    &resume.body,
+                    &resume.request_key,
+                    &self.client,
+                    &self.lock,
+                )?;
+                if !matches!(
+                    again,
+                    Prepared::Ready {
+                        still_bound: true,
+                        ..
+                    }
+                ) {
+                    return Err(SendError::Unconfigured);
+                }
+                self.outbox.dispatch(again, &self.client)
+            }
+            other => other,
+        }
     }
 }
 

@@ -501,7 +501,46 @@ impl Outbound {
         ),
         OutboundError,
     > {
+        self.admit_op_sender_renewable(
+            registration,
+            token,
+            channel,
+            endpoint,
+            reply_to,
+            text,
+            files,
+            owner_approval,
+            idempotency_key,
+        )
+        .await
+        .map_err(|(error, _)| error)
+    }
+
+    /// [`Outbound::admit_op_sender`], also saying whether relaygate refused
+    /// the bearer itself (401) while binding it: nothing of this operation
+    /// was sent with it, and the Gate registration may be renewed once.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_op_sender_renewable(
+        &self,
+        registration: &Registration,
+        token: &crate::relay::workspace::Secret,
+        channel: Option<&str>,
+        endpoint: Option<&Endpoint>,
+        reply_to: Option<&str>,
+        text: &str,
+        files: bool,
+        owner_approval: bool,
+        idempotency_key: Option<&str>,
+    ) -> Result<
+        (
+            Option<crate::relay::op_sender::hook::ProtectedOp>,
+            Option<crate::relay::op_sender::hook::Admission>,
+        ),
+        (OutboundError, bool),
+    > {
         use crate::relay::op_sender::hook;
+        use crate::relay::op_sender::http::SendError;
+        use crate::relay::op_sender::Refusal;
         let Some(dir) = self.core.store.path().parent().map(Path::to_path_buf) else {
             return Ok((None, None));
         };
@@ -521,32 +560,33 @@ impl Outbound {
             text.to_string(),
             idempotency_key.map(str::to_string),
         );
+        let plain = |error: OutboundError| (error, false);
         tokio::task::spawn_blocking(move || {
             // Until the lock-held lookup says otherwise, a keyed request may
             // be the retry of an operation already sent: no promise that
             // nothing was sent.
             let admission = hook::admit(&dir, &agent, key.as_deref())
-                .map_err(|error| op_send_error(error, key.is_some()))?;
+                .map_err(|error| plain(op_send_error(error, key.is_some())))?;
             if admission.mode == hook::Mode::Ordinary {
                 return Ok((None, Some(admission)));
             }
             if unsupported {
-                return Err(OutboundError::new(
+                return Err(plain(OutboundError::new(
                     409,
                     "sender_proof_unsupported",
                     "This agent sends only protected direct messages and replies: no channel posts, files or owner approvals.",
-                ));
+                )));
             }
             // The caller's own key is the operation's recovery identity.
             let Some(request_key) = key else {
-                return Err(OutboundError::new(
+                return Err(plain(OutboundError::new(
                     400,
                     "idempotency_key_required",
                     "This agent sends only protected messages, which need an Idempotency-Key header so an uncertain send can be recovered.",
-                ));
+                )));
             };
             let Some((kind, value)) = target else {
-                return Err(OutboundError::new(400, "invalid_recipient", "No recipient."));
+                return Err(plain(OutboundError::new(400, "invalid_recipient", "No recipient.")));
             };
             let target = match kind {
                 0 => hook::Target::Name(&value),
@@ -557,11 +597,16 @@ impl Outbound {
             // sent; a journaled one keeps its uncertainty.
             let journaled = admission.journaled;
             let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key, gate)
-                .map_err(|error| op_send_error(error, journaled))?;
+                .map_err(|error| {
+                    let refused = matches!(error, SendError::Refused(Refusal::Unauthorized));
+                    (op_send_error(error, journaled), refused)
+                })?;
             Ok((Some(op), None))
         })
         .await
-        .map_err(|_| OutboundError::new(500, "send_failed", "The protected send stopped."))?
+        .map_err(|_| {
+            plain(OutboundError::new(500, "send_failed", "The protected send stopped."))
+        })?
     }
 
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
@@ -1425,19 +1470,46 @@ impl Outbound {
         // until they finish; a protected one is prepared durably here (every
         // deterministic check included) so the claim below follows a
         // recoverable operation, never a local refusal.
-        let (protected_op, _ordinary_admission) = self
-            .admit_op_sender(
-                &registration,
-                &token,
-                channel.as_deref(),
-                endpoint.as_ref(),
-                reply_to.as_deref(),
-                text,
-                !paths.is_empty(),
-                owner_approval.is_some(),
-                idempotency_key.as_deref(),
-            )
-            .await?;
+        let admit = |token: Secret| {
+            let (registration, channel, endpoint, reply_to) =
+                (&registration, &channel, &endpoint, &reply_to);
+            let (paths, owner_approval, idempotency_key) =
+                (&paths, &owner_approval, &idempotency_key);
+            async move {
+                self.admit_op_sender_renewable(
+                    registration,
+                    &token,
+                    channel.as_deref(),
+                    endpoint.as_ref(),
+                    reply_to.as_deref(),
+                    text,
+                    !paths.is_empty(),
+                    owner_approval.is_some(),
+                    idempotency_key.as_deref(),
+                )
+                .await
+            }
+        };
+        let (protected_op, _ordinary_admission) = match admit(token.clone()).await {
+            Ok(admitted) => admitted,
+            // relaygate refused the gate agent's bearer while binding it to
+            // the runtime: nothing of this operation went out with it. Renew
+            // the registration once (under the lock held above) and admit
+            // again, which binds the new token.
+            Err((error, true)) if registration.gate.is_some() => {
+                if self
+                    .core
+                    .renew_gate_locked(&registration.name, Some(&token))
+                    .await
+                    != crate::relay::agents::Renewal::Renewed
+                {
+                    return Err(error);
+                }
+                token = gate_token()?;
+                admit(token.clone()).await.map_err(|(error, _)| error)?
+            }
+            Err((error, _)) => return Err(error),
+        };
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.

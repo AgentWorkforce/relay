@@ -93,6 +93,35 @@ fn refusal_from(name: &str) -> Refusal {
     }
 }
 
+impl Prepared {
+    /// An outcome-only operation whose only obstacle to a resend is the
+    /// actor's own unfinished renewal of exactly the incarnation, approval
+    /// and runtime key this was frozen with (a Gate bearer binding): the
+    /// same family, so finishing that renewal changes no authority.
+    pub(super) fn awaits_same_family_renewal(&self, state: &super::SenderState) -> bool {
+        let Prepared::Ready {
+            entry,
+            still_bound: false,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let (Some(pending), Some(incarnation)) = (&state.pending, &state.incarnation) else {
+            return false;
+        };
+        pending.operation == super::Operation::Renew
+            && pending.expected_current_id.as_deref() == Some(entry.incarnation_id.as_str())
+            && pending.approved_enrollment_ref == entry.approved_enrollment_ref
+            && pending.runtime_public_key == incarnation.runtime_public_key
+            && state.approved_enrollment_ref.as_deref()
+                == Some(entry.approved_enrollment_ref.as_str())
+            && incarnation.id == entry.incarnation_id
+            && incarnation.workspace_id == entry.intent.workspace_id
+            && incarnation.agent_id == entry.intent.agent_id
+    }
+}
+
 /// A protected operation prepared under the actor's lock: either already
 /// answered from the journal, or durable as Pending and ready to send.
 pub enum Prepared {

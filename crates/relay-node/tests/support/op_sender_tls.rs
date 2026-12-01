@@ -272,6 +272,10 @@ impl GateModel {
         let key = r.header("Idempotency-Key").unwrap_or_default().to_string();
         match r.path.as_str() {
             "/v1/register" => {
+                // relaygate registers with the device credential only.
+                if !bearer.starts_with("sh_at_") {
+                    return fail(401, "relaygate_unauthenticated");
+                }
                 if g.register_down {
                     return fail(503, "unavailable");
                 }

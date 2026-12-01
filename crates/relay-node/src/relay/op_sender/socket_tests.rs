@@ -18,6 +18,42 @@ mod support {
 
 include!("../../../tests/support/outbound_harness.rs");
 
+/// One keyed `/send` over the actual session socket (HTTP over the Unix
+/// socket, as `curl --unix-socket` makes it), from this process as the
+/// harness's Codex session: socket parsing, peer authorization and routing
+/// included.
+async fn socket_send(h: &Harness, body: Value, key: &str) -> Result<Value, OutboundError> {
+    h.sessions.call_from(
+        std::process::id() as i32,
+        session(
+            SessionKind::Codex,
+            CODEX,
+            "/Users/me/Projects/Relay Desktop",
+        ),
+    );
+    let body = body.to_string();
+    let raw = format!(
+        "POST /send HTTP/1.1\r\nHost: relay\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, answer) = http(&h.relay_socket, raw.as_bytes()).await;
+    if status == 200 {
+        return Ok(answer["data"].clone());
+    }
+    Err(OutboundError {
+        status,
+        code: answer["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        message: answer["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        retry_after_secs: None,
+    })
+}
+
 // MARK: Test trust isolation
 
 fn challenge(url: &str) -> Result<super::Challenge, super::TransportError> {
@@ -189,16 +225,13 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
     };
 
     // A protected DM: signed, keyed, journaled, and its id returned.
-    let sent = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "protected hello"}),
-            "dm-1",
-        )
-        .await
-        .unwrap();
+    let sent = socket_send(
+        &h,
+        json!({"to": "alice", "text": "protected hello"}),
+        "dm-1",
+    )
+    .await
+    .unwrap();
     let dm_id = sent["message_id"].as_str().unwrap().to_string();
     assert_eq!(dm_id, "500000000000000001", "the Engine's own id");
     let dm = seen
@@ -220,16 +253,13 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
         json!({"to": "alice", "text": "protected hello", "mode": "wait"})
     );
     // Same key again: the original receipt from the journal, no new request.
-    let again = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "protected hello"}),
-            "dm-1",
-        )
-        .await
-        .unwrap();
+    let again = socket_send(
+        &h,
+        json!({"to": "alice", "text": "protected hello"}),
+        "dm-1",
+    )
+    .await
+    .unwrap();
     assert_eq!(again["message_id"], dm_id.as_str());
     assert_eq!(count("/v1/dm"), 1);
 
@@ -267,16 +297,13 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
         })
     };
     set_claim(None);
-    let replied = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "protected reply", "reply_to": "888"}),
-            "reply-1",
-        )
-        .await
-        .unwrap();
+    let replied = socket_send(
+        &h,
+        json!({"to": "alice", "text": "protected reply", "reply_to": "888"}),
+        "reply-1",
+    )
+    .await
+    .unwrap();
     assert!(replied["message_id"].is_string());
     assert_eq!(count("/v1/messages/888/replies"), 1);
     let reply_req = seen
@@ -294,16 +321,13 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
     // A cached acceptance: the original receipt, no request, and the
     // eligible automatic answer stays unclaimed.
     set_claim(None);
-    let cached = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "protected reply", "reply_to": "888"}),
-            "reply-1",
-        )
-        .await
-        .unwrap();
+    let cached = socket_send(
+        &h,
+        json!({"to": "alice", "text": "protected reply", "reply_to": "888"}),
+        "reply-1",
+    )
+    .await
+    .unwrap();
     assert_eq!(cached["message_id"], replied["message_id"]);
     assert_eq!(count("/v1/messages/888/replies"), 1);
     assert_eq!(claim(), None, "a cached acceptance claims nothing");
@@ -313,19 +337,13 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
     set_claim(None);
     let body = json!({"to": "alice", "text": "refused", "reply_to": "888"});
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "reply-refused")
-                .await
-        ),
+        code(socket_send(&h, body.clone(), "reply-refused").await),
         (409, "sender_proof_refused".into())
     );
     let attempts = count("/v1/messages/888/replies");
     set_claim(None);
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body, "reply-refused")
-                .await
-        ),
+        code(socket_send(&h, body, "reply-refused").await),
         (409, "sender_proof_refused".into())
     );
     assert_eq!(
@@ -360,14 +378,7 @@ async fn gate_over_https() -> (
         g.agent_id = agent_id.clone();
         g.valid.insert(token);
     }
-    let warm = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "warm"}),
-            "warm",
-        )
+    let warm = socket_send(&h, json!({"to": "alice", "text": "warm"}), "warm")
         .await
         .unwrap();
     assert_eq!(warm["message_id"], "500000000000000001");
@@ -438,16 +449,13 @@ async fn a_gate_agent_binds_each_token_by_renewal_and_resends_the_frozen_request
 
     // The token expires.
     model.state.lock().unwrap().valid.remove(&first);
-    let sent = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "after expiry"}),
-            "gate-dm",
-        )
-        .await
-        .unwrap();
+    let sent = socket_send(
+        &h,
+        json!({"to": "alice", "text": "after expiry"}),
+        "gate-dm",
+    )
+    .await
+    .unwrap();
     assert_eq!(sent["message_id"], "500000000000000002");
     let renewed = gate_token_of(&h);
     assert_eq!(renewed, "rg_codex-api_renewed_1");
@@ -505,14 +513,7 @@ async fn a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal() {
         g.drop_answer.insert("lost".into());
         g.expire_on_accept = true;
     }
-    let sent = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "lost"}),
-            "lost",
-        )
+    let sent = socket_send(&h, json!({"to": "alice", "text": "lost"}), "lost")
         .await
         .unwrap();
     assert_eq!(sent["message_id"], "500000000000000002");
@@ -543,8 +544,7 @@ async fn a_lost_acceptance_whose_renewal_fails_stays_in_doubt_and_recovers() {
         g.register_down = true;
     }
     let body = json!({"to": "alice", "text": "lost"});
-    let doubt = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
+    let doubt = socket_send(&h, body.clone(), "lost")
         .await
         .expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
@@ -556,10 +556,7 @@ async fn a_lost_acceptance_whose_renewal_fails_stays_in_doubt_and_recovers() {
     assert_eq!(model.state.lock().unwrap().registers, 0);
     // relaygate accepts the bearer again.
     model.state.lock().unwrap().valid.insert(token);
-    let recovered = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "lost")
-        .await
-        .unwrap();
+    let recovered = socket_send(&h, body, "lost").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000002");
     assert_eq!(
         model.state.lock().unwrap().accepted.len(),
@@ -582,8 +579,7 @@ async fn a_renewed_token_that_cannot_be_bound_is_never_used_to_resend() {
         g.control_down = true;
     }
     let body = json!({"to": "alice", "text": "unbound"});
-    let doubt = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "unbound")
+    let doubt = socket_send(&h, body.clone(), "unbound")
         .await
         .expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
@@ -597,34 +593,18 @@ async fn a_renewed_token_that_cannot_be_bound_is_never_used_to_resend() {
         "the renewal stays pending"
     );
     model.state.lock().unwrap().control_down = false;
-    // The key's operation is old now (a renewal is pending for the actor):
-    // only its original outcome is asked, nothing renewed or resent.
-    let enrolls = requests(&seen, ENROLL, None).len();
-    let doubt = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "unbound")
-        .await
-        .expect_err("in doubt");
-    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
-    assert_eq!(requests(&seen, ENROLL, None).len(), enrolls);
-    assert_eq!(requests(&seen, "/v1/dm", Some("unbound")).len(), 1);
-    // A fresh send completes the pending renewal (binding the new token),
-    // and then the same key sends its frozen request once.
-    let next = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "next"}),
-            "next",
-        )
-        .await
-        .unwrap();
-    assert_eq!(next["message_id"], "500000000000000002");
-    let sent = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "unbound")
-        .await
-        .unwrap();
-    assert_eq!(sent["message_id"], "500000000000000003");
+    // The same key again: its original outcome is asked first (never
+    // accepted), then the actor's own unfinished renewal of the same
+    // incarnation is completed with the new token, and the frozen request
+    // is sent once.
+    let outcomes = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+    let sent = socket_send(&h, body, "unbound").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000002");
+    assert_eq!(
+        requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
+        outcomes + 1,
+        "the original outcome first"
+    );
     let state = sender_state(&private, &agent);
     assert!(state.pending.is_none());
     assert_eq!(state.incarnation.unwrap().id, "si_tls_1");
@@ -650,14 +630,7 @@ async fn a_renewal_that_changes_the_incarnation_is_never_adopted() {
         g.valid.remove(&first);
         g.renew_changes_epoch = true;
     }
-    let doubt = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "epoch"}),
-            "epoch",
-        )
+    let doubt = socket_send(&h, json!({"to": "alice", "text": "epoch"}), "epoch")
         .await
         .expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
@@ -686,18 +659,18 @@ async fn a_storage_fault_after_renewal_keeps_the_operation_in_doubt() {
         }));
     }
     let body = json!({"to": "alice", "text": "jam"});
-    let doubt = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "jam")
+    let doubt = socket_send(&h, body.clone(), "jam")
         .await
         .expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
     assert!(!doubt.message.contains("nothing was sent"));
+    // The registration (and its jam) completed within the send, which
+    // awaited it before admitting again.
+    assert_eq!(model.state.lock().unwrap().registers, 1);
+    assert!(dir.is_file(), "jammed during the send");
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(dir.with_extension("aside"), &dir).unwrap();
-    let recovered = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "jam")
-        .await
-        .unwrap();
+    let recovered = socket_send(&h, body, "jam").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000002");
     assert_eq!(model.state.lock().unwrap().accepted.len(), 2);
     h.stop().await;
@@ -715,8 +688,7 @@ async fn a_forbidden_protected_send_does_not_renew_and_stays_recoverable() {
         .forbid
         .insert("forbidden".into());
     let body = json!({"to": "alice", "text": "forbidden"});
-    let doubt = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "forbidden")
+    let doubt = socket_send(&h, body.clone(), "forbidden")
         .await
         .expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
@@ -727,10 +699,7 @@ async fn a_forbidden_protected_send_does_not_renew_and_stays_recoverable() {
     );
     assert_eq!(requests(&seen, ENROLL, None).len(), 2, "no renewal either");
     model.state.lock().unwrap().forbid.clear();
-    let sent = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "forbidden")
-        .await
-        .unwrap();
+    let sent = socket_send(&h, body, "forbidden").await.unwrap();
     assert_eq!(sent["message_id"], "500000000000000002");
     h.stop().await;
 }
@@ -780,14 +749,7 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
     // Before the send, the journal cannot be read: whether this key was
     // ever sent cannot be told, so no promise that nothing was sent.
     jam(&dir);
-    let unknown = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "unsaved"}),
-            "before-send",
-        )
+    let unknown = socket_send(&h, json!({"to": "alice", "text": "unsaved"}), "before-send")
         .await
         .expect_err("refused");
     unjam(&dir);
@@ -808,14 +770,7 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
         .unwrap()
         .path();
     std::fs::rename(&key_file, key_file.with_extension("aside")).unwrap();
-    let refused = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "fresh"}),
-            "fresh-refused",
-        )
+    let refused = socket_send(&h, json!({"to": "alice", "text": "fresh"}), "fresh-refused")
         .await
         .expect_err("refused");
     std::fs::rename(key_file.with_extension("aside"), &key_file).unwrap();
@@ -833,8 +788,7 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
     // After acceptance: the receipt cannot be recorded.
     *outbox.lock().unwrap() = Some(dir.clone());
     let body = json!({"to": "alice", "text": "accepted"});
-    let doubt = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "after-accept")
+    let doubt = socket_send(&h, body.clone(), "after-accept")
         .await
         .expect_err("in doubt");
     unjam(&dir);
@@ -847,10 +801,7 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
     assert!(!doubt.message.contains("nothing was sent"));
     assert_eq!(dms(), 1);
     // The same key recovers the original message, not a second one.
-    let recovered = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "after-accept")
-        .await
-        .unwrap();
+    let recovered = socket_send(&h, body, "after-accept").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000001");
     h.stop().await;
 }
@@ -889,44 +840,24 @@ fn swap_in_unbound_token(h: &Harness, model: &support::op_sender_tls::GateModel,
 async fn cached_answers_take_no_renewal_and_make_no_request() {
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     model.state.lock().unwrap().stale.insert("refused".into());
-    let accepted = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "a"}),
-            "accepted",
-        )
+    let accepted = socket_send(&h, json!({"to": "alice", "text": "a"}), "accepted")
         .await
         .unwrap();
     assert_eq!(accepted["message_id"], "500000000000000002");
     let refused = json!({"to": "alice", "text": "r"});
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", refused.clone(), "refused")
-                .await
-        ),
+        code(socket_send(&h, refused.clone(), "refused").await),
         (409, "sender_proof_refused".into())
     );
     swap_in_unbound_token(&h, &model, "rg_codex-api_background");
     model.state.lock().unwrap().control_down = true;
     let before = (op_requests(&seen), sender_state(&private, &agent));
-    let again = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "a"}),
-            "accepted",
-        )
+    let again = socket_send(&h, json!({"to": "alice", "text": "a"}), "accepted")
         .await
         .unwrap();
     assert_eq!(again["message_id"], "500000000000000002");
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", refused, "refused")
-                .await
-        ),
+        code(socket_send(&h, refused, "refused").await),
         (409, "sender_proof_refused".into())
     );
     assert_eq!(op_requests(&seen), before.0, "no request");
@@ -947,10 +878,7 @@ async fn a_pending_operation_frozen_at_one_origin_makes_no_request_to_another() 
     model.state.lock().unwrap().forbid.insert("pending".into());
     let body = json!({"to": "alice", "text": "p"});
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "pending")
-                .await
-        ),
+        code(socket_send(&h, body.clone(), "pending").await),
         (504, "send_in_doubt".into())
     );
     let other = Arc::new(support::op_sender_tls::GateModel::default());
@@ -972,10 +900,7 @@ async fn a_pending_operation_frozen_at_one_origin_makes_no_request_to_another() 
         .unwrap();
     let before = (op_requests(&seen), sender_state(&private, &agent));
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body, "pending")
-                .await
-        ),
+        code(socket_send(&h, body, "pending").await),
         (504, "send_in_doubt".into())
     );
     assert!(op_requests(&b.seen) == 0, "nothing to origin B");
@@ -1002,10 +927,7 @@ async fn an_old_operation_after_a_ref_change_is_recovered_by_its_outcome_only() 
     }
     let body = json!({"to": "alice", "text": "old"});
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "old")
-                .await
-        ),
+        code(socket_send(&h, body.clone(), "old").await),
         (504, "send_in_doubt".into())
     );
     super::SenderStates::new(&private)
@@ -1014,10 +936,7 @@ async fn an_old_operation_after_a_ref_change_is_recovered_by_its_outcome_only() 
     swap_in_unbound_token(&h, &model, "rg_codex-api_background");
     model.state.lock().unwrap().control_down = true;
     let enrolls = requests(&seen, ENROLL, None).len();
-    let recovered = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "old")
-        .await
-        .unwrap();
+    let recovered = socket_send(&h, body, "old").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000002");
     assert_eq!(requests(&seen, ENROLL, None).len(), enrolls, "no renewal");
     assert_eq!(requests(&seen, "/v1/dm", Some("old")).len(), 1, "no resend");
@@ -1038,16 +957,12 @@ async fn a_retry_of_a_lost_acceptance_never_promises_nothing_was_sent() {
         g.control_down = true;
     }
     let body = json!({"to": "alice", "text": "lost"});
-    let first = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
+    let first = socket_send(&h, body.clone(), "lost")
         .await
         .expect_err("in doubt");
     assert_eq!((first.status, first.code.as_str()), (504, "send_in_doubt"));
     // Control is still down.
-    let again = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "lost")
-        .await
-        .unwrap();
+    let again = socket_send(&h, body, "lost").await.unwrap();
     assert_eq!(again["message_id"], "500000000000000002");
     assert_eq!(requests(&seen, "/v1/dm", Some("lost")).len(), 1);
     assert_eq!(model.state.lock().unwrap().accepted.len(), 2);
@@ -1069,18 +984,14 @@ async fn an_unreadable_journal_on_a_retry_stays_in_doubt() {
     }
     let body = json!({"to": "alice", "text": "lost"});
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
-                .await
-        ),
+        code(socket_send(&h, body.clone(), "lost").await),
         (504, "send_in_doubt".into())
     );
     let dir = private.join("op-sender-outbox");
     std::fs::rename(&dir, dir.with_extension("aside")).unwrap();
     std::fs::write(&dir, b"not a directory").unwrap();
     let before = op_requests(&seen);
-    let doubt = h
-        .call_with_key(IN_CODEX, "POST", "/send", body.clone(), "lost")
+    let doubt = socket_send(&h, body.clone(), "lost")
         .await
         .expect_err("in doubt");
     std::fs::remove_file(&dir).unwrap();
@@ -1089,10 +1000,7 @@ async fn an_unreadable_journal_on_a_retry_stays_in_doubt() {
     assert!(!doubt.message.contains("nothing was sent"));
     assert_eq!(op_requests(&seen), before, "no request");
     model.state.lock().unwrap().valid.insert(token);
-    let recovered = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "lost")
-        .await
-        .unwrap();
+    let recovered = socket_send(&h, body, "lost").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000002");
     assert_eq!(model.state.lock().unwrap().accepted.len(), 2);
     h.stop().await;
@@ -1111,7 +1019,7 @@ async fn an_ordinary_gate_agent_sends_where_directory_sync_is_unsupported() {
     for key in [None, Some("ordinary-key")] {
         let body = json!({"to": "alice", "text": "ordinary"});
         let sent = match key {
-            Some(key) => h.call_with_key(IN_CODEX, "POST", "/send", body, key).await,
+            Some(key) => socket_send(&h, body, key).await,
             None => h.call(IN_CODEX, "POST", "/send", body).await,
         }
         .unwrap();
@@ -1149,24 +1057,13 @@ async fn protected_and_journaled_sends_fail_closed_where_directory_sync_is_unsup
     model.state.lock().unwrap().forbid.insert("pending".into());
     let body = json!({"to": "alice", "text": "p"});
     assert_eq!(
-        code(
-            h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "pending")
-                .await
-        ),
+        code(socket_send(&h, body.clone(), "pending").await),
         (504, "send_in_doubt".into())
     );
     model.state.lock().unwrap().forbid.clear();
     let _unsupported = super::test_sync::unsupported_under(&private);
     let before = op_requests(&seen);
-    let fresh = h
-        .call_with_key(
-            IN_CODEX,
-            "POST",
-            "/send",
-            json!({"to": "alice", "text": "u"}),
-            "u1",
-        )
-        .await;
+    let fresh = socket_send(&h, json!({"to": "alice", "text": "u"}), "u1").await;
     assert!(fresh.is_err(), "{fresh:?}");
     super::SenderStates::new(&private)
         .set_approved_ref(&agent, None)
@@ -1178,10 +1075,61 @@ async fn protected_and_journaled_sends_fail_closed_where_directory_sync_is_unsup
         .set_approved_ref(&agent, None)
         .unwrap();
     let _unsupported = super::test_sync::unsupported_under(&private);
-    let journaled = h
-        .call_with_key(IN_CODEX, "POST", "/send", body, "pending")
-        .await;
+    let journaled = socket_send(&h, body, "pending").await;
     assert!(journaled.is_err(), "{journaled:?}");
     assert_eq!(op_requests(&seen), before, "no request");
+    h.stop().await;
+}
+
+// The agent's token expired before it was ever bound: relaygate refuses the
+// binding renewal (401). The Gate registration is renewed once, the new
+// token bound, and the message sent; nothing went out on the refused one.
+#[tokio::test]
+async fn a_token_refused_while_binding_renews_the_registration_once() {
+    let (h, model, _, seen, _, _fake) = gate_over_https().await;
+    // A token Core holds but relaygate no longer accepts, never bound.
+    h.core
+        .store
+        .update(|s| {
+            s.tokens.insert(
+                "codex-api".into(),
+                crate::relay::workspace::Secret::new("rg_codex-api_expired"),
+            );
+        })
+        .unwrap();
+    let sent = socket_send(&h, json!({"to": "alice", "text": "x"}), "expired")
+        .await
+        .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000002");
+    assert_eq!(model.state.lock().unwrap().registers, 1);
+    assert_eq!(requests(&seen, "/v1/dm", Some("expired")).len(), 1);
+    assert_eq!(gate_token_of(&h), "rg_codex-api_renewed_1");
+    h.stop().await;
+}
+
+// An invalid protected request is refused before any binding renewal: no
+// lifecycle traffic for a send that could never be made.
+#[tokio::test]
+async fn an_invalid_request_never_renews_a_binding() {
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    swap_in_unbound_token(&h, &model, "rg_codex-api_background");
+    let agent_id = agent.clone();
+    h.core
+        .store
+        .update(move |s| s.record_reply_route(&agent_id, "abc"))
+        .unwrap();
+    let before = (
+        requests(&seen, ENROLL, None).len(),
+        sender_state(&private, &agent),
+    );
+    let refused = socket_send(
+        &h,
+        json!({"to": "alice", "text": "x", "reply_to": "abc"}),
+        "bad",
+    )
+    .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(requests(&seen, ENROLL, None).len(), before.0, "no renewal");
+    assert_eq!(sender_state(&private, &agent), before.1);
     h.stop().await;
 }

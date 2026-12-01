@@ -12,16 +12,29 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-static ROOTS: Mutex<Option<HashMap<String, Arc<rustls::ClientConfig>>>> = Mutex::new(None);
+/// Origin → (the registration that set it, its configuration).
+type Roots = HashMap<String, (u64, Arc<rustls::ClientConfig>)>;
 
-/// Deregisters its origin when dropped.
+static ROOTS: Mutex<Option<Roots>> = Mutex::new(None);
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Deregisters its origin when dropped, unless a later registration for
+/// the same origin replaced it (that one is left alone).
 #[must_use]
-pub struct Registration(String);
+pub struct Registration {
+    origin: String,
+    id: u64,
+}
 
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(roots) = ROOTS.lock().unwrap().as_mut() {
-            roots.remove(&self.0);
+            if roots
+                .get(&self.origin)
+                .is_some_and(|(id, _)| *id == self.id)
+            {
+                roots.remove(&self.origin);
+            }
         }
     }
 }
@@ -41,12 +54,13 @@ pub fn trust(origin: &str, ca_der: &[u8]) -> Registration {
     .with_root_certificates(roots)
     .with_no_client_auth();
     let origin = origin.trim_end_matches('/').to_string();
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ROOTS
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
-        .insert(origin.clone(), Arc::new(config));
-    Registration(origin)
+        .insert(origin.clone(), (id, Arc::new(config)));
+    Registration { origin, id }
 }
 
 /// The test configuration for a client of `base_url`, when its origin is a
@@ -54,5 +68,25 @@ pub fn trust(origin: &str, ca_der: &[u8]) -> Registration {
 pub(crate) fn for_origin(base_url: &str) -> Option<Arc<rustls::ClientConfig>> {
     let url = url::Url::parse(base_url).ok()?;
     let origin = url.origin().ascii_serialization();
-    ROOTS.lock().unwrap().as_ref()?.get(&origin).cloned()
+    ROOTS
+        .lock()
+        .unwrap()
+        .as_ref()?
+        .get(&origin)
+        .map(|(_, config)| config.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_older_registration_never_withdraws_a_newer_one() {
+        let ca: &[u8] = include_bytes!("../../tests/fixtures/op-sender-tls/ca.der");
+        let origin = "https://127.0.0.1:1";
+        let first = super::trust(origin, ca);
+        let second = super::trust(origin, ca);
+        drop(first);
+        assert!(super::for_origin(origin).is_some(), "the newer one stays");
+        drop(second);
+        assert!(super::for_origin(origin).is_none());
+    }
 }
