@@ -1000,6 +1000,151 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn subscription_usage_requires_person_consent_and_respects_a_managed_lock() {
+        use crate::relay::settings_policy::{SettingsPolicy, LOCKED};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = core(temp.path());
+        let on = map(json!({"spawn_share_usage": true}));
+        let off = map(json!({"spawn_share_usage": false}));
+        assert_eq!(core.settings()["spawn_share_usage"], true);
+        apply(&core, &off, "agent").unwrap().1.unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        assert_eq!(
+            apply(&core, &on, "agent").unwrap_err().code,
+            "person_only_setting"
+        );
+        let no_consent: SettingsPolicy = serde_json::from_value(json!({
+            "managed": true,
+            "locked": {"spawn_share_usage": true},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(no_consent)).unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        core.apply_settings_policy(None).unwrap();
+        core.set_settings(&on).unwrap();
+        apply(&core, &off, "agent").unwrap().1.unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        assert_eq!(
+            apply(&core, &on, "agent").unwrap_err().code,
+            "person_only_setting"
+        );
+        core.set_settings(&on).unwrap();
+        let policy: SettingsPolicy = serde_json::from_value(json!({
+            "managed": true,
+            "locked": {"spawn_share_usage": false},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(policy)).unwrap();
+        assert_eq!(core.settings()["spawn_share_usage"], false);
+        assert_eq!(core.set_settings(&on).unwrap_err().message, LOCKED);
+    }
+
+    /// A host's usage source that records each demand it is given.
+    #[derive(Default)]
+    struct RecordedUsage {
+        offered: std::sync::Mutex<Vec<Vec<&'static str>>>,
+    }
+
+    impl RecordedUsage {
+        fn clears(&self) -> usize {
+            self.offered
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|o| o.is_empty())
+                .count()
+        }
+    }
+
+    impl crate::relay::spawn::usage::SubscriptionUsage for RecordedUsage {
+        fn set_offered(&self, harnesses: &[crate::relay::harness::HarnessId]) {
+            let names = harnesses.iter().map(|h| h.name()).collect();
+            self.offered.lock().unwrap().push(names);
+        }
+        fn usage(
+            &self,
+            _harness: crate::relay::harness::HarnessId,
+        ) -> Option<crate::relay::spawn::usage::HarnessUsage> {
+            None
+        }
+    }
+
+    fn core_with_usage(
+        temp: &std::path::Path,
+        usage: std::sync::Arc<RecordedUsage>,
+    ) -> std::sync::Arc<Core> {
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
+            home: temp.into(),
+            app_data_dir: temp.join("app-data"),
+            env: std::collections::BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let plugins = crate::relay::daemon::Plugins {
+            settings: vec![std::sync::Arc::new(Tools::default())],
+            subscription_usage: Some(usage),
+            ..crate::relay::daemon::Plugins::default()
+        };
+        Core::with_plugins(config, plugins).0
+    }
+
+    /// Every way sharing or spawning goes off revokes the host's demand,
+    /// so nothing read before can be published once it comes back on:
+    /// an agent's opt-out, the person's, spawning off, a policy lock, and a
+    /// failed batch put back.
+    #[tokio::test]
+    async fn turning_usage_or_spawning_off_revokes_the_hosts_demand() {
+        use crate::relay::settings_policy::SettingsPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let usage = std::sync::Arc::new(RecordedUsage::default());
+        let core = core_with_usage(temp.path(), usage.clone());
+        let on = map(json!({"spawn_share_usage": true}));
+        let off = map(json!({"spawn_share_usage": false}));
+
+        apply(&core, &off, "agent").unwrap().1.unwrap();
+        assert_eq!(usage.clears(), 1, "an agent turning sharing off");
+        core.set_settings(&on).unwrap();
+        assert_eq!(usage.clears(), 2, "turning it back on starts from empty");
+        core.set_settings(&off).unwrap();
+        assert_eq!(usage.clears(), 3, "the person turning it off");
+        core.set_settings(&on).unwrap();
+        let clears = usage.clears();
+        core.set_settings(&map(json!({"auto_join_general": true})))
+            .unwrap();
+        assert_eq!(
+            usage.clears(),
+            clears,
+            "an unrelated setting leaves demand alone"
+        );
+        core.set_settings(&map(json!({"accept_spawns": false})))
+            .unwrap();
+        assert_eq!(usage.clears(), clears + 1, "spawning off");
+
+        let locked: SettingsPolicy = serde_json::from_value(json!({
+            "managed": true,
+            "locked": {"spawn_share_usage": false},
+        }))
+        .unwrap();
+        let before = usage.clears();
+        core.apply_settings_policy(Some(locked)).unwrap();
+        assert!(usage.clears() > before, "a policy that locks sharing");
+        core.apply_settings_policy(None).unwrap();
+
+        let write = core
+            .save_store_settings(&on)
+            .unwrap()
+            .expect("the store was written");
+        let before = usage.clears();
+        core.restore_store_settings(&on, &write).unwrap();
+        assert!(usage.clears() > before, "a failed batch put back");
+    }
+
     /// The organization's locks are written once and refused to the app
     /// and to agents alike; its defaults stay the person's to change.
     #[tokio::test]

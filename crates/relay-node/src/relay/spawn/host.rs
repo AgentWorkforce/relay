@@ -186,6 +186,7 @@ impl Core {
                 return;
             }
         }
+        self.clear_subscription_usage();
         if let Some(node) = running.take() {
             node.stop().await;
         }
@@ -213,6 +214,7 @@ impl Core {
     }
 
     pub(crate) async fn stop_spawn_node(&self) {
+        self.clear_subscription_usage();
         if let Some(node) = self.spawn_node.lock().await.take() {
             node.stop().await;
         }
@@ -258,14 +260,32 @@ impl Core {
         let Some(source) = &self.plugins.subscription_usage else {
             return Default::default();
         };
-        harnesses
-            .iter()
-            .filter_map(|harness| {
-                source
-                    .usage(*harness)
-                    .map(|usage| (harness.name(), usage.to_json(now)))
-            })
-            .collect()
+        self.store.read(|store| {
+            let settings = super::settings::SpawnSettings::of(store);
+            let offered: Vec<_> = harnesses
+                .iter()
+                .copied()
+                .filter(|id| {
+                    settings.accept
+                        && settings.share_usage
+                        && settings.billing(*id) != super::wire::Billing::Api
+                })
+                .collect();
+            source.set_offered(&offered);
+            offered
+                .into_iter()
+                .filter_map(|harness| {
+                    let usage = source.usage(harness)?.to_json(now)?;
+                    Some((harness.name(), usage))
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn clear_subscription_usage(&self) {
+        if let Some(source) = &self.plugins.subscription_usage {
+            source.set_offered(&[]);
+        }
     }
 
     /// What the node says about itself now: the configured facts, and the
@@ -341,12 +361,7 @@ impl Core {
                 resources: resources::sample(),
                 agents,
                 reclaimed,
-                // `spawn_share_usage` off: no reading is asked for or sent.
-                usage: if settings.share_usage {
-                    self.subscription_usage(harnesses, now)
-                } else {
-                    Default::default()
-                },
+                usage: self.subscription_usage(harnesses, now),
             },
         }
     }
@@ -425,6 +440,9 @@ impl NodeHost for CoreHost {
             return;
         };
         let state = status.state;
+        if state != SpawnState::Live {
+            core.clear_subscription_usage();
+        }
         {
             let ledger = core.ledger();
             let mut ledger = ledger.lock();
