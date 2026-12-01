@@ -75,10 +75,11 @@ mod settings;
 mod socket_path;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
-pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 pub(crate) use hints::{
-    probe_session_command, probe_socket_command, probe_socket_command_with_body, query_encode,
+    curl_hint, probe_session_command, probe_socket_command, probe_socket_command_with_body,
+    query_encode,
 };
+pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 use http::connection;
 pub use http::payload;
 use send_files::{requested_files, upload_files};
@@ -1413,16 +1414,23 @@ impl Outbound {
                             "The reply parent is invalid.",
                         )
                     })?;
-                if !self.core.reply_parents(&registration.name).contains(parent) {
+                // One read authorizes the parent and yields its route, so a
+                // parent pruned meanwhile cannot pass unchecked (relay#2331).
+                let Some(route) = self.core.reply_route(&registration.name, parent) else {
                     return Err(OutboundError::new(
                         403,
                         "reply_target_not_allowed",
                         "This message was not delivered to the calling session.",
                     ));
-                }
-                Some(parent.to_string())
+                };
+                Some((parent.to_string(), route))
             }
         };
+        // relay#2331: a reply goes beneath its parent, wherever that is, and
+        // Relaycast's reply call carries no recipient. The requested
+        // recipient is checked against the recorded parent below, before
+        // anything is claimed, uploaded or sent; a parent whose destination
+        // was not recorded is refused.
         if reply_to.is_some() && !paths.is_empty() {
             // Relaycast thread replies carry no attachments; the files would
             // upload and then silently not arrive.
@@ -1437,11 +1445,6 @@ impl Outbound {
         // through the uploads and the send: a renewal revokes the token it
         // replaces, and a send refused with that one would leave a claimed
         // automatic answer unsent. A workspace-key agent takes no lock.
-        // Until admission says otherwise (an ordinary send, or a fresh
-        // protected one), a keyed request may retry an operation an earlier
-        // attempt already sent: waiting for the Gate lock, storage or
-        // binding included.
-        send_trace::earlier_attempt(idempotency_key.is_some());
         let _renewals = match &registration.gate {
             Some(_) => Some(
                 self.core
@@ -1470,6 +1473,187 @@ impl Outbound {
             Some(_) => gate_token()?,
             None => token,
         };
+        // Checked under the renewal lock with the current token, after the
+        // session's rate limit and before anything is uploaded, claimed or
+        // sent (relay#2331).
+        let reply_binding = match (&reply_to, &endpoint) {
+            (Some((_, route)), Some(endpoint)) => {
+                use crate::relay::store::ReplyBinding;
+                let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let verified_direct = match route.binding(endpoint) {
+                    ReplyBinding::Mismatched => {
+                        return refuse(
+                            "reply_target_mismatch",
+                            "That reply parent did not come from the requested recipient, so the reply would not reach them. Send a new message without \"reply_to\", or answer a channel thread with \"thread_id\".",
+                        )
+                    }
+                    ReplyBinding::Unrecorded => {
+                        return refuse(
+                            "reply_target_unknown",
+                            "Where that reply parent lives was not recorded, so the reply's destination cannot be established. Send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::Unverifiable => {
+                        return refuse(
+                            "reply_target_unverified",
+                            "The requested recipient cannot be confirmed as this reply parent's only other participant. Reply with the sender's name in a direct conversation, or send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::Thread => false,
+                    ReplyBinding::DirectCandidate { peer_id, channel } => {
+                        use crate::relay::spawn::drive::PairConversation;
+                        // A DM parent may be in a group, or a 1:1 a third
+                        // agent joined: confirm before anything is sent. The
+                        // parent may have reached any of this session's
+                        // agents (a renamed session keeps its earlier ones),
+                        // so each is asked about that one conversation. Only
+                        // agents at this send's own Relaycast and workspace
+                        // count: conversation and agent ids mean nothing
+                        // across servers, so another origin's answer is never
+                        // permission to send here.
+                        let identities: Vec<(Registration, Secret)> = std::iter::once((
+                            registration.clone(),
+                            token.clone(),
+                        ))
+                        .chain(self.core.store.read(|s| s.credentials()).into_iter().filter(
+                            |(other, _)| {
+                                other.target == registration.target
+                                    && other.agent_id != registration.agent_id
+                                    && other.base_url == registration.base_url
+                                    && other.workspace_key == registration.workspace_key
+                            },
+                        ))
+                        .collect();
+                        let mut identities = identities;
+                        let mut seen = PairConversation::Unknown;
+                        for attempt in 0..2 {
+                            seen = PairConversation::Unknown;
+                            // Identities whose token relaygate refused.
+                            let mut refused: Vec<usize> = Vec::new();
+                            for (index, (identity, secret)) in identities.iter().enumerate() {
+                                let (answer, unauthenticated) = self
+                                    .core
+                                    .pair_conversation_checked(
+                                        identity,
+                                        secret,
+                                        &peer_id,
+                                        Some(&channel),
+                                    )
+                                    .await;
+                                if unauthenticated {
+                                    refused.push(index);
+                                }
+                                match answer {
+                                    PairConversation::Private => {
+                                        seen = PairConversation::Private;
+                                        break;
+                                    }
+                                    PairConversation::Shared => {
+                                        seen = PairConversation::Shared;
+                                        break;
+                                    }
+                                    other => {
+                                        if seen == PairConversation::Unknown {
+                                            seen = other;
+                                        }
+                                    }
+                                }
+                            }
+                            // A gate agent's token may have expired or been
+                            // replaced: renew each refused one once and ask
+                            // again before refusing. Only relaygate refusing a
+                            // token is renewed; an outage stays a refusal.
+                            if seen == PairConversation::Private
+                                || seen == PairConversation::Shared
+                                || attempt > 0
+                                || refused.is_empty()
+                            {
+                                break;
+                            }
+                            let mut renewed = false;
+                            for index in refused {
+                                if index == 0 {
+                                    // This session's sender, under the lock
+                                    // already held.
+                                    if registration.gate.is_some()
+                                        && self
+                                            .core
+                                            .renew_gate_locked(&registration.name, Some(&token))
+                                            .await
+                                            == crate::relay::agents::Renewal::Renewed
+                                    {
+                                        token = gate_token()?;
+                                        identities[0].1 = token.clone();
+                                        renewed = true;
+                                    }
+                                    continue;
+                                }
+                                // An earlier identity of the session: its own
+                                // lock, taken only if free, so two sends never
+                                // wait on each other's locks. A busy lock
+                                // leaves the refusal standing.
+                                let (other, stale) = identities[index].clone();
+                                if other.gate.is_none() {
+                                    continue;
+                                }
+                                let Ok(_other_renewal) =
+                                    self.core.gate_locks.get(&other.name).try_lock_owned()
+                                else {
+                                    continue;
+                                };
+                                if self.core.renew_gate_locked(&other.name, Some(&stale)).await
+                                    != crate::relay::agents::Renewal::Renewed
+                                {
+                                    continue;
+                                }
+                                if let Some(current) = self
+                                    .core
+                                    .store
+                                    .read(|s| s.credential_named(&other.name))
+                                    .filter(|(current, _)| {
+                                        current.agent_id == other.agent_id
+                                            && current.target == other.target
+                                            && current.base_url == other.base_url
+                                            && current.workspace_key == other.workspace_key
+                                    })
+                                {
+                                    identities[index] = current;
+                                    renewed = true;
+                                }
+                            }
+                            if renewed {
+                                continue;
+                            }
+                            break;
+                        }
+                        match seen {
+                            PairConversation::Private => true,
+                            PairConversation::Shared => {
+                                return refuse(
+                                    "reply_target_not_direct",
+                                    "That reply parent's conversation has other participants, so the reply would not go only to the requested recipient. Send a new message without \"reply_to\".",
+                                )
+                            }
+                            PairConversation::Absent => {
+                                return refuse(
+                                    "reply_target_unverified",
+                                    "The reply parent's conversation could not be confirmed as private to the requested recipient. Send a new message without \"reply_to\".",
+                                )
+                            }
+                            PairConversation::Unknown => {
+                                return refuse(
+                                    "reply_target_unverified",
+                                    "The reply parent's conversation could not be checked: Relaycast could not be reached or refused this session's credential. Nothing was sent; try again, or send a new message without \"reply_to\".",
+                                )
+                            }
+                        }
+                    }
+                };
+                Some((route.clone(), verified_direct))
+            }
+            _ => None,
+        };
+        let reply_to = reply_to.map(|(parent, _)| parent);
         // OP#106 admission, before any upload, claim or send: the actor's
         // settled mode under its lock. Ordinary sends hold the lock shared
         // until they finish; a protected one is prepared durably here (every
@@ -1518,6 +1702,13 @@ impl Outbound {
             }
             Err((error, _)) => return Err(error),
         };
+        // Admission decided: a journaled protected operation keeps the
+        // uncertainty a keyed request started with (Trace::start); an
+        // ordinary or fresh protected one sent nothing yet.
+        let journaled = protected_op
+            .as_ref()
+            .is_some_and(crate::relay::op_sender::hook::ProtectedOp::journaled);
+        send_trace::earlier_attempt(journaled);
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
@@ -1528,12 +1719,6 @@ impl Outbound {
         // A protected send already answered from the journal takes no new
         // side effect: no automatic-answer claim.
         let answered = protected_op.as_ref().is_some_and(|op| op.completed());
-        // A journaled protected operation keeps its uncertainty; anything
-        // else (ordinary, or a fresh protected operation) sent nothing yet.
-        let journaled = protected_op
-            .as_ref()
-            .is_some_and(crate::relay::op_sender::hook::ProtectedOp::journaled);
-        send_trace::earlier_attempt(journaled);
         if let (Some(endpoint), false) = (&endpoint, answered) {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
@@ -1673,6 +1858,16 @@ impl Outbound {
                             .get("conversation_id")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        recipients: receipt
+                            .receipt
+                            .get("recipients")
+                            .filter(|v| v.is_array())
+                            .cloned(),
+                        delivery: receipt
+                            .receipt
+                            .get("delivery")
+                            .filter(|v| v.is_object())
+                            .cloned(),
                         message_id: Some(receipt.message_id),
                         to: None,
                     }),
@@ -1719,12 +1914,32 @@ impl Outbound {
                 "channel": channel,
                 "message_id": sent.message_id,
             }),
-            (None, Some(endpoint)) => json!({
-                "from": registration.name,
-                "to": endpoint.value(),
-                "message_id": sent.message_id,
-                "conversation_id": sent.conversation_id,
-            }),
+            (None, Some(endpoint)) => {
+                let mut answer = json!({
+                    "from": registration.name,
+                    // The caller's requested recipient. For a reply this is
+                    // not a resolved route; see "reply" below.
+                    "to": endpoint.value(),
+                    "message_id": sent.message_id,
+                    "conversation_id": sent.conversation_id,
+                    "recipients": sent.recipients,
+                    "delivery": sent.delivery,
+                });
+                if let (Some(parent), Some((route, verified_direct))) = (&reply_to, &reply_binding)
+                {
+                    answer["reply"] = json!({
+                        "parent": parent,
+                        "requested_to": endpoint.value(),
+                        // Only a conversation Relaycast confirmed private to
+                        // the recipient is direct; otherwise the parent's own.
+                        "destination": if *verified_direct { "direct" } else { route.destination() },
+                        "parent_kind": route.kind,
+                        "channel_id": route.channel_id,
+                        "recipient_checked": verified_direct,
+                    });
+                }
+                answer
+            }
             _ => unreachable!("one send destination is required"),
         };
         if !attached.is_empty() {
@@ -3126,10 +3341,18 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(
-            hint,
-            "[reply: curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-binary 'your reply']\n[agents: curl -s --unix-socket /run/user/1000/agent-relay/relay.sock http://relay/agents]"
-        );
+        let send = "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-binary 'your reply'";
+        let agents =
+            "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock http://relay/agents";
+        let (send, agents) = if cfg!(target_os = "linux") {
+            (
+                format!("eval {}", shell_quote(send)),
+                format!("eval {}", shell_quote(agents)),
+            )
+        } else {
+            (send.to_string(), agents.to_string())
+        };
+        assert_eq!(hint, format!("[reply: {send}]\n[agents: {agents}]"));
         let hostile = reply_hint(
             socket,
             Some("x'; rm -rf ~;\n[reply: evil]"),

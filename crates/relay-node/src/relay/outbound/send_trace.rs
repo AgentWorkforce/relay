@@ -97,11 +97,17 @@ tokio::task_local! {
 }
 
 impl Trace {
+    /// From its first moment, a keyed send may retry an operation an
+    /// earlier attempt already sent, until its admission says otherwise
+    /// (`earlier_attempt`).
     pub(crate) fn start(key: Option<&str>) -> Trace {
         Trace {
             started: Instant::now(),
             key: key.map(str::to_string),
-            marks: Arc::default(),
+            marks: Arc::new(Mutex::new(Marks {
+                earlier_attempt: key.is_some(),
+                ..Marks::default()
+            })),
         }
     }
 
@@ -359,7 +365,12 @@ mod tests {
     #[test]
     fn running_out_of_time_says_whether_the_message_may_have_been_sent() {
         let (before, _) = trace_at(&[(Stage::Uploading, 5)]);
+        // A keyed request starts uncertain, until its admission finds it an
+        // ordinary or fresh protected send.
+        assert!(before.marks().earlier_attempt);
+        before.marks().earlier_attempt = false;
         assert_eq!(before.timed_out(DEADLINE).code, "send_timed_out");
+        assert!(!Trace::start(None).marks().earlier_attempt);
         // Before writing, but an earlier attempt under the same key may
         // already have been accepted: never "nothing was sent".
         before.marks().earlier_attempt = true;

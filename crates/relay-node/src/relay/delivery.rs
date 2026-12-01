@@ -1275,6 +1275,14 @@ impl Core {
         let Some((registration, _)) = self.agent_credential(agent) else {
             return Ok(());
         };
+        // Tests only: this core's claim saves fail, as a full disk would.
+        #[cfg(test)]
+        if claim_save_failures::armed(&self.store.path()) {
+            return Err(RpcError::new(
+                crate::relay::protocol::ErrorKind::StoreFailed,
+                "Could not save reply state, so nothing was sent. (injected)",
+            ));
+        }
         // Read in the same change as the claim: during a rename the old
         // name still sends, but its answers are already the new agent's.
         self.store
@@ -1300,6 +1308,17 @@ impl Core {
                 .read(|s| s.reply_routes_for(&s.reply_owner(&registration).agent_id)),
             None => Default::default(),
         }
+    }
+
+    /// The recorded route for one parent `agent` may answer (relay#2331).
+    pub fn reply_route(
+        &self,
+        agent: &str,
+        parent: &str,
+    ) -> Option<crate::relay::store::ReplyRoute> {
+        let (registration, _) = self.agent_credential(agent)?;
+        self.store
+            .read(|s| s.reply_route(&s.reply_owner(&registration).agent_id, parent))
     }
 
     /// Whether the session sent `delivery` itself, as its name or its alias.
@@ -2546,5 +2565,26 @@ impl Core {
             detail,
             settlement: None,
         });
+    }
+}
+
+/// Tests only: make one core's (by store path) reply-claim saves fail.
+#[cfg(test)]
+pub(crate) mod claim_save_failures {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ARMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(store: &Path, on: bool) {
+        let mut armed = ARMED.lock().unwrap();
+        armed.retain(|p| p != store);
+        if on {
+            armed.push(store.to_path_buf());
+        }
+    }
+
+    pub(super) fn armed(store: &Path) -> bool {
+        ARMED.lock().unwrap().iter().any(|p| p == store)
     }
 }

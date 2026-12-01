@@ -465,6 +465,15 @@ impl FakeRelaycast {
         self.queue(recipient, "dm", None, sender, text)
     }
 
+    /// [`FakeRelaycast::send_dm`] carrying its 1:1 conversation's channel
+    /// (`dmch_<key>` for conversation `dm_<key>`), as Relaycast's queue does:
+    /// what a reply beneath it is checked against (relay#2331).
+    pub fn send_private_dm(&self, sender: &str, recipient: &str, text: &str) -> (String, String) {
+        let conversation = conversation_id(sender, recipient);
+        let channel = format!("dmch_{}", &conversation["dm_".len()..]);
+        self.queue(recipient, "dm", Some(&channel), sender, text)
+    }
+
     /// Queues DMs from `sender` to `recipient` together, so no fetch sees
     /// only some of them; returns each `(delivery id, message id)` in order.
     pub fn send_dms(&self, sender: &str, recipient: &str, texts: &[&str]) -> Vec<(String, String)> {
@@ -783,6 +792,13 @@ impl FakeRelaycast {
     /// answer was lost on the way back.
     pub fn lose_gate_register_replies(&self, lose: bool) {
         self.shared.lock().unwrap().world.gate.lose_register_replies = lose;
+    }
+
+    /// Invalidates the old fixture token without changing the agent's identity.
+    pub fn expire_agent_token(&self, name: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        let agent = shared.world.agents.get_mut(name).unwrap();
+        agent.token.push_str("-rotated");
     }
 
     /// Expires `name`'s current `rg_` token now, as if its lifetime ran out.
@@ -1874,6 +1890,27 @@ fn route(
                     "status": file.status, "download_url": blob_url(&shared.base_url, &file.id)})),
                 None => error(404, "file_not_found"),
             }
+        }
+        ("GET", ["v1", "messages", id, "deliveries"]) => {
+            let Some(sender) = caller else {
+                return error(401, "unauthorized");
+            };
+            let Some(message) = world
+                .messages
+                .iter()
+                .find(|m| m.id == *id && m.sender == sender.name)
+            else {
+                return error(404, "message_not_found");
+            };
+            let deliveries: Vec<_> = world
+                .deliveries
+                .get(&message.recipient)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.item["message_id"].as_str() == Some(*id))
+                .map(|d| json!({"id": d.item["id"], "state": d.state}))
+                .collect();
+            ok(json!({"message_id": id, "deliveries": deliveries}))
         }
         ("GET", ["v1", "messages", id]) => match world.messages.iter().find(|m| m.id == *id) {
             Some(message) => ok(message_json(world, message, true)),

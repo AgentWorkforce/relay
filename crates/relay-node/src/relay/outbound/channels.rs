@@ -15,7 +15,7 @@
 //! as a direct-message `reply_to` is.
 
 use super::{
-    payload, probe_socket_command, query_encode, shell_quote, Outbound, OutboundError, Purpose,
+    curl_hint, payload, probe_socket_command, query_encode, Outbound, OutboundError, Purpose,
     Request,
 };
 use crate::relay::client;
@@ -253,6 +253,8 @@ impl Outbound {
                         "This agent sends only protected direct messages and replies: no channel posts or channel-thread replies.",
                     ));
                 }
+                // An ordinary channel reply: no earlier protected attempt.
+                super::send_trace::earlier_attempt(false);
                 Some(admission)
             }
             None => None,
@@ -515,13 +517,7 @@ pub fn socket_command(
     if let Some(body) = body {
         parts.extend(["--data-binary", body]);
     }
-    Some(
-        parts
-            .iter()
-            .map(|part| shell_quote(part))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(curl_hint(&parts, kind))
 }
 
 /// The reply route a channel post opens: its thread, in its channel. A
@@ -738,17 +734,28 @@ mod tests {
         let socket = PathBuf::from("/run/user/1000/agent-relay/relay.sock");
         let reply =
             channel_reply_command(&socket, "swarm", "123", SessionKind::Codex, false).unwrap();
+        let command = |line: &str| {
+            if cfg!(target_os = "linux") {
+                format!("eval {}", super::super::shell_quote(line))
+            } else {
+                line.to_string()
+            }
+        };
         assert_eq!(
             reply,
-            "curl -s -X POST --unix-socket /run/user/1000/agent-relay/relay.sock \
-             'http://relay/send?channel=swarm&thread_id=123' --data-binary 'your reply'"
+            command(
+                "curl -s -X POST --unix-socket /run/user/1000/agent-relay/relay.sock \
+                     'http://relay/send?channel=swarm&thread_id=123' --data-binary 'your reply'"
+            )
         );
         let leave =
             channel_subscription_command(&socket, "a b", false, SessionKind::Codex, false).unwrap();
         assert_eq!(
             leave,
-            "curl -s -X DELETE --unix-socket /run/user/1000/agent-relay/relay.sock \
-             'http://relay/channels/subscribe?channel=a%20b'"
+            command(
+                "curl -s -X DELETE --unix-socket /run/user/1000/agent-relay/relay.sock \
+                     'http://relay/channels/subscribe?channel=a%20b'"
+            )
         );
     }
 

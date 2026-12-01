@@ -54,6 +54,20 @@ async fn socket_send(h: &Harness, body: Value, key: &str) -> Result<Value, Outbo
     })
 }
 
+/// A delivered thread reply from `peer` to `agent` as a reply parent: the
+/// route relay#2331 binding needs (a thread parent, no conversation check).
+fn record_thread_route(s: &mut crate::relay::store::Store, agent: &str, parent: &str, peer: &str) {
+    let routes = s.reply_routes.get_or_insert_with(Vec::new);
+    routes.retain(|r| !(r.agent_id == agent && r.message_id == parent));
+    routes.push(crate::relay::store::ReplyRoute {
+        agent_id: agent.into(),
+        message_id: parent.into(),
+        peer_name: Some(peer.into()),
+        kind: Some("thread-reply".into()),
+        ..Default::default()
+    });
+}
+
 // MARK: Test trust isolation
 
 fn challenge(url: &str) -> Result<super::Challenge, super::TransportError> {
@@ -280,7 +294,7 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
         h.core
             .store
             .update(move |s| {
-                s.record_reply_route(&r.agent_id, "888");
+                record_thread_route(s, &r.agent_id, "888", "alice");
                 let replies = s.replies.get_or_insert_with(Vec::new);
                 replies.retain(|x| x.message_id != "888");
                 replies.push(r);
@@ -1116,7 +1130,7 @@ async fn an_invalid_request_never_renews_a_binding() {
     let agent_id = agent.clone();
     h.core
         .store
-        .update(move |s| s.record_reply_route(&agent_id, "abc"))
+        .update(move |s| record_thread_route(s, &agent_id, "abc", "alice"))
         .unwrap();
     let before = (
         requests(&seen, ENROLL, None).len(),
@@ -1163,21 +1177,17 @@ async fn one_send_renews_the_gate_registration_at_most_once() {
 // its earlier attempt was accepted (answer lost, outcome unknown), so in
 // doubt with same-key recovery, never "nothing was sent"; then the same key
 // recovers the original message.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
+    use crate::relay::delivery::claim_save_failures;
     use crate::relay::store::{Destination, Reply};
-    use std::os::unix::fs::PermissionsExt as _;
     use support::op_sender_tls as tls;
-    if nix::unistd::geteuid().is_root() {
-        return; // A read-only directory does not stop root.
-    }
     // The Engine accepts the reply once (one id per key), but the first
     // answer is lost and the outcome stays unknown until `known`.
     let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let accepted: Arc<Mutex<Option<String>>> = Arc::default();
     let (k, acc) = (known.clone(), accepted.clone());
-    let (h, agent_id, private, seen, _fake) = opted_in_over_https(
+    let (h, agent_id, _private, seen, _fake) = opted_in_over_https(
         false,
         Box::new(move |r| match r.path.as_str() {
             "/v1/messages/888/replies" => {
@@ -1209,7 +1219,7 @@ async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
         h.core
             .store
             .update(move |s| {
-                s.record_reply_route(&agent, "888");
+                record_thread_route(s, &agent, "888", "alice");
                 let replies = s.replies.get_or_insert_with(Vec::new);
                 replies.retain(|x| x.message_id != "888");
                 replies.push(Reply {
@@ -1235,13 +1245,13 @@ async fn a_journaled_retry_whose_claim_cannot_be_saved_stays_in_doubt() {
         accepted.lock().unwrap().is_some(),
         "the first attempt was accepted"
     );
-    // Retry: the eligible answer is unclaimed again, and the store cannot
-    // be saved (its directory read-only; the OP journal is its own).
+    // Retry: the eligible answer is unclaimed again, and this core's claim
+    // save fails (a test hook, deterministic for any user, root included).
     seed();
     let attempts = requests(&seen, "/v1/messages/888/replies", None).len();
-    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o500)).unwrap();
+    claim_save_failures::arm(&h.core.store.path(), true);
     let doubt = socket_send(&h, body.clone(), "pending-reply").await;
-    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    claim_save_failures::arm(&h.core.store.path(), false);
     let doubt = doubt.expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
     assert!(
@@ -1312,6 +1322,75 @@ async fn a_pending_retry_that_times_out_before_writing_stays_in_doubt() {
     let recovered = socket_send(&h, body, "slow").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000002");
     assert_eq!(model.state.lock().unwrap().accepted.len(), 2, "one message");
+    h.stop().await;
+}
+
+// The same pending retry, but out of time while the caller is still being
+// identified (before any admission): a keyed request is uncertain from its
+// first moment, so in doubt, never "nothing was sent".
+#[tokio::test]
+async fn a_pending_retry_that_times_out_while_identified_stays_in_doubt() {
+    let (h, model, _, _, _, _fake) = gate_over_https().await;
+    let token = gate_token_of(&h);
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("slow-id".into());
+        g.expire_on_accept = true;
+        g.register_down = true;
+    }
+    let body = json!({"to": "alice", "text": "slow-id"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "slow-id").await),
+        (504, "send_in_doubt".into())
+    );
+    crate::relay::outbound::send_trace::set_test_deadline("slow-id", Duration::from_millis(300));
+    *h.sessions.15.lock().unwrap() = Duration::from_millis(900);
+    let doubt = socket_send(&h, body.clone(), "slow-id").await;
+    *h.sessions.15.lock().unwrap() = Duration::ZERO;
+    let doubt = doubt.expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        !doubt.message.contains("nothing was sent"),
+        "{}",
+        doubt.message
+    );
+    crate::relay::outbound::send_trace::set_test_deadline("slow-id", Duration::from_secs(45));
+    model.state.lock().unwrap().valid.insert(token);
+    let recovered = socket_send(&h, body, "slow-id").await.unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000002");
+    h.stop().await;
+}
+
+// An ordinary (not opted-in) keyed send whose upload stalls past its
+// deadline: admission ruled out any protected operation, so it keeps the
+// definite answer that nothing was sent.
+#[tokio::test]
+async fn an_ordinary_keyed_send_stalled_uploading_says_nothing_was_sent() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let dir = sendable_dir();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, b"hi").unwrap();
+    let release = h.fake.hold("POST /v1/files/upload");
+    crate::relay::outbound::send_trace::set_test_deadline(
+        "ordinary-upload",
+        Duration::from_millis(400),
+    );
+    let result = socket_send(
+        &h,
+        json!({"to": "alice", "text": "x", "files": [file.to_str().unwrap()]}),
+        "ordinary-upload",
+    )
+    .await;
+    let _ = release.send(true);
+    let error = result.expect_err("timed out");
+    assert_eq!((error.status, error.code.as_str()), (504, "send_timed_out"));
+    assert!(
+        error.message.contains("nothing was sent"),
+        "{}",
+        error.message
+    );
     h.stop().await;
 }
 
@@ -1663,7 +1742,9 @@ async fn actual_gate_engine_external_bridge() {
         h.core
             .store
             .update(move |st| {
-                st.record_reply_route(&agent, &parent);
+                // Test-owned seed: a thread route naming the recipient (an actual
+                // DM route would need the parent's conversation and peer ids).
+                record_thread_route(st, &agent, &parent, &recipient);
                 let replies = st.replies.get_or_insert_with(Vec::new);
                 replies.retain(|x| x.message_id != parent);
                 replies.push(Reply {

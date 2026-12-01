@@ -80,6 +80,42 @@ impl Outbound {
         query: &[(String, String)],
     ) -> Result<Value, OutboundError> {
         let (session, registration, token) = self.authorize(pid, uid).await?;
+        if let Some((_, message_id)) = query.iter().find(|(key, _)| key == "sent_message_id") {
+            if !crate::relay::delivery::policy::is_plain_id(message_id) {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_message_id",
+                    "Use a sent message ID.",
+                ));
+            }
+            let path = format!("/v1/messages/{message_id}/deliveries");
+            let aliases = registration.alias_credential().into_iter();
+            let retired = registration.retired_credentials();
+            let original = std::iter::once((registration.clone(), token));
+            let credentials = aliases.chain(original).chain(retired);
+            let mut not_found = None;
+            let mut auth_rejected = None;
+            for (sender, token) in credentials {
+                let http = crate::relay::sdk_gaps::http(&sender.base_url, &token)
+                    .map_err(|error| OutboundError::relaycast(&error))?;
+                match http.get(&path, None, None).await {
+                    Ok(snapshot) => return Ok(snapshot),
+                    Err(error) if error.is_auth_rejection() => {
+                        auth_rejected.get_or_insert_with(|| OutboundError::relaycast(&error));
+                    }
+                    Err(error) => {
+                        let error = OutboundError::relaycast(&error);
+                        if error.status != 404 {
+                            return Err(error);
+                        }
+                        not_found.get_or_insert(error);
+                    }
+                }
+            }
+            return Err(not_found
+                .or(auth_rejected)
+                .expect("the original credential is always tried"));
+        }
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir);
         let record = message_pointer::lookup(&kept, &session.target.key(), query, now_ms())
             .map_err(|(status, code, message)| OutboundError::new(status, code, message))?;

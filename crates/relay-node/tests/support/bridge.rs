@@ -131,6 +131,9 @@ pub struct FakeSessions(
     pub Mutex<HashMap<i32, Vec<DiscoveredSession>>>,
     /// The live route binding a registration of each target is pinned to.
     pub Mutex<HashMap<Target, String>>,
+    /// How long identifying a caller takes (a slow kernel or blocking-pool
+    /// wait).
+    pub Mutex<Duration>,
 );
 
 pub struct CopilotReceiptGate {
@@ -150,6 +153,7 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -264,6 +268,10 @@ impl SessionDirectory for FakeSessions {
     }
 
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        let delay = *self.15.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         if let Some(file) = self.3.lock().unwrap().get(&pid) {
             return Err(CallerMiss::Unreadable(file.clone()));
         }
