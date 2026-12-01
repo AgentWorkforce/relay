@@ -1,18 +1,25 @@
 //! The opt-in hook from the session socket's `/send` into protected sends.
 //!
-//! An actor is opted in exactly when an operator has set its approved
-//! enrollment ref (`SenderStates::set_approved_ref`). Then every DM and
-//! DM-thread reply it sends goes through the journal as a protected send,
-//! and nothing else is allowed: no unsigned fallback, no attachments, no
-//! channel posts, no owner-approval messages. Actors without a ref are
-//! untouched and keep ordinary messaging.
+//! Every `/send` first takes an admission under the actor's lock, after
+//! settling its OP state, keys and journal. An actor is in protected mode
+//! when an operator has set its approved enrollment ref, or when the
+//! caller's Idempotency-Key already names a journaled protected operation
+//! (which stays protected even after an opt-out; opting out only affects
+//! new operations). Ordinary sends hold the lock shared, so an opt-in cannot
+//! interleave with them; a protected operation holds it exclusively from
+//! admission through dispatch.
+//!
+//! In protected mode only DMs and DM-thread replies with a caller-supplied
+//! Idempotency-Key are allowed; channel posts, channel-thread replies, files
+//! and owner approvals are refused, and nothing ever falls back to an
+//! unsigned send.
 
-use super::enrollment::SenderStates;
+use super::enrollment::{ActorLock, EnrollError, SenderStates};
 use super::http::{Client, Receipt, SendError};
-use super::journal::Outbox;
+use super::journal::{Outbox, Prepared};
 use super::KeyStore;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What a session asked to send, as the protected path needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,16 +30,6 @@ pub enum Target<'a> {
     Address(&'a str),
     /// A reply beneath an original message.
     Reply(&'a str),
-}
-
-/// Whether `agent` (Core-local id) is opted in to protected sending.
-/// Unreadable state counts as opted in: it must fail closed, never fall
-/// back to an unsigned send.
-pub fn opted_in(private_dir: &Path, agent: &str) -> bool {
-    match SenderStates::new(private_dir).load(agent) {
-        Ok(state) => state.approved_enrollment_ref.is_some(),
-        Err(_) => true,
-    }
 }
 
 /// The path and exact body a protected send carries, matching the
@@ -51,40 +48,126 @@ pub fn request(target: &Target<'_>, text: &str) -> (String, Value) {
     }
 }
 
-/// Sends one protected DM or reply through the journal, over `client`.
-pub fn send_with(
-    private_dir: &Path,
-    agent: &str,
-    target: &Target<'_>,
-    text: &str,
-    request_key: &str,
-    client: &Client,
-) -> Result<Receipt, SendError> {
-    let (path, body) = request(target, text);
-    Outbox::new(private_dir).send(
-        &SenderStates::new(private_dir),
-        &KeyStore::new(private_dir),
-        agent,
-        &path,
-        &body,
-        request_key,
-        client,
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Ordinary,
+    Protected,
 }
 
-/// `send_with` over the production client: an HTTPS origin only. A base
-/// URL that is not one is refused (fail closed), never sent unsigned.
-pub fn send(
+/// One `/send`'s admission: its mode and the actor lock held for as long as
+/// this value lives (shared for ordinary sends, exclusive for protected).
+pub struct Admission {
+    pub mode: Mode,
+    private_dir: PathBuf,
+    agent: String,
+    lock: ActorLock,
+}
+
+fn lock_error(error: EnrollError) -> SendError {
+    match error {
+        EnrollError::Busy => SendError::Busy,
+        _ => SendError::Storage,
+    }
+}
+
+/// Decides the mode for one `/send` by `agent` (Core-local id) under its
+/// lock, after settling. Unreadable or unsettleable state is an error,
+/// never an ordinary send.
+pub fn admit(
     private_dir: &Path,
     agent: &str,
+    request_key: Option<&str>,
+) -> Result<Admission, SendError> {
+    let states = SenderStates::new(private_dir);
+    let keys = KeyStore::new(private_dir);
+    let outbox = Outbox::new(private_dir);
+    let decide = |lock: ActorLock| -> Result<Admission, SendError> {
+        outbox.settle().map_err(|_| SendError::Storage)?;
+        states.settle().map_err(|_| SendError::Storage)?;
+        keys.settle().map_err(|_| SendError::Storage)?;
+        let state = states.load(agent).map_err(|_| SendError::Storage)?;
+        let journaled = request_key.is_some_and(|key| outbox.has_entry(agent, key));
+        let mode = if state.approved_enrollment_ref.is_some() || journaled {
+            Mode::Protected
+        } else {
+            Mode::Ordinary
+        };
+        Ok(Admission {
+            mode,
+            private_dir: private_dir.to_path_buf(),
+            agent: agent.to_string(),
+            lock,
+        })
+    };
+    let shared = decide(states.lock_shared(agent).map_err(lock_error)?)?;
+    if shared.mode == Mode::Ordinary {
+        return Ok(shared);
+    }
+    // Protected: re-decide under the exclusive lock (nothing else can be
+    // mid-operation for this actor then).
+    drop(shared);
+    decide(states.lock(agent).map_err(lock_error)?)
+}
+
+/// A protected operation prepared under its admission's exclusive lock:
+/// durable as Pending (or already answered) before any claim or network.
+pub struct ProtectedOp {
+    outbox: Outbox,
+    client: Client,
+    prepared: Prepared,
+    _lock: ActorLock,
+}
+
+/// Every local, deterministic check for a protected send, and the durable
+/// Pending operation, before the caller claims anything or sends.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare(
+    admission: Admission,
     base_url: &str,
     bearer: &str,
     target: &Target<'_>,
     text: &str,
     request_key: &str,
-) -> Result<Receipt, SendError> {
+) -> Result<ProtectedOp, SendError> {
+    debug_assert_eq!(admission.mode, Mode::Protected);
     let client = Client::new(base_url, bearer).map_err(|_| SendError::Unconfigured)?;
-    send_with(private_dir, agent, target, text, request_key, &client)
+    prepare_with(admission, client, target, text, request_key)
+}
+
+/// `prepare` over a given client (tests use a loopback one).
+pub fn prepare_with(
+    admission: Admission,
+    client: Client,
+    target: &Target<'_>,
+    text: &str,
+    request_key: &str,
+) -> Result<ProtectedOp, SendError> {
+    let (path, body) = request(target, text);
+    let dir = &admission.private_dir;
+    let outbox = Outbox::new(dir);
+    let prepared = outbox.prepare_locked(
+        &SenderStates::new(dir),
+        &KeyStore::new(dir),
+        &admission.agent,
+        &path,
+        &body,
+        request_key,
+        &client,
+        &admission.lock,
+    )?;
+    Ok(ProtectedOp {
+        outbox,
+        client,
+        prepared,
+        _lock: admission.lock,
+    })
+}
+
+impl ProtectedOp {
+    /// The network part; the actor lock is released when this returns.
+    pub fn dispatch(self) -> Result<Receipt, SendError> {
+        self.outbox.dispatch(self.prepared, &self.client)
+    }
 }
 
 #[cfg(test)]
@@ -92,23 +175,84 @@ mod tests {
     use super::super::http::tests::{enrolled, enrollment_answer, fake_engine};
     use super::*;
 
+    fn dm_answer() -> super::super::http::tests::Responder {
+        Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "77", "message": {"id": "77"}}}).to_string(),
+            )),
+            _ => enrollment_answer(r),
+        })
+    }
+
     #[test]
-    fn opt_in_follows_the_operator_ref_and_fails_closed_on_unreadable_state() {
-        let folder = tempfile::tempdir().unwrap();
-        assert!(!opted_in(folder.path(), "local-1"));
-        SenderStates::new(folder.path())
-            .set_approved_ref("local-1", Some("approved"))
+    fn admission_follows_the_settled_ref_and_existing_journal_keys() {
+        let (url, _seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, client) = enrolled(&url);
+        let dir = folder.path();
+        assert_eq!(admit(dir, "local-9", None).unwrap().mode, Mode::Ordinary);
+        assert_eq!(admit(dir, "local-1", None).unwrap().mode, Mode::Protected);
+        // A protected operation under key k1, then an opt-out.
+        let op = prepare_with(
+            admit(dir, "local-1", Some("k1")).unwrap(),
+            client,
+            &Target::Name("w"),
+            "hi",
+            "k1",
+        )
+        .unwrap();
+        assert_eq!(op.dispatch().unwrap().message_id, "77");
+        states.set_approved_ref("local-1", None).unwrap();
+        // New operations are ordinary again; the journaled key stays protected.
+        assert_eq!(
+            admit(dir, "local-1", Some("k2")).unwrap().mode,
+            Mode::Ordinary
+        );
+        assert_eq!(
+            admit(dir, "local-1", Some("k1")).unwrap().mode,
+            Mode::Protected
+        );
+    }
+
+    #[test]
+    fn an_ordinary_admission_blocks_an_opt_in_and_a_protected_one_blocks_everything() {
+        let (url, _seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let dir = folder.path();
+        states.set_approved_ref("local-1", None).unwrap();
+        let ordinary = admit(dir, "local-1", None).unwrap();
+        assert_eq!(ordinary.mode, Mode::Ordinary);
+        // Another ordinary send may run beside it...
+        assert!(admit(dir, "local-1", None).is_ok());
+        // ...but an opt-in cannot land while it is in flight.
+        assert_eq!(
+            states.set_approved_ref("local-1", Some("enrollment-test")),
+            Err(EnrollError::Busy)
+        );
+        drop(ordinary);
+        states
+            .set_approved_ref("local-1", Some("enrollment-test"))
             .unwrap();
-        assert!(opted_in(folder.path(), "local-1"));
+        let protected = admit(dir, "local-1", None).unwrap();
+        assert_eq!(protected.mode, Mode::Protected);
+        assert!(matches!(admit(dir, "local-1", None), Err(SendError::Busy)));
+    }
+
+    #[test]
+    fn unreadable_state_is_an_error_never_an_ordinary_send() {
+        let folder = tempfile::tempdir().unwrap();
+        SenderStates::new(folder.path())
+            .set_approved_ref("local-2", None)
+            .unwrap();
         std::fs::write(
             folder.path().join("op-sender-state/local-2.json"),
             b"not json",
         )
         .unwrap();
-        assert!(
-            opted_in(folder.path(), "local-2"),
-            "unreadable state fails closed"
-        );
+        assert!(matches!(
+            admit(folder.path(), "local-2", None),
+            Err(SendError::Storage)
+        ));
     }
 
     #[test]
@@ -134,60 +278,38 @@ mod tests {
     }
 
     #[test]
-    fn an_opted_in_actor_sends_through_the_journal_and_a_plain_http_base_is_refused() {
-        let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
-            "/v1/dm" => Some((
-                201,
-                json!({"ok": true, "data": {"id": "77", "message": {"id": "77"}}}).to_string(),
-            )),
-            _ => enrollment_answer(r),
-        }));
+    fn deterministic_failures_happen_in_prepare_before_any_network() {
+        let (url, seen) = fake_engine(dm_answer());
         let (folder, _states, _keys, client) = enrolled(&url);
-        let receipt = send_with(
-            folder.path(),
-            "local-1",
-            &Target::Name("worker"),
-            "hello",
-            "hook-1",
-            &client,
-        )
-        .unwrap();
-        assert_eq!(receipt.message_id, "77");
-        assert!(
-            folder
-                .path()
-                .join("op-sender-outbox")
-                .read_dir()
-                .unwrap()
-                .count()
-                >= 1
-        );
+        let dir = folder.path();
         let before = seen.lock().unwrap().len();
-        // The production constructor refuses a non-HTTPS base: nothing sent.
-        assert_eq!(
-            send(
-                folder.path(),
-                "local-1",
+        // Plain-HTTP base: refused by the production client constructor.
+        assert!(matches!(
+            prepare(
+                admit(dir, "local-1", None).unwrap(),
                 &url,
                 "at_test",
-                &Target::Name("worker"),
+                &Target::Name("w"),
                 "x",
-                "hook-2"
+                "k3"
             ),
             Err(SendError::Unconfigured)
-        );
-        assert_eq!(seen.lock().unwrap().len(), before);
-        // A non-numeric parent is not a proof operation.
+        ));
+        // Non-numeric parent: not a proof operation.
         assert!(matches!(
-            send_with(
-                folder.path(),
-                "local-1",
+            prepare_with(
+                admit(dir, "local-1", None).unwrap(),
+                client,
                 &Target::Reply("abc"),
                 "x",
-                "hook-3",
-                &client
+                "k4"
             ),
             Err(SendError::Proof(_))
         ));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "no request before dispatch"
+        );
     }
 }

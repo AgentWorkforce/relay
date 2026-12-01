@@ -490,6 +490,27 @@ impl Harness {
         self.outbound.handle(pid, uid, &request).await
     }
 
+    /// `call` with an `Idempotency-Key` header.
+    async fn call_with_key(
+        &self,
+        pid: i32,
+        method: &str,
+        path: &str,
+        body: Value,
+        key: &str,
+    ) -> Result<Value, OutboundError> {
+        let request = Request {
+            method: method.into(),
+            path: path.into(),
+            query: Default::default(),
+            headers: [("idempotency-key".to_string(), key.to_string())]
+                .into_iter()
+                .collect(),
+            body: body.to_string().into_bytes(),
+        };
+        self.outbound.handle(pid, self.me, &request).await
+    }
+
     async fn register(&self, pid: i32, body: Value) -> Value {
         self.call(pid, "POST", "/register", body).await.unwrap()
     }

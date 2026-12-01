@@ -36,7 +36,7 @@ enum Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Entry {
+pub struct Entry {
     agent: String,
     /// The normalized HTTPS origin the request was frozen for. A retry over
     /// any other origin makes no HTTP call at all.
@@ -91,6 +91,18 @@ fn refusal_from(name: &str) -> Refusal {
     }
 }
 
+/// A protected operation prepared under the actor's lock: either already
+/// answered from the journal, or durable as Pending and ready to send.
+pub enum Prepared {
+    Done(Result<Receipt, SendError>),
+    Ready {
+        file: PathBuf,
+        entry: Entry,
+        frozen: ProtectedSend,
+        still_bound: bool,
+    },
+}
+
 /// Journaled protected sends, beside the OP sender state.
 pub struct Outbox {
     dir: PathBuf,
@@ -140,6 +152,19 @@ impl Outbox {
         (self.sync)(&self.dir).map_err(|_| SendError::Storage)
     }
 
+    /// Makes the journal directory's visible entries durable.
+    pub fn settle(&self) -> std::io::Result<()> {
+        settle_dir(&self.dir, self.sync)
+    }
+
+    /// Whether a journal entry exists for `agent` and `request_key`: such an
+    /// operation stays protected (resumed or answered from the journal) even
+    /// after the actor is opted out.
+    pub fn has_entry(&self, agent: &str, request_key: &str) -> bool {
+        self.path(agent, request_key)
+            .is_ok_and(|path| path.exists())
+    }
+
     /// Sends (or resolves) the protected request identified by `agent` and
     /// `request_key`, journaling it first.
     #[allow(clippy::too_many_arguments)]
@@ -154,6 +179,28 @@ impl Outbox {
         client: &Client,
     ) -> Result<Receipt, SendError> {
         let owner = lock_actor(states, agent)?;
+        let prepared =
+            self.prepare_locked(states, keys, agent, path, body, request_key, client, &owner)?;
+        self.dispatch(prepared, client)
+    }
+
+    /// Everything before the network, under the actor's exclusive lock held by
+    /// the caller: settle, validate, and either answer from the journal or
+    /// make the frozen request durable as Pending. Nothing here touches the
+    /// network, so a caller may do its own local side effects (such as an
+    /// automatic-answer claim) only after this succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_locked(
+        &self,
+        states: &SenderStates,
+        keys: &KeyStore,
+        agent: &str,
+        path: &str,
+        body: &Value,
+        request_key: &str,
+        client: &Client,
+        owner: &super::ActorLock,
+    ) -> Result<Prepared, SendError> {
         // Everything read below must be durable, not merely visible: the
         // journal, the actor's state and its keys.
         settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
@@ -161,7 +208,7 @@ impl Outbox {
         keys.settle().map_err(|_| SendError::Storage)?;
         let file = self.path(agent, request_key)?;
         let body_bytes = serde_json::to_vec(body).expect("body always serializes");
-        let mut entry = match self.load(&file)? {
+        let entry = match self.load(&file)? {
             Some(entry) => {
                 // Same key, different request: never sent under that key.
                 if entry.path != path || STANDARD.decode(&entry.body).ok() != Some(body_bytes) {
@@ -187,13 +234,13 @@ impl Outbox {
                     }
                 }
                 match &entry.status {
-                    Status::Accepted { receipt } => return Ok(receipt.clone()),
+                    Status::Accepted { receipt } => return Ok(Prepared::Done(Ok(receipt.clone()))),
                     Status::Refused { refusal } => {
                         // The same error as when it was first learned.
-                        return Err(match refusal_from(refusal) {
+                        return Ok(Prepared::Done(Err(match refusal_from(refusal) {
                             Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
                             other => SendError::Refused(other),
-                        });
+                        })));
                     }
                     Status::Pending => entry,
                 }
@@ -207,7 +254,7 @@ impl Outbox {
                     path,
                     body,
                     request_key,
-                    &owner,
+                    owner,
                 )?;
                 let entry = Entry {
                     agent: agent.to_string(),
@@ -246,6 +293,27 @@ impl Outbox {
                     && i.workspace_id == entry.intent.workspace_id
                     && i.agent_id == entry.intent.agent_id
             });
+        Ok(Prepared::Ready {
+            file,
+            entry,
+            frozen,
+            still_bound,
+        })
+    }
+
+    /// The network part of a prepared operation, then its durable outcome.
+    /// Once the request may have reached the Engine, a failure to record an
+    /// acceptance is reported as in doubt, never as "nothing was sent".
+    pub fn dispatch(&self, prepared: Prepared, client: &Client) -> Result<Receipt, SendError> {
+        let (file, mut entry, frozen, still_bound) = match prepared {
+            Prepared::Done(result) => return result,
+            Prepared::Ready {
+                file,
+                entry,
+                frozen,
+                still_bound,
+            } => (file, entry, frozen, still_bound),
+        };
         let result = if still_bound {
             frozen.send(client)
         } else {
@@ -260,7 +328,10 @@ impl Outbox {
                 entry.status = Status::Accepted {
                     receipt: receipt.clone(),
                 };
-                self.save(&file, &entry)?;
+                // Accepted upstream: if this cannot be recorded, the caller
+                // must not be told nothing was sent. The Pending entry stays
+                // and the same key recovers the original receipt.
+                self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                 Ok(receipt)
             }
             // Rate limited: nothing was accepted; stay pending for an exact retry.
@@ -271,14 +342,15 @@ impl Outbox {
                 entry.status = Status::Refused {
                     refusal: refusal_name(refusal).into(),
                 };
-                self.save(&file, &entry)?;
+                // Definitely not accepted, recorded or not.
+                let _ = self.save(&file, &entry);
                 Err(SendError::Refused(refusal))
             }
             Err(SendError::OriginalUnavailable) => {
                 entry.status = Status::Refused {
                     refusal: refusal_name(Refusal::OriginalUnavailable).into(),
                 };
-                self.save(&file, &entry)?;
+                let _ = self.save(&file, &entry);
                 Err(SendError::OriginalUnavailable)
             }
             // No definite answer: the entry stays pending for an exact retry.

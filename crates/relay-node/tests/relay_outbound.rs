@@ -3120,9 +3120,10 @@ async fn a_session_replies_only_beneath_what_it_was_sent() {
 #[tokio::test]
 async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels() {
     // OP#106: once an operator sets an agent's approved enrollment ref, its
-    // DMs and replies go only through the protected path. Here the fake
-    // Relaycast is plain HTTP, so the protected client refuses it: the send
-    // must fail closed, never fall back to an ordinary unsigned DM.
+    // DMs and replies go only through the protected path, keyed by the
+    // caller. Here the fake Relaycast is plain HTTP, so the protected client
+    // refuses it in preflight: the send fails closed before any claim, and
+    // never falls back to an ordinary unsigned DM.
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
@@ -3139,6 +3140,9 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
         .set_approved_ref(&agent_id, Some("approved-test"))
         .unwrap();
     let dms = h.fake.calls("POST", "/v1/dm").len();
+    let claims = h.core.store.read(|s| s.replies.clone());
+    // No caller key: refused before anything, since an uncertain protected
+    // send could not be recovered.
     assert_eq!(
         code(
             h.call(
@@ -3149,6 +3153,20 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
             )
             .await
         ),
+        (400, "idempotency_key_required".into())
+    );
+    // Keyed, but the base is not HTTPS: a deterministic preflight refusal.
+    assert_eq!(
+        code(
+            h.call_with_key(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x"}),
+                "op-key-1"
+            )
+            .await
+        ),
         (409, "sender_proof_unconfigured".into())
     );
     assert_eq!(
@@ -3156,36 +3174,33 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
         dms,
         "no unsigned fallback"
     );
-    // Files and channel posts are refused outright, before any upload.
+    assert_eq!(
+        h.core.store.read(|s| s.replies.clone()),
+        claims,
+        "no claim consumed"
+    );
+    // Files, channel posts and channel-thread replies are refused before any
+    // upload or reply.
     let dir = sendable_dir();
     let file = dir.path().join("note.txt");
     std::fs::write(&file, b"hi").unwrap();
-    assert_eq!(
-        code(
-            h.call(
-                IN_CODEX,
-                "POST",
-                "/send",
-                json!({"to": "alice", "text": "x", "files": [file.to_str().unwrap()]})
-            )
-            .await
-        ),
-        (409, "sender_proof_unsupported".into())
-    );
+    for body in [
+        json!({"to": "alice", "text": "x", "files": [file.to_str().unwrap()]}),
+        json!({"channel": "general", "text": "x"}),
+        json!({"channel": "general", "thread_id": "123", "text": "x"}),
+    ] {
+        assert_eq!(
+            code(
+                h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "op-key-2")
+                    .await
+            ),
+            (409, "sender_proof_unsupported".into()),
+            "{body}"
+        );
+    }
     assert!(h.fake.calls("POST", "/v1/files/upload").is_empty());
-    assert_eq!(
-        code(
-            h.call(
-                IN_CODEX,
-                "POST",
-                "/send",
-                json!({"channel": "general", "text": "x"})
-            )
-            .await
-        ),
-        (409, "sender_proof_unsupported".into())
-    );
-    // Opting out restores ordinary messaging.
+    assert!(h.fake.calls("POST", "/v1/messages/123/replies").is_empty());
+    // Opting out restores ordinary messaging for new operations.
     agent_relay_node::relay::op_sender::SenderStates::new(&private)
         .set_approved_ref(&agent_id, None)
         .unwrap();

@@ -191,6 +191,18 @@ impl SenderStates {
 
     /// Takes the actor's lock without waiting: `Busy` while another call owns it.
     pub fn lock(&self, agent: &str) -> Result<ActorLock, EnrollError> {
+        self.lock_mode(agent, true)
+    }
+
+    /// The actor's lock, shared: ordinary (unprotected) sends hold it so an
+    /// operator's opt-in or a protected operation cannot interleave with
+    /// them, while ordinary sends still run side by side. `Busy` while an
+    /// exclusive owner holds it.
+    pub fn lock_shared(&self, agent: &str) -> Result<ActorLock, EnrollError> {
+        self.lock_mode(agent, false)
+    }
+
+    fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<ActorLock, EnrollError> {
         use fs2::FileExt as _;
         let path = self.dir.join(format!("{}.lock", local_id(agent)?));
         super::private_dir(&self.dir, self.sync)
@@ -205,7 +217,11 @@ impl SenderStates {
         let file = options
             .open(&path)
             .map_err(|_| EnrollError::State("OP sender lock could not be opened"))?;
-        file.try_lock_exclusive().map_err(|_| EnrollError::Busy)?;
+        if exclusive {
+            file.try_lock_exclusive().map_err(|_| EnrollError::Busy)?;
+        } else {
+            file.try_lock_shared().map_err(|_| EnrollError::Busy)?;
+        }
         Ok(ActorLock { _file: file })
     }
 

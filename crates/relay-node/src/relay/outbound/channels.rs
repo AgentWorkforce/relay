@@ -230,6 +230,25 @@ impl Outbound {
         let (channel, thread, text) = thread_reply_fields(fields)?;
         super::send_trace::recipient(&format!("#{channel}"));
         let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        // OP#106: a channel-thread reply is never a protected operation, so
+        // an actor in protected mode is refused here; an ordinary one holds
+        // its shared admission until the reply is written.
+        let _admission = match self.core.store.path().parent() {
+            Some(dir) => {
+                use crate::relay::op_sender::hook;
+                let admission = hook::admit(dir, &registration.agent_id, key.as_deref())
+                    .map_err(|error| super::op_send_error(error, false))?;
+                if admission.mode == hook::Mode::Protected {
+                    return Err(OutboundError::new(
+                        409,
+                        "sender_proof_unsupported",
+                        "This agent sends only protected direct messages and replies: no channel posts or channel-thread replies.",
+                    ));
+                }
+                Some(admission)
+            }
+            None => None,
+        };
         let route = thread_route(&channel, &thread);
         if !self.core.reply_parents(&registration.name).contains(&route) {
             return Err(OutboundError::new(
