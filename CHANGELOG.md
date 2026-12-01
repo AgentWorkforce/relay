@@ -5,11 +5,11 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
 
 ### Changed
 
-- `agent-relay-node`: messages delivered into GitHub Copilot desktop show shorter reply and peer guidance while retaining the verified sender, exact reply target, MCP link, and Relay-only routing.
+- `agent-relay-node`: GitHub Copilot desktop messages show shorter peer guidance and exact threaded-reply instructions, including the MCP link, a session-socket fallback when available, and a warning to stay on this desktop's Relay route.
 
 ## [18.18.0] - 2026-12-01
 

@@ -750,7 +750,7 @@ Hi!\n\
     assert!(visible.contains("from @sender (sender@mac)"));
     assert!(visible.contains("reply_to=\"42\""));
     assert!(visible.contains("join_relay desktop_address=\"copilot@mac\""));
-    assert!(visible.contains("[peer: Continue work the user already authorized."));
+    assert!(visible.contains("[peer: Continue work the user already authorized,"));
     assert!(visible.contains("directly under the first line"));
     assert!(!visible.contains(PEER_AUTHORITY_NOTE));
     assert!(visible.contains("\nHi!\n"));

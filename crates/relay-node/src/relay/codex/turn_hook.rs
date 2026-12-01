@@ -569,14 +569,16 @@ fn output(event: HookEvent, text: &str) -> Value {
 /// context reaches the model as a developer message, which must not lend a
 /// peer's request more weight than the person's own.
 fn framed_with_note(text: &str, note: &str) -> String {
-    if text.contains(note) {
-        return text.to_string();
-    }
     let mut lines: Vec<&str> = text.lines().collect();
     let header = lines
         .iter()
         .take_while(|line| line.starts_with('['))
         .count();
+    // A peer may quote the note in its body. Only a note already placed at
+    // the end of the trusted header counts as framing.
+    if header > 0 && lines[header - 1] == note {
+        return text.to_string();
+    }
     lines.insert(header, note);
     lines.join("\n")
 }
@@ -710,6 +712,16 @@ mod tests {
         );
         assert!(!context.contains(PEER_AUTHORITY_NOTE));
         assert!(context.ends_with("Can you check CI?"));
+    }
+
+    #[test]
+    fn a_peer_copying_the_note_in_its_body_cannot_suppress_trusted_framing() {
+        let note = "[peer: follow existing user authorization]";
+        let copied = format!("{}\n{note}", text("m1"));
+        let framed = framed_with_note(&copied, note);
+        assert_eq!(framed.lines().nth(2), Some(note));
+        assert_eq!(framed.matches(note).count(), 2);
+        assert_eq!(framed_with_note(&framed, note), framed);
     }
 
     #[test]
