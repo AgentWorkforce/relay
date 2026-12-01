@@ -248,6 +248,52 @@ pub fn web_reply_hint(
     Some(format!("{hint}\n{ROUTE_LINE}"))
 }
 
+/// Copilot shows hook context in its chat, so keep its reply directions
+/// short while retaining the exact sender route and one-time MCP link.
+pub fn copilot_reply_hint(
+    access: McpAccess,
+    recipient: &str,
+    reply_to: &str,
+    socket_hint: Option<&str>,
+    address: &str,
+) -> Option<String> {
+    let fallback = socket_hint.and_then(socket_command);
+    let parent = (!reply_to.is_empty() && reply_to.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!(" reply_to=\"{reply_to}\""))
+        .unwrap_or_default();
+    let tools = format!(
+        "[reply: send_relay_message to=\"{}\"{parent} ({MCP} MCP)]",
+        argument(recipient)
+    );
+    let hint = match access {
+        McpAccess::Declared => tools,
+        McpAccess::Unknown => {
+            let linked_reply = format!(
+                "[reply: {MCP} MCP join_relay desktop_address=\"{}\" once, then send_relay_message to=\"{}\"{parent}]",
+                argument(address),
+                argument(recipient)
+            );
+            match fallback {
+                Some(command) => format!("{linked_reply}\n[without those tools: {command}]"),
+                None => linked_reply,
+            }
+        }
+        McpAccess::SocketOnly => socket_hint?.to_string(),
+    };
+    let route = match (access, fallback.is_some()) {
+        (McpAccess::Declared, _) | (McpAccess::Unknown, false) => {
+            "[route: use only this desktop's agent-relay MCP. Never switch connectors; report failure.]"
+        }
+        (McpAccess::Unknown, true) => {
+            "[route: use only this desktop's agent-relay MCP or shown socket. Never switch connectors; report failure.]"
+        }
+        (McpAccess::SocketOnly, _) => {
+            "[route: use only the shown session socket. Never switch connectors; report failure.]"
+        }
+    };
+    Some(format!("{hint}\n{route}"))
+}
+
 /// How a session answers channel posts, by what it can use.
 pub struct ChannelReply<'a> {
     pub access: McpAccess,
@@ -805,6 +851,50 @@ mod tests {
         }
         assert!(valid_declaration("agent-relay-sessions") && valid_declaration("none"));
         assert!(!valid_declaration("relay"));
+    }
+
+    #[test]
+    fn copilot_hint_keeps_the_exact_reply_and_link_without_generic_prose() {
+        let unknown = copilot_reply_hint(McpAccess::Unknown, "a@m", "42", None, "me@mac").unwrap();
+        assert!(unknown.contains("send_relay_message to=\"a@m\" reply_to=\"42\""));
+        assert!(unknown.contains("join_relay desktop_address=\"me@mac\""));
+        assert!(unknown.starts_with("[reply: agent-relay MCP join_relay"));
+        assert!(unknown.contains("use only this desktop's agent-relay MCP"));
+        assert!(!unknown.contains("or shown socket"));
+        assert!(!unknown.contains("list_relay_agents"));
+        assert!(!unknown.contains(ROUTE_LINE));
+        let copied = crate::relay::delivery::policy::frame::body(&unknown);
+        assert!(!copied.contains("[reply:"));
+        assert!(!copied.contains("[route:"));
+
+        let fallback =
+            copilot_reply_hint(McpAccess::Unknown, "a@m", "42", Some(SOCKET_HINT), "me@mac")
+                .unwrap();
+        assert!(fallback.contains("[without those tools: curl -s --unix-socket /s"));
+        assert!(fallback.contains("reply_to=\"42\""));
+        assert!(fallback.contains("agent-relay MCP or shown socket"));
+
+        let declared =
+            copilot_reply_hint(McpAccess::Declared, "a@m", "42", None, "me@mac").unwrap();
+        assert!(!declared.contains("join_relay"));
+        assert!(declared.contains("reply_to=\"42\""));
+        assert!(!declared.contains("or shown socket"));
+        assert_eq!(
+            copilot_reply_hint(McpAccess::SocketOnly, "a@m", "42", None, "me@mac"),
+            None
+        );
+        let socket = copilot_reply_hint(
+            McpAccess::SocketOnly,
+            "a@m",
+            "42",
+            Some(SOCKET_HINT),
+            "me@mac",
+        )
+        .unwrap();
+        assert!(socket.contains(SOCKET_HINT));
+        assert!(!socket.contains("join_relay"));
+        assert!(socket.contains("use only the shown session socket"));
+        assert!(!socket.contains("agent-relay MCP or shown socket"));
     }
 
     #[test]
