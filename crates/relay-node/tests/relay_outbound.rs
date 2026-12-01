@@ -3252,6 +3252,34 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
     agent_relay_node::relay::op_sender::SenderStates::new(&private)
         .set_approved_ref(&agent_id, Some("approved-test"))
         .unwrap();
+    // An eligible, unclaimed automatic answer to alice: what a send to her
+    // would claim.
+    let owner = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| {
+            use agent_relay_node::relay::store::{Destination, Reply};
+            s.replies.get_or_insert_with(Vec::new).push(Reply {
+                agent_id: owner,
+                message_id: "4242".into(),
+                destination: Destination::thread("4242"),
+                claimed: None,
+                sender_name: Some("alice".into()),
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            });
+        })
+        .unwrap();
+    let claimed = || {
+        h.core.store.read(|s| {
+            s.replies
+                .iter()
+                .flatten()
+                .find(|r| r.message_id == "4242")
+                .and_then(|r| r.claimed)
+        })
+    };
     let dms = h.fake.calls("POST", "/v1/dm").len();
     let claims = h.core.store.read(|s| s.replies.clone());
     // No caller key: refused before anything, since an uncertain protected
@@ -3292,6 +3320,7 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
         claims,
         "no claim consumed"
     );
+    assert_eq!(claimed(), None, "the eligible answer is still unclaimed");
     // Files, channel posts and channel-thread replies are refused before any
     // upload or reply.
     let dir = sendable_dir();
@@ -3327,6 +3356,8 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
         .await
         .unwrap();
     assert!(sent["message_id"].is_string());
+    // The fixture was claimable all along: the ordinary send claims it.
+    assert_eq!(claimed(), Some(true));
     h.stop().await;
 }
 

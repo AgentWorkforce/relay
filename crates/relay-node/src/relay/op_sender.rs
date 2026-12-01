@@ -481,6 +481,16 @@ impl KeyStore {
 /// previous creation whose parent sync failed is visible but not durable,
 /// and a retry must repair it rather than trust that it exists.
 pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
+    plain_private_dir(dir)?;
+    if let Some(parent) = dir.parent() {
+        sync(parent)?;
+    }
+    Ok(())
+}
+
+/// [`private_dir`] without the durability sync (a lock file's directory):
+/// a plain 0700 directory, never a symlink or a non-directory.
+pub(crate) fn plain_private_dir(dir: &Path) -> std::io::Result<()> {
     // Never through a symlink (which would redirect the writes and the
     // mode change to its target), and never over a non-directory.
     let refuse = || {
@@ -503,9 +513,6 @@ pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if let Some(parent) = dir.parent() {
-        sync(parent)?;
     }
     Ok(())
 }
@@ -585,6 +592,14 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&target, folder.path().join("op-sender-keys")).unwrap();
         assert!(KeyStore::new(folder.path()).create("local-1").is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        // Nor is a symlinked state directory, even just to take a lock.
+        std::os::unix::fs::symlink(&target, folder.path().join("op-sender-state")).unwrap();
+        assert!(SenderStates::new(folder.path())
+            .lock_shared("local-1")
+            .is_err());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);

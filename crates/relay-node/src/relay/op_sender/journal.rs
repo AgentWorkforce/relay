@@ -388,15 +388,17 @@ impl Outbox {
                 entry.status = Status::Refused {
                     refusal: refusal_name(refusal).into(),
                 };
-                // Definitely not accepted, recorded or not.
-                let _ = self.save(&file, &entry);
+                // Definitely not accepted. Only a recorded refusal is answered
+                // as one: unrecorded, the entry stays Pending and the same key
+                // would send again, so the caller must recover with it.
+                self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                 Err(SendError::Refused(refusal))
             }
             Err(SendError::OriginalUnavailable) => {
                 entry.status = Status::Refused {
                     refusal: refusal_name(Refusal::OriginalUnavailable).into(),
                 };
-                let _ = self.save(&file, &entry);
+                self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                 Err(SendError::OriginalUnavailable)
             }
             // No definite answer: the entry stays pending for an exact retry.
@@ -1079,5 +1081,57 @@ mod tests {
         write(&changed);
         let current = states.load("local-1").unwrap();
         assert!(!prepared(&states).awaits_same_family_renewal(&current));
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_recorded_stays_pending_and_in_doubt() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Fails the outbox's directory syncs while armed (by the fake Engine
+        // as it answers), so the terminal save fails before its rename.
+        static FAIL_OUTBOX_SYNC: AtomicBool = AtomicBool::new(false);
+        fn outbox_sync(dir: &Path) -> std::io::Result<()> {
+            if FAIL_OUTBOX_SYNC.load(Ordering::SeqCst)
+                && dir.file_name().is_some_and(|n| n == "op-sender-outbox")
+            {
+                return Err(std::io::Error::other("injected outbox sync failure"));
+            }
+            super::super::sync_dir(dir)
+        }
+        let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => {
+                FAIL_OUTBOX_SYNC.store(true, Ordering::SeqCst);
+                fail(409, "sender_incarnation_stale")
+            }
+            _ => enrollment_answer(r),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let send = |outbox: &Outbox| {
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-18", &client)
+        };
+        let dms = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/v1/dm")
+                .count()
+        };
+        // Refused, but unrecorded: in doubt, never the refusal.
+        assert_eq!(
+            send(&Outbox::with_sync(folder.path(), outbox_sync)),
+            Err(SendError::InDoubt)
+        );
+        FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+        assert_eq!(dms(), 1);
+        // Reopened: still pending, so the same key sends the frozen request
+        // again; now the refusal is recorded and answered.
+        let outbox = Outbox::new(folder.path());
+        FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+        let again = send(&outbox);
+        FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+        assert_eq!(again, Err(SendError::Refused(Refusal::Stale)));
+        assert_eq!(dms(), 2);
+        // From the journal from now on: no request.
+        assert_eq!(send(&outbox), Err(SendError::Refused(Refusal::Stale)));
+        assert_eq!(dms(), 2);
     }
 }

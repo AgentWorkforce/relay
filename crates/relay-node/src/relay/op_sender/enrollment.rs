@@ -226,17 +226,10 @@ impl SenderStates {
         use fs2::FileExt as _;
         let path = self.dir.join(format!("{}.lock", local_id(agent)?));
         // A lock file needs no durability, only its directory: create it
-        // private without a directory sync, so platforms without one can
-        // still take locks for ordinary sends.
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|_| EnrollError::State("OP sender state directory could not be created"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700)).map_err(
-                |_| EnrollError::State("OP sender state directory could not be secured"),
-            )?;
-        }
+        // private (never through a symlink) without a directory sync, so
+        // platforms without one can still take locks for ordinary sends.
+        super::plain_private_dir(&self.dir)
+            .map_err(|_| EnrollError::State("OP sender state directory could not be secured"))?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]

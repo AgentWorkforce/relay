@@ -190,7 +190,7 @@ pub fn ok(data: serde_json::Value) -> Option<(u16, String)> {
 pub fn fail(status: u16, code: &str) -> Option<(u16, String)> {
     Some((
         status,
-        serde_json::json!({"ok": false, "error": {"code": code}}).to_string(),
+        serde_json::json!({"ok": false, "error": {"code": code, "message": code}}).to_string(),
     ))
 }
 
@@ -292,7 +292,9 @@ impl GateModel {
                     "agent_id": g.agent_id, "user_id": "user_fake",
                 }))
             }
-            _ if !g.valid.contains(&bearer) => fail(401, "unauthorized"),
+            // relaygate's own authentication answer for a bearer it does
+            // not accept.
+            _ if !g.valid.contains(&bearer) => fail(401, "relaygate_unauthenticated"),
             "/v1/agent/sender-incarnation/challenge" => enrollment(r),
             "/v1/agent/sender-incarnation/enroll" => {
                 if g.control_down {

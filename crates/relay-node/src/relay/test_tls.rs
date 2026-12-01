@@ -53,7 +53,9 @@ pub fn trust(origin: &str, ca_der: &[u8]) -> Registration {
     .expect("TLS versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let origin = origin.trim_end_matches('/').to_string();
+    // The same normalization as the lookup: an HTTPS URL's parsed origin
+    // (`https://h:443` and `https://h` are one origin).
+    let origin = normalized(origin).expect("an HTTPS test origin");
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ROOTS
         .lock()
@@ -66,14 +68,19 @@ pub fn trust(origin: &str, ca_der: &[u8]) -> Registration {
 /// The test configuration for a client of `base_url`, when its origin is a
 /// registered fake's.
 pub(crate) fn for_origin(base_url: &str) -> Option<Arc<rustls::ClientConfig>> {
-    let url = url::Url::parse(base_url).ok()?;
-    let origin = url.origin().ascii_serialization();
+    let origin = normalized(base_url)?;
     ROOTS
         .lock()
         .unwrap()
         .as_ref()?
         .get(&origin)
         .map(|(_, config)| config.clone())
+}
+
+/// An HTTPS URL's origin, as the url crate serializes it.
+fn normalized(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    (url.scheme() == "https").then(|| url.origin().ascii_serialization())
 }
 
 #[cfg(test)]
@@ -88,5 +95,17 @@ mod tests {
         assert!(super::for_origin(origin).is_some(), "the newer one stays");
         drop(second);
         assert!(super::for_origin(origin).is_none());
+    }
+
+    #[test]
+    fn registration_and_lookup_normalize_the_same_origin() {
+        let ca: &[u8] = include_bytes!("../../tests/fixtures/op-sender-tls/ca.der");
+        let explicit = super::trust("https://127.0.0.1:443", ca);
+        assert!(super::for_origin("https://127.0.0.1").is_some());
+        assert!(super::for_origin("https://127.0.0.1:443/").is_some());
+        drop(explicit);
+        let _distinct = super::trust("https://127.0.0.1:8443/", ca);
+        assert!(super::for_origin("https://127.0.0.1:8443").is_some());
+        assert!(super::for_origin("https://127.0.0.1").is_none());
     }
 }

@@ -429,6 +429,16 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
     )
 }
 
+/// A reply parent this session was never given (or whose route is gone,
+/// with no journaled operation to recover).
+fn not_delivered() -> OutboundError {
+    OutboundError::new(
+        403,
+        "reply_target_not_allowed",
+        "This message was not delivered to the calling session.",
+    )
+}
+
 /// A protected-send failure as a `/send` answer. `dispatched` says whether
 /// this operation may already have reached Relaycast: in this call, or in an
 /// earlier one under the same key (a journaled operation, or a key whose
@@ -494,6 +504,7 @@ impl Outbound {
         text: &str,
         files: bool,
         owner_approval: bool,
+        non_direct_reply: bool,
         idempotency_key: Option<&str>,
     ) -> Result<
         (
@@ -511,7 +522,9 @@ impl Outbound {
             text,
             files,
             owner_approval,
+            non_direct_reply,
             idempotency_key,
+            false,
         )
         .await
         .map_err(|(error, _)| error)
@@ -531,7 +544,9 @@ impl Outbound {
         text: &str,
         files: bool,
         owner_approval: bool,
+        non_direct_reply: bool,
         idempotency_key: Option<&str>,
+        recovery_only: bool,
     ) -> Result<
         (
             Option<crate::relay::op_sender::hook::ProtectedOp>,
@@ -552,8 +567,12 @@ impl Outbound {
             (None, Some(Endpoint::Address(address))) => Some((1, address.clone())),
             (None, None) => None,
         };
-        let unsupported = channel.is_some() || files || owner_approval;
-        let gate = registration.gate.is_some();
+        // A reply whose parent is not a verified private conversation with
+        // the recipient (a channel mention or thread reply) is a channel-thread
+        // reply: unsupported, like an explicit channel.
+        let unsupported = channel.is_some() || files || owner_approval || non_direct_reply;
+        // A recovery renews no binding: it sends nothing new.
+        let gate = registration.gate.is_some() && !recovery_only;
         let (agent, base, bearer, text, key) = (
             registration.agent_id.clone(),
             registration.base_url.clone(),
@@ -569,13 +588,16 @@ impl Outbound {
             let admission = hook::admit(&dir, &agent, key.as_deref())
                 .map_err(|error| plain(op_send_error(error, key.is_some())))?;
             if admission.mode == hook::Mode::Ordinary {
+                if recovery_only {
+                    return Err(plain(not_delivered()));
+                }
                 return Ok((None, Some(admission)));
             }
             if unsupported {
                 return Err(plain(OutboundError::new(
                     409,
                     "sender_proof_unsupported",
-                    "This agent sends only protected direct messages and replies: no channel posts, files or owner approvals.",
+                    "This agent sends only protected direct messages and replies to them: no channel posts, channel-thread replies, files or owner approvals.",
                 )));
             }
             // The caller's own key is the operation's recovery identity.
@@ -602,12 +624,33 @@ impl Outbound {
                     let refused = matches!(error, SendError::Refused(Refusal::Unauthorized));
                     (op_send_error(error, journaled), refused)
                 })?;
+            if recovery_only {
+                // Only an operation journaled before this call may be
+                // recovered without its parent's current route.
+                return match op.recovery_only() {
+                    Some(op) => Ok((Some(op), None)),
+                    None => Err(plain(not_delivered())),
+                };
+            }
             Ok((Some(op), None))
         })
         .await
         .map_err(|_| {
             plain(OutboundError::new(500, "send_failed", "The protected send stopped."))
         })?
+    }
+
+    /// Whether `key` may name a protected operation already journaled for
+    /// `registration` (a hint before the actor lock; admission decides). An
+    /// unreadable journal may hold it.
+    fn journaled_key(&self, registration: &Registration, key: Option<&str>) -> bool {
+        let (Some(key), Some(dir)) = (key, self.core.store.path().parent().map(Path::to_path_buf))
+        else {
+            return false;
+        };
+        crate::relay::op_sender::journal::Outbox::new(&dir)
+            .has_entry(&registration.agent_id, key)
+            .unwrap_or(true)
     }
 
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
@@ -1401,6 +1444,7 @@ impl Outbound {
                 "A channel post cannot carry \"reply_to\"; reply in its thread with \"thread_id\".",
             ));
         }
+        let mut recovery_only = false;
         let reply_to = match request.get("reply_to") {
             None => None,
             Some(value) => {
@@ -1416,14 +1460,32 @@ impl Outbound {
                     })?;
                 // One read authorizes the parent and yields its route, so a
                 // parent pruned meanwhile cannot pass unchecked (relay#2331).
-                let Some(route) = self.core.reply_route(&registration.name, parent) else {
-                    return Err(OutboundError::new(
-                        403,
-                        "reply_target_not_allowed",
-                        "This message was not delivered to the calling session.",
-                    ));
-                };
-                Some((parent.to_string(), route))
+                match self.core.reply_route(&registration.name, parent) {
+                    Some(route) => Some((parent.to_string(), route)),
+                    // The route may have been pruned while a protected reply
+                    // under this key is journaled: that operation may only be
+                    // recovered (its saved answer or original outcome; never
+                    // a new send), which needs no route. Confirmed under the
+                    // actor lock at admission.
+                    None if self.journaled_key(&registration, idempotency_key.as_deref()) => {
+                        recovery_only = true;
+                        Some((
+                            parent.to_string(),
+                            crate::relay::store::ReplyRoute {
+                                agent_id: registration.agent_id.clone(),
+                                message_id: parent.to_string(),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    None => {
+                        return Err(OutboundError::new(
+                            403,
+                            "reply_target_not_allowed",
+                            "This message was not delivered to the calling session.",
+                        ))
+                    }
+                }
             }
         };
         // relay#2331: a reply goes beneath its parent, wherever that is, and
@@ -1476,7 +1538,13 @@ impl Outbound {
         // Checked under the renewal lock with the current token, after the
         // session's rate limit and before anything is uploaded, claimed or
         // sent (relay#2331).
+        // One Gate registration renewal of this sender per /send, whichever
+        // phase needs it (reply verification, binding, the send itself);
+        // a session's other identities keep their own.
+        let mut registration_renewed = false;
         let reply_binding = match (&reply_to, &endpoint) {
+            // A recovery needs no destination check: nothing new is sent.
+            _ if recovery_only => None,
             (Some((_, route)), Some(endpoint)) => {
                 use crate::relay::store::ReplyBinding;
                 let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
@@ -1576,12 +1644,14 @@ impl Outbound {
                                     // This session's sender, under the lock
                                     // already held.
                                     if registration.gate.is_some()
+                                        && !registration_renewed
                                         && self
                                             .core
                                             .renew_gate_locked(&registration.name, Some(&token))
                                             .await
                                             == crate::relay::agents::Renewal::Renewed
                                     {
+                                        registration_renewed = true;
                                         token = gate_token()?;
                                         identities[0].1 = token.clone();
                                         renewed = true;
@@ -1654,6 +1724,11 @@ impl Outbound {
             _ => None,
         };
         let reply_to = reply_to.map(|(parent, _)| parent);
+        // Checked above and allowed as a thread reply, but not confirmed
+        // private to the recipient: never a protected reply.
+        let non_direct_reply = reply_binding
+            .as_ref()
+            .is_some_and(|(_, verified_direct)| !verified_direct);
         // OP#106 admission, before any upload, claim or send: the actor's
         // settled mode under its lock. Ordinary sends hold the lock shared
         // until they finish; a protected one is prepared durably here (every
@@ -1674,20 +1749,20 @@ impl Outbound {
                     text,
                     !paths.is_empty(),
                     owner_approval.is_some(),
+                    non_direct_reply,
                     idempotency_key.as_deref(),
+                    recovery_only,
                 )
                 .await
             }
         };
-        // One Gate registration renewal per /send, whichever phase needs it.
-        let mut registration_renewed = false;
         let (protected_op, _ordinary_admission) = match admit(token.clone()).await {
             Ok(admitted) => admitted,
             // relaygate refused the gate agent's bearer while binding it to
             // the runtime: nothing of this operation went out with it. Renew
             // the registration once (under the lock held above) and admit
             // again, which binds the new token.
-            Err((error, true)) if registration.gate.is_some() => {
+            Err((error, true)) if registration.gate.is_some() && !registration_renewed => {
                 if self
                     .core
                     .renew_gate_locked(&registration.name, Some(&token))
@@ -1719,7 +1794,7 @@ impl Outbound {
         // A protected send already answered from the journal takes no new
         // side effect: no automatic-answer claim.
         let answered = protected_op.as_ref().is_some_and(|op| op.completed());
-        if let (Some(endpoint), false) = (&endpoint, answered) {
+        if let (Some(endpoint), false) = (&endpoint, answered || recovery_only) {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
                 .map_err(|error| {
@@ -1842,6 +1917,7 @@ impl Outbound {
                             text,
                             false,
                             false,
+                            false,
                             idempotency_key.as_deref(),
                         )
                         .await
@@ -1880,6 +1956,7 @@ impl Outbound {
         // sent, so it registers again, once, under the lock held above, and
         // the send is repeated with the new token. A second refusal stands.
         if registration.gate.is_some()
+            && !registration_renewed
             && first
                 .as_ref()
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)

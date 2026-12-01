@@ -299,6 +299,21 @@ impl ProtectedOp {
         self.journaled
     }
 
+    /// Recovery only: an operation journaled before this call is answered
+    /// from its journal or its original outcome alone, never sent again, so
+    /// it needs none of the checks a new send does (a reply's parent route,
+    /// a binding renewal). `None` when the key names no such operation.
+    pub fn recovery_only(mut self) -> Option<ProtectedOp> {
+        if !self.journaled {
+            return None;
+        }
+        if let Prepared::Ready { still_bound, .. } = &mut self.prepared {
+            *still_bound = false;
+        }
+        self.resume = None;
+        Some(self)
+    }
+
     /// Already answered from the journal (a recorded acceptance or
     /// refusal): the caller must take no side effect (such as an
     /// automatic-answer claim) before returning it.
@@ -523,10 +538,8 @@ mod tests {
         let _ = states;
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_journal_lookup_that_cannot_tell_is_an_error_not_absence() {
-        use std::os::unix::fs::PermissionsExt as _;
         let (url, _seen) = fake_engine(dm_answer());
         let (folder, states, _keys, _client) = enrolled(&url);
         let dir = folder.path();
@@ -538,10 +551,12 @@ mod tests {
             admit(dir, "local-1", Some("kx")).unwrap().mode,
             Mode::Ordinary
         );
-        // Readable but not searchable: the entry's existence cannot be told.
-        std::fs::set_permissions(&outbox_dir, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // A non-directory where the journal should be: the entry's existence
+        // cannot be told (for any user, root or a capability included).
+        std::fs::remove_dir(&outbox_dir).unwrap();
+        std::fs::write(&outbox_dir, b"not a directory").unwrap();
         let outcome = admit(dir, "local-1", Some("kx")).map(|a| a.mode);
-        std::fs::set_permissions(&outbox_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(&outbox_dir).unwrap();
         assert!(matches!(outcome, Err(SendError::Storage)), "{outcome:?}");
     }
 
