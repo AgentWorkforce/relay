@@ -3273,6 +3273,53 @@ mod tests {
             .table
             .insert(440, tool(400, elsewhere, theirs, shell_argv()));
         assert!(world.sessions.caller(440).is_err());
+
+        // A Python child can use the command witness only if the launching
+        // process still carries the whole script, including the heredoc.
+        let wrapped = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+        let call = "exec-shared-caller-python-settings";
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", wrapped], STARTED_MS);
+        let python = |parent| FakeProcess {
+            executable: Some("/usr/bin/python3".into()),
+            ..tool(parent, THREAD, call, vec!["python3".into(), "-".into()])
+        };
+        let settings = |parent| FakeProcess {
+            executable: Some("/opt/relay/agent-relay-probe".into()),
+            ..tool(
+                parent,
+                THREAD,
+                call,
+                vec!["agent-relay-probe".into(), "settings".into()],
+            )
+        };
+        world.table.insert(450, python(400));
+        world.table.insert(451, settings(450));
+        assert!(matches!(
+            world.sessions.caller(451),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Under the same complete announcement, the retained shell can
+        // establish caller identity for its ordinary descendant.
+        world.table.insert(
+            460,
+            tool(
+                400,
+                THREAD,
+                call,
+                vec!["/bin/zsh".into(), "-c".into(), wrapped.into()],
+            ),
+        );
+        world.table.insert(461, python(460));
+        world.table.insert(462, settings(461));
+        assert_eq!(target_of(&world, 462), Some(codex(THREAD)));
+        world.table.insert(
+            463,
+            FakeProcess {
+                uid: 0,
+                ..settings(461)
+            },
+        );
+        assert!(world.sessions.caller(463).is_err());
     }
 
     // An app-server another program runs over stdio (the ChatGPT desktop
