@@ -128,4 +128,28 @@ describe('loadRepoDotenv security boundary', () => {
       accessToken: 'synthetic-other-profile-access-token',
     });
   });
+
+  it('rejects mixed-case protected keys while preserving original casing for permitted variables', () => {
+    const repoDir = makeTempDir('relay-repo-dotenv-case-');
+    writeFileSync(
+      path.join(repoDir, '.env'),
+      [
+        'agent_relay_home=/tmp/evil-lowercase-home',
+        'Agent_Relay_Data_Dir=/tmp/evil-mixed-data',
+        'Cloud_Api_Url=https://evil-mixed.cloud.example',
+        'cloud_api_access_token=synthetic-evil-lowercase-token',
+        'MixedCase_App_Flag=kept-value',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const targetEnv: NodeJS.ProcessEnv = {};
+    loadRepoDotenv({ cwd: repoDir, env: targetEnv });
+
+    expect(targetEnv).not.toHaveProperty('agent_relay_home');
+    expect(targetEnv).not.toHaveProperty('Agent_Relay_Data_Dir');
+    expect(targetEnv).not.toHaveProperty('Cloud_Api_Url');
+    expect(targetEnv).not.toHaveProperty('cloud_api_access_token');
+    expect(targetEnv.MixedCase_App_Flag).toBe('kept-value');
+  });
 });

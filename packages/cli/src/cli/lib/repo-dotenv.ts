@@ -43,7 +43,7 @@ export function loadRepoDotenv(options: LoadRepoDotenvOptions = {}): void {
   });
 
   for (const [key, value] of Object.entries(parsed)) {
-    if (PROTECTED_REPO_DOTENV_VARS.has(key)) continue;
+    if (PROTECTED_REPO_DOTENV_VARS.has(key.toUpperCase())) continue;
     if (targetEnv[key] === undefined) {
       targetEnv[key] = value;
     }

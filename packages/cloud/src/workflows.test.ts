@@ -913,6 +913,93 @@ describe('runWorkflow code sync', () => {
     expect(contents).not.toContain('synthetic-git-custom-home-secret');
     expect(contents).not.toContain('synthetic-git-tracked-secret');
   });
+
+  it('excludes literal AGENT_RELAY_HOME directories whose names begin with #', async () => {
+    const hashHome = path.join(tmpRoot, '#relay-home');
+    await mkdir(hashHome, { recursive: true });
+    await mkdir(path.join(tmpRoot, '#app-data'), { recursive: true });
+    await writeFile('#app-data/keep.txt', 'ordinary-hash-dir\n');
+    await writeFile(path.join(hashHome, 'cloud-auth.json'), '{"accessToken":"synthetic-hash-home-token"}');
+    await writeFile(path.join(hashHome, 'profile-extra.txt'), 'synthetic-hash-home-secret');
+
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(
+      workflowPath,
+      ['version: "1.0"', 'name: hash-home', 'swarm:', '  pattern: dag', 'agents: []', 'workflows: []'].join(
+        '\n'
+      )
+    );
+
+    vi.stubEnv('AGENT_RELAY_HOME', hashHome);
+    const runBodies: unknown[] = [];
+    mockPrepareAndRun(runBodies);
+
+    await runWorkflow(workflowPath);
+
+    const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
+    const { files, contents } = await extractTarballContents(uploadedBuffer);
+
+    expect(files).toContain('workflow.yaml');
+    expect(files).toContain('#app-data/keep.txt');
+    expect(files.some((entry) => entry.includes('#relay-home'))).toBe(false);
+    expect(contents).not.toContain('synthetic-hash-home-token');
+    expect(contents).not.toContain('synthetic-hash-home-secret');
+  });
+
+  it('keeps mandatory credentials excluded even when repository .gitignore contains negation rules', async () => {
+    await mkdir(path.join(tmpRoot, '.agentworkforce', 'relay'), { recursive: true });
+    await mkdir(path.join(tmpRoot, 'ignored-dir'), { recursive: true });
+    await writeFile(
+      '.gitignore',
+      [
+        'ignored-dir/*',
+        '!ignored-dir/keep.ts',
+        '!cloud-auth.json',
+        '!.agentworkforce/relay',
+        '!.agentworkforce/relay/**',
+        '!.env',
+      ].join('\n')
+    );
+    await writeFile('ignored-dir/drop.ts', 'export const drop = true;\n');
+    await writeFile('ignored-dir/keep.ts', 'export const keep = true;\n');
+    await writeFile('cloud-auth.json', '{"accessToken":"synthetic-negated-root-token"}');
+    await writeFile(
+      '.agentworkforce/relay/cloud-auth.json',
+      '{"accessToken":"synthetic-negated-relay-token"}'
+    );
+    await writeFile('.env', 'SECRET=synthetic-negated-dotenv-secret\n');
+
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(
+      workflowPath,
+      [
+        'version: "1.0"',
+        'name: gitignore-negation',
+        'swarm:',
+        '  pattern: dag',
+        'agents: []',
+        'workflows: []',
+      ].join('\n')
+    );
+
+    const runBodies: unknown[] = [];
+    mockPrepareAndRun(runBodies);
+
+    await runWorkflow(workflowPath);
+
+    const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
+    const { files, contents } = await extractTarballContents(uploadedBuffer);
+
+    expect(files).toContain('workflow.yaml');
+    expect(files).toContain('ignored-dir/keep.ts');
+    expect(files).not.toContain('ignored-dir/drop.ts');
+    expect(files.some((entry) => entry.includes('cloud-auth.json'))).toBe(false);
+    expect(files.some((entry) => entry.includes('.agentworkforce/relay'))).toBe(false);
+    expect(files).not.toContain('.env');
+    expect(contents).not.toContain('synthetic-negated-root-token');
+    expect(contents).not.toContain('synthetic-negated-relay-token');
+    expect(contents).not.toContain('synthetic-negated-dotenv-secret');
+  });
 });
 
 describe('workflow schedules', () => {

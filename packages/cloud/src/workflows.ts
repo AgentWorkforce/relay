@@ -77,12 +77,7 @@ const RELAY_CREDENTIAL_SYNC_EXCLUDES = [
   'workspace-key.json.*',
 ];
 
-const CODE_SYNC_EXCLUDES = [
-  '.git',
-  'node_modules',
-  '.sst',
-  '.next',
-  '.open-next',
+const MANDATORY_CREDENTIAL_SYNC_EXCLUDES = [
   '.env',
   '.env.*',
   '.env.local',
@@ -94,6 +89,8 @@ const CODE_SYNC_EXCLUDES = [
   '.ssh',
   ...RELAY_CREDENTIAL_SYNC_EXCLUDES,
 ];
+
+const CODE_SYNC_EXCLUDES = ['.git', 'node_modules', '.sst', '.next', '.open-next'];
 const PATH_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
 function validateRelayflowVersion(value: unknown): asserts value is RelayflowVersion | undefined {
@@ -1054,7 +1051,7 @@ async function resolveRelativeRelayHome(
   const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
   const realHome = await fs.realpath(configured).catch(() => path.resolve(configured));
   const rel = path.relative(realRoot, realHome);
-  const normalized = normalizeEntryPath(rel);
+  const normalized = normalizeEntryPath(rel).replace(/\/+$/, '');
   if (
     !normalized ||
     normalized === '.' ||
@@ -1067,16 +1064,30 @@ async function resolveRelativeRelayHome(
   return normalized;
 }
 
-async function addCredentialExcludes(
-  ig: ignore.Ignore,
-  rootDir: string,
-  env: NodeJS.ProcessEnv
-): Promise<void> {
-  ig.add(RELAY_CREDENTIAL_SYNC_EXCLUDES);
-  const relayHomeRel = await resolveRelativeRelayHome(rootDir, env);
-  if (relayHomeRel) {
-    ig.add([relayHomeRel, `${relayHomeRel}/**`]);
+function isUnderRelativePath(entryPath: string, relativeRoot: string | null): boolean {
+  if (!relativeRoot) return false;
+  const normalized = normalizeEntryPath(entryPath).replace(/\/+$/, '');
+  if (!normalized) return false;
+  if (process.platform === 'win32') {
+    const entryLower = normalized.toLowerCase();
+    const rootLower = relativeRoot.toLowerCase();
+    return entryLower === rootLower || entryLower.startsWith(`${rootLower}/`);
   }
+  return normalized === relativeRoot || normalized.startsWith(`${relativeRoot}/`);
+}
+
+async function buildCredentialExcluder(
+  rootDir: string,
+  patterns: readonly string[],
+  env: NodeJS.ProcessEnv = process.env
+): Promise<(entryPath: string) => boolean> {
+  const credentialIg = ignore().add(patterns);
+  const relayHomeRel = await resolveRelativeRelayHome(rootDir, env);
+  return (entryPath: string): boolean => {
+    const normalized = normalizeEntryPath(entryPath);
+    if (!normalized || normalized === '.') return false;
+    return isUnderRelativePath(normalized, relayHomeRel) || credentialIg.ignores(normalized);
+  };
 }
 
 async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.env): Promise<Buffer> {
@@ -1092,9 +1103,12 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
     });
     const rawFiles = gitFiles.split('\0').filter(Boolean);
     if (rawFiles.length > 0) {
-      const credentialIg = ignore();
-      await addCredentialExcludes(credentialIg, absoluteRoot, env);
-      const files = rawFiles.filter((file) => !credentialIg.ignores(normalizeEntryPath(file)));
+      const isRelayCredentialExcluded = await buildCredentialExcluder(
+        absoluteRoot,
+        RELAY_CREDENTIAL_SYNC_EXCLUDES,
+        env
+      );
+      const files = rawFiles.filter((file) => !isRelayCredentialExcluded(file));
       if (files.length > 0) {
         const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files);
         const chunks: Buffer[] = [];
@@ -1108,7 +1122,12 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
     // Not a git repo or git not available — fall back to ignore-based filter
   }
 
-  const ig = await buildIgnoreMatcher(absoluteRoot, env);
+  const isMandatoryCredentialExcluded = await buildCredentialExcluder(
+    absoluteRoot,
+    MANDATORY_CREDENTIAL_SYNC_EXCLUDES,
+    env
+  );
+  const repoIg = await buildRepoIgnoreMatcher(absoluteRoot);
   const tarStream = tar.create(
     {
       gzip: true,
@@ -1117,7 +1136,7 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
       filter(entryPath: string): boolean {
         const normalized = normalizeEntryPath(entryPath);
         if (!normalized || normalized === '.') return true;
-        return !ig.ignores(normalized);
+        return !isMandatoryCredentialExcluded(normalized) && !repoIg.ignores(normalized);
       },
     },
     ['.']
@@ -1131,13 +1150,9 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
   return Buffer.concat(chunks);
 }
 
-async function buildIgnoreMatcher(
-  rootDir: string,
-  env: NodeJS.ProcessEnv = process.env
-): Promise<ignore.Ignore> {
+async function buildRepoIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {
   const ig = ignore();
   ig.add(CODE_SYNC_EXCLUDES);
-  await addCredentialExcludes(ig, rootDir, env);
 
   try {
     const gitignoreContent = await fs.readFile(path.join(rootDir, '.gitignore'), 'utf-8');

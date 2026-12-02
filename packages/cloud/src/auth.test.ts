@@ -1693,7 +1693,10 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
     expect(await readStoredAuth(prodEnv)).toEqual(prodAuth);
 
     // Ensure refreshStoredCloudIdentity forwards env to authorizedApiFetch on 401 retry
-    // even when process.env holds another login for the same API host.
+    // even when process.env holds another login for the same API host in a distinct home.
+    const ambientHome = '/tmp/relay-ambient-home';
+    const ambientLock = `${authFilePath({ AGENT_RELAY_HOME: ambientHome })}.lock`;
+    vi.stubEnv('AGENT_RELAY_HOME', ambientHome);
     const ambientSameHostAuth: StoredAuth = {
       apiUrl: devAuth.apiUrl,
       accessToken: 'ambient-access',
@@ -1761,7 +1764,7 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
     expect(await readStoredAuth()).toEqual(ambientSameHostAuth);
     expect(await readStoredAuth(prodEnv)).toEqual(prodAuth);
     expect(fsMocks.mkdir).toHaveBeenCalledWith(devLock, { mode: 0o700 });
-    expect(fsMocks.mkdir).not.toHaveBeenCalledWith(`${authFilePath()}.lock`, { mode: 0o700 });
+    expect(fsMocks.mkdir).not.toHaveBeenCalledWith(ambientLock, { mode: 0o700 });
 
     await clearStoredAuth(devEnv);
     expect(await readStoredAuth(devEnv)).toBeNull();
