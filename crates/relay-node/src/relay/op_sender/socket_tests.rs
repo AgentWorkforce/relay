@@ -3138,6 +3138,11 @@ async fn actual_gate_engine_external_bridge() {
             "cached replay makes no identity or operation request"
         );
         assert_eq!(claim(), None, "a completed replay claims nothing");
+        // The replay probe deliberately made this answered parent appear
+        // unclaimed. Restore its consumed state before testing unrelated
+        // plain DMs, which otherwise select that artificial answer target.
+        seed(Some(true));
+        assert_eq!(claim(), Some(true));
     }
     // Nothing unsigned went to the ordinary fake.
     assert!(
