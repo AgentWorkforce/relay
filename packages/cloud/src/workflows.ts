@@ -1108,7 +1108,8 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
       );
       const files = rawFiles.filter((file) => !isRelayCredentialExcluded(file));
       if (files.length > 0) {
-        const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files);
+        // A relative prefix keeps tar from interpreting a leading POSIX backslash as a Windows root.
+        const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files.map(file => `./${file}`));
         const chunks: Buffer[] = [];
         for await (const chunk of tarStream) {
           chunks.push(Buffer.from(chunk as Uint8Array));
