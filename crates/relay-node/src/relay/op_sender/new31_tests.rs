@@ -1,0 +1,734 @@
+//! Actual session-socket regressions for the new31 production repairs.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[tokio::test]
+async fn present_corrupt_sender_state_never_becomes_an_unsigned_socket_send() {
+    for damage in ["dangling-link", "directory", "malformed"] {
+        let (h, _model, private, seen, agent, _fake) = gate_over_https().await;
+        let path = private
+            .join("op-sender-state")
+            .join(format!("{agent}.json"));
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        match damage {
+            "dangling-link" => {
+                std::os::unix::fs::symlink(path.with_extension("missing"), &path).unwrap()
+            }
+            "directory" => std::fs::create_dir(&path).unwrap(),
+            _ => std::fs::write(&path, b"not JSON").unwrap(),
+        }
+        h.sessions.call_from(
+            std::process::id() as i32,
+            session(
+                SessionKind::Codex,
+                CODEX,
+                "/Users/me/Projects/Relay Desktop",
+            ),
+        );
+        let before = op_requests(&seen);
+        let posts = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        let body = json!({"to":"alice", "text":"must stay protected"}).to_string();
+        let request = format!("POST /send HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let (status, answer) = http(&h.relay_socket, request.as_bytes()).await;
+        assert_eq!(
+            (status, answer["error"]["code"].as_str()),
+            (503, Some("save_failed")),
+            "{damage}: {answer}"
+        );
+        assert_eq!(
+            op_requests(&seen),
+            before,
+            "no enroll, renewal or protected dispatch"
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            posts,
+            "no unsigned fallback either"
+        );
+        if damage == "directory" {
+            std::fs::remove_dir(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::write(&path, saved).unwrap();
+        socket_send(
+            &h,
+            json!({"to":"alice", "text":"regular state restored"}),
+            "state-restored",
+        )
+        .await
+        .unwrap();
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_binding_401_cannot_downgrade_this_protected_send_after_operator_opt_out() {
+    struct DefiniteRefusal;
+    impl super::super::EnrollmentTransport for DefiniteRefusal {
+        fn challenge(
+            &self,
+            _: &super::super::ChallengeRequest,
+        ) -> Result<super::super::Challenge, super::super::TransportError> {
+            Err(super::super::TransportError::Refused(
+                super::super::Refusal::Invalid,
+            ))
+        }
+        fn enroll(
+            &self,
+            _: &super::super::EnrollRequest,
+        ) -> Result<super::super::Incarnation, super::super::TransportError> {
+            Err(super::super::TransportError::Refused(
+                super::super::Refusal::Invalid,
+            ))
+        }
+    }
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    let ordinary_token = gate_token_of(&h);
+    let unbound = "rg_codex-api_optout";
+    swap_in_unbound_token(&h, &model, unbound);
+    let cleared = Arc::new(AtomicBool::new(false));
+    {
+        let mut gate = model.state.lock().unwrap();
+        gate.refuse_binding.insert(unbound.into());
+        let dir = private.clone();
+        let actor = agent.clone();
+        let witness = cleared.clone();
+        gate.on_register = Some(Box::new(move || {
+            let states = super::super::SenderStates::new(&dir);
+            // A refused bearer alone is not terminal. Model the operator's
+            // separate retry receiving a definitive enrollment refusal first.
+            assert!(matches!(
+                super::super::run(
+                    &states,
+                    &super::super::KeyStore::new(&dir),
+                    &actor,
+                    super::super::Operation::Renew,
+                    &DefiniteRefusal
+                ),
+                Err(super::super::EnrollError::Transport(
+                    super::super::TransportError::Refused(super::super::Refusal::Invalid)
+                ))
+            ));
+            assert!(
+                states
+                    .load(&actor)
+                    .unwrap()
+                    .pending
+                    .as_ref()
+                    .unwrap()
+                    .terminal
+            );
+            assert_eq!(
+                states.abandon_pending(&actor).unwrap(),
+                Some(super::super::Operation::Renew)
+            );
+            states.set_approved_ref(&actor, None).unwrap();
+            witness.store(true, Ordering::SeqCst);
+        }));
+    }
+    let result = socket_send(
+        &h,
+        json!({"to":"alice", "text":"protected request"}),
+        "optout-during-renew",
+    )
+    .await;
+    assert_eq!(code(result), (504, "send_in_doubt".into()));
+    assert!(
+        cleared.load(Ordering::SeqCst),
+        "operator really cleared terminal renewal and opted out"
+    );
+    assert!(
+        requests(&seen, "/v1/dm", Some("optout-during-renew")).is_empty(),
+        "same request must never POST unsigned"
+    );
+    model.state.lock().unwrap().on_register = None;
+    // A distinct ordinary request uses the original fake server and its
+    // still-valid original bearer. This is a mode control, not same-origin Gate qualification.
+    h.core
+        .store
+        .update_current(|s| {
+            let row = s
+                .registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap();
+            row.base_url = h.fake.base_url.clone();
+            s.tokens.insert(
+                "codex-api".into(),
+                crate::relay::workspace::Secret::new(ordinary_token.clone()),
+            );
+        })
+        .unwrap();
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/send",
+        json!({"to":"alice", "text":"separate ordinary operation"}),
+    )
+    .await
+    .unwrap();
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn each_renewed_attempt_uses_its_own_verified_route_in_the_final_callback() {
+    for phase in ["binding401", "send401"] {
+        for restore_old in [false, true] {
+            let (h, model, _private, seen, agent, _fake) = gate_over_https().await;
+            let parent = "4820";
+            let key = "route-metadata";
+            h.core
+                .store
+                .update_current(|s| record_private_dm_route(s, &agent, parent))
+                .unwrap();
+            seed_unclaimed(&h, &agent, parent);
+            if phase == "binding401" {
+                swap_in_unbound_token(&h, &model, "rg_metadata_unbound");
+                model
+                    .state
+                    .lock()
+                    .unwrap()
+                    .refuse_binding
+                    .insert("rg_metadata_unbound".into());
+            } else {
+                model
+                    .state
+                    .lock()
+                    .unwrap()
+                    .refuse_send_once
+                    .insert(key.into());
+            }
+            let augmented = Arc::new(AtomicBool::new(false));
+            let restored = Arc::new(AtomicBool::new(false));
+            {
+                let mut gate = model.state.lock().unwrap();
+                let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+                let owner = agent.clone();
+                let witness = augmented.clone();
+                gate.on_register = Some(Box::new(move || {
+                    other
+                        .update_current(|s| {
+                            let route = s
+                                .reply_routes
+                                .as_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|r| r.agent_id == owner && r.message_id == parent)
+                                .unwrap();
+                            assert!(route.peer_address.is_none());
+                            route.peer_address = Some("alice@laptop".into());
+                        })
+                        .unwrap();
+                    witness.store(true, Ordering::SeqCst);
+                }));
+                if restore_old {
+                    let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+                    let owner = agent.clone();
+                    let witness = restored.clone();
+                    gate.on_next_binding = Some(Box::new(move || {
+                        other
+                            .update_current(|s| {
+                                let route = s
+                                    .reply_routes
+                                    .as_mut()
+                                    .unwrap()
+                                    .iter_mut()
+                                    .find(|r| r.agent_id == owner && r.message_id == parent)
+                                    .unwrap();
+                                assert_eq!(route.peer_address.as_deref(), Some("alice@laptop"));
+                                route.peer_address = None;
+                            })
+                            .unwrap();
+                        witness.store(true, Ordering::SeqCst);
+                    }));
+                }
+            }
+            let result = socket_send(
+                &h,
+                json!({"to":"alice", "reply_to":parent, "text":"route metadata"}),
+                key,
+            )
+            .await;
+            assert!(
+                augmented.load(Ordering::SeqCst),
+                "B was installed during renewal"
+            );
+            let posts = requests(&seen, "/v1/messages/4820/replies", Some(key));
+            let first_posts = usize::from(phase == "send401");
+            if restore_old {
+                assert!(
+                    restored.load(Ordering::SeqCst),
+                    "A restored after B verification, during binding"
+                );
+                assert_eq!(code(result), (504, "send_in_doubt".into()));
+                assert_eq!(
+                    posts.len(),
+                    first_posts,
+                    "old A cannot satisfy B's admitted callback"
+                );
+                assert!(!model.state.lock().unwrap().accepted.contains_key(key));
+            } else {
+                let receipt = result.unwrap();
+                assert_eq!(
+                    posts.len(),
+                    first_posts + 1,
+                    "stable B admits one successful protected POST"
+                );
+                assert_eq!(receipt["reply"]["recipient_checked"], true);
+                assert!(model.state.lock().unwrap().accepted.contains_key(key));
+            }
+            model.state.lock().unwrap().on_register = None;
+            h.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_final_callback_route_refusal_stays_outcome_only_through_401_and_restore() {
+    let (h, model, _private, seen, agent, _fake) = gate_over_https().await;
+    let parent = "4821";
+    let key = "callback-recovery-latch";
+    h.core
+        .store
+        .update_current(|s| record_private_dm_route(s, &agent, parent))
+        .unwrap();
+    seed_unclaimed(&h, &agent, parent);
+    swap_in_unbound_token(&h, &model, "rg_callback_fence");
+    let pruned = Arc::new(AtomicBool::new(false));
+    let restored = Arc::new(AtomicBool::new(false));
+    {
+        let mut gate = model.state.lock().unwrap();
+        let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+        let owner = agent.clone();
+        let witness = pruned.clone();
+        gate.on_next_binding = Some(Box::new(move || {
+            other
+                .update_current(|s| {
+                    s.reply_routes
+                        .as_mut()
+                        .unwrap()
+                        .retain(|r| !(r.agent_id == owner && r.message_id == parent))
+                })
+                .unwrap();
+            witness.store(true, Ordering::SeqCst);
+        }));
+        gate.refuse_outcome_once = true;
+        let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+        let owner = agent.clone();
+        let witness = restored.clone();
+        gate.on_register = Some(Box::new(move || {
+            other
+                .update_current(|s| record_private_dm_route(s, &owner, parent))
+                .unwrap();
+            witness.store(true, Ordering::SeqCst);
+        }));
+    }
+    let body = json!({"to":"alice", "reply_to":parent, "text":"stay recovery-only"});
+    let result = socket_send(&h, body.clone(), key).await;
+    assert!(pruned.load(Ordering::SeqCst) && restored.load(Ordering::SeqCst));
+    assert_eq!(code(result), (504, "send_in_doubt".into()));
+    assert!(
+        requests(&seen, "/v1/messages/4821/replies", Some(key)).is_empty(),
+        "no same-request reupgrade after callback route loss"
+    );
+    assert_eq!(model.state.lock().unwrap().registers, 1);
+    let queries = requests(&seen, "/v1/dm/conversations", None);
+    assert_eq!(
+        queries.len(),
+        1,
+        "no redundant privacy read after recovery decision"
+    );
+    model.state.lock().unwrap().on_register = None;
+    socket_send(&h, body, key).await.unwrap();
+    assert_eq!(
+        requests(&seen, "/v1/messages/4821/replies", Some(key)).len(),
+        1,
+        "a separate caller retry rechecks and may send"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_explicit_policy_off_retires_a_known_unsent_attempt_without_credentials() {
+    use crate::relay::store::AutomaticReplyAttempt;
+    for (policy_off, may_have_sent) in [(false, false), (true, false), (true, true)] {
+        let (h, _model, _private, seen, agent, _fake) = gate_over_https().await;
+        seed_unclaimed(&h, &agent, "4822");
+        h.core
+            .store
+            .update_current(|s| {
+                let owner = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == agent)
+                    .unwrap();
+                owner.reply_with_final_answer = Some(!policy_off);
+                let target = owner.target.clone();
+                let base_url = owner.base_url.clone();
+                s.tokens.remove("codex-api");
+                let row = s
+                    .replies
+                    .as_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r.message_id == "4822")
+                    .unwrap();
+                row.claimed = Some(true);
+                s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                    agent_id: agent.clone(),
+                    sender_agent_id: agent.clone(),
+                    message_id: "4822".into(),
+                    nonce: "known-attempt".into(),
+                    invocation_id: None,
+                    base_url,
+                    target,
+                    destination: row.destination.clone(),
+                    text: "must not extract or replay".into(),
+                    request_key: format!("desktop-reply-{agent}-4822"),
+                    may_have_sent,
+                }]);
+            })
+            .unwrap();
+        let reads = h.injector.answer_reads.lock().unwrap().len();
+        let before = op_requests(&seen);
+        h.core.check_replies().await;
+        let retired = policy_off && !may_have_sent;
+        assert_eq!(
+            h.core.store.read(|s| s.automatic_reply_attempts.is_none()),
+            retired
+        );
+        assert_eq!(
+            h.core.store.read(|s| s
+                .replies
+                .iter()
+                .flatten()
+                .find(|r| r.message_id == "4822")
+                .map(|r| r.claimed)),
+            if retired { None } else { Some(Some(true)) },
+            "policy-off cancellation is pruned, while unknown/possible HTTP remains claimed"
+        );
+        assert_eq!(
+            op_requests(&seen),
+            before,
+            "no HTTP authority inferred from cancellation or missing credentials"
+        );
+        assert_eq!(h.injector.answer_reads.lock().unwrap().len(), reads);
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_reply_pass_adopts_another_handles_unsent_witness_before_selecting_rows() {
+    use crate::relay::store::AutomaticReplyAttempt;
+    use support::op_sender_tls as tls;
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = posts.clone();
+    let (h, agent, _, _, _fake) = opted_in_with_automatic(false, Box::new(move |r| {
+        if r.path == "/v1/messages/4823/replies" {
+            count.fetch_add(1, Ordering::SeqCst);
+            return tls::ok(json!({"id":"500000000000000123", "agent_id":"fixture", "agent_name":"codex-api", "text":"frozen resumed answer", "blocks":null, "created_at":"2026-12-02T00:00:00Z"}));
+        }
+        tls::enrollment(r)
+    }), Some(("4823", "frozen resumed answer"))).await;
+    seed_unclaimed(&h, &agent, "4823");
+    h.core
+        .store
+        .update_current(|s| {
+            let owner = s
+                .registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap();
+            owner.reply_with_final_answer = Some(true);
+            let row = s
+                .replies
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.message_id == "4823")
+                .unwrap();
+            row.claimed = Some(true);
+            s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                agent_id: agent.clone(),
+                sender_agent_id: agent.clone(),
+                message_id: "4823".into(),
+                nonce: "adopt-unsent".into(),
+                invocation_id: None,
+                base_url: owner.base_url.clone(),
+                target: owner.target.clone(),
+                destination: row.destination.clone(),
+                text: "frozen resumed answer".into(),
+                request_key: format!("desktop-reply-{agent}-4823"),
+                may_have_sent: true,
+            }]);
+        })
+        .unwrap();
+    let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+    other
+        .update_current(|s| s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = false)
+        .unwrap();
+    assert!(
+        h.core
+            .store
+            .read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent),
+        "first handle is genuinely stale before the pass"
+    );
+    let reads = h.injector.answer_reads.lock().unwrap().len();
+    h.core.check_replies().await;
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "next standalone pass finds the independently restored witness"
+    );
+    assert!(h.core.store.read(|s| s.automatic_reply_attempts.is_none()));
+    assert_eq!(
+        h.injector.answer_reads.lock().unwrap().len(),
+        reads,
+        "resume the frozen body without re-extraction"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_automatic_work() {
+    use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
+    use crate::relay::store::ReplyClaim;
+    use support::op_sender_tls as tls;
+    for (phase, status, replace_nonce) in [
+        ("write", 201, false),
+        ("write", 503, false),
+        ("settle", 201, false),
+        ("write", 201, true),
+    ] {
+        let holder: Arc<Mutex<Option<std::sync::Weak<crate::relay::daemon::Core>>>> =
+            Arc::default();
+        let fault = holder.clone();
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = posts.clone();
+        let (h, agent, _, _, _fake) = opted_in_with_automatic(false, Box::new(move |r| {
+            if r.path == "/v1/messages/4824/replies" {
+                count.fetch_add(1, Ordering::SeqCst);
+                let core = fault.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+                if phase == "write" { core.store.fail_writes(true); }
+                else { claim_save_failures::arm_settle(&core.store.path(), true); }
+                return if status == 201 {
+                    tls::ok(json!({"id":"500000000000000124", "agent_id":"fixture", "agent_name":"codex-api", "text":"terminal answer", "blocks":null, "created_at":"2026-12-02T00:00:00Z"}))
+                } else { tls::fail(503, "unavailable") };
+            }
+            tls::enrollment(r)
+        }), Some(("4824", "terminal answer"))).await;
+        *holder.lock().unwrap() = Some(Arc::downgrade(&h.core));
+        h.core
+            .store
+            .update_current(|s| {
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == agent)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true)
+            })
+            .unwrap();
+        seed_unclaimed(&h, &agent, "4824");
+        h.injector
+            .answers
+            .lock()
+            .unwrap()
+            .insert(MessageRef::of("4824"), "terminal answer".into());
+        h.core.check_replies().await;
+        let dispatched_posts = posts.load(Ordering::SeqCst);
+        assert_eq!(
+            dispatched_posts,
+            if status == 503 { 3 } else { 1 },
+            "actual HTTP: the SDK retries a 503 with the same frozen key before returning"
+        );
+        assert_eq!(h.core.store.read(|s| s.automatic_reply_releases.0.len()), 1);
+        assert_eq!(
+            h.core
+                .store
+                .read(|s| s.automatic_reply_releases.0[0].visible),
+            phase == "settle"
+        );
+        let reads = h.injector.answer_reads.lock().unwrap().len();
+        h.core.check_replies().await;
+        assert_eq!(posts.load(Ordering::SeqCst), dispatched_posts);
+        assert_eq!(h.injector.answer_reads.lock().unwrap().len(), reads);
+        h.core.store.fail_writes(false);
+        let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+        other
+            .update_current(|s| {
+                if replace_nonce {
+                    s.automatic_reply_attempts.as_mut().unwrap()[0].nonce =
+                        "foreign-producer".into();
+                }
+                s.reply_claims = Some(vec![ReplyClaim {
+                    agent_id: agent.clone(),
+                    message_id: "4824".into(),
+                    owner: "protected-foreign".into(),
+                    journal_actor_id: Some(agent.clone()),
+                }]);
+                // Cleanup knows this execution finished even if sender authority
+                // subsequently disappears; it may remove only its exact attempt.
+                s.tokens.remove("codex-api");
+            })
+            .unwrap();
+        claim_save_failures::arm_settle(&h.core.store.path(), false);
+        h.core.check_replies().await;
+        assert!(h
+            .core
+            .store
+            .read(|s| s.automatic_reply_releases.0.is_empty()));
+        assert_eq!(
+            h.core.store.read(|s| s.automatic_reply_attempts.is_some()),
+            replace_nonce
+        );
+        assert_eq!(
+            h.core
+                .store
+                .read(|s| s.reply_claims.as_ref().unwrap()[0].owner.clone()),
+            "protected-foreign"
+        );
+        assert_eq!(
+            h.core.store.read(|s| s
+                .replies
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|r| r.message_id == "4824")
+                .unwrap()
+                .claimed),
+            Some(true)
+        );
+        h.core.check_replies().await;
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            dispatched_posts,
+            "no terminal replay or fresh extraction"
+        );
+        assert_eq!(h.injector.answer_reads.lock().unwrap().len(), reads);
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn ordinary_unanswered_rows_do_not_each_reload_the_whole_store() {
+    let (h, _, _, _, agent, _fake) = gate_over_https().await;
+    h.core.sync_push(Vec::new()).await;
+    h.core
+        .store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap()
+                .reply_with_final_answer = Some(true)
+        })
+        .unwrap();
+    for n in 0..50 {
+        seed_unclaimed(&h, &agent, &format!("unanswered-{n}"));
+    }
+    let probe = crate::relay::store::StoreReadProbe::new(&h.core.store.path());
+    h.core.check_replies().await;
+    assert_eq!(
+        h.injector.answer_reads.lock().unwrap().len(),
+        50,
+        "the pass visited all fifty ordinary candidates"
+    );
+    assert_eq!(
+        probe.count(),
+        2,
+        "one merged adoption and one final prune read, no per-row obsolete-attempt reload"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservation() {
+    use crate::relay::delivery::claim_save_failures;
+    use crate::relay::store::AutomaticReplyAttempt;
+    let (h, _model, private, seen, agent, _fake) = gate_over_https().await;
+    seed_unclaimed(&h, &agent, "4825");
+    let body = json!({"to":"alice", "text":"the answer frozen for A"});
+    claim_save_failures::arm(&h.core.store.path(), true);
+    let failed = socket_send(&h, body.clone(), "frozen-A").await;
+    claim_save_failures::arm(&h.core.store.path(), false);
+    assert_eq!(code(failed), (503, "save_failed".into()));
+    let pending = super::super::journal::Outbox::new(&private)
+        .pending_plan(&agent, "frozen-A")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.3.target.as_deref(), Some("4825"));
+    assert_eq!(pending.4, Some(false));
+    assert!(requests(&seen, "/v1/dm", Some("frozen-A")).is_empty());
+    seed_unclaimed(&h, &agent, "4826");
+    h.core
+        .store
+        .update_current(|s| {
+            let owner = s
+                .registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap();
+            owner.reply_with_final_answer = Some(true);
+            let row = s
+                .replies
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.message_id == "4826")
+                .unwrap();
+            row.claimed = Some(true);
+            s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                agent_id: agent.clone(),
+                sender_agent_id: agent.clone(),
+                message_id: "4826".into(),
+                nonce: "newer-B-reservation".into(),
+                invocation_id: None,
+                base_url: owner.base_url.clone(),
+                target: owner.target.clone(),
+                destination: row.destination.clone(),
+                text: "newer automatic answer".into(),
+                request_key: format!("desktop-reply-{agent}-4826"),
+                may_have_sent: false,
+            }]);
+        })
+        .unwrap();
+    let before_b = h.core.store.read(|s| s.automatic_reply_attempts.clone());
+    // New requests must respect B's ownership; this is not a global bypass.
+    assert_eq!(
+        code(
+            socket_send(
+                &h,
+                json!({"to":"alice", "text":"new competing request"}),
+                "fresh-B"
+            )
+            .await
+        ),
+        (409, "reply_answer_pending".into())
+    );
+    socket_send(&h, body, "frozen-A").await.unwrap();
+    assert_eq!(requests(&seen, "/v1/dm", Some("frozen-A")).len(), 1);
+    assert!(requests(&seen, "/v1/dm", Some("fresh-B")).is_empty());
+    assert_eq!(claim_of(&h, "4825").as_deref(), Some("frozen-A"));
+    assert_eq!(
+        h.core.store.read(|s| s.automatic_reply_attempts.clone()),
+        before_b,
+        "B reservation bytes and ownership unchanged"
+    );
+    assert!(!h.core.store.read(|s| s
+        .reply_claims
+        .iter()
+        .flatten()
+        .any(|c| c.message_id == "4826")));
+    h.stop().await;
+}

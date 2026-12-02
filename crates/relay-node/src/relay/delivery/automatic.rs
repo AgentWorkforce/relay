@@ -236,19 +236,31 @@ impl Core {
         let nonce = &memo.attempt.nonce;
         if !memo.visible {
             let changed = self.store.update_current(|s| {
-                if s.reply_claims
-                    .iter()
-                    .flatten()
-                    .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
-                {
-                    return Some(false);
-                }
                 let current = s
                     .automatic_reply_attempts
                     .iter()
                     .flatten()
                     .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id);
-                if current != Some(&memo.attempt) {
+                if memo.recovery == crate::relay::store::AutomaticReplyRecovery::FinishTerminal {
+                    // No new send/requeue authority: only this process knows
+                    // its producer finished. Keep rows and foreign ownership.
+                    if current.is_some_and(|a| a != &memo.attempt) {
+                        return Some(false);
+                    }
+                    if let Some(attempts) = s.automatic_reply_attempts.as_mut() {
+                        attempts.retain(|a| a != &memo.attempt);
+                        if attempts.is_empty() {
+                            s.automatic_reply_attempts = None;
+                        }
+                    }
+                    return Some(true);
+                }
+                if current != Some(&memo.attempt)
+                    || s.reply_claims
+                        .iter()
+                        .flatten()
+                        .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
+                {
                     return Some(false);
                 }
                 let scope = s.automatic_attempt_scope(&memo.attempt);
@@ -310,9 +322,21 @@ impl Core {
 
     /// Retire only proven obsolete, still-unsent ownership. Alias-only changes
     /// requeue for a later fresh extraction; a new origin/target/invocation
-    /// retires the row. Missing credentials and possible HTTP remain closed.
+    /// retires the row. Explicit policy-off may cancel known-unsent work even
+    /// without credentials; missing credentials alone and possible HTTP stay closed.
     pub(super) fn retire_obsolete_automatic(&self, reply: &Reply) -> bool {
         use crate::relay::store::AutomaticAttemptScope;
+        // check_replies adopted the file at the start of this pass. An
+        // ordinary unanswered row needs no additional obsolete-attempt read.
+        // Reserve/admit still make their own fresh decisions before HTTP.
+        if !self.store.read(|s| {
+            s.automatic_reply_attempts
+                .iter()
+                .flatten()
+                .any(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
+        }) {
+            return false;
+        }
         let changed = self.store.update_current(|s| {
             let Some(old) = s
                 .automatic_reply_attempts
@@ -332,10 +356,17 @@ impl Core {
                 return false;
             }
             let scope = s.automatic_attempt_scope(&old);
-            if !matches!(
-                scope,
-                AutomaticAttemptScope::AliasChanged | AutomaticAttemptScope::Replaced
-            ) {
+            let policy_off = s
+                .registrations
+                .iter()
+                .find(|r| r.agent_id == old.agent_id)
+                .is_some_and(|r| !r.final_answers_on());
+            if !policy_off
+                && !matches!(
+                    scope,
+                    AutomaticAttemptScope::AliasChanged | AutomaticAttemptScope::Replaced
+                )
+            {
                 return false;
             }
             let Some(row) = s.replies.iter_mut().flatten().find(|r| {
@@ -346,7 +377,9 @@ impl Core {
             }) else {
                 return false;
             };
-            if scope == AutomaticAttemptScope::AliasChanged {
+            if scope == AutomaticAttemptScope::AliasChanged
+                || (policy_off && scope != AutomaticAttemptScope::Replaced)
+            {
                 row.claimed = None;
             }
             let attempts = s.automatic_reply_attempts.as_mut().unwrap();
@@ -374,25 +407,14 @@ impl Core {
         attempt: &AutomaticReplyAttempt,
         refused_bearer: bool,
     ) {
-        if refused_bearer {
-            self.recover_automatic_reply(
-                attempt,
-                crate::relay::store::AutomaticReplyRecovery::RequeueRefused,
-            );
-            return;
-        }
-        let _ = self.store.update_current(|s| {
-            if let Some(attempts) = s.automatic_reply_attempts.as_mut() {
-                attempts.retain(|a| {
-                    !(a.agent_id == attempt.agent_id
-                        && a.message_id == attempt.message_id
-                        && a.nonce == attempt.nonce)
-                });
-                if attempts.is_empty() {
-                    s.automatic_reply_attempts = None;
-                }
-            }
-        });
+        self.recover_automatic_reply(
+            attempt,
+            if refused_bearer {
+                crate::relay::store::AutomaticReplyRecovery::RequeueRefused
+            } else {
+                crate::relay::store::AutomaticReplyRecovery::FinishTerminal
+            },
+        );
     }
 
     fn recover_automatic_reply(

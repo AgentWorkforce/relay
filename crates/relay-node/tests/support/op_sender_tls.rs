@@ -92,13 +92,23 @@ fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
     {
         return None;
     }
-    let length: usize = headers
+    // Strict fixture framing: even equal duplicate lengths are refused.
+    // Inspect all lengths before body allocation/read or creating Seen.
+    let mut lengths = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| value.parse())
-        .transpose()
-        .ok()?
-        .unwrap_or(0);
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let length = match lengths.next() {
+        Some((_, value)) => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            value.parse::<usize>().ok()?
+        }
+        None => 0,
+    };
+    if lengths.next().is_some() {
+        return None;
+    }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
     Some(Seen {
@@ -236,6 +246,69 @@ pub fn enrollment(request: &Seen) -> Option<(u16, String)> {
     }
 }
 
+/// A receipt can only be recovered using the original authenticated SEND
+/// tuple. The digest is Intent::digest(), never the encoded header/signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedOperation {
+    pub request_key: String,
+    pub incarnation_id: String,
+    pub original_proof_sha256: String,
+    pub message_id: String,
+}
+
+impl AcceptedOperation {
+    /// The fixture enrollment pins these upstream IDs. Verify the signature
+    /// and exact POST path/body/key before recording an accepted operation.
+    pub fn from_verified_send(r: &Seen, public_key: &str, message_id: &str) -> Option<Self> {
+        use agent_relay_node::relay::op_sender::Intent;
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let proof: serde_json::Value =
+            serde_json::from_slice(&b64.decode(r.header("Relay-Sender-Proof")?).ok()?).ok()?;
+        let text = |key: &str| proof[key].as_str();
+        if r.method != "POST"
+            || proof["v"] != 3
+            || text("workspace_id")? != "4242"
+            || text("agent_id")? != "300000000000000001"
+            || text("method")? != "POST"
+            || text("path")? != r.path
+            || Some(text("request_key")?) != r.header("Idempotency-Key")
+            || Some(text("incarnation_id")?) != r.header("Relay-Sender-Incarnation")
+        {
+            return None;
+        }
+        let intent = Intent::new(
+            text("workspace_id")?,
+            text("agent_id")?,
+            text("incarnation_id")?,
+            text("request_key")?,
+            &r.path,
+            &r.body,
+        )
+        .ok()?;
+        if text("body_sha256")? != agent_relay_node::relay::op_sender::sha256_hex(&r.body) {
+            return None;
+        }
+        let key = b64.decode(public_key).ok()?;
+        let signature = b64.decode(text("signature")?).ok()?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+            .verify(intent.transcript().as_bytes(), &signature)
+            .ok()?;
+        Some(Self {
+            request_key: text("request_key")?.into(),
+            incarnation_id: text("incarnation_id")?.into(),
+            original_proof_sha256: intent.digest(),
+            message_id: message_id.into(),
+        })
+    }
+
+    pub fn matches_lookup(&self, body: &serde_json::Value) -> bool {
+        body["request_key"].as_str() == Some(self.request_key.as_str())
+            && body["incarnation_id"].as_str() == Some(self.incarnation_id.as_str())
+            && body["original_proof_sha256"].as_str() == Some(self.original_proof_sha256.as_str())
+    }
+}
+
 /// relaygate's OP sender behaviour that matters to Core, after relaygate
 /// 51a41b02 `src/op-sender.ts`, in front of an Engine with idempotent sends:
 ///
@@ -265,6 +338,8 @@ pub struct GateState {
     pub runtime_key: Option<String>,
     /// Idempotency key → accepted message id (each acceptance is one message).
     pub accepted: std::collections::HashMap<String, String>,
+    /// Immutable original SEND identity, written only on a verified acceptance.
+    pub accepted_operations: std::collections::HashMap<String, AcceptedOperation>,
     pub registers: usize,
     pub register_down: bool,
     pub control_down: bool,
@@ -496,23 +571,24 @@ impl GateModel {
             "/v1/dm/conversations" if g.conversations.is_some() => {
                 ok(g.conversations.clone().unwrap_or_default())
             }
-            "/v1/agent/sender-incarnation/outcome"
-                if g.deleted_originals
-                    .contains(body["request_key"].as_str().unwrap_or("")) =>
-            {
-                fail(410, "sender_original_unavailable")
-            }
             "/v1/agent/sender-incarnation/outcome" if g.outcome_down => {
                 fail(503, "sender_incarnation_unavailable")
             }
             "/v1/agent/sender-incarnation/outcome" => {
                 let key = body["request_key"].as_str().unwrap_or_default();
-                match g.accepted.get(key) {
-                    Some(id) => ok(serde_json::json!({
-                        "status": "accepted", "message_id": id, "outcome": {"id": id},
-                    })),
-                    None => ok(serde_json::json!({"status": "missing"})),
+                let Some(original) = g.accepted_operations.get(key) else {
+                    return ok(serde_json::json!({"status": "missing"}));
+                };
+                if !original.matches_lookup(&body) {
+                    return fail(409, "sender_incarnation_conflict");
                 }
+                if g.deleted_originals.contains(key) {
+                    return fail(410, "sender_original_unavailable");
+                }
+                ok(serde_json::json!({
+                    "status": "accepted", "message_id": original.message_id,
+                    "outcome": {"id": original.message_id},
+                }))
             }
             path if path == "/v1/dm" || path.ends_with("/replies") => {
                 if g.refuse_send_once.remove(&key) {
@@ -538,7 +614,20 @@ impl GateModel {
                     return fail(403, "sender_incarnation_invalid");
                 }
                 let next = format!("5000000000000000{:02}", g.accepted.len() + 1);
-                let id = g.accepted.entry(key.clone()).or_insert(next).clone();
+                let id = g.accepted.get(&key).cloned().unwrap_or(next);
+                let Some(original) = g.runtime_key.as_deref().and_then(|public_key| {
+                    AcceptedOperation::from_verified_send(r, public_key, &id)
+                }) else {
+                    return fail(403, "sender_incarnation_invalid");
+                };
+                if let Some(prior) = g.accepted_operations.get(&key) {
+                    if prior != &original {
+                        return fail(409, "sender_incarnation_conflict");
+                    }
+                } else {
+                    g.accepted_operations.insert(key.clone(), original);
+                    g.accepted.insert(key.clone(), id.clone());
+                }
                 if g.drop_answer.remove(&key) {
                     if g.expire_on_accept {
                         g.valid.remove(&bearer);
@@ -579,6 +668,11 @@ mod contract_tests {
             b"POST /v1/dm HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
             b"POST /v1/dm HTTP/1.1\r\ntRaNsFeR-EnCoDiNg: chunked\r\nContent-Length: 2\r\n\r\n{}",
             b"POST /v1/dm HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{",
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 0\r\ncontent-length: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\nCoNtEnT-LeNgTh: 0\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: invalid\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
         ] {
             assert!(read_request(&mut std::io::Cursor::new(bytes)).is_none());
         }
@@ -595,6 +689,219 @@ mod contract_tests {
         ))
         .unwrap();
         assert_eq!(body.body, b"{}");
+    }
+
+    fn signed_gate_request(
+        pair: &ring::signature::Ed25519KeyPair,
+        request_key: &str,
+        incarnation: &str,
+        text: &str,
+    ) -> (Seen, agent_relay_node::relay::op_sender::Intent) {
+        use agent_relay_node::relay::op_sender::{sha256_hex, Intent};
+        use base64::Engine as _;
+        let body = serde_json::to_vec(&serde_json::json!({"to":"alice", "text":text})).unwrap();
+        let intent = Intent::new(
+            "4242",
+            "300000000000000001",
+            incarnation,
+            request_key,
+            "/v1/dm",
+            &body,
+        )
+        .unwrap();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let proof = serde_json::json!({
+            "v":3, "workspace_id":"4242", "agent_id":"300000000000000001",
+            "incarnation_id":incarnation, "request_key":request_key,
+            "method":"POST", "path":"/v1/dm", "body_sha256":sha256_hex(&body),
+            "signature":b64.encode(pair.sign(intent.transcript().as_bytes()).as_ref()),
+        });
+        let mut post = request("POST", "/v1/dm", Value::Null);
+        post.body = body;
+        post.headers.extend([
+            ("Idempotency-Key".into(), request_key.into()),
+            ("Relay-Sender-Incarnation".into(), incarnation.into()),
+            (
+                "Relay-Sender-Proof".into(),
+                b64.encode(serde_json::to_vec(&proof).unwrap()),
+            ),
+        ]);
+        (post, intent)
+    }
+
+    fn gate_with_signing_key() -> (GateModel, ring::signature::Ed25519KeyPair) {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        let bytes = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(bytes.as_ref()).unwrap();
+        let model = GateModel::default();
+        {
+            let mut g = model.state.lock().unwrap();
+            g.valid.insert("rg_fixture".into());
+            g.epoch = Some("si_fixture".into());
+            g.bindings.insert("rg_fixture".into(), "si_fixture".into());
+            g.runtime_key = Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()),
+            );
+        }
+        (model, pair)
+    }
+
+    #[test]
+    fn outcome_recovery_requires_the_actual_accepted_intent_tuple() {
+        use agent_relay_node::relay::op_sender::sha256_hex;
+        let (model, pair) = gate_with_signing_key();
+        let (post, intent) = signed_gate_request(&pair, "original", "si_fixture", "frozen");
+        assert_eq!(model.answer(&post).unwrap().0, 201);
+        let original = model.state.lock().unwrap().accepted_operations["original"].clone();
+        assert_eq!(original.original_proof_sha256, intent.digest());
+        assert_ne!(
+            original.original_proof_sha256,
+            sha256_hex(post.header("Relay-Sender-Proof").unwrap().as_bytes())
+        );
+        let lookup = serde_json::json!({
+            "request_key":"original", "incarnation_id":"si_fixture",
+            "original_proof_sha256":intent.digest(),
+        });
+        let outcome = |body| {
+            model
+                .answer(&request(
+                    "POST",
+                    "/v1/agent/sender-incarnation/outcome",
+                    body,
+                ))
+                .unwrap()
+        };
+        let (status, answer) = outcome(lookup.clone());
+        assert_eq!(status, 200);
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["data"]["message_id"], original.message_id);
+        for field in ["incarnation_id", "original_proof_sha256"] {
+            let mut wrong = lookup.clone();
+            wrong[field] = Value::String("wrong".into());
+            assert_eq!(outcome(wrong).0, 409, "{field} mismatch");
+        }
+        for field in ["request_key", "incarnation_id", "original_proof_sha256"] {
+            let mut missing = lookup.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let (status, answer) = outcome(missing);
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            assert!(
+                status != 200 || answer["data"]["status"] != "accepted",
+                "missing {field}"
+            );
+        }
+        {
+            let mut g = model.state.lock().unwrap();
+            g.valid.insert("rg_replacement".into());
+            g.valid.remove("rg_fixture");
+            g.epoch = Some("si_replacement".into());
+        }
+        let mut replaced = request(
+            "POST",
+            "/v1/agent/sender-incarnation/outcome",
+            lookup.clone(),
+        );
+        replaced.headers[0].1 = "Bearer rg_replacement".into();
+        assert_eq!(
+            model.answer(&replaced).unwrap().0,
+            200,
+            "valid replacement bearer recovers the OLD tuple without a current-epoch binding"
+        );
+        model
+            .state
+            .lock()
+            .unwrap()
+            .deleted_originals
+            .insert("original".into());
+        assert_eq!(model.answer(&replaced).unwrap().0, 410);
+        for field in ["incarnation_id", "original_proof_sha256"] {
+            let mut wrong_lookup = lookup.clone();
+            wrong_lookup[field] = Value::String("wrong".into());
+            let mut wrong_deleted = replaced.clone();
+            wrong_deleted.body = serde_json::to_vec(&wrong_lookup).unwrap();
+            assert_eq!(
+                model.answer(&wrong_deleted).unwrap().0,
+                409,
+                "deleted original still checks {field}"
+            );
+        }
+        let mut never = replaced;
+        never.body = serde_json::to_vec(&serde_json::json!({
+            "request_key":"never-accepted", "incarnation_id":"si_fixture",
+            "original_proof_sha256":intent.digest(),
+        }))
+        .unwrap();
+        model
+            .state
+            .lock()
+            .unwrap()
+            .deleted_originals
+            .insert("never-accepted".into());
+        let (status, body) = model.answer(&never).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["data"]["status"],
+            "missing"
+        );
+    }
+
+    #[test]
+    fn accepted_identity_cannot_be_overwritten_by_a_reused_key() {
+        let (model, pair) = gate_with_signing_key();
+        let (post, _) = signed_gate_request(&pair, "same", "si_fixture", "original");
+        let first = model.answer(&post).unwrap();
+        assert_eq!(first.0, 201);
+        let accepted = model.state.lock().unwrap().accepted_operations["same"].clone();
+        assert_eq!(
+            model.answer(&post),
+            Some(first),
+            "exact same-bound resend preserves the original ID"
+        );
+        let (changed, _) = signed_gate_request(&pair, "same", "si_fixture", "different body");
+        assert_eq!(model.answer(&changed).unwrap().0, 409);
+        model
+            .state
+            .lock()
+            .unwrap()
+            .bindings
+            .insert("rg_fixture".into(), "si_newer".into());
+        let (newer, _) = signed_gate_request(&pair, "same", "si_newer", "original");
+        assert_eq!(model.answer(&newer).unwrap().0, 409);
+        let g = model.state.lock().unwrap();
+        assert_eq!(g.accepted_operations["same"], accepted);
+        assert_eq!(g.accepted.len(), 1);
+    }
+
+    #[test]
+    fn an_unverified_post_cannot_create_an_outcome() {
+        let (model, pair) = gate_with_signing_key();
+        let (mut post, intent) =
+            signed_gate_request(&pair, "not-accepted", "si_fixture", "original");
+        post.body.extend_from_slice(b" ");
+        assert_eq!(
+            model.answer(&post).unwrap().0,
+            403,
+            "signature/body binding is required"
+        );
+        let g = model.state.lock().unwrap();
+        assert!(g.accepted.is_empty() && g.accepted_operations.is_empty());
+        drop(g);
+        let (status, answer) = model
+            .answer(&request(
+                "POST",
+                "/v1/agent/sender-incarnation/outcome",
+                serde_json::json!({
+                    "request_key":"not-accepted", "incarnation_id":"si_fixture",
+                    "original_proof_sha256":intent.digest(),
+                }),
+            ))
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer).unwrap()["data"]["status"],
+            "missing"
+        );
     }
 
     #[test]

@@ -107,7 +107,47 @@ async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
     use crate::relay::store::{
         AutomaticReplyAttempt, AutomaticReplyRecovery, AutomaticReplyRelease, Destination, Reply,
     };
-    for scenario in ["active-producer", "late-refusal", "takeover"] {
+    const CHILD: &str = "RELAY_IDLE_GROK_OWNERSHIP_TLS_CHILD";
+    const WITNESS: &str = "RELAY_IDLE_GROK_OWNERSHIP_TLS_WITNESS";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let proof_dir = tempfile::tempdir().unwrap();
+        let witness = proof_dir.path().join("all-four-scenarios-completed");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "relay::spawn::tests::session_end::an_idle_grok_removal_rechecks_ownership_and_late_owed_work",
+                "--exact", "--nocapture", "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env(WITNESS, &witness)
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start the exact TLS-isolated child regression");
+        let status =
+            match tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await {
+                Ok(status) => status.expect("wait for child regression"),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    panic!("TLS-isolated child regression exceeded 60 seconds");
+                }
+            };
+        assert!(status.success(), "exact child regression failed: {status}");
+        assert_eq!(
+            std::fs::read(&witness).expect("selected child reached the end"),
+            b"completed:4"
+        );
+        return;
+    }
+    assert!(std::env::var_os("SSL_CERT_FILE").is_none());
+    assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+    for scenario in [
+        "active-producer",
+        "late-refusal",
+        "takeover",
+        "external-completion",
+    ] {
         let late_memo = scenario == "late-refusal";
         let home = tempfile::tempdir().unwrap();
         let holder: Arc<Mutex<Option<std::sync::Weak<Core>>>> = Arc::default();
@@ -223,10 +263,54 @@ async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
                     destination: Destination::thread("owed"),
                     text: "frozen".into(),
                     request_key: "automatic-owed".into(),
-                    may_have_sent: true,
+                    may_have_sent: scenario != "external-completion",
                 }]);
             })
             .unwrap();
+        if scenario == "external-completion" {
+            assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+            drop_spawn_receipts(home.path());
+            // A known-unsent reservation really does keep this idle leader.
+            core.observe_spawned().await;
+            assert!(registered(&core, "leader"));
+            assert!(spawner.stopped.lock().unwrap().is_empty());
+            assert!(deleted.lock().unwrap().is_empty());
+            assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+            // Another process completes it. Do not run Core's reply loop or
+            // explicitly reload its handle: the next observe pass must adopt.
+            let other = crate::relay::store::StoreHandle::open(core.store.path(), "test");
+            other
+                .update_current(|s| {
+                    s.automatic_reply_attempts = None;
+                    let completed = s
+                        .replies
+                        .as_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|r| r.agent_id == owner.agent_id && r.message_id == "owed")
+                        .unwrap();
+                    completed.claimed = Some(true);
+                })
+                .unwrap();
+            assert!(!other.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+            assert!(
+                core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+                "the original handle is still stale before observe"
+            );
+            core.observe_spawned().await;
+            assert!(
+                !registered(&core, "leader"),
+                "observe alone adopts external completion"
+            );
+            assert_eq!(deleted.lock().unwrap().as_slice(), ["/v1/agents/leader"]);
+            assert!(spawner
+                .stopped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target.kind == crate::relay::store::SessionKind::Grok));
+            continue;
+        }
         assert!(
             !core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
             "without the local observation true remains uncertain"
@@ -285,6 +369,11 @@ async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
             "no owed work or active producer permits ordinary idle end"
         );
     }
+    std::fs::write(
+        std::env::var_os(WITNESS).expect("private child completion witness"),
+        b"completed:4",
+    )
+    .unwrap();
 }
 
 #[tokio::test]

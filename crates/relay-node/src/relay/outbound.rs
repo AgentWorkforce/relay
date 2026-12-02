@@ -441,7 +441,7 @@ pub(crate) static GATE_LOCK_WAITS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(V
 /// Tests only: hides journal entries from the pre-lock hint (as a same-key
 /// operation journaled after the hint was read would be).
 #[cfg(test)]
-static FORCED_ABSENT_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FORCED_ABSENT_HINTS: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
 
 /// Tests only: forces an absent hint for `key` until dropped.
 #[cfg(test)]
@@ -450,8 +450,17 @@ pub(crate) struct ForcedAbsentHint(String);
 #[cfg(test)]
 impl ForcedAbsentHint {
     pub(crate) fn new(key: &str) -> ForcedAbsentHint {
-        FORCED_ABSENT_HINTS.lock().unwrap().push(key.to_string());
+        FORCED_ABSENT_HINTS
+            .lock()
+            .unwrap()
+            .push((key.to_string(), 0, 0));
         ForcedAbsentHint(key.to_string())
+    }
+    pub(crate) fn observations(&self) -> (usize, usize) {
+        let entries = FORCED_ABSENT_HINTS.lock().unwrap();
+        let (_, hints, locked_recoveries) =
+            entries.iter().find(|(key, _, _)| key == &self.0).unwrap();
+        (*hints, *locked_recoveries)
     }
 }
 
@@ -461,7 +470,7 @@ impl Drop for ForcedAbsentHint {
         FORCED_ABSENT_HINTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|k| k != &self.0);
+            .retain(|(key, _, _)| key != &self.0);
     }
 }
 
@@ -743,6 +752,12 @@ impl Outbound {
                     eprintln!("[op-admit] namespace={} phase=admission category={error:?}", &crate::relay::op_sender::sha256_hex(dir.to_string_lossy().as_bytes())[..16]);
                     plain(op_send_error(error, key.is_some()))
                 })?;
+            #[cfg(test)]
+            if mode == Admit::Recover {
+                if let Some((_, _, recoveries)) = FORCED_ABSENT_HINTS.lock().unwrap().iter_mut().find(|(k, _, _)| Some(k.as_str()) == key.as_deref()) {
+                    *recoveries += 1;
+                }
+            }
             if admission.mode == hook::Mode::Ordinary {
                 return match mode {
                     Admit::Recover => Err(plain(not_delivered())),
@@ -1063,7 +1078,13 @@ impl Outbound {
             return true;
         }
         #[cfg(test)]
-        if FORCED_ABSENT_HINTS.lock().unwrap().iter().any(|k| k == key) {
+        if let Some((_, hits, _)) = FORCED_ABSENT_HINTS
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(k, _, _)| k == key)
+        {
+            *hits += 1;
             return false;
         }
         let (agent, key) = (registration.agent_id.clone(), key.to_string());
@@ -2188,7 +2209,7 @@ impl Outbound {
             }
         };
         // The parent route whose destination was verified above.
-        let verified_route = reply_binding.as_ref().map(|(route, _)| route.clone());
+        let mut verified_route = reply_binding.as_ref().map(|(route, _)| route.clone());
         let (protected_op, _ordinary_admission) = match early_op.take() {
             Some(op) => (Some(op), None),
             None => match admit(token.clone(), verified_route.clone()).await {
@@ -2225,10 +2246,20 @@ impl Outbound {
                         )
                         .await;
                     if let Some(verified) = verified {
-                        let (op, admission, _) = admit(token.clone(), verified)
+                        let (op, _, _) = admit(token.clone(), verified.clone())
                             .await
                             .map_err(|(error, _)| error)?;
-                        (op, admission)
+                        // A binding refusal established protected intent for
+                        // this request. Operator opt-out during renewal may
+                        // allow a later ordinary request, never downgrade this one.
+                        let Some(op) = op else {
+                            return Err(op_send_error(
+                                crate::relay::op_sender::http::SendError::InDoubt,
+                                true,
+                            ));
+                        };
+                        verified_route = verified;
+                        (Some(op), None)
                     } else {
                         let in_doubt = || {
                             op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
@@ -2371,6 +2402,7 @@ impl Outbound {
         send_trace::mark(send_trace::Stage::Writing);
         let was_protected = protected_op.is_some();
         let attempted_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dispatch_recovery_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut first = match protected_op {
             Some(op) => {
                 use crate::relay::op_sender::http::SendError;
@@ -2379,42 +2411,47 @@ impl Outbound {
                 // failure that is not a definite answer is in doubt, and the
                 // same key recovers it.
                 let in_doubt = || op_send_error(SendError::InDoubt, true);
-                let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| {
-                    let attempted_send = attempted_send.clone();
-                    let renewals = renewals.clone();
-                    let core = self.core.clone();
-                    let verified_route = verified_route.clone();
-                    let (name, endpoint, reply_to, owner) = (
-                        registration.name.clone(),
-                        endpoint.clone(),
-                        reply_to.clone(),
-                        idempotency_key.clone().unwrap_or_default(),
-                    );
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            let _renewals = renewals;
-                            let plan = op.answer_plan();
-                            let journal_actor = op.journal_actor().to_string();
-                            // Every actual reply POST rechecks the verified
-                            // route after all binding/outcome waits. A frozen
-                            // None plan still requires that fresh decision.
-                            op.dispatch_with(&mut || {
-                                if reply_to.is_some() && verified_route.is_none() {
-                                    return Err(SendError::AnswerUnknown);
-                                }
-                                let claim = match &endpoint {
-                                    Some(endpoint) => core
-                                        .claim_socket_reply_target_on_route(
-                                            &name,
-                                            endpoint,
-                                            reply_to.as_deref(),
-                                            plan.as_ref().and_then(|p| p.target.as_deref()),
-                                            &owner,
-                                            plan.as_ref().is_some_and(|p| p.pre_queue),
-                                            &journal_actor,
-                                            verified_route.as_ref(),
-                                        )
-                                        .map_err(|error| match error {
+                let dispatch =
+                    |op: crate::relay::op_sender::hook::ProtectedOp,
+                     verified_route: Option<crate::relay::store::ReplyRoute>| {
+                        let attempted_send = attempted_send.clone();
+                        let dispatch_recovery_only = dispatch_recovery_only.clone();
+                        let renewals = renewals.clone();
+                        let core = self.core.clone();
+                        let (name, endpoint, reply_to, owner) = (
+                            registration.name.clone(),
+                            endpoint.clone(),
+                            reply_to.clone(),
+                            idempotency_key.clone().unwrap_or_default(),
+                        );
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let _renewals = renewals;
+                                let plan = op.answer_plan();
+                                let journal_actor = op.journal_actor().to_string();
+                                // Every actual reply POST rechecks the verified
+                                // route after all binding/outcome waits. A frozen
+                                // None plan still requires that fresh decision.
+                                op.dispatch_with(&mut || {
+                                    if reply_to.is_some() && verified_route.is_none() {
+                                        dispatch_recovery_only
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                        return Err(SendError::AnswerUnknown);
+                                    }
+                                    let claim = match &endpoint {
+                                        Some(endpoint) => core
+                                            .claim_socket_reply_target_on_route(
+                                                &name,
+                                                endpoint,
+                                                reply_to.as_deref(),
+                                                plan.as_ref().and_then(|p| p.target.as_deref()),
+                                                &owner,
+                                                plan.as_ref().is_some_and(|p| p.pre_queue),
+                                                &journal_actor,
+                                                verified_route.as_ref(),
+                                            )
+                                            .map_err(|error| {
+                                                match error {
                                             crate::relay::delivery::TargetClaimError::Reserved => {
                                                 SendError::AnswerReserved
                                             }
@@ -2427,20 +2464,31 @@ impl Outbound {
                                             crate::relay::delivery::TargetClaimError::NotSaved => {
                                                 SendError::ClaimNotSaved
                                             }
-                                        }),
-                                    _ => Ok(()),
-                                };
-                                claim?;
-                                attempted_send.store(true, std::sync::atomic::Ordering::SeqCst);
-                                Ok(())
+                                        }
+                                            }),
+                                        _ => Ok(()),
+                                    };
+                                    if matches!(
+                                        claim,
+                                        Err(SendError::AnswerUnknown
+                                            | SendError::AnswerTaken
+                                            | SendError::AnswerReserved)
+                                    ) {
+                                        dispatch_recovery_only
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    claim?;
+                                    attempted_send.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    Ok(())
+                                })
                             })
-                        })
-                        .await
-                        .map_err(|_| in_doubt())
-                    }
-                };
+                            .await
+                            .map_err(|_| in_doubt())
+                        }
+                    };
                 let mut redispatched = false;
-                let mut result = dispatch(op).await?;
+                let mut result = dispatch(op, verified_route.clone()).await?;
+                recovery_only |= dispatch_recovery_only.load(std::sync::atomic::Ordering::SeqCst);
                 // relaygate refused the gate agent's bearer (401, on the send
                 // or the outcome lookup; not a 403). The journal entry stays
                 // pending. Renew the registration once (under the lock held
@@ -2474,8 +2522,12 @@ impl Outbound {
                     // is still confirmed private to the recipient with the
                     // renewed credential; otherwise it may only learn its
                     // original outcome (a same-key retry runs every check).
-                    let verified = self
-                        .reply_still_direct(
+                    let verified = if recovery_only {
+                        // Outcome-only recovery has no destination authority
+                        // to acquire and must not depend on privacy lookup.
+                        None
+                    } else {
+                        self.reply_still_direct(
                             registration,
                             &mut token,
                             &mut registration_renewed,
@@ -2483,7 +2535,8 @@ impl Outbound {
                             reply_binding.as_ref(),
                             endpoint.as_ref(),
                         )
-                        .await;
+                        .await
+                    };
                     let still_direct = verified.is_some();
                     // A recovery stays one: re-admitted as such, it can only
                     // learn the original outcome, never send.
@@ -2506,7 +2559,7 @@ impl Outbound {
                             },
                             &renewals,
                             false,
-                            verified.flatten(),
+                            verified.clone().flatten(),
                         )
                         .await
                         .map_err(|(error, _)| op_recovery_error(error))?;
@@ -2516,7 +2569,12 @@ impl Outbound {
                     if again.outcome_only() {
                         recovery_only = true;
                     }
-                    result = dispatch(again).await?;
+                    // Admission and the final pre-POST claim must use the
+                    // same freshly verified route, including benign metadata.
+                    verified_route = verified.flatten();
+                    result = dispatch(again, verified_route.clone()).await?;
+                    recovery_only |=
+                        dispatch_recovery_only.load(std::sync::atomic::Ordering::SeqCst);
                 }
                 match result {
                     Ok(receipt) => Ok(client::Sent {
@@ -2581,6 +2639,11 @@ impl Outbound {
         };
         send_trace::mark(send_trace::Stage::Receipt);
         let sent = self.settle(sent, registration, endpoint).await?;
+        let reply_binding = if was_protected {
+            verified_route.map(|route| (route, true))
+        } else {
+            reply_binding
+        };
         let mut answer = match (&channel, &endpoint) {
             (Some(channel), _) => json!({
                 "from": registration.name,

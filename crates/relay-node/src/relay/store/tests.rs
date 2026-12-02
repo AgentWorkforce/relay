@@ -1955,7 +1955,23 @@ fn a_failed_save_leaves_memory_as_disk_has_it() {
 
 #[cfg(unix)]
 #[test]
-fn a_current_noop_does_not_rewrite_but_unsaved_remembered_changes_do() {
+fn a_current_noop_does_not_rewrite_the_store_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = Dir::new();
+    dir.write(&Store::default());
+    let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+    let inode = fs::metadata(&dir.path).unwrap().ino();
+    handle.update_current(|_| ()).unwrap();
+    assert_eq!(
+        fs::metadata(&dir.path).unwrap().ino(),
+        inode,
+        "no atomic replacement for an unchanged decision, including root"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_current_noop_persists_unsaved_remembered_changes() {
     use std::os::unix::fs::MetadataExt;
     if running_as_root() {
         return;
@@ -1965,12 +1981,6 @@ fn a_current_noop_does_not_rewrite_but_unsaved_remembered_changes_do() {
     let handle = StoreHandle::open(dir.path.clone(), PREFIX);
     let original = fs::File::open(&dir.path).unwrap();
     let inode = original.metadata().unwrap().ino();
-    handle.update_current(|_| ()).unwrap();
-    assert_eq!(
-        fs::metadata(&dir.path).unwrap().ino(),
-        inode,
-        "no atomic replacement for an unchanged decision"
-    );
     dir.chmod(0o000);
     assert!(handle
         .remember(|store| store.record_injected("unsaved"))
@@ -3414,7 +3424,6 @@ fn only_a_remembered_unsent_automatic_answer_extends_its_owners_lifetime() {
     );
 }
 
-
 #[test]
 fn a_current_store_decision_sees_only_its_handles_live_launch_binding() {
     let folder = tempfile::tempdir().unwrap();
@@ -3426,23 +3435,54 @@ fn a_current_store_decision_sees_only_its_handles_live_launch_binding() {
     })).unwrap());
     handle.update(|s| s.add(owner.clone(), token("at_unused"))).unwrap();
     let other = StoreHandle::open(path.clone(), PREFIX);
-    handle.launch_gates(|g| { g.0.insert(owner.name.clone(), LaunchGate {
-        invocation_id: "launch-one".into(), gate_url: "https://gate.example".into(), agent_id: "live-actor".into(),
-        token: token("rg_memory_only_first"), gate: GateEnrolment {
-            recovery: None, expires_at:"2099-01-01T00:00:00Z".into(), renew_at:"2098-01-01T00:00:00Z".into(),
-        },
-    }); });
-    assert_eq!(handle.update_current(|s| {
-        let (view, credential) = s.credential_named(&owner.name).unwrap();
-        assert_eq!(view.base_url, "https://gate.example");
-        assert!(credential.expose() == "rg_memory_only_first");
-        s.registrations[0].title = "decision wrote this".into();
-        s.launch_gate_of(&owner).map(|g| g.agent_id.clone())
-    }).unwrap().as_deref(), Some("live-actor"));
-    handle.launch_gates(|g| { let bound = g.0.get_mut(&owner.name).unwrap(); bound.agent_id = "rotated-actor".into(); bound.token = token("rg_memory_only_second"); });
-    assert_eq!(handle.update_current(|s| s.launch_gate_of(&owner).map(|g| g.agent_id.clone())).unwrap().as_deref(), Some("rotated-actor"));
-    assert!(other.update_current(|s| s.credential_named(&owner.name)).unwrap().is_none());
-    assert!(StoreHandle::open(path.clone(), PREFIX).read(|s| s.credential_named(&owner.name).is_none()));
+    handle.launch_gates(|g| {
+        g.0.insert(
+            owner.name.clone(),
+            LaunchGate {
+                invocation_id: "launch-one".into(),
+                gate_url: "https://gate.example".into(),
+                agent_id: "live-actor".into(),
+                token: token("rg_memory_only_first"),
+                gate: GateEnrolment {
+                    recovery: None,
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    renew_at: "2098-01-01T00:00:00Z".into(),
+                },
+            },
+        );
+    });
+    assert_eq!(
+        handle
+            .update_current(|s| {
+                let (view, credential) = s.credential_named(&owner.name).unwrap();
+                assert_eq!(view.base_url, "https://gate.example");
+                assert!(credential.expose() == "rg_memory_only_first");
+                s.registrations[0].title = "decision wrote this".into();
+                s.launch_gate_of(&owner).map(|g| g.agent_id.clone())
+            })
+            .unwrap()
+            .as_deref(),
+        Some("live-actor")
+    );
+    handle.launch_gates(|g| {
+        let bound = g.0.get_mut(&owner.name).unwrap();
+        bound.agent_id = "rotated-actor".into();
+        bound.token = token("rg_memory_only_second");
+    });
+    assert_eq!(
+        handle
+            .update_current(|s| s.launch_gate_of(&owner).map(|g| g.agent_id.clone()))
+            .unwrap()
+            .as_deref(),
+        Some("rotated-actor")
+    );
+    assert!(other
+        .update_current(|s| s.credential_named(&owner.name))
+        .unwrap()
+        .is_none());
+    assert!(
+        StoreHandle::open(path.clone(), PREFIX).read(|s| s.credential_named(&owner.name).is_none())
+    );
     let bytes = std::fs::read_to_string(path).unwrap();
     assert!(bytes.contains("decision wrote this"), "the decision exercised an actual persistent write");
     assert!(!bytes.contains("rg_memory_only"));
@@ -4049,4 +4089,28 @@ fn a_fixed_answer_cannot_be_claimed_through_a_different_explicit_parent() {
         TargetClaim::Claimed,
         "plain DM can still claim an earlier exact answer"
     );
+}
+
+#[test]
+fn strict_store_settlement_flushes_without_truncating_persisted_attempts() {
+    let dir = Dir::new();
+    let owner = fresh("settlement-owner");
+    let mut store = Store::default();
+    store.add(owner.clone(), token("at_fixture"));
+    store.automatic_reply_attempts = Some(vec![frozen_automatic(&owner, "durable-parent", true)]);
+    dir.write(&store);
+    let before = fs::read(&dir.path).unwrap();
+    let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+    handle.settle_durable().unwrap();
+    assert_eq!(
+        fs::read(&dir.path).unwrap(),
+        before,
+        "file flush must not truncate or replace JSON"
+    );
+    let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+    assert_eq!(
+        reopened.read(|s| s.automatic_reply_attempts.clone()),
+        store.automatic_reply_attempts
+    );
+    assert!(reopened.error().is_none());
 }

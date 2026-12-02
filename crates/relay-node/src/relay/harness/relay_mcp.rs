@@ -44,7 +44,7 @@ pub(crate) fn valid_arguments(arguments: &Value) -> bool {
     };
     if object
         .keys()
-        .any(|key| !matches!(key.as_str(), "to" | "text" | "reply_to"))
+        .any(|key| !matches!(key.as_str(), "to" | "text" | "reply_to" | "idempotency_key"))
     {
         return false;
     }
@@ -65,17 +65,23 @@ pub(crate) fn valid_arguments(arguments: &Value) -> bool {
             !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
         })
     });
-    valid_to && valid_text && valid_reply
+    let valid_key = object.get("idempotency_key").is_none_or(|value| {
+        value
+            .as_str()
+            .is_some_and(|key| crate::relay::op_sender::bounded(key, "idempotency key").is_ok())
+    });
+    valid_to && valid_text && valid_reply && valid_key
 }
 
 fn tool() -> Value {
     let description = format!(
         "Send a reply or direct message on Agent Relay as this exact agent session. Uses the \
          local authenticated session socket, without shell commands. Prefer a full agent@machine \
-         address for \"to\". {}",
+         address for \"to\". Optional idempotency_key is a caller-chosen operation key: \
+         reuse it unchanged for an exact retry, including after a timeout. {}",
         crate::relay::hosted_mcp::ETIQUETTE
     );
-    json!({"name":TOOL,"description":description,"inputSchema":{"type":"object","properties":{"to":{"type":"string","maxLength":256},"text":{"type":"string","maxLength":65536},"reply_to":{"type":"string","pattern":"^[0-9]{1,32}$"}},"required":["to","text"],"additionalProperties":false}})
+    json!({"name":TOOL,"description":description,"inputSchema":{"type":"object","properties":{"to":{"type":"string","maxLength":256},"text":{"type":"string","maxLength":65536},"reply_to":{"type":"string","pattern":"^[0-9]{1,32}$"},"idempotency_key":{"type":"string","minLength":1,"maxLength":255,"pattern":"^[!-~]{1,255}$"}},"required":["to","text"],"additionalProperties":false}})
 }
 
 fn send_message(arguments: &Value, build: &Build) -> Result<Value> {
@@ -83,6 +89,15 @@ fn send_message(arguments: &Value, build: &Build) -> Result<Value> {
         anyhow::bail!("Invalid Agent Relay send arguments");
     }
     let socket = crate::relay::cli::pointed_socket(&crate::relay::paths::home()?, build)?;
+    send_message_on_socket(arguments, &socket)
+}
+
+/// Test seam only chooses the already-pinned socket internally; MCP arguments
+/// never select it or provide an arbitrary header or caller identity.
+fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
+    if !valid_arguments(arguments) {
+        anyhow::bail!("Invalid Agent Relay send arguments");
+    }
     let recipient = arguments["to"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Missing recipient"))?;
@@ -99,12 +114,12 @@ fn send_message(arguments: &Value, build: &Build) -> Result<Value> {
             crate::relay::outbound::query_encode(parent)
         ));
     }
-    let (status, body) = crate::relay::cli::socket_response(
-        &socket,
-        "POST",
+    let (status, body) = crate::relay::cli::socket_send_response(
+        socket,
         &path,
         text.as_bytes(),
         crate::relay::cli::SOCKET_TIMEOUT,
+        arguments["idempotency_key"].as_str(),
     )?;
     if !(200..300).contains(&status) {
         return Err(Refused::from_body(&body, status).into());

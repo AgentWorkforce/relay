@@ -680,6 +680,9 @@ pub(crate) enum AutomaticReplyRecovery {
     RestoreUnsent,
     /// The actual Gate401 proved refusal. Requeue for fresh extraction.
     RequeueRefused,
+    /// This local producer finished. Forget its reservation only; never
+    /// reopen the claimed answer, extract again or replay its HTTP.
+    FinishTerminal,
 }
 
 /// A local observation, never serialized or inherited by another StoreHandle.
@@ -1365,8 +1368,8 @@ impl Eq for LaunchGates {}
 pub use activation_failures::{ActivationFailure, PublishedJournal, AUTO_ACTIVATION_FAILURES_KEPT};
 mod activation_failures;
 mod archives;
-mod merge_helpers;
 pub mod ingress_records;
+mod merge_helpers;
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
 /// superseded key, the origin it was found at, and the workspace id the
@@ -2135,11 +2138,19 @@ impl Store {
         reply_to: Option<&str>,
     ) -> bool {
         let parent = self.socket_reply_parent(agent_id, endpoint, reply_to);
+        self.automatic_reply_reserved_for_parent(agent_id, parent.as_deref())
+    }
+
+    pub(crate) fn automatic_reply_reserved_for_parent(
+        &self,
+        agent_id: &str,
+        parent: Option<&str>,
+    ) -> bool {
         self.automatic_reply_attempts
             .iter()
             .flatten()
             .any(|attempt| {
-                attempt.agent_id == agent_id && Some(&attempt.message_id) == parent.as_ref()
+                attempt.agent_id == agent_id && Some(attempt.message_id.as_str()) == parent
             })
     }
 
@@ -2294,6 +2305,10 @@ impl Store {
 
     /// Legacy explicit owner-identifier migration. Current alias-based
     /// renames keep the canonical reply owner and do not call this helper.
+    /// Frozen automatic attempts are not migrated by this legacy helper.
+    /// Drain or explicitly settle them under their producer guards BEFORE
+    /// changing any affected owner ID; `update_current` alone is insufficient.
+    /// Rewriting a frozen sender/key/body is not a supported migration.
     /// Run inside `StoreHandle::update_current`, which merges the latest
     /// claims BEFORE moving rows/owners. Applying it to a stale snapshot
     /// and saving later is not a supported migration: a generic keyed
@@ -2503,8 +2518,12 @@ impl Store {
         self.prune_reply_claims();
         self.prune_reply_routes();
         if let Some(mut attempts) = self.automatic_reply_attempts.take() {
-            attempts.retain(|a| self.replies.iter().flatten().any(|r|
-                r.agent_id == a.agent_id && r.message_id == a.message_id));
+            attempts.retain(|a| {
+                self.replies
+                    .iter()
+                    .flatten()
+                    .any(|r| r.agent_id == a.agent_id && r.message_id == a.message_id)
+            });
             self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
         }
     }
@@ -2922,6 +2941,38 @@ pub struct StoreFile {
     blocked: Option<StoreError>,
 }
 
+// Test-only observation of actual whole-file reads, scoped to one fixture path.
+#[cfg(test)]
+static STORE_READ_PROBES: std::sync::Mutex<
+    Vec<(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) struct StoreReadProbe(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl StoreReadProbe {
+    pub(crate) fn new(path: &Path) -> Self {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        STORE_READ_PROBES
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), count.clone()));
+        Self(path.to_path_buf(), count)
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+#[cfg(test)]
+impl Drop for StoreReadProbe {
+    fn drop(&mut self) {
+        STORE_READ_PROBES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(path, count)| path != &self.0 || !std::sync::Arc::ptr_eq(count, &self.1));
+    }
+}
+
 impl StoreFile {
     pub fn new(path: PathBuf, machine_prefix: &str) -> StoreFile {
         StoreFile {
@@ -3058,6 +3109,15 @@ impl StoreFile {
     }
 
     fn read(&self) -> Contents {
+        #[cfg(test)]
+        for (_, count) in STORE_READ_PROBES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == &self.path)
+        {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Contents::Missing,
@@ -3243,7 +3303,11 @@ impl StoreHandle {
     /// protected send's answer claim must be durable before it sends).
     pub fn settle_durable(&self) -> std::io::Result<()> {
         let _guard = self.inner.lock().unwrap();
-        fs::File::open(&self.path)?.sync_all()?;
+        let mut file = fs::OpenOptions::new();
+        file.read(true);
+        #[cfg(windows)]
+        file.write(true); // FlushFileBuffers requires write access; never truncate.
+        file.open(&self.path)?.sync_all()?;
         crate::platform::fs::sync_dir(self.path.parent().unwrap_or(Path::new(".")))
     }
 

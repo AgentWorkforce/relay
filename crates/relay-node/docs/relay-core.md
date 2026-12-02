@@ -614,6 +614,30 @@ the bridge socket is for UIs, the relay-send socket for sessions
   replaced; anything that is not a socket is never deleted. Stopping removes
   the socket and the pointer only while each is still this core's.
 
+### Explicit keys for session sends
+
+The Rust `agent-relay-node send` command accepts an optional
+`--idempotency-key <KEY>`. The native harness `send_relay_message` tool accepts
+optional `idempotency_key` alongside `to`, `text` and `reply_to`. Both forward
+only the fixed `Idempotency-Key` header through their authenticated session
+socket; neither accepts arbitrary headers, caller identities or MCP socket
+overrides. The separate `connect send` flag is a different command.
+
+```sh
+agent-relay-node send --address alice@laptop --reply-to 42 \
+  --idempotency-key manual-reply-42 --body 'The requested result'
+```
+
+The equivalent tool arguments are
+`{"to":"alice@laptop","reply_to":"42","text":"The requested result","idempotency_key":"manual-reply-42"}`.
+Keys must contain 1–255 visible ASCII bytes, with no spaces, controls or
+non-ASCII characters. The caller chooses one key per logical operation and
+reuses it unchanged with the exact recipient, parent and text after an uncertain
+answer or `send_in_doubt` timeout. These clients never mint or rotate a key.
+Ordinary keyless sends keep their existing behavior where policy allows them;
+a protected-only sender still needs an explicit key. No broader authority is
+granted by supplying one.
+
 ### Messaging etiquette and unresolved recipients
 
 Every place the core teaches an agent to message another states the same
@@ -1113,7 +1137,7 @@ upstream request and is deleted once the SDK has it.
 | `POST /v1/integrations/relayfile/inbound-target`                    | `rk_` | **gap**: no method (`sdk_gaps::relayfile_inbound_target`)                                                                                                                                                                                                                          |
 | `POST /v1/dm`                                                       | `at_` | `AgentClient::dm` for a name — **gap**: `SendDmRequest` has no `address` (exact `agent@machine` endpoint) (`sdk_gaps::dm_address`)                                                                                                                                                 |
 | `POST /v1/messages/{id}/replies`                                    | `at_` | `AgentClient::reply`                                                                                                                                                                                                                                                               |
-| `GET /v1/dm/conversations`                                          | `at_` | `AgentClient::dm_conversations` — **gap**: participants are flattened to names, losing the immutable `agent_id` exact-address proof needs (`sdk_gaps::dm_conversations`)                                                                                                           |
+| `GET /v1/dm/conversations`                                          | `at_` or `rg_` (Gate) | `AgentClient::dm_conversations` — **gap**: participants are flattened to names, losing the immutable `agent_id` exact-address proof needs (`sdk_gaps::dm_conversations`)                                                                                                           |
 | `GET /v1/dm/{id}/messages`                                          | `at_` | `AgentClient::dm_messages` — **gap**: `MessageWithMeta` has no `agent_address` or `thread_id` (`sdk_gaps::dm_messages`)                                                                                                                                                            |
 | `GET /v1/messages/{id}`                                             | `at_` | `AgentClient::message` — same gap (`sdk_gaps::message`); also the kept-message re-check (see **Kept messages**)
 | `GET /v1/deliveries/by-message/{id}`                                | `at_` | **gap**: no method (`sdk_gaps::delivery_by_message`); the kept-message re-check's owner-approval proof                                                                                                                                                                                                                            |

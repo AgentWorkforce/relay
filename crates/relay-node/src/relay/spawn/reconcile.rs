@@ -282,7 +282,14 @@ impl Core {
             self.hub.invalidated(Listing::Agents);
             ledger.changed.notify_one();
         }
+        // A cached owed answer can have completed in another handle. Adopt
+        // once before the early keep decision; failure keeps every candidate.
+        let idle_store_current =
+            idle_leaders.is_empty() || self.store.update_current(|_| ()).is_ok();
         for (registration, mark) in idle_leaders {
+            if !idle_store_current {
+                continue;
+            }
             // A message still queued, or a final answer still owed, keeps
             // the leader. A queue that cannot be read keeps it too: ending
             // it then could drop work. The clock stays, so the next pass

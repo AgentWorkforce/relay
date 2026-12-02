@@ -801,7 +801,24 @@ async fn a_protected_reply_completes_both_authenticated_reads_before_sending() {
         "both reads were entered"
     );
     assert_eq!(requests(&seen, "/v1/messages/4603/replies", None).len(), 1);
+    let expected_bearer = h.core.store.read(|s| {
+        let (_, token) = s.credential_named("codex-api").unwrap();
+        format!("Bearer {}", token.expose())
+    });
     let snapshot = seen.lock().unwrap().clone();
+    for path in ["/v1/agent", "/v1/dm/conversations"] {
+        let reads: Vec<_> = snapshot
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == path)
+            .collect();
+        assert_eq!(reads.len(), 1, "exactly one {path} read");
+        assert!(
+            reads[0].header("Authorization") == Some(expected_bearer.as_str()),
+            "{path} uses the expected bearer"
+        );
+        assert_eq!(reads[0].header("Relay-Sender-Proof"), None, "{path}");
+        assert_eq!(reads[0].header("Relay-Sender-Incarnation"), None, "{path}");
+    }
     let ordered: Vec<_> = snapshot
         .iter()
         .filter(|r| {
@@ -1857,7 +1874,8 @@ async fn an_accepted_reply_awaiting_renewal_is_recovered_before_destination_chec
     // Control stays down: the destination and renewal would both fail now.
     // The answer is unclaimed again, so any claim by the recovery shows.
     seed_unclaimed(&h, &agent, "778");
-    let (checks, sends, enrolls, claimed) = (
+    let (self_checks, checks, sends, enrolls, claimed) = (
+        requests(&seen, "/v1/agent", None).len(),
         requests(&seen, "/v1/dm/conversations", None).len(),
         requests(&seen, "/v1/messages/778/replies", None).len(),
         requests(&seen, ENROLL, None).len(),
@@ -1868,7 +1886,12 @@ async fn an_accepted_reply_awaiting_renewal_is_recovered_before_destination_chec
     assert_eq!(
         requests(&seen, "/v1/dm/conversations", None).len(),
         checks,
-        "no destination check"
+        "no conversation destination check"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/agent", None).len(),
+        self_checks,
+        "no self destination check"
     );
     assert_eq!(
         requests(&seen, "/v1/messages/778/replies", None).len(),
@@ -2402,7 +2425,8 @@ async fn a_recorded_reply_is_recovered_before_destination_checks() {
     assert_eq!(first["message_id"], "500000000000000066");
     shared.store(true, std::sync::atomic::Ordering::SeqCst);
     seed_unclaimed(&h, &agent_id, "888");
-    let (checks, sends) = (
+    let (self_checks, checks, sends) = (
+        requests(&seen, "/v1/agent", None).len(),
         requests(&seen, "/v1/dm/conversations", None).len(),
         requests(&seen, "/v1/messages/888/replies", None).len(),
     );
@@ -2411,7 +2435,12 @@ async fn a_recorded_reply_is_recovered_before_destination_checks() {
     assert_eq!(
         requests(&seen, "/v1/dm/conversations", None).len(),
         checks,
-        "no destination check"
+        "no conversation destination check"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/agent", None).len(),
+        self_checks,
+        "no self destination check"
     );
     assert_eq!(
         requests(&seen, "/v1/messages/888/replies", None).len(),
@@ -2859,7 +2888,7 @@ async fn a_journaled_dm_retry_never_claims_a_newer_answer() {
     let k = known.clone();
     let accepted: Arc<Mutex<Option<String>>> = Arc::default();
     let acc = accepted.clone();
-    let (h, agent_id, _, _, _fake) = opted_in_over_https(
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(move |r| match r.path.as_str() {
             "/v1/dm" => {
@@ -2886,12 +2915,44 @@ async fn a_journaled_dm_retry_never_claims_a_newer_answer() {
         code(socket_send(&h, body.clone(), "jd").await),
         (504, "send_in_doubt".into())
     );
+    let initial_posts = requests(&seen, "/v1/dm", Some("jd"));
+    assert_eq!(
+        initial_posts.len(),
+        1,
+        "the original POST, before outcome is enabled"
+    );
+    assert_eq!(
+        accepted.lock().unwrap().as_deref(),
+        Some("500000000000000077")
+    );
+    let original = initial_posts[0].clone();
+    assert!(original.header("Relay-Sender-Proof").is_some());
+    assert!(original.header("Relay-Sender-Incarnation").is_some());
     // A newer automatic answer to alice becomes eligible.
     seed_unclaimed(&h, &agent_id, "4243");
     known.store(true, std::sync::atomic::Ordering::SeqCst);
     let recovered = socket_send(&h, body, "jd").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000077");
     assert_eq!(claim_of(&h, "4243"), None, "the newer answer is untouched");
+    // An unchanged same-bound Pending retry may POST the same frozen bytes
+    // before its canonical outcome lookup. That is legitimate; changing the
+    // body/key/proof/epoch or claiming the newer answer is not.
+    let retried = requests(&seen, "/v1/dm", Some("jd"));
+    assert!(retried.len() >= initial_posts.len());
+    for post in retried {
+        assert_eq!(post.body, original.body);
+        for header in [
+            "Idempotency-Key",
+            "Relay-Sender-Proof",
+            "Relay-Sender-Incarnation",
+        ] {
+            assert_eq!(post.header(header), original.header(header), "{header}");
+        }
+    }
+    assert_eq!(
+        accepted.lock().unwrap().as_deref(),
+        Some("500000000000000077")
+    );
     h.stop().await;
 }
 
@@ -3330,7 +3391,7 @@ fn committed_send_audit_normalizes_ids_and_deduplicates_exact_successful_retries
 }
 
 /// Core (this successor) through the actual session socket against the
-/// actual relaygate 51a and Engine f021 apps behind an external loopback
+/// actual relaygate 51a and Engine 252725bf3a9846cbde99dfb3259dbc41681210f6 apps behind an external loopback
 /// HTTPS sidecar, with FAKE canonical Control and device introspection.
 /// Manual only:
 ///
@@ -3739,10 +3800,34 @@ async fn actual_gate_engine_external_bridge() {
         .await
         .expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
-    assert_eq!(
-        accepted(&sends_for(&control.events().await, "bridge-auth")),
-        0
+    let authority_off_events = control.events().await;
+    let refused_attempts = sends_for(&authority_off_events, "bridge-auth");
+    assert_eq!(accepted(&refused_attempts), 0);
+    let refused = refused_attempts
+        .iter()
+        .copied()
+        .find(|e| {
+            e["status"]
+                .as_u64()
+                .is_some_and(|status| (300..=599).contains(&status))
+        })
+        .expect("authority OFF produced an actual numeric HTTP refusal POST")
+        .clone();
+    assert!(
+        id_of(&refused["message_id"]).is_none_or(|id| id.is_empty()),
+        "no accepted message on refusal"
     );
+    for field in ["body_sha256", "proof_sha256"] {
+        assert!(
+            refused[field].as_str().is_some_and(|hash| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }),
+            "the refused POST has a validated {field}"
+        );
+    }
     // A test-owned replacement origin (trusted for itself only) that
     // records every request it is sent and answers none.
     let replacement = support::op_sender_tls::start(Box::new(|_| None));
@@ -3802,19 +3887,39 @@ async fn actual_gate_engine_external_bridge() {
     socket_send(&h, held, "bridge-auth")
         .await
         .expect("sent once approved");
-    let attempts = sends_for(&control.events().await, "bridge-auth")
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    let attempts: Vec<&Value> = attempts.iter().collect();
+    let restored_events = control.events().await;
+    assert!(
+        restored_events.len() >= authority_off_events.len(),
+        "event log did not shrink"
+    );
+    assert_eq!(
+        &restored_events[..authority_off_events.len()],
+        authority_off_events.as_slice(),
+        "authority OFF event snapshot is an immutable prefix"
+    );
+    let attempts = sends_for(&restored_events, "bridge-auth");
     assert_eq!(accepted(&attempts), 1);
-    for e in &attempts {
-        for field in ["body_sha256", "proof_sha256"] {
-            assert!(
-                e[field].as_str().is_some_and(|h| !h.is_empty()),
-                "{field} present"
+    let success = restored_events[authority_off_events.len()..]
+        .iter()
+        .find(|e| {
+            is_send(e)
+                && e["request_key"] == "bridge-auth"
+                && e["status"]
+                    .as_u64()
+                    .is_some_and(|status| (200..300).contains(&status))
+        })
+        .expect("a distinct successful POST occurred after authority restoration");
+    assert!(id_of(&success["message_id"]).is_some_and(|id| !id.is_empty()));
+    for field in ["body_sha256", "proof_sha256"] {
+        assert_eq!(
+            success[field], refused[field],
+            "success reused the refused {field}"
+        );
+        for attempt in &attempts {
+            assert_eq!(
+                attempt[field], refused[field],
+                "every attempt reused the refused {field}"
             );
-            assert_eq!(e[field], attempts[0][field]);
         }
     }
 
@@ -4115,9 +4220,20 @@ async fn a_keyed_destination_refusal_rechecks_the_journal_under_the_lock() {
     let first = socket_send(&h, body.clone(), "raced").await.unwrap();
     assert_eq!(first["message_id"], "500000000000000068");
     shared.store(true, SeqCst);
-    let _absent = crate::relay::outbound::ForcedAbsentHint::new("raced");
+    let checks_before = requests(&seen, "/v1/dm/conversations", None).len();
+    let absent = crate::relay::outbound::ForcedAbsentHint::new("raced");
     let again = socket_send(&h, body.clone(), "raced").await.unwrap();
     assert_eq!(again["message_id"], "500000000000000068");
+    assert_eq!(
+        absent.observations(),
+        (1, 1),
+        "the false-negative hint and the lock-held recovery both ran"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        checks_before + 1,
+        "the shared destination was actually read and refused before locked recovery"
+    );
     assert_eq!(
         requests(&seen, "/v1/messages/893/replies", None).len(),
         1,
@@ -4773,11 +4889,26 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
     let op = own_posts.clone();
     let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kn = known.clone();
+    let original: Arc<Mutex<Option<support::op_sender_tls::AcceptedOperation>>> = Arc::default();
+    let accepted_original = original.clone();
+    let public_key: Arc<Mutex<Option<String>>> = Arc::default();
+    let enrolled_key = public_key.clone();
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(move |r| match r.path.as_str() {
             // The own operation's answer is lost (accepted as ...75).
             "/v1/dm" if r.header("Idempotency-Key") == Some("own-4302") => {
+                let accepted = support::op_sender_tls::AcceptedOperation::from_verified_send(
+                    r,
+                    enrolled_key.lock().unwrap().as_deref().expect("enrolled key"),
+                    "500000000000000075",
+                ).expect("verified original POST");
+                let mut recorded = accepted_original.lock().unwrap();
+                if let Some(prior) = recorded.as_ref() {
+                    assert_eq!(prior, &accepted, "same frozen operation on any retry");
+                } else {
+                    *recorded = Some(accepted);
+                }
                 op.fetch_add(1, SeqCst);
                 None
             }
@@ -4792,13 +4923,24 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
                         ["request_key"]
                         == "own-4302" =>
             {
-                support::op_sender_tls::ok(json!({
-                    "status": "accepted", "message_id": "500000000000000075",
-                    "outcome": {"id": "500000000000000075"},
-                }))
+                let lookup: Value = serde_json::from_slice(&r.body).unwrap();
+                match accepted_original.lock().unwrap().as_ref() {
+                    Some(prior) if prior.matches_lookup(&lookup) => {
+                        support::op_sender_tls::ok(json!({
+                            "status": "accepted", "message_id": prior.message_id,
+                            "outcome": {"id": prior.message_id},
+                        }))
+                    }
+                    _ => support::op_sender_tls::fail(409, "sender_incarnation_conflict"),
+                }
             }
             "/v1/agent/sender-incarnation/outcome" => {
                 support::op_sender_tls::fail(503, "sender_incarnation_unavailable")
+            }
+            "/v1/agent/sender-incarnation/enroll" => {
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                *enrolled_key.lock().unwrap() = body["runtime_public_key"].as_str().map(str::to_string);
+                support::op_sender_tls::enrollment(r)
             }
             _ => support::op_sender_tls::enrollment(r),
         }),
@@ -4843,6 +4985,14 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
         code(socket_send(&h, own.clone(), "own-4302").await),
         (504, "send_in_doubt".into())
     );
+    assert_eq!(
+        own_posts.load(SeqCst),
+        1,
+        "the original POST arrived before retention"
+    );
+    let original_before_prune = original.lock().unwrap().clone().expect("accepted original");
+    assert_eq!(original_before_prune.message_id, "500000000000000075");
+    assert_eq!(original_before_prune.request_key, "own-4302");
     // Normal retention forgets both answers (and their claim owners).
     let agent = agent_id.clone();
     h.core
@@ -4884,7 +5034,14 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
     // learn its original outcome: recovered from it, never sent again.
     known.store(true, SeqCst);
     let sent = socket_send(&h, own, "own-4302").await.unwrap();
-    assert_eq!(sent["message_id"], "500000000000000075");
+    assert_eq!(
+        sent["message_id"],
+        original_before_prune.message_id.as_str()
+    );
+    assert_eq!(
+        original.lock().unwrap().as_ref(),
+        Some(&original_before_prune)
+    );
     assert_eq!(own_posts.load(SeqCst), 1, "no second POST");
     h.stop().await;
 }
@@ -6961,7 +7118,13 @@ async fn a_definite_automatic_401_retries_only_its_live_cleanup_and_settles_befo
                 "fresh answer after proven rejection".into(),
             );
             claim_save_failures::arm_settle(&path, false);
+            let reads_before_cleanup = h.injector.answer_reads.lock().unwrap().len();
             h.core.check_replies().await;
+            assert_eq!(
+                h.injector.answer_reads.lock().unwrap().len(),
+                reads_before_cleanup,
+                "cleanup does not extract the fresh answer"
+            );
             assert_eq!(
                 posts.load(std::sync::atomic::Ordering::SeqCst),
                 1,
@@ -6973,6 +7136,10 @@ async fn a_definite_automatic_401_retries_only_its_live_cleanup_and_settles_befo
                 .read(|s| s.automatic_reply_releases.0.is_empty()));
             h.core.check_replies().await;
             assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(
+                h.injector.answer_reads.lock().unwrap().len() > reads_before_cleanup,
+                "the successful fresh pass extracts its answer"
+            );
             assert!(h.core.activity_list(None).iter().any(|a| a.outcome
                 == crate::relay::delivery::DeliveryOutcome::Answered
                 && a.preview == "fresh answer after proven rejection"));
@@ -7156,3 +7323,6 @@ async fn obsolete_automatic_scope_retires_before_body_extraction_and_only_aliase
         h.stop().await;
     }
 }
+
+#[path = "new31_tests.rs"]
+mod new31_regressions;

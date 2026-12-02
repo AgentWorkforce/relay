@@ -245,6 +245,9 @@ jobs:
       - name: Test the platform file helpers
         shell: bash
         run: 'cargo test --locked --lib platform::'
+      - name: Test strict Store file settlement
+        shell: bash
+        run: 'cargo test --locked --lib relay::store::tests::strict_store_settlement_flushes_without_truncating_persisted_attempts -- --exact'
       - name: Test where the install lives
         shell: bash
         run: 'cargo test --locked --lib -- install::'

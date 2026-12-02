@@ -160,3 +160,97 @@ fn binding_is_the_current_helper_with_no_caller_identity_or_credentials() {
         json!(["devin-spawn-mcp", "--profile=devaws"])
     );
 }
+
+#[test]
+fn the_schema_and_arguments_accept_only_a_bounded_explicit_key() {
+    let schema = tool()["inputSchema"].clone();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["idempotency_key"],
+        json!({"type":"string","minLength":1,"maxLength":255,"pattern":"^[!-~]{1,255}$"})
+    );
+    for key in ["!", "retry-key-42", &"~".repeat(255)] {
+        assert!(valid_arguments(
+            &json!({"to":"alice","text":"hi","idempotency_key":key})
+        ));
+    }
+    let mut calls = 0;
+    let mut send = |_: &Value| {
+        calls += 1;
+        Ok(json!({}))
+    };
+    for key in [
+        json!(""),
+        json!("bad\r\nX-Actor:other"),
+        json!("bad key"),
+        json!("é"),
+        json!("\u{7f}"),
+        json!("x".repeat(256)),
+        Value::Null,
+        json!(42),
+        json!(false),
+    ] {
+        let arguments = json!({"to":"alice","text":"hi","idempotency_key":key});
+        assert!(!valid_arguments(&arguments));
+        let response = dispatch(
+            &json!({"id":1,"method":"tools/call","params":{"name":TOOL,"arguments":arguments}}),
+            &mut send,
+        );
+        assert_eq!(response["result"]["isError"], true);
+    }
+    for field in ["headers", "actor", "socket", "method", "path"] {
+        let mut arguments = json!({"to":"alice","text":"hi","idempotency_key":"retry-1"});
+        arguments[field] = json!("untrusted");
+        assert!(!valid_arguments(&arguments));
+        let response = dispatch(
+            &json!({"id":1,"method":"tools/call","params":{"name":TOOL,"arguments":arguments}}),
+            &mut send,
+        );
+        assert_eq!(response["result"]["isError"], true);
+    }
+    assert_eq!(
+        calls, 0,
+        "invalid or extra-authority inputs never reach transport"
+    );
+}
+
+#[test]
+fn the_tool_retries_a_504_with_the_same_fixed_key_and_body() {
+    let arguments = json!({"to":"alice@laptop","text":"hello","reply_to":"42","idempotency_key":"manual-retry-42"});
+    let captured = crate::relay::cli::capture_test_send_requests(2, true, |socket| {
+        assert!(send_message_on_socket(&arguments, socket).is_err());
+        assert_eq!(
+            send_message_on_socket(&arguments, socket).unwrap()["accepted"],
+            true
+        );
+    });
+    for request in &captured {
+        assert!(request.starts_with("POST /send?to=alice%40laptop&reply_to=42 HTTP/1.1\r\n"));
+        assert_eq!(
+            request
+                .matches("\r\nIdempotency-Key: manual-retry-42\r\n")
+                .count(),
+            1
+        );
+        assert!(!request.contains("\r\nAuthorization:"));
+        assert!(request.ends_with("\r\n\r\nhello"));
+    }
+    assert_eq!(
+        captured[0], captured[1],
+        "no new key, body or caller header is generated"
+    );
+}
+
+#[test]
+fn the_ordinary_tool_send_stays_keyless() {
+    let captured = crate::relay::cli::capture_test_send_requests(1, false, |socket| {
+        assert_eq!(
+            send_message_on_socket(&json!({"to":"alice@laptop","text":"hello"}), socket).unwrap()
+                ["accepted"],
+            true
+        );
+    });
+    assert!(!captured[0]
+        .to_ascii_lowercase()
+        .contains("idempotency-key:"));
+}

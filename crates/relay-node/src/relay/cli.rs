@@ -888,7 +888,11 @@ pub(crate) fn socket_exchange(
     timeout: Duration,
 ) -> Result<()> {
     let (status, response) = socket_response_with(socket, method, path, body, timeout, &[])?;
-    std::io::stdout().write_all(&response)?;
+    print_socket_result(status, &response)
+}
+
+fn print_socket_result(status: u16, response: &[u8]) -> Result<()> {
+    std::io::stdout().write_all(response)?;
     std::io::stdout().write_all(b"\n")?;
     if !(200..300).contains(&status) {
         return Err(SafeError(format!(
@@ -897,6 +901,38 @@ pub(crate) fn socket_exchange(
         .into());
     }
     Ok(())
+}
+
+/// A self-limiting send: the only extra header is the validated caller key.
+pub(crate) fn socket_send_response(
+    socket: &Path,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    idempotency_key: Option<&str>,
+) -> Result<(u16, Vec<u8>)> {
+    if path.split('?').next() != Some("/send") || path.contains('\r') || path.contains('\n') {
+        return Err(SafeError("The send transport uses only POST /send.".into()).into());
+    }
+    if let Some(key) = idempotency_key {
+        crate::relay::session_cli::parse_idempotency_key(key).map_err(SafeError)?;
+    }
+    let headers: Vec<(&str, &str)> = idempotency_key
+        .into_iter()
+        .map(|key| ("Idempotency-Key", key))
+        .collect();
+    socket_response_with(socket, "POST", path, body, timeout, &headers)
+}
+
+pub(crate) fn socket_send_exchange(
+    socket: &Path,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    idempotency_key: Option<&str>,
+) -> Result<()> {
+    let (status, response) = socket_send_response(socket, path, body, timeout, idempotency_key)?;
+    print_socket_result(status, &response)
 }
 
 pub fn socket_response(
@@ -1081,6 +1117,30 @@ mod tests {
             })
         });
         (directory, socket, served)
+    }
+
+    #[test]
+    fn send_socket_key_refusals_precede_connect_and_cannot_choose_another_route() {
+        for key in ["", "bad\r\nX-Actor:other", "é", "\u{7f}", &"x".repeat(256)] {
+            let error = socket_send_response(
+                Path::new("/does-not-exist"),
+                "/send?to=alice",
+                b"hi",
+                Duration::from_secs(1),
+                Some(key),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("--idempotency-key"), "{key:?}");
+        }
+        let error = socket_send_response(
+            Path::new("/does-not-exist"),
+            "/settings",
+            b"hi",
+            Duration::from_secs(1),
+            Some("retry-1"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("only POST /send"));
     }
 
     #[test]
@@ -1313,7 +1373,10 @@ mod tests {
             ("POST", "/attachments/fetch"),
             ("GET", "/messages"),
             ("GET", "/messages?sent_message_id=.."),
-            ("GET", "/messages?sent_message_id=message_123&ref=0123456789ab"),
+            (
+                "GET",
+                "/messages?sent_message_id=message_123&ref=0123456789ab",
+            ),
             ("POST", "/messages?sent_message_id=message_123"),
             ("POST", "/messages?ref=0123456789ab"),
             ("POST", "/connect/join"),
@@ -1487,3 +1550,57 @@ mod antigravity_hook;
 pub use antigravity_hook::antigravity_hook;
 mod copilot_hook;
 pub use copilot_hook::copilot_hook;
+
+/// Captures real send HTTP framing without starting a core or authenticating a session.
+#[cfg(test)]
+pub(crate) fn capture_test_send_requests(
+    count: usize,
+    refuse_first: bool,
+    send: impl FnOnce(&Path),
+) -> Vec<String> {
+    use crate::relay::transport::CoreListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("send.sock");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listener = {
+        let _entered = runtime.enter();
+        CoreListener::bind(&socket).unwrap()
+    };
+    let server = std::thread::spawn(move || {
+        runtime.block_on(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+        let mut requests = Vec::new();
+        for index in 0..count {
+            let mut stream = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 8192);
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let header = String::from_utf8(head).unwrap();
+            let length: usize = header.lines().find_map(|line| {
+                line.strip_prefix("Content-Length: ")
+            }).unwrap().parse().unwrap();
+            assert!(length <= 65_536);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            requests.push(format!("{header}{}", String::from_utf8(body).unwrap()));
+            let (status, body) = if refuse_first && index == 0 {
+                ("504 Gateway Timeout", r#"{"ok":false,"error":{"code":"send_in_doubt","message":"Retry the same Idempotency-Key."}}"#)
+            } else {
+                ("200 OK", r#"{"ok":true,"data":{"from":"devin-worker","to":"alice@laptop","message_id":"123456"}}"#)
+            };
+            let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+        }).await.expect("test send socket did not complete within 5 seconds")
+    })
+    });
+    send(&socket);
+    server.join().unwrap()
+}

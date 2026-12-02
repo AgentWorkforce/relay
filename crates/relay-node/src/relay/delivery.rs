@@ -1485,7 +1485,11 @@ impl Core {
                         return Err(TargetClaimError::Gone);
                     }
                 }
-                if store.socket_reply_reserved(&agent, endpoint, reply_to) {
+                // A retry owns its frozen answer, not a newer plain-DM
+                // opportunity. Explicit replies still arbitrate their parent,
+                // including follow-ups whose frozen target is None.
+                let reserved_parent = target.or(reply_to);
+                if store.automatic_reply_reserved_for_parent(&agent, reserved_parent) {
                     return Err(TargetClaimError::Reserved);
                 }
                 Ok(store.claim_socket_reply_target(
@@ -2620,6 +2624,11 @@ impl Core {
 
     /// One pass over unsent automatic answers.
     pub async fn check_replies(self: &Arc<Core>) {
+        // Adopt independent writers once before selecting phases. Preserve
+        // local unsaved/volatile facts through the normal merged-store path.
+        if self.store.update_current(|_| ()).is_err() {
+            return;
+        }
         let pending: Vec<Reply> = self.store.read(|s| {
             s.replies
                 .iter()

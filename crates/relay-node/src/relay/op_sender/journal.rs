@@ -395,7 +395,7 @@ impl Outbox {
             Some(entry) => {
                 // A corrupted entry is a storage failure, never mistaken
                 // for another request under the same key.
-                if !entry.consistent() {
+                if entry.intent.request_key != request_key || !entry.consistent() {
                     return Err(SendError::Storage);
                 }
                 // Same key, different request: never sent under that key.
@@ -1406,6 +1406,135 @@ mod tests {
                 "no outcome lookup either"
             );
         }
+    }
+
+    fn copied_journal_entry_rejects_a_different_lookup_key(case: &str) {
+        let dropping = Arc::new(Mutex::new(case == "pending"));
+        let lose = dropping.clone();
+        let refusing = case == "refused";
+        let (url, seen) = fake_engine(Box::new(move |request| {
+            match request.path.as_str() {
+            "/v1/dm" if refusing => fail(409, "sender_incarnation_stale"),
+            "/v1/dm" if *lose.lock().unwrap() => None,
+            "/v1/dm" => Some((
+                201,
+                r#"{"ok":true,"data":{"id":"700000000000000001","message":{"id":"700000000000000001"}}}"#.into(),
+            )),
+            "/v1/agent/sender-incarnation/outcome" => {
+                Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into()))
+            }
+            _ => enrollment_answer(request),
+        }
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let body = dm();
+        let original = outbox.send(
+            &states, &keys, "local-1", "/v1/dm", &body, "copied-a", &client,
+        );
+        match case {
+            "accepted" => assert!(original.is_ok()),
+            "refused" => assert_eq!(original, Err(SendError::Refused(Refusal::Stale))),
+            "pending" => assert_eq!(original, Err(SendError::NotAccepted)),
+            _ => unreachable!(),
+        }
+        let a = outbox.path("local-1", "copied-a").unwrap();
+        let b = outbox.path("local-1", "copied-b").unwrap();
+        let entry = outbox.load(&a).unwrap().unwrap();
+        assert!(entry.consistent(), "the copied record itself is valid");
+        assert_eq!(entry.intent.request_key, "copied-a");
+        assert_eq!(entry.agent, "local-1");
+        assert_eq!(entry.origin, client.origin());
+        assert_eq!(entry.path, "/v1/dm");
+        assert_eq!(
+            STANDARD.decode(&entry.body).unwrap(),
+            serde_json::to_vec(&body).unwrap()
+        );
+        assert!(matches!(
+            (case, &entry.status),
+            ("accepted", Status::Accepted { .. })
+                | ("refused", Status::Refused { .. })
+                | ("pending", Status::Pending)
+        ));
+        assert_ne!(a, b);
+        let bytes = std::fs::read(&a).unwrap();
+        // A valid A entry restored into B's digest-named file differs only
+        // from the caller's requested key: actor, path, body and origin match.
+        std::fs::copy(&a, &b).unwrap();
+        outbox.settle().unwrap();
+        let before = seen.lock().unwrap().len();
+        assert_eq!(
+            outbox.send(&states, &keys, "local-1", "/v1/dm", &body, "copied-b", &client),
+            Err(SendError::Storage),
+            "{case}: never replay or dispatch another key's entry"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "{case}: no POST or outcome lookup"
+        );
+        assert_eq!(std::fs::read(&a).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&b).unwrap(),
+            bytes,
+            "mismatch never rewrites the restored record"
+        );
+
+        // The matching A lookup retains the original cache/retry behavior.
+        *dropping.lock().unwrap() = false;
+        let replay = outbox.send(
+            &states, &keys, "local-1", "/v1/dm", &body, "copied-a", &client,
+        );
+        if case == "pending" {
+            assert_eq!(replay.unwrap().message_id, "700000000000000001");
+            assert_eq!(seen.lock().unwrap().len(), before + 1);
+            let sent = dm_requests(&seen);
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].header("Idempotency-Key"), Some("copied-a"));
+            assert_eq!(sent[1].header("Idempotency-Key"), Some("copied-a"));
+            assert_eq!(sent[0].body, sent[1].body);
+            assert_eq!(
+                sent[0].header(super::super::PROOF_HEADER),
+                sent[1].header(super::super::PROOF_HEADER)
+            );
+            // B still holds the copied Pending entry. Even when it would
+            // otherwise become outcome-only, its foreign key is Storage.
+            states
+                .set_approved_ref("local-1", Some("another-approval"))
+                .unwrap();
+            let before = seen.lock().unwrap().len();
+            assert_eq!(
+                outbox.send(&states, &keys, "local-1", "/v1/dm", &body, "copied-b", &client),
+                Err(SendError::Storage)
+            );
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                before,
+                "no outcome-only lookup for B"
+            );
+        } else {
+            assert_eq!(replay, original);
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                before,
+                "matching terminal A is cached"
+            );
+        }
+    }
+
+    #[test]
+    fn an_accepted_journal_copied_to_another_key_is_storage_not_a_cached_receipt() {
+        copied_journal_entry_rejects_a_different_lookup_key("accepted");
+    }
+
+    #[test]
+    fn a_refused_journal_copied_to_another_key_is_storage_not_a_cached_refusal() {
+        copied_journal_entry_rejects_a_different_lookup_key("refused");
+    }
+
+    #[test]
+    fn a_pending_journal_copied_to_another_key_is_storage_without_send_or_outcome() {
+        copied_journal_entry_rejects_a_different_lookup_key("pending");
     }
 
     #[test]

@@ -121,10 +121,20 @@ where
     G: FnOnce() -> H,
     H: std::future::Future<Output = Result<B, E>>,
 {
-    tokio::time::timeout(PAIR_LOOKUP_WAIT, async {
-        let a = first.await?;
-        let b = second().await?;
-        Ok((a, b))
+    let deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
+    tokio::time::timeout_at(deadline, async {
+        let a = first.await;
+        // Timeout polls its inner future first. Refuse same-poll progress
+        // at the boundary before constructing the second authenticated read.
+        if tokio::time::Instant::now() >= deadline {
+            std::future::pending::<()>().await;
+        }
+        let a = a?;
+        let b = second().await;
+        if tokio::time::Instant::now() >= deadline {
+            std::future::pending::<()>().await;
+        }
+        Ok((a, b?))
     })
     .await
 }
@@ -174,6 +184,54 @@ mod pair_budget_tests {
                 ("self", "conversations")
             );
         }
+    }
+
+    // Poll explicitly so the deadline and a newly ready read are both ready
+    // in the same poll; spawning a timer task would hide inner-first polling.
+    #[tokio::test(start_paused = true)]
+    async fn ready_first_at_deadline_never_constructs_the_second_read() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let (release, ready) = oneshot::channel();
+        let constructed = std::cell::Cell::new(false);
+        let mut reads = Box::pin(pair_reads(
+            async {
+                ready.await.unwrap();
+                Ok::<_, ()>(1)
+            },
+            || {
+                constructed.set(true);
+                async { Ok::<_, ()>(2) }
+            },
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(reads.as_mut().poll(&mut context), Poll::Pending));
+        tokio::time::advance(PAIR_LOOKUP_WAIT).await;
+        release.send(()).unwrap();
+        assert!(matches!(
+            reads.as_mut().poll(&mut context),
+            Poll::Ready(Err(_))
+        ));
+        assert!(!constructed.get());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_second_at_deadline_cannot_return_a_late_pair() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let (release, ready) = oneshot::channel();
+        let mut reads = Box::pin(pair_reads(async { Ok::<_, ()>(1) }, || async {
+            ready.await.unwrap();
+            Ok::<_, ()>(2)
+        }));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(reads.as_mut().poll(&mut context), Poll::Pending));
+        tokio::time::advance(PAIR_LOOKUP_WAIT).await;
+        release.send(()).unwrap();
+        assert!(matches!(
+            reads.as_mut().poll(&mut context),
+            Poll::Ready(Err(_))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

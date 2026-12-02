@@ -299,14 +299,34 @@ impl SenderStates {
     }
 
     pub fn load(&self, agent: &str) -> Result<SenderState, EnrollError> {
-        match std::fs::read(self.path(agent)?) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| EnrollError::State("OP sender state is unreadable")),
+        let path = self.path(agent)?;
+        let unreadable = || EnrollError::State("OP sender state is unreadable");
+        // Only confirmed absence means ordinary mode. A present dangling
+        // link, non-file, or failed open must never silently opt an actor out.
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(SenderState::default())
+                return Ok(SenderState::default());
             }
-            Err(_) => Err(EnrollError::State("OP sender state could not be read")),
+            Err(_) => return Err(unreadable()),
+        };
+        if !metadata.is_file() {
+            return Err(unreadable());
         }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path).map_err(|_| unreadable())?;
+        if !file.metadata().map_err(|_| unreadable())?.is_file() {
+            return Err(unreadable());
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| unreadable())?;
+        serde_json::from_slice(&bytes).map_err(|_| unreadable())
     }
 
     /// Durably replaces the actor's state: write and fsync a temporary file,
@@ -697,6 +717,45 @@ mod tests {
     }
 
     const AGENT: &str = "gate-local-1";
+
+    #[test]
+    fn only_absent_sender_state_means_default_and_present_corruption_never_opts_out() {
+        let (_folder, states, _keys) = setup();
+        assert_eq!(states.load(AGENT).unwrap(), SenderState::default());
+        states
+            .set_approved_ref(AGENT, Some("approved-original"))
+            .unwrap();
+        let expected = states.load(AGENT).unwrap();
+        let path = states.path(AGENT).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            expected.approved_enrollment_ref.as_deref(),
+            Some("approved-original")
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(path.with_extension("missing-target"), &path).unwrap();
+        assert!(matches!(states.load(AGENT), Err(EnrollError::State(_))));
+        assert!(
+            states.set_approved_ref(AGENT, None).is_err(),
+            "a link is not explicit opt-out"
+        );
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(states.load(AGENT), Err(EnrollError::State(_))));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"not JSON").unwrap();
+        assert!(matches!(states.load(AGENT), Err(EnrollError::State(_))));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            states.load(AGENT).unwrap(),
+            expected,
+            "regular state remains usable"
+        );
+    }
 
     #[test]
     fn an_operator_can_clear_an_unsigned_challenge_failure_but_not_a_sent_enrollment() {
