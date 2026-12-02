@@ -3,16 +3,16 @@
 > **Status:** ✅ Completed
 > **Task:** T615
 > **Confidence:** 95%
-> **Started:** December 1, 2026 at 10:54 PM
-> **Completed:** December 1, 2026 at 11:00 PM
+> **Started:** December 2, 2026 at 06:54 AM
+> **Completed:** December 2, 2026 at 07:12 AM
 
 ---
 
 ## Summary
 
-Built and exercised separate local Relay identities for synthetic UC2 intake. Live Slack verification awaits the approved test channel.
+Built and verified the synthetic UC2 intake demo and addressed PR review. Live Slack verification awaits an approved test channel.
 
-**Approach:** Used the checkout SDK against a loopback Relaycast engine and cross-checked sender IDs, recipient inbox acknowledgments and two independent replies to one shared thread.
+**Approach:** Ran a locked SDK against loopback Relaycast and verified sender IDs, recipient acknowledgments, and separate replies to one shared thread. Replayed a synthetic Relayfile record and a clean demo-only install.
 
 ---
 
@@ -20,3 +20,10 @@ Built and exercised separate local Relay identities for synthetic UC2 intake. Li
 
 ### 1. Initial work
 *Agent: nabis-demo-intake*
+
+---
+
+## Artifacts
+
+**Commits:** f0253baad, 89547eac1, 85da4d9a4, f30618ffc
+**Files changed:** 13

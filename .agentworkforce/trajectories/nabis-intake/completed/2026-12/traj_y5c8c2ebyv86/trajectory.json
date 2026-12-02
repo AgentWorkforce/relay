@@ -10,7 +10,7 @@
   },
   "status": "completed",
   "startedAt": "2026-12-02T06:54:04.565Z",
-  "completedAt": "2026-12-02T07:00:37.644Z",
+  "completedAt": "2026-12-02T07:12:35.528Z",
   "agents": [
     {
       "name": "nabis-demo-intake",
@@ -24,21 +24,40 @@
       "title": "Initial work",
       "agentName": "nabis-demo-intake",
       "startedAt": "2026-12-02T06:54:04.573Z",
-      "endedAt": "2026-12-02T07:00:37.644Z",
+      "endedAt": "2026-12-02T07:12:35.528Z",
       "events": []
     }
   ],
   "retrospective": {
-    "summary": "Built and exercised separate local Relay identities for synthetic UC2 intake. Live Slack verification awaits the approved test channel.",
-    "approach": "Used the checkout SDK against a loopback Relaycast engine and cross-checked sender IDs, recipient inbox acknowledgments and two independent replies to one shared thread.",
+    "summary": "Built and verified the synthetic UC2 intake demo and addressed PR review. Live Slack verification awaits an approved test channel.",
+    "approach": "Ran a locked SDK against loopback Relaycast and verified sender IDs, recipient acknowledgments, and separate replies to one shared thread. Replayed a synthetic Relayfile record and a clean demo-only install.",
     "confidence": 0.95
   },
-  "commits": [],
-  "filesChanged": [],
+  "commits": [
+    "f0253baad",
+    "89547eac1",
+    "85da4d9a4",
+    "f30618ffc"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/nabis-intake/completed/2026-12/traj_y5c8c2ebyv86/summary.md",
+    ".agentworkforce/trajectories/nabis-intake/completed/2026-12/traj_y5c8c2ebyv86/trajectory.json",
+    "CHANGELOG.md",
+    "demos/nabis-intake/README.md",
+    "demos/nabis-intake/agent.mjs",
+    "demos/nabis-intake/fixtures/crm.json",
+    "demos/nabis-intake/fixtures/slack-event.json",
+    "demos/nabis-intake/fixtures/sources.json",
+    "demos/nabis-intake/intake.mjs",
+    "demos/nabis-intake/intake.test.mjs",
+    "demos/nabis-intake/package-lock.json",
+    "demos/nabis-intake/package.json",
+    "demos/nabis-intake/run.mjs"
+  ],
   "projectId": "AgentWorkforce/relay",
   "tags": [],
   "_trace": {
     "startRef": "7d9ed98b6614598ff347119444ba4bff0f0f92bd",
-    "endRef": "7d9ed98b6614598ff347119444ba4bff0f0f92bd"
+    "endRef": "f0253baade9ec90391dc01012396c2761b9b69d3"
   }
 }
