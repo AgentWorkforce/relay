@@ -179,6 +179,7 @@ struct WatchCapture {
     tap: crate::relay::codex::app_server::watch::answer::AnswerTap,
     receipt: TurnReceipt,
     request: String,
+    completed: bool,
 }
 
 impl WatchCapture {
@@ -211,6 +212,7 @@ impl WatchCapture {
             tap,
             receipt,
             request: binding.request_id.into(),
+            completed: false,
         }))
     }
 
@@ -223,6 +225,9 @@ impl WatchCapture {
         if reauthorize().as_ref() != Some(&self.proof) {
             journal.stop(&self.proof)?;
             return Ok(Capture::Fallback);
+        }
+        if self.completed {
+            return Ok(Capture::Ignored);
         }
         let receipt = &self.receipt;
         self.tap.observe(message);
@@ -238,11 +243,25 @@ impl WatchCapture {
             }
         }
         let params = &message["params"];
+        let matches_id =
+            |value: &Value, id: &str| value.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id));
+        if message["method"] == "turn/completed"
+            && matches_id(&params["threadId"], &receipt.thread_id)
+            && matches_id(&params["turn"]["id"], &receipt.turn_id)
+            && params["turn"]["status"] == "completed"
+        {
+            self.completed = true;
+            return Ok(Capture::Ignored);
+        }
         if !self.tap.is_armed(&receipt.thread_id, &receipt.turn_id)
             || (message["method"] == "item/agentMessage/delta"
-                && params["threadId"] == receipt.thread_id
-                && params["turnId"] == receipt.turn_id
-                && frames.is_empty())
+                && matches_id(&params["threadId"], &receipt.thread_id)
+                && matches_id(&params["turnId"], &receipt.turn_id)
+                && frames.is_empty()
+                && !params["itemId"].as_str().is_some_and(|id| {
+                    self.tap
+                        .known_non_answer(&receipt.thread_id, &receipt.turn_id, id)
+                }))
         {
             journal.stop(&self.proof)?;
             return Ok(Capture::Fallback);
@@ -254,7 +273,11 @@ impl WatchCapture {
         })
     }
     fn disconnected(self, journal: &Outbox) -> rusqlite::Result<()> {
-        journal.stop(&self.proof)
+        if self.completed {
+            Ok(())
+        } else {
+            journal.stop(&self.proof)
+        }
     }
 }
 
@@ -272,7 +295,7 @@ mod tests {
             message_id: "dm",
             request_id: "r",
         };
-        let response = serde_json::json!({"authorized":true, "workspaceId":"w", "senderAgentId":"a", "recipientAgentId":"skip", "recipientSessionId":THREAD, "messageId":"dm","requestId":"r","senderUserId":"person","expiresAt":now + chrono::Duration::seconds(30)});
+        let response = serde_json::json!({"authorized":true, "workspaceId":"w", "senderAgentId":"a", "recipientAgentId":"skip", "recipientSessionId":THREAD, "messageId":"dm","requestId":"r","senderUserId":"person","expiresAt":(now + chrono::Duration::seconds(30)).to_rfc3339()});
         (binding, response)
     }
     fn proof(turn: &str) -> Proof {
@@ -346,6 +369,16 @@ mod tests {
         .is_none());
         let started = json!({"method":"item/started","params":{"threadId":THREAD,"turnId":turn,"item":{"type":"agentMessage","id":"item","phase":"partial_answer"}}});
         let mut delta = json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":turn,"itemId":"item","delta":"heard"}});
+        let mut commentary = started.clone();
+        commentary["params"]["item"]["phase"] = json!("commentary");
+        for event in [&commentary, &delta] {
+            assert_eq!(
+                capture
+                    .observe(&mut journal, event, || Some(proof(turn)))
+                    .unwrap(),
+                Capture::Ignored
+            );
+        }
         assert_eq!(
             capture
                 .observe(&mut journal, &started, || Some(proof(turn)))
@@ -376,6 +409,43 @@ mod tests {
                 .replay(&capture.proof, 0, || Some(proof(turn)))
                 .unwrap(),
             Replay::Fallback
+        );
+    }
+
+    #[test]
+    fn completed_answer_replays_after_disconnect() {
+        use serde_json::json;
+        let mut journal = Outbox::open(std::path::Path::new(":memory:")).unwrap();
+        let now = Utc::now();
+        let (binding, response) = issuance(now);
+        let turn = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let receipt = TurnReceipt::new(THREAD, turn, "dm").unwrap();
+        let mut capture = WatchCapture::start(
+            &mut journal,
+            &response,
+            &binding,
+            "person",
+            THREAD,
+            receipt,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        for event in [
+            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":turn,"item":{"type":"agentMessage","id":"i","phase":"final_answer"}}}),
+            json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":turn,"itemId":"i","delta":"done"}}),
+            json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":turn,"status":"completed"}}}),
+        ] {
+            capture
+                .observe(&mut journal, &event, || Some(proof(turn)))
+                .unwrap();
+        }
+        capture.disconnected(&journal).unwrap();
+        assert_eq!(
+            journal
+                .replay(&proof(turn), 0, || Some(proof(turn)))
+                .unwrap(),
+            Replay::Frames(vec![(1, "done".into())])
         );
     }
 

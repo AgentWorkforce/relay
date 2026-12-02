@@ -7,7 +7,7 @@
 //! the person-facing ingress or authorize a caller to read its events.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 const MAX_ACTIVE: usize = 32;
 const MAX_ITEMS_PER_TURN: usize = 64;
@@ -32,7 +32,7 @@ pub(crate) struct AnswerDelta {
 struct Active {
     message_id: String,
     request_id: String,
-    allowed_items: HashSet<String>,
+    answer_items: HashMap<String, bool>,
     seq: u64,
     bytes: usize,
 }
@@ -49,6 +49,13 @@ impl AnswerTap {
     pub(crate) fn is_armed(&self, thread: &str, turn: &str) -> bool {
         self.active
             .contains_key(&(thread.to_ascii_lowercase(), turn.to_ascii_lowercase()))
+    }
+
+    pub(crate) fn known_non_answer(&self, thread: &str, turn: &str, item: &str) -> bool {
+        self.active
+            .get(&(thread.to_ascii_lowercase(), turn.to_ascii_lowercase()))
+            .and_then(|active| active.answer_items.get(item))
+            == Some(&false)
     }
 
     pub fn arm(&mut self, thread: &str, turn: &str, message_id: &str, request_id: &str) -> bool {
@@ -127,28 +134,23 @@ impl AnswerTap {
                 let Some(item_id) = item["id"].as_str().filter(|id| plain_id(id)) else {
                     return;
                 };
-                active.allowed_items.remove(item_id);
-                // Phase is explicit in current Codex protocol. Unknown and
-                // commentary phases are not presumed to be answer text.
-                if item["type"] == "agentMessage"
+                if !active.answer_items.contains_key(item_id)
+                    && active.answer_items.len() >= MAX_ITEMS_PER_TURN
+                {
+                    self.active.remove(&key);
+                    return;
+                }
+                let is_answer = item["type"] == "agentMessage"
                     && matches!(
                         item["phase"].as_str(),
                         Some("partial_answer" | "final_answer")
-                    )
-                {
-                    if active.allowed_items.len() >= MAX_ITEMS_PER_TURN {
-                        // A turn that never reports item completion cannot
-                        // grow its retained ID set without bound.
-                        self.active.remove(&key);
-                        return;
-                    }
-                    active.allowed_items.insert(item_id.into());
-                }
+                    );
+                active.answer_items.insert(item_id.into(), is_answer);
             }
             Some("item/completed") => {
                 if let Some(active) = self.active.get_mut(&key) {
                     if let Some(item_id) = params["item"]["id"].as_str() {
-                        active.allowed_items.remove(item_id);
+                        active.answer_items.remove(item_id);
                     }
                 }
             }
@@ -159,7 +161,7 @@ impl AnswerTap {
                 let Some(item_id) = params["itemId"].as_str() else {
                     return;
                 };
-                if !active.allowed_items.contains(item_id) {
+                if active.answer_items.get(item_id) != Some(&true) {
                     return;
                 }
                 let Some(text) = params["delta"].as_str().filter(|text| !text.is_empty()) else {
