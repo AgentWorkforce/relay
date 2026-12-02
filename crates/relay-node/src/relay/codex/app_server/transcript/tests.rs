@@ -138,6 +138,37 @@ fn a_python_heredoc_requires_the_complete_shell_script() {
 }
 
 #[test]
+fn a_retained_zsh_shell_must_carry_the_entire_original_script() {
+    let script = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+    let running = "builtin eval 'python3 - <<'\\''PY'\\''\nimport subprocess\nsubprocess.run(['\\''agent-relay-probe'\\'', '\\''settings'\\''])\nPY'";
+    let argv = ["/bin/zsh", "-c", running].map(str::to_owned);
+    let announced = ["/bin/zsh", "-lc", script].map(str::to_owned);
+    assert!(super::super::matches_retained_zsh_script(script, &argv));
+    assert_eq!(script_runs(script, &argv), cfg!(target_os = "macos"));
+    assert_eq!(
+        super::super::watch::runs_command(&announced, &argv),
+        cfg!(target_os = "macos")
+    );
+    assert!(!super::super::matches_retained_zsh_script(
+        "python3 - <<'PY'",
+        &argv
+    ));
+    let extra = format!("{running}\nprintf extra");
+    for argv in [
+        vec!["/bin/bash", "-c", running],
+        vec!["/bin/zsh", "-f", "-c", running],
+        vec!["/bin/zsh", "-c", script],
+        vec!["/bin/zsh", "-c", &extra],
+        vec!["python3", "-"],
+    ] {
+        assert!(!super::super::matches_retained_zsh_script(
+            script,
+            &argv.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        ));
+    }
+}
+
+#[test]
 fn a_script_runs_as_the_shell_or_as_its_lone_command() {
     let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
     assert!(script_runs(

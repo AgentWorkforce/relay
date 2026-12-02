@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: recognize the complete command of a macOS Codex zsh launch that retains its shell until the tool finishes. This requires a paired launcher that preserves the full script. Missing or ambiguous caller proof still returns a refusal.
 - `agent-relay-node`: Antigravity 2.36 sessions now confirm delivery of injected Agent Relay messages, so they show as delivered instead of `in_doubt` after 30 seconds.
 
 ## [18.18.0] - 2026-12-01
