@@ -484,6 +484,39 @@ impl Outbox {
                 still_bound,
             } => (file, entry, frozen, still_bound),
         };
+        // More than one Ready snapshot can exist under the same valid
+        // caller-held guard. Use the latest durable witness/status, never
+        // overwrite a dispatch recorded after this snapshot was prepared.
+        self.settle().map_err(|_| SendError::Storage)?;
+        let current = self.load(&file)?.ok_or(SendError::Storage)?;
+        if !current.consistent()
+            || current.agent != entry.agent
+            || current.origin != entry.origin
+            || current.intent != entry.intent
+            || current.path != entry.path
+            || current.body != entry.body
+            || current.incarnation_header != entry.incarnation_header
+            || current.proof_header != entry.proof_header
+            || current.answer != entry.answer
+            || current.approved_enrollment_ref != entry.approved_enrollment_ref
+            || current.incarnation_id != entry.incarnation_id
+        {
+            return Err(SendError::Storage);
+        }
+        entry = current;
+        match &entry.status {
+            Status::Accepted { receipt } => return Ok(receipt.clone()),
+            Status::Refused { refusal } if refusal == ANSWERED => {
+                return Err(SendError::AnswerTaken)
+            }
+            Status::Refused { refusal } => {
+                return Err(match refusal_from(refusal) {
+                    Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
+                    other => SendError::Refused(other),
+                })
+            }
+            Status::Pending => {}
+        }
         // Recheck the transport at dispatch too: split callers cannot move
         // a prepared request to another origin between preparation and HTTP.
         if entry.origin != client.origin() {
@@ -792,9 +825,6 @@ mod tests {
 
     #[test]
     fn a_failed_pre_http_dispatch_witness_save_sends_nothing() {
-        fn failed(_: &Path) -> std::io::Result<()> {
-            Err(std::io::ErrorKind::Other.into())
-        }
         let (url, seen, _) = engine(Arc::default(), true);
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
@@ -811,8 +841,28 @@ mod tests {
                 &owner,
             )
             .unwrap();
-        let failing = Outbox::with_sync(folder.path(), failed);
-        assert_eq!(failing.dispatch(prepared, &client), Err(SendError::InDoubt));
+        // Dispatch now first settles/reloads the latest entry. Inject the
+        // fault only after that succeeds, at the pre-HTTP witness write.
+        let mut fault = None;
+        assert_eq!(
+            outbox.dispatch_with(prepared, &client, &mut || {
+                fault = Some(super::test_save_failure::arm(
+                    folder.path(),
+                    "dispatch-save",
+                ));
+                Ok(())
+            }),
+            Err(SendError::InDoubt)
+        );
+        drop(fault);
+        assert_eq!(
+            outbox
+                .load(&outbox.path("local-1", "dispatch-save").unwrap())
+                .unwrap()
+                .unwrap()
+                .may_have_sent,
+            Some(false)
+        );
         assert!(
             dm_requests(&seen).is_empty(),
             "no HTTP before durable dispatch witness"
@@ -1555,5 +1605,54 @@ mod tests {
         state.incarnation.as_mut().unwrap().approved_enrollment_ref = "approval-b".into();
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(!prepared(&states), "outcome only");
+    }
+    #[test]
+    fn two_ready_snapshots_never_restore_a_stale_unsent_witness() {
+        let drop_answer = std::sync::Arc::new(std::sync::Mutex::new(true));
+        let (url, _seen, _created) = engine(drop_answer.clone(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let guard = states.lock("local-1").unwrap();
+        let prepare = |key: &str| {
+            outbox
+                .prepare_locked(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    key,
+                    &client,
+                    &guard,
+                )
+                .unwrap()
+        };
+        let first = prepare("two-ready");
+        let stale = prepare("two-ready");
+        assert!(outbox
+            .dispatch_with(first, &client, &mut || Ok(()))
+            .is_err());
+        assert!(matches!(
+            outbox.dispatch_with(stale, &client, &mut || Err(SendError::AnswerTaken)),
+            Err(SendError::InDoubt)
+        ));
+        let saved = outbox
+            .load(&outbox.path("local-1", "two-ready").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.may_have_sent, Some(true));
+        assert!(matches!(saved.status, Status::Pending));
+        *drop_answer.lock().unwrap() = false;
+        let first = prepare("two-ready-accepted");
+        let stale = prepare("two-ready-accepted");
+        let receipt = outbox
+            .dispatch_with(first, &client, &mut || Ok(()))
+            .unwrap();
+        let cached = outbox
+            .dispatch_with(stale, &client, &mut || {
+                panic!("a settled original makes no new claim")
+            })
+            .unwrap();
+        assert_eq!(cached, receipt);
     }
 }

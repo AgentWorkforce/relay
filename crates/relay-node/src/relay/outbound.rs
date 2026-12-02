@@ -648,6 +648,7 @@ fn op_send_error(
         SendError::Storage => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
         SendError::ClaimNotSaved => (503, "save_failed", "The answer claim could not be saved, so nothing was sent; retry with the same Idempotency-Key."),
         SendError::AnswerTaken => ANSWERED,
+        SendError::AnswerReserved => (409, "reply_answer_pending", "Another protected operation still reserves this unanswered message. Nothing was sent; wait for that answer to settle before retrying with the same Idempotency-Key."),
         SendError::NotAccepted
         | SendError::InDoubt
         | SendError::OutcomeRefused(_)
@@ -814,7 +815,7 @@ impl Outbound {
                 admission.answer = Some(match (&answer_endpoint, fixes_answer) {
                     (Some(endpoint), true) => core
                         .socket_reply_target(&name, endpoint, answer_parent.as_deref(), &request_key, admission.actor_lock().map_err(|error| plain(op_send_error(error, false)))?)
-                        .map_err(|_| plain(op_send_error(SendError::Storage, false)))?,
+                        .map_err(|error| plain(op_send_error(error, false)))?,
                     _ => crate::relay::op_sender::journal::AnswerPlan { target: None, pre_queue: false },
                 });
             }

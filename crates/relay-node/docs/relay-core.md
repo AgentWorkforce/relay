@@ -1775,8 +1775,20 @@ aliases share reply ownership but have separate actor/key journals. Missing
 legacy actor evidence stays unknown. A competing request cannot displace a
 pending reservation; an orphan can be reclaimed only after checking the
 original actor's journal under its nonblocking exclusive lock, retained
-through the store decision. A distinct manual follow-up can still send
-without claiming that automatic answer.
+through the store decision. A competing fresh request returns
+`reply_answer_pending` while that unanswered reservation is live. A distinct
+manual follow-up can send without claiming another automatic answer only
+after the store already shows the original answer was claimed.
+
+Automatic final answers reserve a private frozen pre-HTTP attempt containing
+their exact text, destination, idempotency key and sender/origin scope; no
+bearer is stored. A per-owner process lock and a settled dispatch marker
+precede HTTP. A known pre-HTTP storage failure can retry only its own frozen
+attempt, while a possibly dispatched answer is never blindly replayed.
+Current effective Gate launch bindings remain required after a restart;
+another alias, invocation or origin cannot adopt the old attempt. These
+checks retain each native platform's filesystem-settlement implementation;
+the Unix fault tests are not Windows power-loss qualification.
 
 ### Sender delivery snapshots
 

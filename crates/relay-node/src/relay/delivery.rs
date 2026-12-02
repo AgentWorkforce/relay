@@ -37,6 +37,7 @@
 //! lost response can never produce a second answer.
 
 mod activation;
+mod automatic;
 mod cadence;
 mod channel;
 pub mod channel_text;
@@ -1342,6 +1343,31 @@ impl Core {
         self.store
             .update_current(|store| {
                 let owner = store.reply_owner(&registration).agent_id.clone();
+                let selected_parent = reply_to.map(str::to_string).or_else(|| {
+                    store
+                        .replies
+                        .iter()
+                        .flatten()
+                        .rfind(|r| {
+                            r.agent_id == owner
+                                && match endpoint {
+                                    Endpoint::Name(name) => {
+                                        r.sender_name.as_deref() == Some(name.as_str())
+                                    }
+                                    Endpoint::Address(address) => {
+                                        r.sender_address.as_deref() == Some(address.as_str())
+                                    }
+                                }
+                        })
+                        .map(|r| r.message_id.clone())
+                });
+                if store.automatic_reply_attempts.iter().flatten().any(|a| {
+                    a.agent_id == owner
+                        && Some(&a.message_id) == selected_parent.as_ref()
+                        && !a.may_have_sent
+                }) {
+                    return Err(SendError::AnswerReserved);
+                }
                 let target = store.socket_reply_target(&owner, endpoint, reply_to);
                 let pre_queue = reply_to.is_some_and(|parent| {
                     target.as_deref() == Some(parent)
@@ -1387,13 +1413,11 @@ impl Core {
                             },
                         };
                         if needed {
-                            // Another operation retains the automatic-answer
-                            // right. A distinct explicit manual follow-up may
-                            // still send, but freezes no claim and steals none.
-                            return AnswerPlan {
-                                target: None,
-                                pre_queue: false,
-                            };
+                            // Still unanswered: a claim-free send could race
+                            // the automatic producer when it queues this row.
+                            // Manual follow-ups require an already claimed
+                            // answer, not another key's pending reservation.
+                            return Err(SendError::AnswerReserved);
                         }
                     }
                     let intents = store.pre_queue_intents.get_or_insert_with(Vec::new);
@@ -1405,9 +1429,9 @@ impl Core {
                         journal_actor_id: Some(held_actor.actor().into()),
                     });
                 }
-                AnswerPlan { target, pre_queue }
+                Ok(AnswerPlan { target, pre_queue })
             })
-            .map_err(|_| SendError::Storage)
+            .map_err(|_| SendError::Storage)?
     }
 
     /// Claims exactly `target` for `agent`, for the protected operation
@@ -2558,7 +2582,8 @@ impl Core {
     }
 
     /// Sends automatic final answers until shutdown. A pass in progress
-    /// finishes first: an answer claimed on disk is always sent.
+    /// finishes first. Owned pre-HTTP work can resume after settlement;
+    /// a possibly dispatched automatic answer is never blindly replayed.
     pub async fn reply_loop(self: Arc<Core>) {
         let mut stopping = self.shutdown_requested();
         while !*stopping.borrow() {
@@ -2577,7 +2602,14 @@ impl Core {
             s.replies
                 .iter()
                 .flatten()
-                .filter(|r| r.claimed != Some(true))
+                .filter(|r| {
+                    r.claimed != Some(true)
+                        || s.automatic_reply_attempts.iter().flatten().any(|a| {
+                            a.agent_id == r.agent_id
+                                && a.message_id == r.message_id
+                                && !a.may_have_sent
+                        })
+                })
                 .cloned()
                 .collect()
         });
@@ -2588,6 +2620,10 @@ impl Core {
     }
 
     async fn check_reply(self: &Arc<Core>, reply: &Reply) {
+        let Some(_automatic_guard) = self.automatic_reply_lock(reply) else {
+            return;
+        };
+
         let owner = self.store.read(|s| {
             let name = &s
                 .registrations
@@ -2624,15 +2660,20 @@ impl Core {
         if !registration.final_answers_on() || changing() {
             return;
         }
-        let injector = self.plugins.injector.clone();
-        let registered = registration.clone();
-        let reference = reply.message_ref();
-        let answer = tokio::task::spawn_blocking(move || {
-            injector.final_answer_registered(&registered, &reference)
-        })
-        .await
-        .ok()
-        .flatten();
+        let answer = match self.pending_automatic_text(reply) {
+            Some(text) => Some(text),
+            None => {
+                let injector = self.plugins.injector.clone();
+                let registered = registration.clone();
+                let reference = reply.message_ref();
+                tokio::task::spawn_blocking(move || {
+                    injector.final_answer_registered(&registered, &reference)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        };
         let Some(answer) = answer else {
             return;
         };
@@ -2673,31 +2714,9 @@ impl Core {
             }
             None => token,
         };
-        // Claimed on disk before anything is sent: a socket send racing this
-        // read, or an uncertain network result, must never produce a second
-        // answer. Decided against the store as it is on disk now (another
-        // handle's or process's claim included), under its lock.
-        let claimed = self.store.update_current(|store| {
-            let replying = store
-                .registrations
-                .iter()
-                .any(|r| r.agent_id == reply.agent_id && r.final_answers_on());
-            let entry = store
-                .replies
-                .iter_mut()
-                .flatten()
-                .find(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id);
-            match entry {
-                Some(entry) if replying && entry.claimed != Some(true) => {
-                    entry.claimed = Some(true);
-                    true
-                }
-                _ => false,
-            }
-        });
-        match claimed {
-            Ok(true) => {}
-            Ok(false) => return,
+        let attempt = match self.reserve_automatic_reply(reply, &registration, &answer) {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => return,
             Err(_) => {
                 self.hub.activity(
                     Level::Error,
@@ -2708,10 +2727,14 @@ impl Core {
                 );
                 return;
             }
+        };
+        if !self.admit_automatic_reply(&attempt, &registration) {
+            return;
         }
-        let key = format!("desktop-reply-{}-{}", reply.agent_id, reply.message_id);
-        let base = &registration.base_url;
-        let sent = match &reply.destination {
+        let key = attempt.request_key.clone();
+        let base = &attempt.base_url;
+        let answer = &attempt.text;
+        let sent = match &attempt.destination {
             Destination::Thread(parent) => {
                 client::reply(base, &token, &parent.value, &answer, Some(key)).await
             }
@@ -2742,19 +2765,12 @@ impl Core {
         if registration.gate.is_some() {
             if let Err(error) = &sent {
                 if crate::relay::sdk_gaps::is_gate_unauthenticated(error) {
-                    // Kept in memory if the save fails, so a later pass
-                    // still sends it; a later save makes it durable.
-                    let _ = self.store.remember(|store| {
-                        if let Some(entry) = store.replies.iter_mut().flatten().find(|r| {
-                            r.agent_id == reply.agent_id && r.message_id == reply.message_id
-                        }) {
-                            entry.claimed = None;
-                        }
-                    });
+                    self.finish_automatic_reply(&attempt, true);
                     return;
                 }
             }
         }
+        self.finish_automatic_reply(&attempt, false);
         let (outcome, detail, preview) = match sent {
             Ok(_) => (
                 DeliveryOutcome::Answered,

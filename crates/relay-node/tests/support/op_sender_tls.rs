@@ -405,7 +405,7 @@ impl GateModel {
                 if let Some(mut hook) = g.on_next_conversations.take() {
                     hook();
                 }
-                None
+                g.conversations.clone().and_then(ok)
             }
             "/v1/agent/sender-incarnation/outcome" if g.refuse_outcome_once => {
                 g.refuse_outcome_once = false;
@@ -417,8 +417,7 @@ impl GateModel {
                 if let Some(mut hook) = g.on_conversations_after_register.take() {
                     hook();
                 }
-                // The listing itself is the fake's (still private).
-                None
+                g.conversations.clone().and_then(ok)
             }
             "/v1/agent/sender-incarnation/challenge" => enrollment(r),
             "/v1/agent/sender-incarnation/enroll" if g.refuse_binding.contains(&bearer) => {
@@ -431,7 +430,10 @@ impl GateModel {
                 let renew = body["operation"] == "renew";
                 let public_key = body["runtime_public_key"].as_str().map(str::to_string);
                 if renew
-                    && (body["expected_current_id"].as_str() != g.epoch.as_deref()
+                    && (g.epoch.is_none()
+                        || g.runtime_key.is_none()
+                        || public_key.is_none()
+                        || body["expected_current_id"].as_str() != g.epoch.as_deref()
                         || public_key != g.runtime_key
                         || g.bindings
                             .get(&bearer)
@@ -512,5 +514,88 @@ impl GateModel {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use serde_json::Value;
+    fn request(method: &str, path: &str, body: Value) -> Seen {
+        Seen {
+            method: method.into(),
+            path: path.into(),
+            headers: vec![("Authorization".into(), "Bearer rg_fixture".into())],
+            body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+    #[test]
+    fn conversation_hooks_preserve_a_configured_shared_listing() {
+        for after_register in [false, true] {
+            let model = GateModel::default();
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let ran = hook_ran.clone();
+            let listing = serde_json::json!([{"id":"dm_shared", "participants":[{"agent_id":"one"},{"agent_id":"two"},{"agent_id":"three"}]}]);
+            {
+                let mut g = model.state.lock().unwrap();
+                g.valid.insert("rg_fixture".into());
+                g.conversations = Some(listing.clone());
+                let hook: Box<dyn FnMut() + Send> = Box::new(move || {
+                    ran.store(true, Ordering::SeqCst);
+                });
+                if after_register {
+                    g.registers = 1;
+                    g.on_conversations_after_register = Some(hook);
+                } else {
+                    g.on_next_conversations = Some(hook);
+                }
+            }
+            let (status, body) = model
+                .answer(&request("GET", "/v1/dm/conversations", Value::Null))
+                .unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["data"],
+                listing
+            );
+            assert!(hook_ran.load(Ordering::SeqCst));
+        }
+    }
+    #[test]
+    fn renewal_requires_an_existing_incarnation_and_runtime_key() {
+        let model = GateModel::default();
+        model
+            .state
+            .lock()
+            .unwrap()
+            .valid
+            .insert("rg_fixture".into());
+        let enroll = |body| {
+            model
+                .answer(&request(
+                    "POST",
+                    "/v1/agent/sender-incarnation/enroll",
+                    body,
+                ))
+                .unwrap()
+                .0
+        };
+        assert_eq!(enroll(serde_json::json!({"operation":"renew"})), 409);
+        assert_eq!(
+            enroll(
+                serde_json::json!({"operation":"enroll", "runtime_public_key":"public-key", "approved_enrollment_ref":"approved"})
+            ),
+            200
+        );
+        assert_eq!(
+            enroll(
+                serde_json::json!({"operation":"renew", "runtime_public_key":"public-key", "approved_enrollment_ref":"approved", "expected_current_id":"si_tls_1"})
+            ),
+            200
+        );
+        assert_eq!(
+            enroll(serde_json::json!({"operation":"renew", "expected_current_id":"si_tls_1"})),
+            409
+        );
     }
 }

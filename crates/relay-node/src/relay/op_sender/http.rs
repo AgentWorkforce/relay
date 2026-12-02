@@ -370,6 +370,9 @@ pub enum SendError {
     /// producer (the automatic reply), so it was not sent. Every attempt of
     /// this operation claims before it sends, so none of them was sent.
     AnswerTaken,
+    /// Another operation still owns a pre-queue automatic-answer right.
+    /// This fresh attempt must wait; it has not journaled or sent anything.
+    AnswerReserved,
     /// The answer this operation fixed is no longer remembered, so whether
     /// another producer gave it is unknown: the operation may only learn its
     /// original outcome, never send.

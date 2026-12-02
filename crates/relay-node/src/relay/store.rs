@@ -645,6 +645,25 @@ pub struct ReplyClaim {
     pub journal_actor_id: Option<String>,
 }
 
+/// A frozen automatic answer, reserved before HTTP. No bearer is persisted.
+/// `may_have_sent` is settled before POST; uncertain attempts never replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomaticReplyAttempt {
+    pub agent_id: String,
+    pub message_id: String,
+    pub nonce: String,
+    pub sender_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    pub base_url: String,
+    pub target: Target,
+    pub destination: Destination,
+    pub text: String,
+    pub request_key: String,
+    pub may_have_sent: bool,
+}
+
 /// What a protected operation's claim of its fixed answer found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetClaim {
@@ -1205,6 +1224,8 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub pre_queue_intents: Option<Vec<ReplyClaim>>,
+    #[serde(rename = "automaticReplyAttempts", default, skip_serializing_if = "Option::is_none")]
+    pub automatic_reply_attempts: Option<Vec<AutomaticReplyAttempt>>,
     /// Put into a session: never injected again; a redelivery is acked.
     #[serde(rename = "injectedDeliveryIDs", default)]
     pub injected_delivery_ids: Vec<String>,
@@ -2164,8 +2185,12 @@ impl Store {
         }
     }
 
-    /// Moves answers owed and reply routes from one agent to another, as
-    /// after a rename.
+    /// Legacy explicit owner-identifier migration. Current alias-based
+    /// renames keep the canonical reply owner and do not call this helper.
+    /// Run inside `StoreHandle::update_current`, which merges the latest
+    /// claims BEFORE moving rows/owners. Applying it to a stale snapshot
+    /// and saving later is not a supported migration: a generic keyed
+    /// merge cannot infer the semantics of an owner-identifier change.
     pub fn rekey_replies(&mut self, from: &str, to: &str) {
         for reply in self.replies.iter_mut().flatten() {
             if reply.agent_id == from {
@@ -2264,6 +2289,11 @@ impl Store {
         }
         self.prune_reply_claims();
         self.prune_reply_routes();
+        if let Some(mut attempts) = self.automatic_reply_attempts.take() {
+            attempts.retain(|a| self.replies.iter().flatten().any(|r|
+                r.agent_id == a.agent_id && r.message_id == a.message_id));
+            self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
+        }
     }
 
     /// Claim owners are kept only for answers still remembered.

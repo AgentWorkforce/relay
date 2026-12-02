@@ -260,6 +260,12 @@ impl Store {
                 // One owner per answer.
                 |c| (c.agent_id.clone(), c.message_id.clone()),
             )),
+            automatic_reply_attempts: non_empty(merge_keyed(
+                base.automatic_reply_attempts.as_deref().unwrap_or_default(),
+                ours.automatic_reply_attempts.as_deref().unwrap_or_default(),
+                theirs.automatic_reply_attempts.as_deref().unwrap_or_default(),
+                |a| (a.agent_id.clone(), a.message_id.clone()),
+            )),
             injected_delivery_ids: merge_keyed(
                 &base.injected_delivery_ids,
                 &ours.injected_delivery_ids,

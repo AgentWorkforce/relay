@@ -3328,3 +3328,40 @@ fn a_retired_pre_queue_intent_stays_retired_after_a_stale_owner_rekey() {
         "different-key"
     );
 }
+
+#[test]
+fn an_explicit_owner_move_uses_current_disk_claims_before_rekeying() {
+    for already_claimed in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let initial = StoreHandle::open(path.clone(), PREFIX);
+        let mut agent = fresh("old");
+        agent.agent_id = "old-owner".into();
+        agent.reply_with_final_answer = Some(true);
+        initial.update(|s| {
+            s.add(agent.clone(), token("test"));
+            s.record_reply_opportunity(&delivery("42", "dm"), &agent, true, PREFIX);
+        }).unwrap();
+        let stale = StoreHandle::open(path.clone(), PREFIX);
+        let winner = StoreHandle::open(path.clone(), PREFIX);
+        if already_claimed {
+            assert_eq!(winner.update_current(|s| s.claim_socket_reply_target("old-owner", &Endpoint::Name("alice".into()), Some("42"), Some("42"), "winner", false, "actual-actor")).unwrap(), TargetClaim::Claimed);
+        }
+        stale.update_current(|s| {
+            s.registrations[0].agent_id = "new-owner".into();
+            s.rekey_replies("old-owner", "new-owner");
+        }).unwrap();
+        let reopened = StoreHandle::open(path, PREFIX);
+        reopened.read(|s| {
+            let row = &s.replies.as_ref().unwrap()[0];
+            assert_eq!(row.agent_id, "new-owner");
+            assert_eq!(row.claimed, already_claimed.then_some(true));
+            if already_claimed {
+                let owner = &s.reply_claims.as_ref().unwrap()[0];
+                assert_eq!(owner.agent_id, "new-owner");
+                assert_eq!(owner.owner, "winner");
+                assert_eq!(owner.journal_actor_id.as_deref(), Some("actual-actor"));
+            }
+        });
+    }
+}

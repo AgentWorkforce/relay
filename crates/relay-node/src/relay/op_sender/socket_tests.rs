@@ -719,6 +719,9 @@ async fn a_protected_reply_never_guesses_self_after_a_failed_or_malformed_lookup
 
 #[tokio::test]
 async fn a_protected_reply_completes_both_authenticated_reads_before_sending() {
+    // The timeout/reset-deadline negatives are deterministic paused-clock
+    // tests of the production pair_reads helper (pair_budget_tests). This
+    // socket positive proves both authenticated reads precede the POST.
     use support::op_sender_tls as tls;
     let (h, local_id, _, seen, _fake) = opted_in_over_https(
         false,
@@ -1201,18 +1204,22 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
 
 // MARK: Original authority first (CORE-RENEW-1/2/3 at 9395072)
 
-/// Requests to the registration and protected-operation routes only (not
-/// background delivery polling or registration heartbeats, which any Gate
-/// agent sends).
+/// All foreground routes, including identity and conversation reads.
+/// The TLS recorder keeps the query string, unlike bridge URL.pathname.
 fn op_requests(seen: &Mutex<Vec<support::op_sender_tls::Seen>>) -> usize {
     seen.lock()
         .unwrap()
         .iter()
         .filter(|r| {
-            r.path == "/v1/register"
-                || r.path == "/v1/dm"
-                || r.path.ends_with("/replies")
-                || r.path.starts_with("/v1/agent/sender-incarnation/")
+            let path = r.path.split('?').next().unwrap_or(&r.path);
+            let queue = r.method == "GET" && path == "/v1/deliveries";
+            let ack = r.method == "POST"
+                && r.path
+                    .strip_prefix("/v1/deliveries/")
+                    .and_then(|p| p.strip_suffix("/ack"))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+            let heartbeat = r.method == "POST" && r.path == "/v1/agents/heartbeat";
+            !queue && !ack && !heartbeat
         })
         .count()
 }
@@ -1231,6 +1238,31 @@ fn swap_in_unbound_token(h: &Harness, model: &support::op_sender_tls::GateModel,
             );
         })
         .unwrap();
+}
+
+#[test]
+fn foreground_request_count_keeps_identity_reads_but_excludes_queried_queue_polls() {
+    let seen = Mutex::new(vec![
+        support::op_sender_tls::Seen {
+            method: "GET".into(),
+            path: "/v1/deliveries?limit=100".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        support::op_sender_tls::Seen {
+            method: "GET".into(),
+            path: "/v1/agent".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        support::op_sender_tls::Seen {
+            method: "GET".into(),
+            path: "/v1/dm/conversations".into(),
+            headers: vec![],
+            body: vec![],
+        },
+    ]);
+    assert_eq!(op_requests(&seen), 2);
 }
 
 // Recorded answers are returned as they are: a changed token and an
@@ -1305,16 +1337,20 @@ async fn a_pending_operation_frozen_at_one_origin_makes_no_request_to_another() 
             );
         })
         .unwrap();
-    let before = (op_requests(&seen), sender_state(&private, &agent));
+    let before = (
+        op_requests(&seen),
+        op_requests(&b.seen),
+        sender_state(&private, &agent),
+    );
     assert_eq!(
         code(socket_send(&h, body, "pending").await),
         (504, "send_in_doubt".into())
     );
-    assert!(op_requests(&b.seen) == 0, "nothing to origin B");
+    assert_eq!(op_requests(&b.seen), before.1, "nothing to origin B");
     assert_eq!(op_requests(&seen), before.0, "nothing to origin A");
     assert_eq!(
         sender_state(&private, &agent),
-        before.1,
+        before.2,
         "no lifecycle change"
     );
     h.stop().await;
@@ -4271,6 +4307,20 @@ async fn a_claim_that_cannot_be_made_durable_sends_nothing() {
     );
     assert!(unsaved.message.contains("same Idempotency-Key"));
     assert_eq!(dms(), 0, "nothing sent on an unsettled claim");
+    let saved = crate::relay::store::StoreHandle::open(store.clone(), "test");
+    assert!(saved.read(|s| s
+        .replies
+        .iter()
+        .flatten()
+        .any(|r| r.message_id == "4201" && r.claimed == Some(true))));
+    assert!(saved.read(|s| s
+        .reply_claims
+        .iter()
+        .flatten()
+        .any(|c| c.message_id == "4201"
+            && c.owner == "durable"
+            && c.journal_actor_id.as_deref() == Some(agent_id.as_str()))));
+
     assert_eq!(
         code(socket_send(&h, body.clone(), "durable").await),
         (504, "send_in_doubt".into())
@@ -4399,6 +4449,16 @@ async fn a_lost_reply_with_legacy_owner_omission_recovers_without_a_second_send(
         .unwrap();
     let reopened = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
     assert!(reopened.read(|s| s.reply_claims.is_none()));
+    let unavailable_posts = requests(&seen, "/v1/messages/899/replies", Some("legacy-owner")).len();
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "legacy-owner").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/899/replies", Some("legacy-owner")).len(),
+        unavailable_posts,
+        "ownerless fence applies before any accepted outcome is available"
+    );
     model.state.lock().unwrap().outcome_down = false;
     let before = requests(&seen, "/v1/messages/899/replies", Some("legacy-owner")).len();
     let sent = socket_send(&h, body, "legacy-owner").await.unwrap();
@@ -5394,7 +5454,7 @@ async fn competing_pre_queue_requests_preserve_the_pending_original() {
         match variant {
             0 => {
                 assert_eq!(
-                    code(socket_send(&h, body_b, &"k".repeat(256)).await),
+                    code(socket_send(&h, body_b.clone(), &"k".repeat(256)).await),
                     (400, "sender_proof_unsupported".into())
                 );
             }
@@ -5404,20 +5464,21 @@ async fn competing_pre_queue_requests_preserve_the_pending_original() {
                     "reserved-b",
                 );
                 assert_eq!(
-                    code(socket_send(&h, body_b, "reserved-b").await),
-                    (503, "save_failed".into())
+                    code(socket_send(&h, body_b.clone(), "reserved-b").await),
+                    (409, "reply_answer_pending".into())
                 );
             }
             _ => {
-                socket_send(&h, body_b, "reserved-b").await.unwrap();
-                assert!(
-                    h.core.store.read(|s| s
-                        .reply_claims
-                        .iter()
-                        .flatten()
-                        .all(|c| c.message_id != "4701")),
-                    "manual follow-up did not claim A's answer"
+                assert_eq!(
+                    code(socket_send(&h, body_b.clone(), "reserved-b").await),
+                    (409, "reply_answer_pending".into())
                 );
+                assert!(
+                    requests(&seen, "/v1/messages/4701/replies", Some("reserved-b")).is_empty()
+                );
+                assert!(!crate::relay::op_sender::journal::Outbox::new(&private)
+                    .has_entry(&agent, "reserved-b")
+                    .unwrap());
             }
         }
         let reservation = h.core.store.read(|s| s.pre_queue_intents.clone().unwrap());
@@ -5437,6 +5498,14 @@ async fn competing_pre_queue_requests_preserve_the_pending_original() {
             1
         );
         assert_eq!(claim_of(&h, "4701"), Some(true));
+        if variant == 2 {
+            socket_send(&h, body_b, "reserved-b").await.unwrap();
+            assert_eq!(
+                requests(&seen, "/v1/messages/4701/replies", Some("reserved-b")).len(),
+                1,
+                "a fresh manual follow-up is allowed after A actually owns the claimed row"
+            );
+        }
         h.stop().await;
     }
 }
@@ -5465,6 +5534,17 @@ async fn an_unjournaled_pre_queue_reservation_can_be_reclaimed() {
         );
     }
     assert!(requests(&seen, "/v1/messages/4702/replies", Some("orphan-a")).is_empty());
+    let saved = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+    assert!(saved.read(|s| s
+        .pre_queue_intents
+        .iter()
+        .flatten()
+        .any(|c| c.message_id == "4702"
+            && c.owner == "orphan-a"
+            && c.journal_actor_id.as_deref() == Some(agent.as_str()))));
+    assert!(!crate::relay::op_sender::journal::Outbox::new(&private)
+        .has_entry(&agent, "orphan-a")
+        .unwrap());
     socket_send(&h, body, "replacement-b").await.unwrap();
     assert_eq!(claim_of(&h, "4702"), Some(true));
     assert!(h.core.store.read(|s| s
@@ -5729,12 +5809,14 @@ async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
             })
             .unwrap();
         let guard_b = states.lock("actor-b").unwrap();
-        let plan = h
-            .core
-            .socket_reply_target("alias-b", &endpoint, Some("4706"), "same-key", &guard_b)
-            .unwrap();
-        assert_eq!(
-            plan.target, None,
+        let plan =
+            h.core
+                .socket_reply_target("alias-b", &endpoint, Some("4706"), "same-key", &guard_b);
+        assert!(
+            matches!(
+                plan,
+                Err(crate::relay::op_sender::http::SendError::AnswerReserved)
+            ),
             "same raw key in B cannot own A; probing R would incorrectly reclaim"
         );
         assert!(h.core.store.read(|s| s
@@ -5758,4 +5840,118 @@ async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
         drop(guard_b);
         h.stop().await;
     }
+}
+
+#[tokio::test]
+async fn an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_restart() {
+    use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
+    let (mut h, agent, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| {
+            if r.path == "/v1/messages/4710/replies" {
+                support::op_sender_tls::ok(json!({"id":"500000000000000091"}))
+            } else {
+                support::op_sender_tls::enrollment(r)
+            }
+        }),
+    )
+    .await;
+    h.core
+        .store
+        .update(|s| {
+            record_private_dm_route(s, &agent, "4710");
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    seed_unclaimed(&h, &agent, "4710");
+    let path = h.core.store.path();
+    let body = json!({"to":"alice", "text":"protected candidate", "reply_to":"4710"});
+    claim_save_failures::arm(&path, true);
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "auto-competitor").await),
+        (503, "save_failed".into())
+    );
+    claim_save_failures::arm(&path, false);
+    claim_save_failures::arm_settle(&path, true);
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(MessageRef::of("4710"), "frozen automatic answer".into());
+    h.core.check_replies().await;
+    let saved = crate::relay::store::StoreHandle::open(path.clone(), "test");
+    assert!(saved.read(|s| s
+        .replies
+        .iter()
+        .flatten()
+        .any(|r| r.message_id == "4710" && r.claimed == Some(true))));
+    let reserved = saved.read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].clone());
+    assert!(!reserved.may_have_sent);
+    assert_eq!(reserved.text, "frozen automatic answer");
+    assert_eq!(reserved.sender_agent_id, agent);
+    assert!(
+        requests(&seen, "/v1/messages/4710/replies", None).is_empty(),
+        "zero automatic or protected POST on sync failure"
+    );
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "auto-competitor").await),
+        (504, "send_in_doubt".into())
+    );
+    assert!(requests(&seen, "/v1/messages/4710/replies", None).is_empty());
+    h.injector.answers.lock().unwrap().clear();
+    h.restart_after(|_| {}).await;
+    let reopened = h
+        .core
+        .store
+        .read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].clone());
+    assert_eq!(reopened, reserved);
+    let lock_name = format!(
+        "automatic-reply-{}.lock",
+        crate::relay::op_sender::sha256_hex(agent.as_bytes())
+    );
+    let other_producer =
+        crate::platform::fs::try_lock_exclusive(&path.parent().unwrap().join(lock_name))
+            .unwrap()
+            .unwrap();
+    claim_save_failures::arm_settle(&path, false);
+    h.core.check_replies().await;
+    assert!(
+        requests(&seen, "/v1/messages/4710/replies", None).is_empty(),
+        "another automatic producer's OS lock prevents admission"
+    );
+    drop(other_producer);
+    h.core.check_replies().await;
+    eventually("frozen automatic reply completed", || {
+        requests(&seen, "/v1/messages/4710/replies", None).len() == 1
+            && h.core.store.read(|s| s.automatic_reply_attempts.is_none())
+    })
+    .await;
+    let posts = requests(&seen, "/v1/messages/4710/replies", None);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&posts[0].body).unwrap()["text"],
+        "frozen automatic answer"
+    );
+    assert_eq!(
+        posts[0].header("Idempotency-Key"),
+        Some(reserved.request_key.as_str())
+    );
+    assert!(h.core.store.read(|s| s.automatic_reply_attempts.is_none()));
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(MessageRef::of("4710"), "a later changed transcript".into());
+    h.core.check_replies().await;
+    assert_eq!(requests(&seen, "/v1/messages/4710/replies", None).len(), 1);
+    assert_eq!(
+        code(socket_send(&h, body, "auto-competitor").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(requests(&seen, "/v1/messages/4710/replies", None).len(), 1);
+    h.stop().await;
 }
