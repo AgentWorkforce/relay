@@ -2097,11 +2097,17 @@ impl Store {
                 if !matched {
                     return false;
                 }
+                // Positive row evidence survives a missing or partial legacy
+                // route. Unknown route fields cannot erase a known channel.
+                if r
+                    .channel_id
+                    .as_deref()
+                    .is_some_and(|c| !c.starts_with("dmch_"))
+                {
+                    return false;
+                }
                 let Some(route) = self.reply_route(agent_id, &r.message_id) else {
-                    return !r
-                        .channel_id
-                        .as_deref()
-                        .is_some_and(|c| !c.starts_with("dmch_"));
+                    return true;
                 };
                 match route.kind.as_deref() {
                     Some("channel" | "mention" | "message") => false,

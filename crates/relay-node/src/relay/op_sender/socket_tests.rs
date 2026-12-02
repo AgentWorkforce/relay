@@ -5406,7 +5406,8 @@ async fn check_pruned_answer(explicit: bool, pre_queue: bool) {
 // COREF828-2: a same-key operation holds the actor lock after its admission
 // but before it is journaled; the parent's route is pruned; the same key
 // again is decided under the lock (busy: in doubt), never a final "not
-// delivered". The first then completes, and the key recovers it.
+// delivered". The first also stops before POST while the route is absent,
+// stays Pending, and completes with the same key after the route is restored.
 #[tokio::test]
 async fn a_missing_parent_retry_never_refuses_an_operation_still_being_prepared() {
     let (h, agent_id, private, seen, _fake) = opted_in_over_https(
@@ -5451,7 +5452,30 @@ async fn a_missing_parent_retry_never_refuses_an_operation_still_being_prepared(
     };
     let (first, retried) = tokio::join!(first, second);
     assert_eq!(code(retried), (504, "send_in_doubt".into()));
-    assert_eq!(first.unwrap()["message_id"], "500000000000000080");
+    assert_eq!(code(first), (504, "send_in_doubt".into()));
+    assert_eq!(requests(&seen, "/v1/messages/908/replies", None).len(), 0);
+    let pending = super::journal::Outbox::new(&private)
+        .pending_plan(&agent_id, "racing")
+        .unwrap()
+        .expect("route loss leaves the prepared operation pending, never refused");
+    assert_eq!(pending.2, "/v1/messages/908/replies");
+    assert_eq!(
+        pending.4,
+        Some(false),
+        "the first operation never reached POST"
+    );
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "racing").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(requests(&seen, "/v1/messages/908/replies", None).len(), 0);
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &agent, "908"))
+        .unwrap();
+    let completed = socket_send(&h, body.clone(), "racing").await.unwrap();
+    assert_eq!(completed["message_id"], "500000000000000080");
     let recovered = socket_send(&h, body, "racing").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000080");
     assert_eq!(requests(&seen, "/v1/messages/908/replies", None).len(), 1);

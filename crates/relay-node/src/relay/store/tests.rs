@@ -3966,7 +3966,7 @@ fn plain_dm_selection_excludes_known_channel_work_but_keeps_unknown_routes_conse
 }
 
 #[test]
-fn an_automatic_only_channel_row_does_not_reserve_a_private_send_without_a_route() {
+fn an_automatic_only_channel_row_does_not_reserve_a_private_send_through_partial_routes() {
     let owner = fresh("worker");
     let endpoint = Endpoint::Name("alice".into());
     for (channel, eligible) in [
@@ -3975,21 +3975,45 @@ fn an_automatic_only_channel_row_does_not_reserve_a_private_send_without_a_route
         (Some("dmch_candidate"), true),
         (None, true),
     ] {
-        let mut s = Store::default();
-        s.add(owner.clone(), token("at_owner"));
-        let mut incoming = delivery("42", "dm");
-        incoming.channel_id = channel.map(str::to_string);
-        s.record_reply_opportunity(&incoming, &owner, false, PREFIX);
-        assert!(s.reply_route(&owner.agent_id, "42").is_none());
-        assert_eq!(
-            s.socket_reply_parent(&owner.agent_id, &endpoint, None)
-                .is_some(),
-            eligible
-        );
-        assert_eq!(
-            s.socket_reply_parent(&owner.agent_id, &endpoint, Some("42")),
-            Some("42".into())
-        );
+        for route_kind in [None, Some("legacy"), Some("unknown")] {
+            let mut s = Store::default();
+            s.add(owner.clone(), token("at_owner"));
+            let mut incoming = delivery("42", "dm");
+            incoming.channel_id = channel.map(str::to_string);
+            s.record_reply_opportunity(&incoming, &owner, false, PREFIX);
+            assert!(s.reply_route(&owner.agent_id, "42").is_none());
+            if let Some(kind) = route_kind {
+                s.record_reply_route(&owner.agent_id, "42");
+                if kind == "unknown" {
+                    s.reply_routes.as_mut().unwrap()[0].kind = Some("unknown".into());
+                }
+            }
+            assert_eq!(
+                s.socket_reply_parent(&owner.agent_id, &endpoint, None)
+                    .is_some(),
+                eligible,
+                "channel={channel:?}, route={route_kind:?}"
+            );
+            assert_eq!(
+                s.socket_reply_target(&owner.agent_id, &endpoint, None)
+                    .is_some(),
+                eligible,
+                "target channel={channel:?}, route={route_kind:?}"
+            );
+            assert_eq!(
+                s.socket_reply_parent(&owner.agent_id, &endpoint, Some("42")),
+                Some("42".into()),
+                "explicit parent still selects itself"
+            );
+            assert_eq!(
+                s.claim_socket_reply(&owner.agent_id, &endpoint, None),
+                eligible
+            );
+            assert_eq!(
+                s.replies.as_ref().unwrap()[0].claimed == Some(true),
+                eligible
+            );
+        }
     }
 }
 
