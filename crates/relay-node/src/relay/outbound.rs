@@ -597,6 +597,9 @@ impl Outbound {
         renewals: &RenewalGuard,
         // A new operation fixes its automatic answer under the actor lock.
         fixes_answer: bool,
+        // A reply that may be sent: the exact parent route whose
+        // destination was verified (checked again under the actor lock).
+        verified_route: Option<crate::relay::store::ReplyRoute>,
     ) -> Result<
         (
             Option<crate::relay::op_sender::hook::ProtectedOp>,
@@ -657,22 +660,23 @@ impl Outbound {
                 };
             }
             // A protected reply that may be sent is decided against its
-            // parent's route as it is now, under this lock: a route pruned
-            // (or no longer naming a direct conversation or thread) while
-            // its destination was being verified permits only the original
-            // operation's recovery, never a send.
-            let mode = match (mode, &answer_parent, &answer_endpoint) {
-                (Admit::New, Some(parent), Some(endpoint)) => {
-                    use crate::relay::store::ReplyBinding;
-                    match core.reply_route(&name, parent).map(|route| route.binding(endpoint)) {
-                        Some(ReplyBinding::DirectCandidate { .. } | ReplyBinding::Thread) => {
-                            Admit::New
-                        }
-                        _ => Admit::Recover,
+            // parent's route as it is now, under this lock: only the exact
+            // route whose destination was verified (kind, peer, conversation)
+            // may send. A route pruned, replaced or rebound meanwhile permits
+            // only the original operation's recovery, never a send.
+            let mode = match (mode, &answer_parent) {
+                (Admit::New, Some(parent)) => {
+                    let current = core.reply_route(&name, parent);
+                    if current.is_some() && current == verified_route {
+                        Admit::New
+                    } else {
+                        Admit::Recover
                     }
                 }
-                (mode, _, _) => mode,
+                (mode, _) => mode,
             };
+            // A recovery binds nothing: it only learns the original outcome.
+            let gate = gate && mode == Admit::New;
             // A recovery or peek never prepares a fresh operation: without a
             // lock-held journal entry, nothing may be journaled from a hint.
             if mode != Admit::New && !admission.journaled {
@@ -758,7 +762,9 @@ impl Outbound {
     /// pruned or rebound meanwhile permits only recovery), and its
     /// conversation is still confirmed private to the recipient by the same
     /// identity checks as before the first send, with the renewed
-    /// credential. Not a reply: true. Anything unconfirmed: false.
+    /// credential. Not a reply: `Some(None)`. Confirmed: `Some(route)`, the
+    /// exact route verified (checked again at admission). Anything
+    /// unconfirmed: `None`.
     #[allow(clippy::too_many_arguments)]
     async fn reply_still_direct(
         &self,
@@ -768,13 +774,13 @@ impl Outbound {
         gate_token: &(dyn Fn() -> Result<Secret, OutboundError> + Sync),
         reply_binding: Option<&(crate::relay::store::ReplyRoute, bool)>,
         endpoint: Option<&Endpoint>,
-    ) -> bool {
+    ) -> Option<Option<crate::relay::store::ReplyRoute>> {
         let (Some((route, _)), Some(endpoint)) = (reply_binding, endpoint) else {
-            return true;
+            return Some(None);
         };
-        let Some(current) = self.core.reply_route(&registration.name, &route.message_id) else {
-            return false;
-        };
+        let current = self
+            .core
+            .reply_route(&registration.name, &route.message_id)?;
         match current.binding(endpoint) {
             crate::relay::store::ReplyBinding::DirectCandidate { peer_id, channel } => matches!(
                 self.session_pair_conversation(
@@ -787,8 +793,9 @@ impl Outbound {
                 )
                 .await,
                 Ok(crate::relay::spawn::drive::PairConversation::Private)
-            ),
-            _ => false,
+            )
+            .then_some(Some(current)),
+            _ => None,
         }
     }
 
@@ -1896,6 +1903,7 @@ impl Outbound {
                         Admit::Peek,
                         &renewals,
                         false,
+                        None,
                     )
                     .await
                     .map_err(|(error, _)| error)?;
@@ -2011,6 +2019,7 @@ impl Outbound {
                         Admit::Recover,
                         &renewals,
                         false,
+                        None,
                     )
                     .await;
                 match recovered {
@@ -2039,7 +2048,7 @@ impl Outbound {
         // until they finish; a protected one is prepared durably here (every
         // deterministic check included) so the claim below follows a
         // recoverable operation, never a local refusal.
-        let admit = |token: Secret| {
+        let admit = |token: Secret, verified: Option<crate::relay::store::ReplyRoute>| {
             let renewals = &renewals;
             let (registration, channel, endpoint, reply_to) =
                 (&registration, &channel, &endpoint, &reply_to);
@@ -2064,13 +2073,16 @@ impl Outbound {
                     },
                     renewals,
                     !recovery_only,
+                    verified,
                 )
                 .await
             }
         };
+        // The parent route whose destination was verified above.
+        let verified_route = reply_binding.as_ref().map(|(route, _)| route.clone());
         let (protected_op, _ordinary_admission) = match early_op.take() {
             Some(op) => (Some(op), None),
-            None => match admit(token.clone()).await {
+            None => match admit(token.clone(), verified_route.clone()).await {
                 Ok((op, admission, _)) => (op, admission),
                 // relaygate refused the gate agent's bearer while binding it to
                 // the runtime: nothing of this operation went out with it. Renew
@@ -2093,7 +2105,7 @@ impl Outbound {
                     // key may be answered, by its original outcome alone,
                     // decided under the actor lock; with none, in doubt, and
                     // a same-key retry runs every check again.
-                    if !self
+                    let verified = self
                         .reply_still_direct(
                             &registration,
                             &mut token,
@@ -2102,8 +2114,13 @@ impl Outbound {
                             reply_binding.as_ref(),
                             endpoint.as_ref(),
                         )
-                        .await
-                    {
+                        .await;
+                    if let Some(verified) = verified {
+                        let (op, admission, _) = admit(token.clone(), verified)
+                            .await
+                            .map_err(|(error, _)| error)?;
+                        (op, admission)
+                    } else {
                         let in_doubt = || {
                             op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
                         };
@@ -2122,6 +2139,7 @@ impl Outbound {
                                 Admit::Recover,
                                 &renewals,
                                 false,
+                                None,
                             )
                             .await
                             .map_err(|_| in_doubt())?;
@@ -2130,10 +2148,6 @@ impl Outbound {
                         };
                         recovery_only = true;
                         (Some(op), None)
-                    } else {
-                        let (op, admission, _) =
-                            admit(token.clone()).await.map_err(|(error, _)| error)?;
-                        (op, admission)
                     }
                 }
                 Err((error, _)) => return Err(error),
@@ -2311,7 +2325,7 @@ impl Outbound {
                     // is still confirmed private to the recipient with the
                     // renewed credential; otherwise it may only learn its
                     // original outcome (a same-key retry runs every check).
-                    let still_direct = self
+                    let verified = self
                         .reply_still_direct(
                             registration,
                             &mut token,
@@ -2321,6 +2335,7 @@ impl Outbound {
                             endpoint.as_ref(),
                         )
                         .await;
+                    let still_direct = verified.is_some();
                     // A recovery stays one: re-admitted as such, it can only
                     // learn the original outcome, never send.
                     let (again, _, _) = self
@@ -2342,6 +2357,7 @@ impl Outbound {
                             },
                             &renewals,
                             false,
+                            verified.flatten(),
                         )
                         .await
                         .map_err(|_| in_doubt())?;

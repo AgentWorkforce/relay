@@ -837,6 +837,8 @@ mod tests {
         );
     }
 
+    // Real key durability: Unix only (see `unsupported_platform_tests`).
+    #[cfg(unix)]
     #[test]
     fn runtime_keys_are_per_actor_private_and_never_overwritten() {
         let folder = tempfile::tempdir().unwrap();

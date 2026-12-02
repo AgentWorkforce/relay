@@ -4080,3 +4080,146 @@ async fn a_follow_up_beneath_an_already_answered_parent_is_sent() {
     );
     h.stop().await;
 }
+
+// MARK: Independent review 6143199016 (CORE401 at 40135c3)
+
+/// A reply refused (401) on its first send; during the post-renewal
+/// destination check (after the route was read, before the answer) its
+/// local route is replaced by `kind` in `channel`. Returns the number of
+/// reply POSTs and the result.
+async fn replaced_during_the_check(
+    parent: &'static str,
+    key: &'static str,
+    kind: &'static str,
+    channel: &'static str,
+) -> (usize, Result<Value, OutboundError>) {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, parent))
+        .unwrap();
+    seed_unclaimed(&h, &agent, parent);
+    swap_in_unbound_token(&h, &model, &format!("rg_codex-api_{key}"));
+    {
+        let core = h.core.clone();
+        let replaced = agent.clone();
+        let mut g = model.state.lock().unwrap();
+        g.expire_after_binding = true;
+        g.on_conversations_after_register = Some(Box::new(move || {
+            let agent = replaced.clone();
+            core.store
+                .update(move |s| record_route(s, &agent, parent, kind, channel))
+                .unwrap();
+        }));
+    }
+    let body = json!({"to": "alice", "text": key, "reply_to": parent});
+    let result = socket_send(&h, body, key).await;
+    assert!(model
+        .state
+        .lock()
+        .unwrap()
+        .on_conversations_after_register
+        .is_none());
+    let posts = requests(&seen, &format!("/v1/messages/{parent}/replies"), Some(key)).len();
+    h.stop().await;
+    (posts, result)
+}
+
+// CORE401-1: the route replaced by another direct conversation during the
+// check: the admission decides against the exact route verified, so the
+// reply is not sent under the changed one.
+#[tokio::test]
+async fn a_route_rebound_to_another_conversation_during_the_check_is_never_sent() {
+    let (posts, result) = replaced_during_the_check("905", "rebound", "dm", "dmch_other").await;
+    assert_eq!(code(result), (504, "send_in_doubt".into()));
+    assert_eq!(posts, 1, "the refused send only");
+}
+
+// CORE401-1: the route replaced by a channel-thread one during the check:
+// a thread route never inherits the direct verification.
+#[tokio::test]
+async fn a_route_replaced_by_a_thread_during_the_check_is_never_sent() {
+    let (posts, result) =
+        replaced_during_the_check("906", "threaded", "mention", "ch_general").await;
+    assert_eq!(code(result), (504, "send_in_doubt".into()));
+    assert_eq!(posts, 1, "the refused send only");
+}
+
+// CORE401-1 positive: the route unchanged (rewritten identically) during
+// the check: the identical frozen reply is admitted and sent again. (This
+// fake refuses every freshly bound bearer, so the resend is refused too:
+// the second POST is what shows it was admitted.)
+#[tokio::test]
+async fn an_unchanged_route_during_the_check_resends_the_reply() {
+    let channel: &'static str = Box::leak(format!("dmch_{PRIVATE_PAIR}").into_boxed_str());
+    let (posts, result) = replaced_during_the_check("907", "unchanged", "dm", channel).await;
+    assert_eq!(code(result), (504, "send_in_doubt".into()));
+    assert_eq!(posts, 2, "refused once, then sent again");
+}
+
+// CORE401-2: a recovery decided at the locked admission (the parent pruned
+// during the awaited check) binds nothing: with Control down for any new
+// binding, the original accepted reply is still recovered, with no
+// enrollment and no new send.
+#[tokio::test]
+async fn a_recovery_decided_at_admission_binds_nothing() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "904"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "904");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("d42".into());
+        g.outcome_down = true;
+    }
+    let body = json!({"to": "alice", "text": "d42", "reply_to": "904"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "d42").await),
+        (504, "send_in_doubt".into())
+    );
+    let original = model
+        .state
+        .lock()
+        .unwrap()
+        .accepted
+        .get("d42")
+        .cloned()
+        .expect("accepted");
+    swap_in_unbound_token(&h, &model, "rg_codex-api_d42");
+    {
+        let core = h.core.clone();
+        let pruned = agent.clone();
+        let mut g = model.state.lock().unwrap();
+        g.outcome_down = false;
+        g.expire_after_binding = true;
+        g.control_down_on_register = true;
+        g.on_conversations_after_register = Some(Box::new(move || {
+            let agent = pruned.clone();
+            core.store
+                .update(move |s| {
+                    if let Some(routes) = s.reply_routes.as_mut() {
+                        routes.retain(|r| !(r.agent_id == agent && r.message_id == "904"));
+                    }
+                })
+                .unwrap();
+        }));
+    }
+    let enrolls = requests(&seen, ENROLL, None).len();
+    let recovered = socket_send(&h, body, "d42").await.unwrap();
+    assert_eq!(recovered["message_id"], original.as_str());
+    assert_eq!(
+        requests(&seen, ENROLL, None).len(),
+        enrolls + 1,
+        "only the binding before the refused send; none for the recovery"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/904/replies", Some("d42")).len(),
+        2,
+        "the original and the refused retry; no new send"
+    );
+    h.stop().await;
+}
