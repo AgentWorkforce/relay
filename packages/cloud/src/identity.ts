@@ -55,7 +55,7 @@ const IDENTITY_FILE_NAME = 'cloud-identity.json';
 export const IDENTITY_FILE_PATH = path.join(DEFAULT_DATA_DIR, IDENTITY_FILE_NAME);
 
 export function identityFilePath(env: NodeJS.ProcessEnv = process.env): string {
-  const dataDir = env.AGENT_RELAY_DATA_DIR?.trim() || DEFAULT_DATA_DIR;
+  const dataDir = env.AGENT_RELAY_DATA_DIR?.trim() || env.AGENT_RELAY_HOME?.trim() || DEFAULT_DATA_DIR;
   return path.join(dataDir, IDENTITY_FILE_NAME);
 }
 

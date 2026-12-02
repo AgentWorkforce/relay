@@ -60,12 +60,18 @@ type PrepareWorkflowResponse = {
 
 const PREPARED_RUN_ID_MARKER = 'AGENT_RELAY_CLOUD_PREPARED_RUN_ID=';
 
-const CODE_SYNC_EXCLUDES = [
-  '.git',
-  'node_modules',
-  '.sst',
-  '.next',
-  '.open-next',
+const RELAY_CREDENTIAL_SYNC_EXCLUDES = [
+  '.agentworkforce/relay',
+  '.agentworkforce/relay/**',
+  'cloud-auth.json',
+  'cloud-auth.json.*',
+  '.cloud-auth.json.*',
+  'cloud-identity.json',
+  'relaycast-credentials.json',
+  'relaycast-credentials.json.*',
+];
+
+const MANDATORY_CREDENTIAL_SYNC_EXCLUDES = [
   '.env',
   '.env.*',
   '.env.local',
@@ -75,7 +81,10 @@ const CODE_SYNC_EXCLUDES = [
   'credentials.json',
   '.aws',
   '.ssh',
+  ...RELAY_CREDENTIAL_SYNC_EXCLUDES,
 ];
+
+const CODE_SYNC_EXCLUDES = ['.git', 'node_modules', '.sst', '.next', '.open-next'];
 const PATH_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
 function validateRelayflowVersion(value: unknown): asserts value is RelayflowVersion | undefined {
@@ -1026,7 +1035,60 @@ function createScopedS3Client(s3Credentials: S3Credentials): S3Client {
   });
 }
 
-async function createTarball(rootDir: string): Promise<Buffer> {
+async function resolveRelativeRelayHome(
+  rootDir: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<string | null> {
+  const configured = env.AGENT_RELAY_HOME?.trim();
+  if (!configured) return null;
+
+  const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
+  const realHome = await fs.realpath(configured).catch(() => path.resolve(configured));
+  const rootWithinHome = path.relative(realHome, realRoot);
+  if (!rootWithinHome || (rootWithinHome !== '..' && !rootWithinHome.startsWith(`..${path.sep}`) && !path.isAbsolute(rootWithinHome))) {
+    throw new Error('Cannot archive a workflow inside AGENT_RELAY_HOME.');
+  }
+  const rel = path.relative(realRoot, realHome);
+  const normalized = normalizeEntryPath(rel).replace(/\/+$/, '');
+  if (
+    !normalized ||
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    path.isAbsolute(rel)
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function isUnderRelativePath(entryPath: string, relativeRoot: string | null): boolean {
+  if (!relativeRoot) return false;
+  const normalized = normalizeEntryPath(entryPath).replace(/\/+$/, '');
+  if (!normalized) return false;
+  if (process.platform === 'win32') {
+    const entryLower = normalized.toLowerCase();
+    const rootLower = relativeRoot.toLowerCase();
+    return entryLower === rootLower || entryLower.startsWith(`${rootLower}/`);
+  }
+  return normalized === relativeRoot || normalized.startsWith(`${relativeRoot}/`);
+}
+
+async function buildCredentialExcluder(
+  rootDir: string,
+  patterns: readonly string[],
+  env: NodeJS.ProcessEnv = process.env
+): Promise<(entryPath: string) => boolean> {
+  const credentialIg = ignore().add(patterns);
+  const relayHomeRel = await resolveRelativeRelayHome(rootDir, env);
+  return (entryPath: string): boolean => {
+    const normalized = normalizeEntryPath(entryPath);
+    if (!normalized || normalized === '.') return false;
+    return isUnderRelativePath(normalized, relayHomeRel) || credentialIg.ignores(normalized);
+  };
+}
+
+async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.env): Promise<Buffer> {
   const absoluteRoot = path.resolve(rootDir);
 
   try {
@@ -1037,20 +1099,33 @@ async function createTarball(rootDir: string): Promise<Buffer> {
       maxBuffer: 50 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const files = gitFiles.split('\0').filter(Boolean);
-    if (files.length > 0) {
-      const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files);
-      const chunks: Buffer[] = [];
-      for await (const chunk of tarStream) {
-        chunks.push(Buffer.from(chunk as Uint8Array));
+    const rawFiles = gitFiles.split('\0').filter(Boolean);
+    if (rawFiles.length > 0) {
+      const isRelayCredentialExcluded = await buildCredentialExcluder(
+        absoluteRoot,
+        RELAY_CREDENTIAL_SYNC_EXCLUDES,
+        env
+      );
+      const files = rawFiles.filter((file) => !isRelayCredentialExcluded(file));
+      if (files.length > 0) {
+        const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files);
+        const chunks: Buffer[] = [];
+        for await (const chunk of tarStream) {
+          chunks.push(Buffer.from(chunk as Uint8Array));
+        }
+        return Buffer.concat(chunks);
       }
-      return Buffer.concat(chunks);
     }
   } catch {
     // Not a git repo or git not available — fall back to ignore-based filter
   }
 
-  const ig = await buildIgnoreMatcher(absoluteRoot);
+  const isMandatoryCredentialExcluded = await buildCredentialExcluder(
+    absoluteRoot,
+    MANDATORY_CREDENTIAL_SYNC_EXCLUDES,
+    env
+  );
+  const repoIg = await buildRepoIgnoreMatcher(absoluteRoot);
   const tarStream = tar.create(
     {
       gzip: true,
@@ -1059,7 +1134,7 @@ async function createTarball(rootDir: string): Promise<Buffer> {
       filter(entryPath: string): boolean {
         const normalized = normalizeEntryPath(entryPath);
         if (!normalized || normalized === '.') return true;
-        return !ig.ignores(normalized);
+        return !isMandatoryCredentialExcluded(normalized) && !repoIg.ignores(normalized);
       },
     },
     ['.']
@@ -1073,7 +1148,7 @@ async function createTarball(rootDir: string): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-async function buildIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {
+async function buildRepoIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {
   const ig = ignore();
   ig.add(CODE_SYNC_EXCLUDES);
 
@@ -1090,7 +1165,7 @@ async function buildIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {
 }
 
 function normalizeEntryPath(entryPath: string): string {
-  return entryPath.replace(/^\.\//, '').replace(/\\/g, '/');
+  return entryPath.split(path.sep).join('/').replace(/^\.\//, '');
 }
 
 function scopedCodeKey(prefix: string, key: string): string {
