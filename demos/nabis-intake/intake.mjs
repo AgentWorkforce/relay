@@ -50,6 +50,8 @@ export function routeSlackRecord(record, approvedChannel, path) {
     record?.channel !== approvedChannel ||
     record.ts !== ts ||
     record.user_is_bot !== false ||
+    record.subtype !== undefined ||
+    record.bot_id !== undefined ||
     record.edited_ts !== null ||
     record.thread_ts !== null ||
     record.has_files !== false

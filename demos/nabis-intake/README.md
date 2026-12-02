@@ -1,6 +1,6 @@
 # UC2 synthetic intake demo
 
-A Slack intake request sends a fictional contact through research, CRM deduplication, and independent review. Four scripted agents run as separate local processes with their own Relay identities. They exchange case data over real Agent Relay DMs and acknowledge it through the durable inbox. All research and CRM records are fictional fixtures.
+A Slack intake request sends a fictional contact through research, CRM deduplication, and independent review. Four intake agents exchange case data over real Agent Relay DMs and acknowledge it through the durable inbox. Two scripted viewers use the shared review channel. All six run as separate local processes with their own Relay identities. All research and CRM records are fictional fixtures.
 
 | Relay agent                | Responsibility                                                                                                              |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
@@ -16,8 +16,6 @@ A Slack intake request sends a fictional contact through research, CRM deduplica
 From the repository root with Node.js 22.14 or newer:
 
 ```sh
-npm ci
-npm run build:core
 npm --prefix demos/nabis-intake ci
 node --test demos/nabis-intake/intake.test.mjs
 mkdir -p .tmp/nabis-intake
@@ -77,11 +75,11 @@ The Node 22.14 replay on 2026-12-02 UTC produced the following local Relay recor
 
 | Handoff                  | Message ID           | Recipient delivery ID    | State |
 | ------------------------ | -------------------- | ------------------------ | ----- |
-| Router → researcher      | `253778037417697280` | `del_253778037417697281` | read  |
-| Researcher → CRM drafter | `253778037715492864` | `del_253778037715492865` | read  |
-| CRM drafter → reviewer   | `253778037887459328` | `del_253778037887459329` | read  |
-| Reviewer → router        | `253778038092980224` | `del_253778038092980225` | read  |
+| Router → researcher      | `253780103800500224` | `del_253780103800500225` | read  |
+| Researcher → CRM drafter | `253780104203153408` | `del_253780104203153409` | read  |
+| CRM drafter → reviewer   | `253780104505143296` | `del_253780104505143297` | read  |
+| Reviewer → router        | `253780104928768000` | `del_253780104928768001` | read  |
 
-Both viewers read post `253778038332055552`. Relay returned thread replies `253778038558547968` from `uc2-presenter` and `253778038449496064` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
+Both viewers read post `253780105029431296`. Relay returned thread replies `253780105151066112` from `uc2-presenter` and `253780105222369280` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
 
-All four fixture tests passed. The synthetic Relayfile adapter run used the canonical Slack record path and got four acknowledged handoffs and shared post `253778582213136384`. Live Slack delivery awaits an approved test channel and provider receipt.
+All four fixture tests passed. The synthetic Relayfile adapter run used the canonical Slack record path and got four acknowledged handoffs and shared post `253780175739518976`. Live Slack delivery awaits an approved test channel and provider receipt.

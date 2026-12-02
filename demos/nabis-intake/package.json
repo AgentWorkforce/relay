@@ -6,6 +6,7 @@
     "node": ">=22.14.0"
   },
   "dependencies": {
+    "@agent-relay/sdk": "18.18.0",
     "@hono/node-server": "2.1.11",
     "@relaycast/engine": "12.16.0"
   },

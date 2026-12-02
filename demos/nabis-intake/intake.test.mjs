@@ -46,6 +46,8 @@ test('the Relayfile adapter requires the approved path, channel and matching une
     { edited_ts: ts },
     { thread_ts: ts },
     { user_is_bot: true },
+    { bot_id: 'BDEMO' },
+    { subtype: 'message_changed' },
     { has_files: true },
     { text: 'ordinary Slack content' },
   ]) {
@@ -63,7 +65,7 @@ test('review excludes an uncorroborated phone and recomputes CRM dedupe from the
   assert.equal(review.dedupeVerified, true);
   assert.equal(review.status, 'draft_only');
   assert.equal(review.findings.phone.status, 'unverifiable');
-  assert.equal(review.fields.phone, undefined);
+  assert.equal(Object.hasOwn(review.fields, 'phone'), false);
   assert.equal(review.crmWrites, 0);
   const tamperedDraft = { ...draft, existingRecordId: 'mock-crm-043' };
   assert.equal(reviewCrm(tamperedDraft, sources, contacts).status, 'hold');
