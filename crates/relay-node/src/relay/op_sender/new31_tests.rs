@@ -719,7 +719,14 @@ async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservatio
     socket_send(&h, body, "frozen-A").await.unwrap();
     assert_eq!(requests(&seen, "/v1/dm", Some("frozen-A")).len(), 1);
     assert!(requests(&seen, "/v1/dm", Some("fresh-B")).is_empty());
-    assert_eq!(claim_of(&h, "4825").as_deref(), Some("frozen-A"));
+    assert_eq!(claim_of(&h, "4825"), Some(true));
+    assert!(h.core.store.read(|s| s
+        .reply_claims
+        .iter()
+        .flatten()
+        .any(|c| c.message_id == "4825"
+            && c.owner == "frozen-A"
+            && c.journal_actor_id.as_deref() == Some(agent.as_str()))));
     assert_eq!(
         h.core.store.read(|s| s.automatic_reply_attempts.clone()),
         before_b,
