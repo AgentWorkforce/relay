@@ -248,6 +248,12 @@ impl Store {
                 theirs.reply_routes.as_deref().unwrap_or_default(),
                 |r| (r.agent_id.clone(), r.message_id.clone()),
             )),
+            pre_queue_intents: non_empty(merge_keyed(
+                base.pre_queue_intents.as_deref().unwrap_or_default(),
+                ours.pre_queue_intents.as_deref().unwrap_or_default(),
+                theirs.pre_queue_intents.as_deref().unwrap_or_default(),
+                |c| (c.agent_id.clone(), c.message_id.clone(), c.owner.clone()),
+            )),
             reply_claims: non_empty(merge_keyed(
                 base.reply_claims.as_deref().unwrap_or_default(),
                 ours.reply_claims.as_deref().unwrap_or_default(),

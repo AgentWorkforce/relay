@@ -4282,12 +4282,12 @@ async fn a_recovery_decided_at_admission_binds_nothing() {
 // (none: in doubt), never send.
 #[tokio::test]
 async fn a_fixed_answer_pruned_before_any_retry_never_permits_a_send() {
-    check_pruned_answer(false).await;
+    check_pruned_answer(false, false).await;
 }
 
 #[tokio::test]
 async fn a_frozen_explicit_answer_requires_its_original_row() {
-    check_pruned_answer(true).await;
+    check_pruned_answer(true, false).await;
 }
 
 #[tokio::test]
@@ -4321,7 +4321,12 @@ async fn an_explicit_reply_can_claim_before_the_automatic_row_is_queued() {
     h.stop().await;
 }
 
-async fn check_pruned_answer(explicit: bool) {
+#[tokio::test]
+async fn a_pre_queue_answer_loses_eligibility_when_the_winner_is_pruned() {
+    check_pruned_answer(true, true).await;
+}
+
+async fn check_pruned_answer(explicit: bool, pre_queue: bool) {
     use crate::relay::delivery::claim_save_failures;
     let (mut h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
@@ -4338,7 +4343,9 @@ async fn check_pruned_answer(explicit: bool) {
         }),
     )
     .await;
-    seed_unclaimed(&h, &agent_id, "4501");
+    if !pre_queue {
+        seed_unclaimed(&h, &agent_id, "4501");
+    }
     let store = h.core.store.path().to_path_buf();
     let mut body = json!({"to": "alice", "text": "pruned first"});
     let path = if explicit {
@@ -4364,6 +4371,10 @@ async fn check_pruned_answer(explicit: bool) {
         (503, "save_failed".into())
     );
     claim_save_failures::arm(&store, false);
+    assert!(requests(&seen, path, Some("pruned-first")).is_empty());
+    if pre_queue {
+        seed_unclaimed(&h, &agent_id, "4501");
+    }
     // The automatic reply gives 4501; retention then forgets it.
     let agent = agent_id.clone();
     h.core

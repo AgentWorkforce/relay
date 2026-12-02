@@ -720,7 +720,7 @@ impl Outbound {
             if !journaled {
                 admission.answer = Some(match (&answer_endpoint, fixes_answer) {
                     (Some(endpoint), true) => core
-                        .socket_reply_target(&name, endpoint, answer_parent.as_deref())
+                        .socket_reply_target(&name, endpoint, answer_parent.as_deref(), &request_key)
                         .map_err(|_| plain(op_send_error(SendError::Storage, false)))?,
                     _ => crate::relay::op_sender::journal::AnswerPlan { target: None, pre_queue: false },
                 });

@@ -1310,6 +1310,7 @@ impl Core {
         agent: &str,
         endpoint: &Endpoint,
         reply_to: Option<&str>,
+        key: &str,
     ) -> Result<crate::relay::op_sender::journal::AnswerPlan, crate::relay::store::StoreError> {
         use crate::relay::op_sender::journal::AnswerPlan;
         let Some((registration, _)) = self.agent_credential(agent) else {
@@ -1329,6 +1330,15 @@ impl Core {
                         .flatten()
                         .any(|row| row.agent_id == owner && row.message_id == parent)
             });
+            if let Some(parent) = reply_to.filter(|_| pre_queue) {
+                let intents = store.pre_queue_intents.get_or_insert_with(Vec::new);
+                intents.retain(|c| c.agent_id != owner || c.message_id != parent);
+                intents.push(crate::relay::store::ReplyClaim {
+                    agent_id: owner,
+                    message_id: parent.into(),
+                    owner: key.into(),
+                });
+            }
             AnswerPlan { target, pre_queue }
         })
     }
@@ -1350,7 +1360,7 @@ impl Core {
     ) -> Result<(), TargetClaimError> {
         use crate::relay::store::TargetClaim;
         let Some((registration, _)) = self.agent_credential(agent) else {
-            return Ok(());
+            return Err(TargetClaimError::Gone);
         };
         #[cfg(test)]
         if claim_save_failures::armed(&self.store.path()) {

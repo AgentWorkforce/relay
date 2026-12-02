@@ -63,7 +63,8 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerPlan {
     pub target: Option<String>,
-    /// Only an explicit reply selected before its automatic row existed may create it.
+    /// Selected before the automatic row existed. Creating it also requires
+    /// the same key's live pre-queue intent in the answer store.
     #[serde(default)]
     pub pre_queue: bool,
 }

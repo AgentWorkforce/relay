@@ -864,6 +864,32 @@ fn legacy_name_replies_still_decode() {
     );
 }
 
+#[test]
+fn pre_queue_synthesis_requires_one_live_intent_for_the_exact_operation() {
+    let mut store = Store::default();
+    let mut agent = fresh("worker");
+    agent.reply_with_final_answer = Some(true);
+    let id = agent.agent_id.clone();
+    store.add(agent, token("test"));
+    let endpoint = Endpoint::Name("peer".into());
+    let claim = |store: &mut Store| {
+        store.claim_socket_reply_target(&id, &endpoint, Some("parent"), Some("parent"), "key", true)
+    };
+    let intent = |owner: &str| ReplyClaim {
+        agent_id: id.clone(),
+        message_id: "parent".into(),
+        owner: owner.into(),
+    };
+    assert_eq!(claim(&mut store), TargetClaim::Gone);
+    store.pre_queue_intents = Some(vec![intent("different")]);
+    assert_eq!(claim(&mut store), TargetClaim::Gone);
+    store.pre_queue_intents = Some(vec![intent("key"), intent("different")]);
+    assert_eq!(claim(&mut store), TargetClaim::Gone);
+    store.pre_queue_intents = Some(vec![intent("key")]);
+    assert_eq!(claim(&mut store), TargetClaim::Claimed);
+    assert_eq!(claim(&mut store), TargetClaim::Owned);
+}
+
 // testRepliesArePrunedToLiveAgentsAndABoundedHistory.
 #[test]
 fn replies_are_pruned_to_live_agents_and_a_bounded_history() {

@@ -1190,6 +1190,13 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub reply_claims: Option<Vec<ReplyClaim>>,
+    /// Fresh explicit replies observed before an automatic answer was queued.
+    #[serde(
+        rename = "preQueueIntents",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pre_queue_intents: Option<Vec<ReplyClaim>>,
     /// Put into a session: never injected again; a redelivery is acked.
     #[serde(rename = "injectedDeliveryIDs", default)]
     pub injected_delivery_ids: Vec<String>,
@@ -2082,7 +2089,11 @@ impl Store {
                 true
             }
             // A reply's answer, queued or still to be written.
-            (None, Some(_)) if !pre_queue => return TargetClaim::Gone,
+            (None, Some(_))
+                if !pre_queue || !self.has_pre_queue_intent(agent_id, target, owner) =>
+            {
+                return TargetClaim::Gone;
+            }
             (_, Some(_)) => self.claim_socket_reply(agent_id, endpoint, reply_to),
             (None, None) => false,
         };
@@ -2151,9 +2162,36 @@ impl Store {
         }
     }
 
+    // Missing or conflicting evidence cannot distinguish an unwritten
+    // answer from a forgotten winner. This also covers older journals.
+    fn has_pre_queue_intent(&self, agent: &str, parent: &str, owner: &str) -> bool {
+        let mut intents = self
+            .pre_queue_intents
+            .iter()
+            .flatten()
+            .filter(|intent| intent.agent_id == agent && intent.message_id == parent);
+        intents.next().is_some_and(|intent| intent.owner == owner) && intents.next().is_none()
+    }
+
+    fn retire_pre_queue_intents(&mut self) {
+        // Retire eligibility while winner evidence still exists, before pruning it.
+        if let Some(mut intents) = self.pre_queue_intents.take() {
+            intents.retain(|intent| {
+                self.reply_routes.iter().flatten().any(|route| {
+                    route.agent_id == intent.agent_id && route.message_id == intent.message_id
+                })
+                    && !self.replies.iter().flatten().any(|row| {
+                        row.agent_id == intent.agent_id && row.message_id == intent.message_id
+                    })
+            });
+            self.pre_queue_intents = (!intents.is_empty()).then_some(intents);
+        }
+    }
+
     /// Drops work that can no longer be sent (its agent is gone or has
     /// answers off) and all but the most recent sent records.
     pub fn prune_replies(&mut self) {
+        self.retire_pre_queue_intents();
         if let Some(mut list) = self.replies.take() {
             let replying: HashSet<&str> = self
                 .registrations
@@ -2663,7 +2701,7 @@ impl StoreFile {
             return Err(blocked.clone());
         }
         self.with_lock(|file| {
-            let merged = match file.read() {
+            let mut merged = match file.read() {
                 Contents::Missing => store.clone(),
                 Contents::Store(theirs) => Store::merged(&file.baseline, store, &theirs.store),
                 Contents::Undecodable => {
@@ -2678,6 +2716,7 @@ impl StoreFile {
                     })
                 }
             };
+            merged.retire_pre_queue_intents();
             file.write(&merged)?;
             file.baseline = merged.clone();
             Ok(merged)
@@ -2713,6 +2752,7 @@ impl StoreFile {
                 }
             };
             let result = change(&mut merged);
+            merged.retire_pre_queue_intents();
             file.write(&merged)?;
             file.baseline = merged.clone();
             Ok((merged, result))
