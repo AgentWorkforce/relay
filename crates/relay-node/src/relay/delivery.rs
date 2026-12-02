@@ -2631,12 +2631,19 @@ impl Core {
                 .find(|r| r.agent_id == reply.agent_id)?
                 .name;
             // A launched agent's view carries its relaygate registration.
-            let (registration, token) = s.credential_named(name)?;
-            // One name per session: the answer goes out under its current name.
+            let raw = s
+                .registrations
+                .iter()
+                .find(|r| r.agent_id == reply.agent_id)?;
+            let (registration, captured_sender) =
+                automatic::sender_scope(s, &reply.agent_id, &raw.target)?;
+            let (_, token) = s.credential_named(name)?;
+            // Capture actual sender/invocation with the credentials, never
+            // relabel a stale token using a newer registration at reservation.
             let token = registration.sender_token(token);
-            Some((registration, token))
+            Some((registration, token, captured_sender))
         });
-        let Some((registration, token)) = owner else {
+        let Some((registration, token, captured_sender)) = owner else {
             return;
         };
         if reply.targets_integration(&registration) {
@@ -2714,20 +2721,21 @@ impl Core {
             }
             None => token,
         };
-        let attempt = match self.reserve_automatic_reply(reply, &registration, &answer) {
-            Ok(Some(attempt)) => attempt,
-            Ok(None) => return,
-            Err(_) => {
-                self.hub.activity(
-                    Level::Error,
-                    format!(
-                        "Could not save a reply claim for @{}; no reply sent.",
-                        registration.name
-                    ),
-                );
-                return;
-            }
-        };
+        let attempt =
+            match self.reserve_automatic_reply(reply, &registration, &answer, &captured_sender) {
+                Ok(Some(attempt)) => attempt,
+                Ok(None) => return,
+                Err(_) => {
+                    self.hub.activity(
+                        Level::Error,
+                        format!(
+                            "Could not save a reply claim for @{}; no reply sent.",
+                            registration.name
+                        ),
+                    );
+                    return;
+                }
+            };
         if !self.admit_automatic_reply(&attempt, &registration) {
             return;
         }

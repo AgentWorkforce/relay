@@ -4,11 +4,17 @@
 use crate::relay::daemon::Core;
 use crate::relay::store::{AutomaticReplyAttempt, Registration, Reply, Store};
 
-fn sender_scope(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CapturedSender {
+    sender_agent_id: String,
+    invocation_id: Option<String>,
+}
+
+pub(super) fn sender_scope(
     store: &Store,
     owner_id: &str,
     target: &crate::relay::store::Target,
-) -> Option<(Registration, String, Option<String>)> {
+) -> Option<(Registration, CapturedSender)> {
     let owner = store
         .registrations
         .iter()
@@ -24,7 +30,13 @@ fn sender_scope(
         .spawn
         .as_ref()
         .map(|spawn| spawn.invocation_id.clone());
-    Some((effective, sender, invocation_id))
+    Some((
+        effective,
+        CapturedSender {
+            sender_agent_id: sender,
+            invocation_id,
+        },
+    ))
 }
 
 fn current_scope(
@@ -37,13 +49,71 @@ fn current_scope(
     }
     // The invocation-bound launch view determines both actual token actor
     // and Gate origin; a raw persisted registration can name another URL.
-    sender_scope(store, &attempt.agent_id, &attempt.target).is_some_and(
-        |(effective, sender, invocation)| {
-            effective.base_url == attempt.base_url
-                && sender == attempt.sender_agent_id
-                && invocation == attempt.invocation_id
-        },
-    )
+    sender_scope(store, &attempt.agent_id, &attempt.target).is_some_and(|(effective, scope)| {
+        effective.base_url == attempt.base_url
+            && scope.sender_agent_id == attempt.sender_agent_id
+            && scope.invocation_id == attempt.invocation_id
+    })
+}
+
+fn reserve(
+    store: &crate::relay::store::StoreHandle,
+    reply: &Reply,
+    registration: &Registration,
+    text: &str,
+    captured: &CapturedSender,
+) -> Result<Option<AutomaticReplyAttempt>, crate::relay::store::StoreError> {
+    let candidate = AutomaticReplyAttempt {
+        agent_id: reply.agent_id.clone(),
+        message_id: reply.message_id.clone(),
+        nonce: crate::relay::store::random_uuid(),
+        sender_agent_id: captured.sender_agent_id.clone(),
+        invocation_id: captured.invocation_id.clone(),
+        base_url: registration.base_url.clone(),
+        target: registration.target.clone(),
+        destination: reply.destination.clone(),
+        text: text.into(),
+        request_key: format!("desktop-reply-{}-{}", reply.agent_id, reply.message_id),
+        may_have_sent: false,
+    };
+    store.update_current(|s| {
+        if !current_scope(s, registration, &candidate) {
+            return None;
+        }
+        // Never take a protected owner's visible claim, even if a
+        // mixed writer left its row's claimed flag unset.
+        if s.reply_claims
+            .iter()
+            .flatten()
+            .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
+        {
+            return None;
+        }
+        if let Some(existing) = s
+            .automatic_reply_attempts
+            .iter()
+            .flatten()
+            .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
+        {
+            return (!existing.may_have_sent
+                && current_scope(s, registration, existing)
+                && existing.destination == reply.destination)
+                .then(|| existing.clone());
+        }
+        let row = s
+            .replies
+            .iter_mut()
+            .flatten()
+            .find(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id)?;
+        if row.claimed == Some(true) || row.destination != reply.destination {
+            return None;
+        }
+        row.claimed = Some(true);
+        s.automatic_reply_attempts
+            .get_or_insert_with(Vec::new)
+            .push(candidate.clone());
+        Some(candidate)
+    })
 }
 
 impl Core {
@@ -75,64 +145,9 @@ impl Core {
         reply: &Reply,
         registration: &Registration,
         text: &str,
+        captured: &CapturedSender,
     ) -> Result<Option<AutomaticReplyAttempt>, crate::relay::store::StoreError> {
-        let Some((sender_agent_id, invocation_id)) = self.store.read(|s| {
-            sender_scope(s, &reply.agent_id, &registration.target)
-                .map(|(_, id, invocation)| (id, invocation))
-        }) else {
-            return Ok(None);
-        };
-        let candidate = AutomaticReplyAttempt {
-            agent_id: reply.agent_id.clone(),
-            message_id: reply.message_id.clone(),
-            nonce: crate::relay::store::random_uuid(),
-            sender_agent_id,
-            invocation_id,
-            base_url: registration.base_url.clone(),
-            target: registration.target.clone(),
-            destination: reply.destination.clone(),
-            text: text.into(),
-            request_key: format!("desktop-reply-{}-{}", reply.agent_id, reply.message_id),
-            may_have_sent: false,
-        };
-        self.store.update_current(|s| {
-            if !current_scope(s, registration, &candidate) {
-                return None;
-            }
-            // Never take a protected owner's visible claim, even if a
-            // mixed writer left its row's claimed flag unset.
-            if s.reply_claims
-                .iter()
-                .flatten()
-                .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
-            {
-                return None;
-            }
-            if let Some(existing) = s
-                .automatic_reply_attempts
-                .iter()
-                .flatten()
-                .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
-            {
-                return (!existing.may_have_sent
-                    && current_scope(s, registration, existing)
-                    && existing.destination == reply.destination)
-                    .then(|| existing.clone());
-            }
-            let row = s
-                .replies
-                .iter_mut()
-                .flatten()
-                .find(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id)?;
-            if row.claimed == Some(true) || row.destination != reply.destination {
-                return None;
-            }
-            row.claimed = Some(true);
-            s.automatic_reply_attempts
-                .get_or_insert_with(Vec::new)
-                .push(candidate.clone());
-            Some(candidate)
-        })
+        reserve(&self.store, reply, registration, text, captured)
     }
 
     fn settle_automatic_reply(&self) -> std::io::Result<()> {
@@ -272,16 +287,15 @@ mod tests {
                 },
             },
         );
-        let (effective, sender, invocation_id) =
-            sender_scope(&store, &owner.agent_id, &owner.target).unwrap();
+        let (effective, captured) = sender_scope(&store, &owner.agent_id, &owner.target).unwrap();
         assert_eq!(effective.base_url, "https://gate.example");
-        assert_eq!(sender, "actual-launched-sender");
+        assert_eq!(captured.sender_agent_id, "actual-launched-sender");
         let attempt = AutomaticReplyAttempt {
             agent_id: owner.agent_id.clone(),
             message_id: "42".into(),
             nonce: "nonce".into(),
-            sender_agent_id: sender,
-            invocation_id,
+            sender_agent_id: captured.sender_agent_id.clone(),
+            invocation_id: captured.invocation_id.clone(),
             base_url: effective.base_url.clone(),
             target: owner.target.clone(),
             destination: crate::relay::store::Destination::thread("42"),
@@ -329,5 +343,86 @@ mod tests {
             !current_scope(&store, &effective, &attempt),
             "a new sender never replays the frozen attempt"
         );
+    }
+
+    #[test]
+    fn a_stale_credential_snapshot_cannot_reserve_under_a_new_sender_or_invocation() {
+        use crate::relay::store::{AgentAlias, Destination, StoreHandle};
+        for replace_invocation in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("store.json");
+            let store = StoreHandle::open(path.clone(), "test");
+            let mut owner: Registration = serde_json::from_value(serde_json::json!({
+                "name":"worker", "agentID":"owner", "baseURL":"https://gate.example",
+                "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-02T00:00:00Z", "replyWithFinalAnswer":true,
+                "spawn":{"nodeID":"node", "nodeName":"host", "invocationID":"one", "harness":"codex", "gateLaunch":false}
+            })).unwrap();
+            owner.alias = Some(AgentAlias {
+                name: "alias-a".into(),
+                agent_id: "actor-a".into(),
+                token: Secret::new("at_alias_a"),
+                registered_at: owner.registered_at.clone(),
+                gate: None,
+            });
+            let reply = Reply {
+                agent_id: owner.agent_id.clone(),
+                message_id: "42".into(),
+                destination: Destination::thread("42"),
+                claimed: None,
+                sender_name: Some("alice".into()),
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            };
+            store
+                .update(|s| {
+                    s.add(owner.clone(), Secret::new("at_owner"));
+                    s.replies = Some(vec![reply.clone()]);
+                })
+                .unwrap();
+            let (old_registration, old_sender) =
+                store.read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            assert_eq!(old_sender.sender_agent_id, "actor-a");
+            store
+                .update_current(|s| {
+                    let owner = &mut s.registrations[0];
+                    if replace_invocation {
+                        // Same URL and sender, but a new invocation must not
+                        // adopt credentials/body captured for the previous one.
+                        owner.spawn.as_mut().unwrap().invocation_id = "two".into();
+                    } else {
+                        let alias = owner.alias.as_mut().unwrap();
+                        alias.name = "alias-b".into();
+                        alias.agent_id = "actor-b".into();
+                        alias.token = Secret::new("at_alias_b");
+                    }
+                })
+                .unwrap();
+            assert!(
+                reserve(&store, &reply, &old_registration, "old body", &old_sender)
+                    .unwrap()
+                    .is_none()
+            );
+            StoreHandle::open(path, "test").read(|s| {
+                assert_eq!(s.replies.as_ref().unwrap()[0].claimed, None);
+                assert!(s.automatic_reply_attempts.is_none());
+            });
+            let (current_registration, current_sender) =
+                store.read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            let current = reserve(
+                &store,
+                &reply,
+                &current_registration,
+                "current body",
+                &current_sender,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(current.sender_agent_id, current_sender.sender_agent_id);
+            assert_eq!(current.invocation_id, current_sender.invocation_id);
+            assert_eq!(current.text, "current body");
+            assert!(store.read(|s| s.replies.as_ref().unwrap()[0].claimed == Some(true)));
+        }
     }
 }
