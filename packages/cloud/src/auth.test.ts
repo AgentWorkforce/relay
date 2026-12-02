@@ -38,6 +38,7 @@ import {
   toCloudIdentity,
   writeStoredAuth,
 } from './auth.js';
+import { identityFilePath } from './identity.js';
 import {
   AUTH_FILE_PATH,
   authFilePath,
@@ -1704,9 +1705,9 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
       accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
     };
     await writeStoredAuth(ambientSameHostAuth);
-    const prodIdentityPath = path.join('/tmp/relay-prod-home', 'cloud-identity.json');
+    const prodIdentityPath = identityFilePath(prodEnv);
     const ambientIdentityPath = path.join(ambientHome, 'cloud-identity.json');
-    const devIdentityPath = path.join('/tmp/relay-dev-home', 'cloud-identity.json');
+    const devIdentityPath = identityFilePath(devEnv);
     files.set(
       prodIdentityPath,
       JSON.stringify({ userId: 'usr_prod', apiUrl: prodAuth.apiUrl, updatedAt: '2026-01-01T00:00:00.000Z' })

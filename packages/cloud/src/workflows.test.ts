@@ -784,7 +784,7 @@ describe('runWorkflow code sync', () => {
         const entries = await readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           const full = path.join(dir, entry.name);
-          const rel = path.relative(extractDir, full).replace(/\\/g, '/');
+          const rel = path.relative(extractDir, full).split(path.sep).join('/');
           if (entry.isDirectory()) {
             files.push(`${rel}/`);
             await walk(full);

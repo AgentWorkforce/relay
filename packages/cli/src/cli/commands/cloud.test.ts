@@ -1795,6 +1795,7 @@ describe('registerCloudCommands', () => {
   it('cloud session and whoami report the AGENT_RELAY_HOME token file path', async () => {
     const devHome = path.join(os.tmpdir(), 'relay-dev-session-home');
     vi.stubEnv('AGENT_RELAY_HOME', devHome);
+    vi.stubEnv('AGENT_RELAY_DATA_DIR', '');
     try {
       const auth = {
         apiUrl: 'https://dev.cloud.test',
