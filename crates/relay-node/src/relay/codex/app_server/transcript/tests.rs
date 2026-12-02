@@ -124,6 +124,16 @@ const e = "\ud83d\ude00";"#;
 }
 
 #[test]
+fn a_python_heredoc_requires_the_complete_shell_script() {
+    let script = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+    assert!(script_runs(
+        script,
+        &["/bin/zsh", "-c", script].map(str::to_owned)
+    ));
+    assert!(!script_runs(script, &["python3", "-"].map(str::to_owned)));
+}
+
+#[test]
 fn a_script_runs_as_the_shell_or_as_its_lone_command() {
     let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
     assert!(script_runs(
