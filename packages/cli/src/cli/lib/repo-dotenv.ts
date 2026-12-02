@@ -8,6 +8,8 @@ import { config as dotenvConfig } from 'dotenv';
  * another profile or attacker-controlled credentials.
  */
 export const PROTECTED_REPO_DOTENV_VARS: ReadonlySet<string> = new Set([
+  'HOME',
+  'USERPROFILE',
   'AGENT_RELAY_HOME',
   'AGENT_RELAY_DATA_DIR',
   'AGENT_RELAY_INSTALL_DIR',
@@ -31,6 +33,7 @@ export interface LoadRepoDotenvOptions {
  * Relay home and Cloud authentication overrides.
  *
  * @param options - Directory and target environment map.
+ * @returns Nothing; updates the supplied environment map in place.
  */
 export function loadRepoDotenv(options: LoadRepoDotenvOptions = {}): void {
   const targetEnv = options.env ?? process.env;

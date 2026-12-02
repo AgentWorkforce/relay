@@ -1000,6 +1000,125 @@ describe('runWorkflow code sync', () => {
     expect(contents).not.toContain('synthetic-negated-relay-token');
     expect(contents).not.toContain('synthetic-negated-dotenv-secret');
   });
+
+  it('fails closed and archives no files when AGENT_RELAY_HOME equals the archive root', async () => {
+    await mkdir(path.join(tmpRoot, 'nested'), { recursive: true });
+    await writeFile('cloud-auth.json', '{"accessToken":"synthetic-root-home-token"}');
+    await writeFile('nested/relay-state.txt', 'synthetic-root-home-state');
+
+    vi.stubEnv('AGENT_RELAY_HOME', tmpRoot);
+    const runBodies: unknown[] = [];
+    mockPrepareAndRun(runBodies);
+
+    await runWorkflow(INLINE_WORKFLOW);
+
+    const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
+    const { files, contents } = await extractTarballContents(uploadedBuffer);
+
+    expect(files).toEqual([]);
+    expect(contents).toBe('');
+    expect(contents).not.toContain('synthetic-root-home-token');
+    expect(contents).not.toContain('synthetic-root-home-state');
+
+    // Verify the git-tracked path stays fail-closed as well when AGENT_RELAY_HOME === archive root.
+    execFileSync('git', ['init', '-q'], { cwd: tmpRoot });
+    execFileSync('git', ['add', '-f', 'cloud-auth.json', 'nested/relay-state.txt'], { cwd: tmpRoot });
+
+    await runWorkflow(INLINE_WORKFLOW);
+
+    const gitUploadedBuffer = s3SendMock.mock.calls[1][0].input.Body as Buffer;
+    const gitExtracted = await extractTarballContents(gitUploadedBuffer);
+    expect(gitExtracted.files).toEqual([]);
+    expect(gitExtracted.contents).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves literal backslashes in POSIX filenames when excluding AGENT_RELAY_HOME and keeping app files',
+    async () => {
+      const backslashHome = path.join(tmpRoot, 'custom\\home');
+      await mkdir(backslashHome, { recursive: true });
+      await mkdir('src', { recursive: true });
+      await writeFile('src/foo\\bar.ts', 'export const backslash = true;\n');
+      await writeFile(path.join(backslashHome, 'cloud-auth.json'), '{"accessToken":"synthetic-posix-bs"}');
+      await writeFile(path.join(backslashHome, 'notes.txt'), 'synthetic-posix-bs-secret');
+
+      const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+      await writeFile(
+        workflowPath,
+        [
+          'version: "1.0"',
+          'name: posix-backslash',
+          'swarm:',
+          '  pattern: dag',
+          'agents: []',
+          'workflows: []',
+        ].join('\n')
+      );
+
+      vi.stubEnv('AGENT_RELAY_HOME', backslashHome);
+      const runBodies: unknown[] = [];
+      mockPrepareAndRun(runBodies);
+
+      await runWorkflow(workflowPath);
+
+      const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
+      const { files, contents } = await extractTarballContents(uploadedBuffer);
+
+      expect(files).toContain('src/foo\\bar.ts');
+      expect(files.some((entry) => entry.includes('custom\\home'))).toBe(false);
+      expect(contents).not.toContain('synthetic-posix-bs');
+    }
+  );
+
+  it('preserves legitimate project files named workspaces.json, fleet-enrollments.json, and workspace-key.json while excluding Relay credential paths', async () => {
+    const customHome = path.join(tmpRoot, 'relay-profile');
+    await mkdir(customHome, { recursive: true });
+    await mkdir(path.join(tmpRoot, '.agentworkforce', 'relay'), { recursive: true });
+    await mkdir(path.join(tmpRoot, 'subpkg', '.agentworkforce', 'relay'), { recursive: true });
+    await mkdir(path.join(tmpRoot, 'docs'), { recursive: true });
+    await mkdir(path.join(tmpRoot, 'fixtures'), { recursive: true });
+    await mkdir(path.join(tmpRoot, 'examples'), { recursive: true });
+
+    await writeFile('docs/workspaces.json', '{"project":true}');
+    await writeFile('fixtures/fleet-enrollments.json', '{"fixture":true}');
+    await writeFile('examples/workspace-key.json', '{"example":true}');
+    await writeFile(path.join(customHome, 'workspaces.json'), '{"secret":"custom-home-ws"}');
+    await writeFile('.agentworkforce/relay/workspaces.json', '{"secret":"root-relay-ws"}');
+    await writeFile('.agentworkforce/relay/fleet-enrollments.json', '{"secret":"root-relay-fleet"}');
+    await writeFile('subpkg/.agentworkforce/relay/workspace-key.json', '{"secret":"sub-relay-pin"}');
+
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(
+      workflowPath,
+      [
+        'version: "1.0"',
+        'name: anchored-relay-files',
+        'swarm:',
+        '  pattern: dag',
+        'agents: []',
+        'workflows: []',
+      ].join('\n')
+    );
+
+    vi.stubEnv('AGENT_RELAY_HOME', customHome);
+    const runBodies: unknown[] = [];
+    mockPrepareAndRun(runBodies);
+
+    await runWorkflow(workflowPath);
+
+    const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
+    const { files, contents } = await extractTarballContents(uploadedBuffer);
+
+    expect(files).toContain('docs/workspaces.json');
+    expect(files).toContain('fixtures/fleet-enrollments.json');
+    expect(files).toContain('examples/workspace-key.json');
+    expect(files.some((entry) => entry.includes('relay-profile'))).toBe(false);
+    expect(files.some((entry) => entry.includes('.agentworkforce/relay'))).toBe(false);
+    expect(contents).not.toContain('custom-home-ws');
+    expect(contents).not.toContain('root-relay-ws');
+    expect(contents).not.toContain('root-relay-fleet');
+    expect(contents).not.toContain('sub-relay-pin');
+  });
 });
 
 describe('workflow schedules', () => {

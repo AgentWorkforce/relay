@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `@agent-relay/cloud`, `agent-relay`: `cloud-auth.json` and its refresh lock now honor `AGENT_RELAY_HOME` via `authFilePath(env)` instead of always reading and writing `~/.agentworkforce/relay/cloud-auth.json`, allowing concurrent dev and prod Cloud sessions in separate `AGENT_RELAY_HOME` directories. Workflow archive creation now excludes Relay home credentials (`cloud-auth.json`, `.agentworkforce/relay`, and `AGENT_RELAY_HOME`), repository `.env` loading blocks Cloud auth and Relay home overrides, and custom-home upgrade recovery is documented in `packages/cli/README.md`.
+- Cloud CLI logins are now isolated per `AGENT_RELAY_HOME`, letting concurrent dev and prod sessions stay signed in under separate Relay homes instead of sharing `~/.agentworkforce/relay/cloud-auth.json`. `agent-relay cloud login`, `cloud whoami`, `cloud session`, token refresh locks, and cached Cloud identity now read, write, and report paths inside the active `AGENT_RELAY_HOME` (with logout clearing only that home's session and identity). **Upgrade note:** users with an existing custom `AGENT_RELAY_HOME` must sign in again with `agent-relay cloud login` (or `agent-relay cloud login --device`) after upgrading so each home creates its own session rather than falling back to `~/.agentworkforce/relay/cloud-auth.json`.
+- Workflow code-sync archives now exclude Relay home directories (`AGENT_RELAY_HOME` and `.agentworkforce/relay/`) and Cloud credential files even when negated in `.gitignore`, and repository `.env` files can no longer override `AGENT_RELAY_HOME`, `HOME`/`USERPROFILE`, or Cloud API credentials.
 
 ## [18.18.0] - 2026-12-01
 

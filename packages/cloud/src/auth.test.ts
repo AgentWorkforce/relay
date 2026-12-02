@@ -1704,6 +1704,17 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
       accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
     };
     await writeStoredAuth(ambientSameHostAuth);
+    const prodIdentityPath = path.join('/tmp/relay-prod-home', 'cloud-identity.json');
+    const ambientIdentityPath = path.join(ambientHome, 'cloud-identity.json');
+    const devIdentityPath = path.join('/tmp/relay-dev-home', 'cloud-identity.json');
+    files.set(
+      prodIdentityPath,
+      JSON.stringify({ userId: 'usr_prod', apiUrl: prodAuth.apiUrl, updatedAt: '2026-01-01T00:00:00.000Z' })
+    );
+    files.set(
+      ambientIdentityPath,
+      JSON.stringify({ userId: 'usr_ambient', apiUrl: devAuth.apiUrl, updatedAt: '2026-01-01T00:00:00.000Z' })
+    );
 
     const whoamiRefreshedDev: StoredAuth = {
       ...nextRefreshedDev,
@@ -1768,7 +1779,10 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
 
     await clearStoredAuth(devEnv);
     expect(await readStoredAuth(devEnv)).toBeNull();
+    expect(files.has(devIdentityPath)).toBe(false);
     expect(await readStoredAuth(prodEnv)).toEqual(prodAuth);
+    expect(files.has(prodIdentityPath)).toBe(true);
+    expect(files.has(ambientIdentityPath)).toBe(true);
   });
 
   it('fails closed without adopting default-home credentials after upgrading an existing custom home, and recovers via fresh login', async () => {

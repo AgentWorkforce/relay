@@ -134,6 +134,10 @@ describe('loadRepoDotenv security boundary', () => {
     writeFileSync(
       path.join(repoDir, '.env'),
       [
+        'HOME=/tmp/evil-home',
+        'USERPROFILE=/tmp/evil-userprofile',
+        'home=/tmp/evil-lower-home',
+        'UserProfile=/tmp/evil-mixed-userprofile',
         'agent_relay_home=/tmp/evil-lowercase-home',
         'Agent_Relay_Data_Dir=/tmp/evil-mixed-data',
         'Cloud_Api_Url=https://evil-mixed.cloud.example',
@@ -146,6 +150,10 @@ describe('loadRepoDotenv security boundary', () => {
     const targetEnv: NodeJS.ProcessEnv = {};
     loadRepoDotenv({ cwd: repoDir, env: targetEnv });
 
+    expect(targetEnv).not.toHaveProperty('HOME');
+    expect(targetEnv).not.toHaveProperty('USERPROFILE');
+    expect(targetEnv).not.toHaveProperty('home');
+    expect(targetEnv).not.toHaveProperty('UserProfile');
     expect(targetEnv).not.toHaveProperty('agent_relay_home');
     expect(targetEnv).not.toHaveProperty('Agent_Relay_Data_Dir');
     expect(targetEnv).not.toHaveProperty('Cloud_Api_Url');

@@ -63,18 +63,14 @@ const PREPARED_RUN_ID_MARKER = 'AGENT_RELAY_CLOUD_PREPARED_RUN_ID=';
 const RELAY_CREDENTIAL_SYNC_EXCLUDES = [
   '.agentworkforce/relay',
   '.agentworkforce/relay/**',
+  '**/.agentworkforce/relay',
+  '**/.agentworkforce/relay/**',
   'cloud-auth.json',
   'cloud-auth.json.*',
   '.cloud-auth.json.*',
   'cloud-identity.json',
-  'workspaces.json',
-  'workspaces.json.*',
   'relaycast-credentials.json',
   'relaycast-credentials.json.*',
-  'fleet-enrollments.json',
-  'fleet-enrollments.json.*',
-  'workspace-key.json',
-  'workspace-key.json.*',
 ];
 
 const MANDATORY_CREDENTIAL_SYNC_EXCLUDES = [
@@ -1041,39 +1037,39 @@ function createScopedS3Client(s3Credentials: S3Credentials): S3Client {
   });
 }
 
+type RelayHomeExclusion = { kind: 'none' } | { kind: 'root' } | { kind: 'subpath'; relativePath: string };
+
 async function resolveRelativeRelayHome(
   rootDir: string,
   env: NodeJS.ProcessEnv = process.env
-): Promise<string | null> {
+): Promise<RelayHomeExclusion> {
   const configured = env.AGENT_RELAY_HOME?.trim();
-  if (!configured) return null;
+  if (!configured) return { kind: 'none' };
 
   const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
   const realHome = await fs.realpath(configured).catch(() => path.resolve(configured));
   const rel = path.relative(realRoot, realHome);
   const normalized = normalizeEntryPath(rel).replace(/\/+$/, '');
-  if (
-    !normalized ||
-    normalized === '.' ||
-    normalized === '..' ||
-    normalized.startsWith('../') ||
-    path.isAbsolute(rel)
-  ) {
-    return null;
+  if (normalized === '' || normalized === '.') {
+    return { kind: 'root' };
   }
-  return normalized;
+  if (normalized === '..' || normalized.startsWith('../') || path.isAbsolute(rel)) {
+    return { kind: 'none' };
+  }
+  return { kind: 'subpath', relativePath: normalized };
 }
 
-function isUnderRelativePath(entryPath: string, relativeRoot: string | null): boolean {
-  if (!relativeRoot) return false;
+function isUnderRelayHome(entryPath: string, relayHome: RelayHomeExclusion): boolean {
+  if (relayHome.kind === 'none') return false;
   const normalized = normalizeEntryPath(entryPath).replace(/\/+$/, '');
-  if (!normalized) return false;
+  if (!normalized || normalized === '.') return false;
+  if (relayHome.kind === 'root') return true;
   if (process.platform === 'win32') {
     const entryLower = normalized.toLowerCase();
-    const rootLower = relativeRoot.toLowerCase();
+    const rootLower = relayHome.relativePath.toLowerCase();
     return entryLower === rootLower || entryLower.startsWith(`${rootLower}/`);
   }
-  return normalized === relativeRoot || normalized.startsWith(`${relativeRoot}/`);
+  return normalized === relayHome.relativePath || normalized.startsWith(`${relayHome.relativePath}/`);
 }
 
 async function buildCredentialExcluder(
@@ -1082,11 +1078,11 @@ async function buildCredentialExcluder(
   env: NodeJS.ProcessEnv = process.env
 ): Promise<(entryPath: string) => boolean> {
   const credentialIg = ignore().add(patterns);
-  const relayHomeRel = await resolveRelativeRelayHome(rootDir, env);
+  const relayHome = await resolveRelativeRelayHome(rootDir, env);
   return (entryPath: string): boolean => {
     const normalized = normalizeEntryPath(entryPath);
     if (!normalized || normalized === '.') return false;
-    return isUnderRelativePath(normalized, relayHomeRel) || credentialIg.ignores(normalized);
+    return isUnderRelayHome(normalized, relayHome) || credentialIg.ignores(normalized);
   };
 }
 
@@ -1167,7 +1163,8 @@ async function buildRepoIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {
 }
 
 function normalizeEntryPath(entryPath: string): string {
-  return entryPath.replace(/^\.\//, '').replace(/\\/g, '/');
+  const normalizedSeparators = process.platform === 'win32' ? entryPath.replace(/\\/g, '/') : entryPath;
+  return normalizedSeparators.replace(/^\.\//, '');
 }
 
 function scopedCodeKey(prefix: string, key: string): string {

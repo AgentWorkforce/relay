@@ -28,7 +28,7 @@ import {
   redactCredentialValues,
   toCloudIdentity,
   writeStoredIdentity,
-  IDENTITY_FILE_PATH,
+  identityFilePath,
   type WhoAmIResponse,
   type WorkflowFileType,
   type RelayflowVersion,
@@ -848,7 +848,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         const identity = toCloudIdentity(payload, auth.apiUrl);
         if (identity) {
           await writeStoredIdentity(identity);
-          deps.log(`Identity file: ${IDENTITY_FILE_PATH}`);
+          deps.log(`Identity file: ${identityFilePath()}`);
         }
         success = true;
       } catch (err) {
