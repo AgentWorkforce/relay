@@ -21,7 +21,8 @@ test('the replay routes only the exact top-level test message', async () => {
 test('the Relayfile adapter requires the approved path, channel and matching unedited human message', () => {
   const channel = 'CEXAMPLE01';
   const ts = '1796191200.000100';
-  const path = `/slack/channels/${channel}__approved-test/messages/${ts}/meta.json`;
+  const pathTs = ts.replace('.', '_');
+  const path = `/slack/channels/${channel}__approved-test/messages/${pathTs}/meta.json`;
   const record = {
     channel,
     ts,
@@ -39,7 +40,7 @@ test('the Relayfile adapter requires the approved path, channel and matching une
   });
   assert.throws(() => routeSlackRecord(record, 'COTHER123', path));
   assert.throws(() => routeSlackRecord(record, channel, path.replace('/messages/', '/threads/')));
-  assert.throws(() => routeSlackRecord(record, channel, path.replace(ts, '1796191200.000101')));
+  assert.throws(() => routeSlackRecord(record, channel, path.replace(pathTs, '1796191200_000101')));
   for (const change of [
     { channel: 'COTHER123' },
     { edited_ts: ts },

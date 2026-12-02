@@ -36,12 +36,12 @@ function isChannelId(value) {
 }
 
 export function slackRecordTimestamp(path, approvedChannel) {
-  const match = /^\/slack\/channels\/([^/]+)\/messages\/(\d{10}\.\d{6})(?:\/meta)?\.json$/.exec(path);
+  const match = /^\/slack\/channels\/([^/]+)\/messages\/(\d{10}[._]\d{6})(?:\/meta)?\.json$/.exec(path);
   const channelId = match?.[1].split('__')[0];
   if (!isChannelId(approvedChannel) || channelId !== approvedChannel || approvedChannel === 'CDEMOONLY') {
     throw new Error('Expected a top-level Slack message record path in the approved test channel');
   }
-  return match[2];
+  return match[2].replace('_', '.');
 }
 
 export function routeSlackRecord(record, approvedChannel, path) {

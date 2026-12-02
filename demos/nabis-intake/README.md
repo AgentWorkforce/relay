@@ -33,6 +33,16 @@ jq '{event, sharedReview, status: .review.status, dedupe: .review.dedupe, phone:
 
 The expected draft targets `mock-crm-042` after comparing case-insensitive, trimmed email addresses. The independent reviewer rejects the candidate phone because its only source is an unattributed note. The result records the field as `unverifiable`, leaves it out of the draft, and records zero CRM writes.
 
+To rehearse the Relayfile adapter locally, construct a synthetic Slack record and use the canonical timestamp format in its path:
+
+```sh
+jq '.event | {channel:"CEXAMPLE01",ts,text,user_is_bot:false,edited_ts:null,thread_ts:null,has_files:false}' \
+  demos/nabis-intake/fixtures/slack-event.json |
+  env -i PATH="$PATH" node demos/nabis-intake/run.mjs --slack-record CEXAMPLE01 \
+    /slack/channels/CEXAMPLE01__approved-test/messages/1796191200_000100/meta.json \
+    > .tmp/nabis-intake/slack-adapter-replay.json
+```
+
 ## Run with an approved Slack test channel
 
 Use a dedicated local Agent Relay Desktop session as the Slack entry point. Set `UC2_APPROVED_CHANNEL` and `UC2_APPROVED_CHANNEL_NAME` to the explicitly approved test channel. Set `RELAY_PROBE` to the installed `agent-relay-probe` executable and `AGENT_RELAY_SOCKET` to that session's Desktop socket. The session needs an existing Relayfile connection for read access.
@@ -74,4 +84,4 @@ The Node 22.14 replay on 2026-12-02 UTC produced the following local Relay recor
 
 Both viewers read post `253778038332055552`. Relay returned thread replies `253778038558547968` from `uc2-presenter` and `253778038449496064` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
 
-All four fixture tests passed. A separate test fed a synthetic Relayfile Slack record to `--slack-record` and got four acknowledged handoffs and shared post `253778039472390144`. Live Slack delivery awaits an approved test channel and provider receipt.
+All four fixture tests passed. The synthetic Relayfile adapter run used the canonical Slack record path and got four acknowledged handoffs and shared post `253778582213136384`. Live Slack delivery awaits an approved test channel and provider receipt.
