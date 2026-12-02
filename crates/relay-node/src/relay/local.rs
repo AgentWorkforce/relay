@@ -3319,7 +3319,10 @@ mod tests {
                 ..settings(461)
             },
         );
-        assert!(world.sessions.caller(463).is_err());
+        assert!(matches!(
+            world.sessions.caller(463),
+            Err(CallerMiss::Unattributed)
+        ));
     }
 
     // An app-server another program runs over stdio (the ChatGPT desktop

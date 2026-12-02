@@ -130,6 +130,10 @@ fn a_python_heredoc_requires_the_complete_shell_script() {
         script,
         &["/bin/zsh", "-c", script].map(str::to_owned)
     ));
+    assert!(!script_runs(
+        script,
+        &["/bin/zsh", "-c", "python3 - <<'PY'"].map(str::to_owned)
+    ));
     assert!(!script_runs(script, &["python3", "-"].map(str::to_owned)));
 }
 
