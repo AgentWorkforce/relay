@@ -25,6 +25,20 @@ pub mod drive;
 pub mod transcript;
 pub mod watch;
 
+/// A local macOS Codex launcher may use zsh's eval builtin to keep the shell
+/// and its complete command visible while the final command runs. Match only
+/// the launcher's exact quoting of the original script.
+#[cfg(any(target_os = "macos", test))]
+fn matches_retained_zsh_script(script: &str, argv: &[String]) -> bool {
+    let [shell, flag, running] = argv else {
+        return false;
+    };
+    shell.rsplit('/').next() == Some("zsh")
+        && matches!(flag.as_str(), "-c" | "-lc")
+        && running.starts_with("builtin eval '")
+        && running == &format!("builtin eval '{}'", script.replace('\'', "'\\''"))
+}
+
 /// The JSON-RPC ids of the requests this client sends.
 const LOADED_ID: i64 = 2;
 const TURN_ID: i64 = 3;
