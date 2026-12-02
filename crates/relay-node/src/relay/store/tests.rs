@@ -3365,3 +3365,50 @@ fn an_explicit_owner_move_uses_current_disk_claims_before_rekeying() {
         });
     }
 }
+#[test]
+fn only_a_remembered_unsent_automatic_answer_extends_its_owners_lifetime() {
+    let owner = fresh("owner");
+    let reply = Reply {
+        agent_id: owner.agent_id.clone(),
+        message_id: "42".into(),
+        destination: Destination::thread("42"),
+        claimed: None,
+        sender_name: None,
+        sender_address: None,
+        channel_id: None,
+        routing_version: Some(1),
+    };
+    let mut store = Store {
+        replies: Some(vec![reply]),
+        ..Store::default()
+    };
+    assert!(store.owes_automatic_reply(&owner.agent_id));
+    store.replies.as_mut().unwrap()[0].claimed = Some(true);
+    assert!(!store.owes_automatic_reply(&owner.agent_id));
+    store.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+        agent_id: owner.agent_id.clone(),
+        message_id: "42".into(),
+        nonce: "own".into(),
+        sender_agent_id: owner.agent_id.clone(),
+        invocation_id: None,
+        base_url: owner.base_url.clone(),
+        target: owner.target.clone(),
+        destination: Destination::thread("42"),
+        text: "frozen".into(),
+        request_key: "key".into(),
+        may_have_sent: false,
+    }]);
+    assert!(store.owes_automatic_reply(&owner.agent_id));
+    assert!(!store.owes_automatic_reply("unrelated"));
+    store.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true;
+    assert!(!store.owes_automatic_reply(&owner.agent_id));
+    store.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = false;
+    store.automatic_reply_attempts.as_mut().unwrap()[0].message_id = "other-parent".into();
+    assert!(!store.owes_automatic_reply(&owner.agent_id));
+    store.automatic_reply_attempts.as_mut().unwrap()[0].message_id = "42".into();
+    store.replies = None;
+    assert!(
+        !store.owes_automatic_reply(&owner.agent_id),
+        "an orphan attempt does not hold a launch"
+    );
+}

@@ -1786,7 +1786,10 @@ bearer is stored. A per-owner process lock and a settled dispatch marker
 precede HTTP. A known pre-HTTP storage failure can retry only its own frozen
 attempt, while a possibly dispatched answer is never blindly replayed.
 Current effective Gate launch bindings remain required after a restart;
-another alias, invocation or origin cannot adopt the old attempt. These
+another alias, invocation or origin cannot adopt the old attempt. Known
+unsent owned attempts count as answers still owed for launch release, idle
+cleanup and the existing one-hour final-answer grace; possible HTTP stays
+terminal for that cleanup. These
 checks retain each native platform's filesystem-settlement implementation;
 the Unix fault tests are not Windows power-loss qualification.
 

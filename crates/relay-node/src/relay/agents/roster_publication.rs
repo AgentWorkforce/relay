@@ -50,11 +50,7 @@ fn awaits_reply(
     registration: &Registration,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let owed = store
-        .replies
-        .iter()
-        .flatten()
-        .any(|reply| reply.agent_id == registration.agent_id && reply.claimed != Some(true));
+    let owed = store.owes_automatic_reply(&registration.agent_id);
     owed && registration
         .missing_since
         .as_deref()

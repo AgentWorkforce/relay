@@ -92,13 +92,9 @@ impl Core {
         let lock = self.gate_locks.get(name);
         let _renewals = lock.lock().await;
         if let Some(agent_id) = owing {
-            let owes_answer = self.store.read(|store| {
-                store
-                    .replies
-                    .iter()
-                    .flatten()
-                    .any(|reply| reply.agent_id == agent_id && reply.claimed != Some(true))
-            });
+            let owes_answer = self
+                .store
+                .read(|store| store.owes_automatic_reply(agent_id));
             if owes_answer {
                 return;
             }

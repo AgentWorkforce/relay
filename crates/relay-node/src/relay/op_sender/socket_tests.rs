@@ -5955,3 +5955,98 @@ async fn an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_r
     assert_eq!(requests(&seen, "/v1/messages/4710/replies", None).len(), 1);
     h.stop().await;
 }
+#[tokio::test]
+async fn an_ended_launch_keeps_its_gate_while_its_owned_automatic_answer_is_unsent() {
+    use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
+    use crate::relay::store::{GateEnrolment, LaunchGate, SpawnOrigin};
+    let (h, agent, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| {
+            if r.method == "DELETE" && r.path == "/v1/agent" {
+                support::op_sender_tls::ok(json!({}))
+            } else {
+                support::op_sender_tls::enrollment(r)
+            }
+        }),
+    )
+    .await;
+    let (base_url, token) = h.core.store.read(|s| {
+        let (r, token) = s.credential_named("codex-api").unwrap();
+        (r.base_url, token)
+    });
+    h.core.store.update(|s| {
+        record_private_dm_route(s, &agent, "4711");
+        let owner = s.registrations.iter_mut().find(|r| r.agent_id == agent).unwrap();
+        owner.reply_with_final_answer = Some(true);
+        owner.spawn = Some(serde_json::from_value::<SpawnOrigin>(json!({
+            "nodeID":"node", "nodeName":"host", "invocationID":"launch-owned", "harness":"codex", "gateLaunch":true
+        })).unwrap());
+    }).unwrap();
+    h.core.store.launch_gates(|gates| {
+        gates.0.insert(
+            "codex-api".into(),
+            LaunchGate {
+                invocation_id: "launch-owned".into(),
+                gate_url: base_url,
+                agent_id: agent.clone(),
+                token,
+                gate: GateEnrolment {
+                    recovery: None,
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    renew_at: "2098-01-01T00:00:00Z".into(),
+                },
+            },
+        );
+    });
+    seed_unclaimed(&h, &agent, "4711");
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(MessageRef::of("4711"), "frozen launch answer".into());
+    let path = h.core.store.path();
+    claim_save_failures::arm_settle(&path, true);
+    h.core.check_replies().await;
+    let disk = crate::relay::store::StoreHandle::open(path.clone(), "test");
+    disk.read(|s| {
+        assert_eq!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
+        assert!(!s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent);
+        assert!(s.owes_automatic_reply(&agent));
+    });
+    assert!(requests(&seen, "/v1/messages/4711/replies", None).is_empty());
+    h.core
+        .release_ended_launch_gate("codex-api", "launch-owned", &agent)
+        .await;
+    assert!(h.core.store.launch_gates(|g| g.0.contains_key("codex-api")));
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "DELETE" && r.path == "/v1/agent")
+            .count(),
+        0
+    );
+    claim_save_failures::arm_settle(&path, false);
+    h.core.check_replies().await;
+    eventually("owned launch answer attempted once", || {
+        requests(&seen, "/v1/messages/4711/replies", None).len() == 1
+            && h.core.store.read(|s| s.automatic_reply_attempts.is_none())
+    })
+    .await;
+    assert_eq!(requests(&seen, "/v1/messages/4711/replies", None).len(), 1);
+    // The protected fake refuses an unsigned ordinary POST. This proves
+    // retention/attempt/terminal cleanup, not Engine automatic acceptance.
+    h.core
+        .release_ended_launch_gate("codex-api", "launch-owned", &agent)
+        .await;
+    assert!(!h.core.store.launch_gates(|g| g.0.contains_key("codex-api")));
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "DELETE" && r.path == "/v1/agent")
+            .count(),
+        1
+    );
+    h.stop().await;
+}

@@ -287,11 +287,9 @@ impl Core {
             // the leader. A queue that cannot be read keeps it too: ending
             // it then could drop work. The clock stays, so the next pass
             // ends it once the queue is empty.
-            let owes = self.store.read(|store| {
-                store.replies.iter().flatten().any(|reply| {
-                    reply.agent_id == registration.agent_id && reply.claimed != Some(true)
-                })
-            });
+            let owes = self
+                .store
+                .read(|store| store.owes_automatic_reply(&registration.agent_id));
             if owes {
                 continue;
             }

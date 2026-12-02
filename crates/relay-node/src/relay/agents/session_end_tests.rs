@@ -259,3 +259,48 @@ async fn an_ended_agent_waits_for_the_final_answer_it_owes_for_up_to_an_hour() {
     let due = core.settled_leavers(vec!["owing".into(), "stale".into()]);
     assert_eq!(due, ["stale"]);
 }
+#[test]
+fn a_frozen_unsent_answer_keeps_only_the_existing_one_hour_grace() {
+    use crate::relay::store::{AutomaticReplyAttempt, Destination, Reply};
+    let now = at("2026-12-02T12:00:00Z");
+    let mut owner = automatic("pending", 1);
+    owner.missing_since = Some("2026-12-02T11:50:00Z".into());
+    let mut store = Store {
+        replies: Some(vec![Reply {
+            agent_id: owner.agent_id.clone(),
+            message_id: "42".into(),
+            destination: Destination::thread("42"),
+            claimed: Some(true),
+            sender_name: None,
+            sender_address: None,
+            channel_id: None,
+            routing_version: Some(1),
+        }]),
+        automatic_reply_attempts: Some(vec![AutomaticReplyAttempt {
+            agent_id: owner.agent_id.clone(),
+            message_id: "42".into(),
+            nonce: "own".into(),
+            sender_agent_id: owner.agent_id.clone(),
+            invocation_id: None,
+            base_url: owner.base_url.clone(),
+            target: owner.target.clone(),
+            destination: Destination::thread("42"),
+            text: "frozen".into(),
+            request_key: "key".into(),
+            may_have_sent: false,
+        }]),
+        ..Store::default()
+    };
+    assert!(awaits_reply(&store, &owner, now));
+    owner.missing_since = Some("2026-12-02T11:00:00Z".into());
+    assert!(
+        !awaits_reply(&store, &owner, now),
+        "the existing one-hour bound is unchanged"
+    );
+    owner.missing_since = Some("2026-12-02T11:50:00Z".into());
+    store.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true;
+    assert!(
+        !awaits_reply(&store, &owner, now),
+        "a possibly sent answer does not defer cleanup"
+    );
+}

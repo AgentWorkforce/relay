@@ -2255,6 +2255,21 @@ impl Store {
         }
     }
 
+    /// A remembered automatic answer is still owed while unclaimed or
+    /// while its owned dispatch is known to be pre-HTTP. A possibly sent
+    /// attempt is terminal here, and an orphan record never holds a launch.
+    pub fn owes_automatic_reply(&self, agent_id: &str) -> bool {
+        self.replies.iter().flatten().any(|reply| {
+            reply.agent_id == agent_id
+                && (reply.claimed != Some(true)
+                    || self.automatic_reply_attempts.iter().flatten().any(|attempt| {
+                        attempt.agent_id == agent_id
+                            && attempt.message_id == reply.message_id
+                            && !attempt.may_have_sent
+                    }))
+        })
+    }
+
     /// Drops work that can no longer be sent (its agent is gone or has
     /// answers off) and all but the most recent sent records.
     pub fn prune_replies(&mut self) {
