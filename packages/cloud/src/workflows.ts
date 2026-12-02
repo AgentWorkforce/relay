@@ -64,6 +64,8 @@ const PREPARED_RUN_ID_MARKER = 'AGENT_RELAY_CLOUD_PREPARED_RUN_ID=';
 const RELAY_CREDENTIAL_SYNC_EXCLUDES = [
   '.agentworkforce/relay',
   '.agentworkforce/relay/**',
+  '**/.agentworkforce/relay',
+  '**/.agentworkforce/relay/**',
   'cloud-auth.json',
   'cloud-auth.json.*',
   '.cloud-auth.json.*',

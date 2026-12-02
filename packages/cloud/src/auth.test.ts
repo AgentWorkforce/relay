@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
+import { identityFilePath } from './identity.js';
 
 const fsMocks = vi.hoisted(() => ({
   readFile: vi.fn(),
@@ -1694,6 +1695,7 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
 
     // Ensure refreshStoredCloudIdentity forwards env to authorizedApiFetch on 401 retry
     // even when process.env holds another login for the same API host in a distinct home.
+    vi.stubEnv('AGENT_RELAY_DATA_DIR', '');
     const ambientHome = '/tmp/relay-ambient-home';
     const ambientLock = `${authFilePath({ AGENT_RELAY_HOME: ambientHome })}.lock`;
     vi.stubEnv('AGENT_RELAY_HOME', ambientHome);
@@ -1704,6 +1706,17 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
       accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
     };
     await writeStoredAuth(ambientSameHostAuth);
+    const prodIdentityPath = identityFilePath(prodEnv);
+    const ambientIdentityPath = identityFilePath(process.env);
+    const devIdentityPath = identityFilePath(devEnv);
+    files.set(
+      prodIdentityPath,
+      JSON.stringify({ userId: 'usr_prod', apiUrl: prodAuth.apiUrl, updatedAt: '2026-01-01T00:00:00.000Z' })
+    );
+    files.set(
+      ambientIdentityPath,
+      JSON.stringify({ userId: 'usr_ambient', apiUrl: devAuth.apiUrl, updatedAt: '2026-01-01T00:00:00.000Z' })
+    );
 
     const whoamiRefreshedDev: StoredAuth = {
       ...nextRefreshedDev,
@@ -1766,9 +1779,13 @@ describe('authFilePath / AGENT_RELAY_HOME isolation', () => {
     expect(fsMocks.mkdir).toHaveBeenCalledWith(devLock, { mode: 0o700 });
     expect(fsMocks.mkdir).not.toHaveBeenCalledWith(ambientLock, { mode: 0o700 });
 
+    expect(files.has(devIdentityPath)).toBe(true);
     await clearStoredAuth(devEnv);
     expect(await readStoredAuth(devEnv)).toBeNull();
+    expect(files.has(devIdentityPath)).toBe(false);
     expect(await readStoredAuth(prodEnv)).toEqual(prodAuth);
+    expect(files.has(prodIdentityPath)).toBe(true);
+    expect(files.has(ambientIdentityPath)).toBe(true);
   });
 
   it('fails closed without adopting default-home credentials after upgrading an existing custom home, and recovers via fresh login', async () => {

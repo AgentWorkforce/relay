@@ -803,7 +803,13 @@ describe('runWorkflow code sync', () => {
   }
 
   it('excludes custom AGENT_RELAY_HOME and Relay credential files from workflow archives while keeping tracked artifacts', async () => {
-    const customHome = path.join(tmpRoot, 'custom-relay-home');
+    const customHome = path.join(
+      tmpRoot,
+      process.platform === 'win32' ? 'custom-relay-home' : 'custom\\relay-home'
+    );
+    await mkdir('subpkg/.agentworkforce/relay', { recursive: true });
+    await writeFile('subpkg/.agentworkforce/relay/workspace-key.json', 'synthetic nested state');
+    await writeFile('subpkg/workspace-key.json', 'project fixture');
     await mkdir(path.join(customHome, 'cloud-auth.json.lock'), { recursive: true });
     await mkdir(path.join(tmpRoot, '.agentworkforce', 'relay'), { recursive: true });
     await mkdir(path.join(tmpRoot, '.agentworkforce', 'trajectories'), { recursive: true });
@@ -849,10 +855,11 @@ describe('runWorkflow code sync', () => {
     const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
     const { files, contents } = await extractTarballContents(uploadedBuffer);
 
+    expect(files).toContain('subpkg/workspace-key.json');
     expect(files).toContain('README.md');
     expect(files).toContain('workflow.yaml');
     expect(files).toContain('.agentworkforce/trajectories/note.md');
-    expect(files.some((entry) => entry.includes('custom-relay-home'))).toBe(false);
+    expect(files.some((entry) => entry.includes(path.basename(customHome)))).toBe(false);
     expect(files.some((entry) => entry.includes('.agentworkforce/relay'))).toBe(false);
     expect(files.some((entry) => entry.includes('cloud-auth.json'))).toBe(false);
     expect(contents).not.toContain(leakedAccessSentinel);
@@ -915,6 +922,9 @@ describe('runWorkflow code sync', () => {
 
   it('strips accidentally git-tracked Relay credentials from workflow archives', async () => {
     const customHome = path.join(tmpRoot, 'git-custom-home');
+    await mkdir('subpkg/.agentworkforce/relay', { recursive: true });
+    await writeFile('subpkg/.agentworkforce/relay/workspace-key.json', 'synthetic nested state');
+    await writeFile('subpkg/workspace-key.json', 'project fixture');
     await mkdir(customHome, { recursive: true });
     await mkdir(path.join(tmpRoot, '.agentworkforce', 'relay'), { recursive: true });
     await writeFile('app.ts', 'export const ok = true;\n');
@@ -943,6 +953,7 @@ describe('runWorkflow code sync', () => {
         'add',
         '-f',
         ...projectFiles,
+        'subpkg',
         'app.ts',
         'workflow.yaml',
         path.join(customHome, 'custom-secret.txt'),
@@ -962,6 +973,7 @@ describe('runWorkflow code sync', () => {
     const uploadedBuffer = s3SendMock.mock.calls[0][0].input.Body as Buffer;
     const { files, contents } = await extractTarballContents(uploadedBuffer);
 
+    expect(files).toContain('subpkg/workspace-key.json');
     expect(files).toEqual(expect.arrayContaining(projectFiles));
     expect(files).toContain('app.ts');
     expect(files).toContain('workflow.yaml');

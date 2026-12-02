@@ -69,6 +69,7 @@ import {
   authorizedApiFetch,
   ensureAuthenticated,
   ensureCloudSession,
+  identityFilePath,
   readStoredAuth,
 } from '@agent-relay/cloud';
 import { track } from '../telemetry/index.js';
@@ -1791,6 +1792,7 @@ describe('registerCloudCommands', () => {
   it('cloud session and whoami report the AGENT_RELAY_HOME token file path', async () => {
     const devHome = path.join(os.tmpdir(), 'relay-dev-session-home');
     vi.stubEnv('AGENT_RELAY_HOME', devHome);
+    vi.stubEnv('AGENT_RELAY_DATA_DIR', '');
     try {
       const auth = {
         apiUrl: 'https://dev.cloud.test',
@@ -1820,9 +1822,9 @@ describe('registerCloudCommands', () => {
       } as never);
       const whoamiHarness = createHarness();
       await whoamiHarness.program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
-      expect(vi.mocked(whoamiHarness.deps.log).mock.calls.flat().join('\n')).toContain(
-        `Token file: ${path.join(devHome, 'cloud-auth.json')}`
-      );
+      const output = vi.mocked(whoamiHarness.deps.log).mock.calls.flat().join('\n');
+      expect(output).toContain(`Token file: ${path.join(devHome, 'cloud-auth.json')}`);
+      expect(output).toContain(`Identity file: ${identityFilePath({ AGENT_RELAY_HOME: devHome })}`);
     } finally {
       vi.unstubAllEnvs();
     }
