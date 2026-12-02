@@ -4099,8 +4099,10 @@ fn strict_store_settlement_flushes_without_truncating_persisted_attempts() {
     store.add(owner.clone(), token("at_fixture"));
     store.automatic_reply_attempts = Some(vec![frozen_automatic(&owner, "durable-parent", true)]);
     dir.write(&store);
-    let before = fs::read(&dir.path).unwrap();
     let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+    // Opening may perform a normal metadata migration. Compare the exact
+    // settled input bytes around the flush itself, not around construction.
+    let before = fs::read(&dir.path).unwrap();
     handle.settle_durable().unwrap();
     assert_eq!(
         fs::read(&dir.path).unwrap(),
