@@ -896,6 +896,20 @@ describe('runWorkflow code sync', () => {
     expect(files).toEqual(kind === 'gitlink' ? ['vendor/'] : []);
   });
 
+  it.each([true, false])('skips unstaged deletions with a surviving tracked file: %s', async (keepFile) => {
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(workflowPath, 'version: "1.0"\nname: archive\nswarm:\n  pattern: dag\nagents: []\nworkflows: []');
+    execFileSync('git', ['init', '-q'], { cwd: tmpRoot });
+    await writeFile('deleted.txt', 'removed after staging');
+    execFileSync('git', ['add', 'deleted.txt', ...(keepFile ? ['workflow.yaml'] : [])]);
+    await rm('deleted.txt');
+
+    mockPrepareAndRun([]);
+    await runWorkflow(workflowPath);
+    const { files } = await extractTarballContents(s3SendMock.mock.calls[0][0].input.Body as Buffer);
+    expect(files).toEqual(keepFile ? ['workflow.yaml'] : []);
+  });
+
   it('strips accidentally git-tracked Relay credentials from workflow archives', async () => {
     const customHome = path.join(tmpRoot, 'git-custom-home');
     await mkdir(customHome, { recursive: true });

@@ -1,3 +1,4 @@
+import { lstatSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -1118,7 +1119,10 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
 
   if (gitFiles !== undefined) {
     const excluded = await buildCredentialExcluder(absoluteRoot, RELAY_CREDENTIAL_SYNC_EXCLUDES, env);
-    const files = gitFiles.split('\0').filter((file) => file && !excluded(file));
+    // The index retains unstaged deletions. lstat also preserves tracked dangling symlinks.
+    const files = gitFiles.split('\0').filter((file) =>
+      file && !excluded(file) && lstatSync(path.join(absoluteRoot, file), { throwIfNoEntry: false })
+    );
     // Only archive explicit Git entries. A tracked directory may be a submodule.
     const tarStream = tar.create(
       { gzip: true, cwd: absoluteRoot, portable: true, noDirRecurse: true },
