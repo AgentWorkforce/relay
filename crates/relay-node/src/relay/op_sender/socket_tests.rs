@@ -642,7 +642,9 @@ async fn a_gate_agent_binds_each_token_by_renewal_and_resends_the_frozen_request
 }
 
 // Accepted, its answer lost, and the outcome lookup refused (401): in doubt
-// until renewal, then the original message is answered, never sent again.
+// until renewal, then the original message is answered. The identical
+// frozen request may be sent again (Gate answers it with the original
+// acceptance), but no second message is ever created.
 #[tokio::test]
 async fn a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal() {
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
@@ -1551,10 +1553,20 @@ async fn a_pending_retry_that_times_out_while_identified_stays_in_doubt() {
         code(socket_send(&h, body.clone(), "slow-id").await),
         (504, "send_in_doubt".into())
     );
-    crate::relay::outbound::send_trace::set_test_deadline("slow-id", Duration::from_millis(300));
-    *h.sessions.15.lock().unwrap() = Duration::from_millis(900);
+    // Identification is held once it has begun, past the deadline.
+    crate::relay::outbound::send_trace::set_test_deadline("slow-id", Duration::from_secs(2));
+    let (entered, entering) = std::sync::mpsc::channel();
+    let (resume, resuming) = std::sync::mpsc::channel();
+    *h.sessions.16.lock().unwrap() = Some(support::bridge::CallerGate {
+        entered,
+        resume: resuming,
+    });
     let doubt = socket_send(&h, body.clone(), "slow-id").await;
-    *h.sessions.15.lock().unwrap() = Duration::ZERO;
+    assert!(
+        entering.try_recv().is_ok(),
+        "the deadline passed during caller identification"
+    );
+    let _ = resume.send(());
     let doubt = doubt.expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
     assert!(
@@ -2033,13 +2045,16 @@ async fn an_in_doubt_reply_whose_destination_now_refuses_recovers_its_original_o
         (504, "send_in_doubt".into())
     );
     let original = accepted.lock().unwrap().clone().expect("accepted");
-    // A third participant joins; the outcome route is back.
+    // A third participant joins; the outcome route is back. The answer is
+    // unclaimed again, so any claim by the recovery shows.
     shared.store(true, SeqCst);
     outcome.store(true, SeqCst);
+    seed_unclaimed(&h, &agent_id, "889");
     let (sends, claimed) = (
         requests(&seen, "/v1/messages/889/replies", None).len(),
         claim_of(&h, "889"),
     );
+    assert_eq!(claimed, None);
     let recovered = socket_send(&h, body.clone(), "in-doubt").await.unwrap();
     assert_eq!(recovered["message_id"], original.as_str());
     assert_eq!(
@@ -2311,6 +2326,8 @@ async fn a_timed_out_send_keeps_the_renewal_lock_until_its_dispatch_ends() {
     // the request's deadline passes while its dispatch is surely running.
     let hold = Arc::new(support::op_sender_tls::SendHold::default());
     model.state.lock().unwrap().send_hold = Some(hold.clone());
+    // Declared after the harness and fake: dropped first, even on a panic.
+    let _release = hold.release_on_drop();
     crate::relay::outbound::send_trace::set_test_deadline("slowsend", Duration::from_secs(2));
     let doubt = socket_send(&h, json!({"to": "alice", "text": "slow"}), "slowsend")
         .await
@@ -2827,6 +2844,13 @@ async fn actual_gate_engine_external_bridge() {
         }
         Err(error) => panic!("protected reply: {} {}", error.status, error.code),
     }
+    // Either way, nothing unsigned went to the ordinary fake.
+    assert!(
+        h.fake
+            .calls("POST", &format!("/v1/messages/{parent}/replies"))
+            .is_empty(),
+        "never an unsigned reply"
+    );
 
     // 3. The Gate token revoked: one actual Gate registration renewal with
     //    the device credential, a same-key runtime renewal binding the new
@@ -2933,11 +2957,9 @@ async fn actual_gate_engine_external_bridge() {
                 .is_some_and(|s| (200..300).contains(&s))
         })
         .and_then(|e| id_of(&e["message_id"]));
-    assert_eq!(
-        id_of(&lost["message_id"]),
-        original,
-        "the original message's id"
-    );
+    let original = original.expect("the accepted event's message id");
+    let returned = id_of(&lost["message_id"]).expect("the receipt's message id");
+    assert_eq!(returned, original, "the original message's id");
 
     // 5. FAKE Control refuses the authority: nothing accepted, in doubt.
     //    A retry at another origin makes no request; restored and approved
@@ -3357,8 +3379,22 @@ async fn a_gate_channel_thread_reply_uses_the_token_current_under_the_renewal_lo
     let stale = gate_token_of(&h);
     let lock = h.core.gate_locks.get("codex-api").lock_owned().await;
     let hr = &h;
+    let store = h.core.store.path();
     let renew = async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Renewed only once the reply has read its first credential and is
+        // waiting for the renewal lock (bounded).
+        let waiting = async {
+            while !crate::relay::outbound::channels::RENEWAL_WAITS
+                .lock()
+                .unwrap()
+                .contains(&store)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the reply reached the renewal lock");
         let renewal = hr
             .core
             .renew_gate_locked(
@@ -3416,5 +3452,267 @@ async fn a_send_with_no_answer_to_claim_needs_no_claim_save() {
     claim_save_failures::arm(&store, false);
     assert_eq!(sent.unwrap()["message_id"], "500000000000000070");
     assert_eq!(requests(&seen, "/v1/dm", Some("unowed")).len(), 1);
+    h.stop().await;
+}
+
+// COREB212-4: an accepted DM whose answer was lost, retried after a refusal
+// without a documented code (a proxy's 404): that refusal is no answer, so
+// the outcome is asked and the original receipt returned. Nothing records
+// it as refused.
+#[tokio::test]
+async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use support::op_sender_tls as tls;
+    let (posts, outcome) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (ps, oc) = (posts.clone(), outcome.clone());
+    let (h, _, _, _, _fake) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            // Accepted, its answer lost; later attempts meet a proxy's 404.
+            "/v1/dm" => match ps.fetch_add(1, SeqCst) {
+                0 => None,
+                _ => tls::fail(404, "not_found"),
+            },
+            "/v1/agent/sender-incarnation/outcome" if !oc.load(SeqCst) => {
+                tls::fail(503, "sender_incarnation_unavailable")
+            }
+            "/v1/agent/sender-incarnation/outcome" => tls::ok(json!({
+                "status": "accepted", "message_id": "500000000000000071",
+                "outcome": {"id": "500000000000000071"},
+            })),
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    let body = json!({"to": "alice", "text": "proxied"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "proxied").await),
+        (504, "send_in_doubt".into())
+    );
+    // Still unknown: the 404 is no refusal of the original.
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "proxied").await),
+        (504, "send_in_doubt".into())
+    );
+    outcome.store(true, SeqCst);
+    let recovered = socket_send(&h, body, "proxied").await.unwrap();
+    assert_eq!(recovered["message_id"], "500000000000000071");
+    h.stop().await;
+}
+
+// MARK: Independent review 6142345853 (COREB212 at b2124af2)
+
+// COREB212-1: the reply's parent route is pruned while the Gate
+// registration renews after a refused (401) first send. The renewed check
+// reads the route again: gone, so only the original outcome may answer
+// (none: in doubt), never a resend.
+#[tokio::test]
+async fn a_parent_pruned_during_a_gate_renewal_is_never_resent() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "896"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "896");
+    swap_in_unbound_token(&h, &model, "rg_codex-api_b1");
+    {
+        let core = h.core.clone();
+        let pruned_agent = agent.clone();
+        let mut g = model.state.lock().unwrap();
+        g.expire_after_binding = true;
+        g.on_register = Some(Box::new(move || {
+            let agent = pruned_agent.clone();
+            core.store
+                .update(move |s| {
+                    if let Some(routes) = s.reply_routes.as_mut() {
+                        routes.retain(|r| !(r.agent_id == agent && r.message_id == "896"));
+                    }
+                })
+                .unwrap();
+        }));
+    }
+    let body = json!({"to": "alice", "text": "b1", "reply_to": "896"});
+    let doubt = socket_send(&h, body, "b1").await.expect_err("not resent");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal");
+    assert_eq!(
+        requests(&seen, "/v1/messages/896/replies", Some("b1")).len(),
+        1,
+        "the refused send only"
+    );
+    model.state.lock().unwrap().on_register = None;
+    h.stop().await;
+}
+
+// The admission-time renewal edge: a pending reply accepted remotely (its
+// answer and outcome lost) is retried with a bearer relaygate refuses when
+// binding; the conversation becomes shared during the renewal. Its
+// original outcome, available with the renewed bearer, answers it: the
+// original id, with no new send.
+#[tokio::test]
+async fn an_accepted_reply_blocked_after_an_admission_renewal_recovers_its_original() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "898"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "898");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("edge".into());
+        g.outcome_down = true;
+    }
+    let body = json!({"to": "alice", "text": "edge", "reply_to": "898"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "edge").await),
+        (504, "send_in_doubt".into())
+    );
+    let original = model
+        .state
+        .lock()
+        .unwrap()
+        .accepted
+        .get("edge")
+        .cloned()
+        .expect("accepted");
+    swap_in_unbound_token(&h, &model, "rg_codex-api_edge");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.outcome_down = false;
+        g.refuse_binding.insert("rg_codex-api_edge".into());
+        g.conversations_after_register = Some(shared_listing(&agent));
+    }
+    let sends = requests(&seen, "/v1/messages/898/replies", Some("edge")).len();
+    let recovered = socket_send(&h, body, "edge").await.unwrap();
+    assert_eq!(recovered["message_id"], original.as_str());
+    assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal");
+    assert_eq!(
+        requests(&seen, "/v1/messages/898/replies", Some("edge")).len(),
+        sends,
+        "no new send"
+    );
+    h.stop().await;
+}
+
+// COREB212-2: the answer claim is saved but cannot be made durable: nothing
+// is sent. A retry finding its own claim already visible still settles it
+// first (still failing: nothing sent); once it can, the send goes out.
+#[tokio::test]
+async fn a_claim_that_cannot_be_made_durable_sends_nothing() {
+    use crate::relay::delivery::claim_save_failures;
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000072", "message": {"id": "500000000000000072"}}})
+                    .to_string(),
+            )),
+            _ => support::op_sender_tls::enrollment(r),
+        }),
+    )
+    .await;
+    seed_unclaimed(&h, &agent_id, "4201");
+    let store = h.core.store.path().to_path_buf();
+    let body = json!({"to": "alice", "text": "durable"});
+    let dms = || requests(&seen, "/v1/dm", Some("durable")).len();
+    claim_save_failures::arm_settle(&store, true);
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "durable").await),
+        (503, "save_failed".into())
+    );
+    assert_eq!(dms(), 0, "nothing sent on an unsettled claim");
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "durable").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(dms(), 0, "a no-op retry still settles first");
+    claim_save_failures::arm_settle(&store, false);
+    let sent = socket_send(&h, body, "durable").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000072");
+    assert_eq!(dms(), 1);
+    assert_eq!(claim_of(&h, "4201"), Some(true));
+    h.stop().await;
+}
+
+// COREB212-3: the answer an operation fixed is claimed by the automatic
+// reply before the operation's send: that answer was given, so the
+// operation sends nothing (409). The operation's own earlier claim, by
+// contrast, lets its retry send.
+#[tokio::test]
+async fn an_answer_the_automatic_reply_took_is_never_answered_twice() {
+    use crate::relay::delivery::claim_save_failures;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let dm_posts = Arc::new(AtomicUsize::new(0));
+    let dp = dm_posts.clone();
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/messages/897/replies" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000073", "message": {"id": "500000000000000073"}}})
+                    .to_string(),
+            )),
+            // The first DM's answer is lost; the resend is answered.
+            "/v1/dm" => (dp.fetch_add(1, SeqCst) > 0).then(|| {
+                (
+                    201,
+                    json!({"ok": true, "data": {"id": "500000000000000074", "message": {"id": "500000000000000074"}}})
+                        .to_string(),
+                )
+            }),
+            "/v1/agent/sender-incarnation/outcome" => {
+                support::op_sender_tls::fail(503, "sender_incarnation_unavailable")
+            }
+            _ => support::op_sender_tls::enrollment(r),
+        }),
+    )
+    .await;
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &agent, "897"))
+        .unwrap();
+    seed_unclaimed(&h, &agent_id, "897");
+    let store = h.core.store.path().to_path_buf();
+    let body = json!({"to": "alice", "text": "taken", "reply_to": "897"});
+    claim_save_failures::arm(&store, true);
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "taken").await),
+        (503, "save_failed".into())
+    );
+    claim_save_failures::arm(&store, false);
+    // The automatic reply claims (and gives) that answer meanwhile.
+    h.core
+        .store
+        .update(|s| {
+            for r in s.replies.iter_mut().flatten() {
+                if r.message_id == "897" {
+                    r.claimed = Some(true);
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        code(socket_send(&h, body, "taken").await),
+        (409, "reply_already_answered".into())
+    );
+    assert!(requests(&seen, "/v1/messages/897/replies", None).is_empty());
+    // Its own claim: a DM claims 4202, its answer is lost (in doubt), and
+    // the retry finds its own claim and sends the identical request.
+    seed_unclaimed(&h, &agent_id, "4202");
+    let dm = json!({"to": "alice", "text": "own"});
+    assert_eq!(
+        code(socket_send(&h, dm.clone(), "own").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(claim_of(&h, "4202"), Some(true));
+    let sent = socket_send(&h, dm, "own").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000074");
     h.stop().await;
 }

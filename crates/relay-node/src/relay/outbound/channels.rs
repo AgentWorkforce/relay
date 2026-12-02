@@ -238,13 +238,17 @@ impl Outbound {
         // is held through admission and the reply, and the token is read
         // again under it, only while the name is still this agent's.
         let _renewal = match &registration.gate {
-            Some(_) => Some(
-                self.core
-                    .gate_locks
-                    .get(&registration.name)
-                    .lock_owned()
-                    .await,
-            ),
+            Some(_) => {
+                #[cfg(test)]
+                RENEWAL_WAITS.lock().unwrap().push(self.core.store.path());
+                Some(
+                    self.core
+                        .gate_locks
+                        .get(&registration.name)
+                        .lock_owned()
+                        .await,
+                )
+            }
             None => None,
         };
         let token = match &registration.gate {
@@ -812,3 +816,9 @@ mod tests {
         assert!(cli.starts_with("curl "), "{cli}");
     }
 }
+
+/// Tests only: the stores whose channel-thread reply has read its first
+/// credential and reached the renewal-lock wait.
+#[cfg(test)]
+pub(crate) static RENEWAL_WAITS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());

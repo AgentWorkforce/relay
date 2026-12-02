@@ -308,20 +308,21 @@ fn bind_locked(
             super::Refusal::Unauthorized,
         ))) => Err(SendError::Refused(super::Refusal::Unauthorized)),
         Err(EnrollError::Busy) => Err(SendError::Busy),
-        // No usable runtime key (nothing pending was created): an unusable
-        // enrollment, never a pending operation to wait for, and never a
-        // replacement key.
-        Err(EnrollError::State("runtime key is missing"))
-            if states
-                .load(agent)
-                .is_ok_and(|state| state.pending.is_none()) =>
-        {
-            Err(SendError::Unconfigured)
-        }
         Err(EnrollError::Unconfigured | EnrollError::NotApplicable) => Err(SendError::Unconfigured),
-        // The renewal stays pending (or another operation is): no protected
-        // send until it completes.
-        Err(_) => Err(SendError::LifecyclePending),
+        // Only a durable pending operation is lifecycle work to wait for. A
+        // failure before one was created is no such work: a missing or
+        // unreadable runtime key is an unusable enrollment (never replaced),
+        // anything else a storage failure.
+        Err(error) => match (
+            states.load(agent).map(|state| state.pending.is_some()),
+            error,
+        ) {
+            (Ok(true), _) => Err(SendError::LifecyclePending),
+            (Ok(false), EnrollError::Proof(_) | EnrollError::State("runtime key is missing")) => {
+                Err(SendError::Unconfigured)
+            }
+            _ => Err(SendError::Storage),
+        },
     }
 }
 
@@ -572,6 +573,47 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), before, "no request");
         assert!(states.load("local-1").unwrap().pending.is_none());
         assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 0, "no new key");
+    }
+
+    // COREB212-6: an unreadable (corrupt) runtime key, nothing pending: an
+    // unusable enrollment too, with no request, no pending operation, and
+    // the key file left as it is.
+    #[test]
+    fn an_unreadable_runtime_key_is_an_unusable_enrollment_not_a_pending_one() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let dir = folder.path();
+        let keys = dir.join("op-sender-keys");
+        let files: Vec<_> = std::fs::read_dir(&keys)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        for file in &files {
+            std::fs::write(file, b"not a pkcs8 key").unwrap();
+        }
+        let before = seen.lock().unwrap().len();
+        let result = prepare_with(
+            admit(dir, "local-1", Some("k10")).unwrap(),
+            Client::loopback_for_tests(&url, "at_changed"),
+            &Target::Name("w"),
+            "hi",
+            "k10",
+            true,
+        );
+        assert!(
+            matches!(result, Err(SendError::Unconfigured)),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(seen.lock().unwrap().len(), before, "no request");
+        assert!(states.load("local-1").unwrap().pending.is_none());
+        for file in &files {
+            assert_eq!(
+                std::fs::read(file).unwrap(),
+                b"not a pkcs8 key",
+                "key untouched"
+            );
+        }
     }
 
     #[test]

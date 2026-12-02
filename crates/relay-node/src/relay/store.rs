@@ -626,6 +626,30 @@ impl Destination {
     }
 }
 
+/// The protected operation that claimed an automatic answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyClaim {
+    #[serde(rename = "agentID")]
+    pub agent_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    /// The operation's idempotency key.
+    pub owner: String,
+}
+
+/// What a protected operation's claim of its fixed answer found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetClaim {
+    /// No answer to claim (none fixed, or it is gone).
+    Nothing,
+    /// Claimed now, for this operation.
+    Claimed,
+    /// Already claimed by this same operation (a retry).
+    Owned,
+    /// Already claimed by another producer: that answer was given.
+    Taken,
+}
+
 /// Automatic-answer work, created only for a message that reached (or may
 /// have reached) a session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1153,6 +1177,15 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub reply_routes: Option<Vec<ReplyRoute>>,
+    /// Which protected operation (its idempotency key) claimed an automatic
+    /// answer: its own retry may claim it again, while a claim by another
+    /// producer (the automatic reply itself) means it was already answered.
+    #[serde(
+        rename = "replyClaims",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_claims: Option<Vec<ReplyClaim>>,
     /// Put into a session: never injected again; a redelivery is acked.
     #[serde(rename = "injectedDeliveryIDs", default)]
     pub injected_delivery_ids: Vec<String>,
@@ -1983,7 +2016,9 @@ impl Store {
             r.agent_id == agent_id
                 && match endpoint {
                     Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
-                    Endpoint::Address(address) => r.sender_address.as_deref() == Some(address.as_str()),
+                    Endpoint::Address(address) => {
+                        r.sender_address.as_deref() == Some(address.as_str())
+                    }
                 }
         })?;
         (replies[index].claimed != Some(true)).then(|| replies[index].message_id.clone())
@@ -1991,34 +2026,64 @@ impl Store {
 
     /// Claims exactly `target` (`socket_reply_target` at the operation's
     /// first attempt; None: no answer was eligible then, and none is
-    /// claimed). A reply whose parent was eligible claims it as
-    /// `claim_socket_reply` does. Claiming an already claimed answer changes
-    /// nothing, so a retry may repeat it safely.
+    /// claimed) for the protected operation `owner` (its idempotency key).
+    /// A reply claims its parent as `claim_socket_reply` does. The same
+    /// operation's retry finds its own claim (`Owned`); an answer another
+    /// producer claimed (the automatic reply) is `Taken`; an answer no longer
+    /// remembered has nothing to claim.
     pub fn claim_socket_reply_target(
         &mut self,
         agent_id: &str,
         endpoint: &Endpoint,
         reply_to: Option<&str>,
         target: Option<&str>,
-    ) -> bool {
+        owner: &str,
+    ) -> TargetClaim {
         let Some(target) = target else {
-            return false;
+            return TargetClaim::Nothing;
         };
-        if let Some(parent) = reply_to {
-            return parent == target && self.claim_socket_reply(agent_id, endpoint, reply_to);
+        if reply_to.is_some_and(|parent| parent != target) {
+            return TargetClaim::Nothing;
         }
-        match self
+        if self
+            .reply_claims
+            .iter()
+            .flatten()
+            .any(|c| c.agent_id == agent_id && c.message_id == target && c.owner == owner)
+        {
+            return TargetClaim::Owned;
+        }
+        let row = self
             .replies
-            .iter_mut()
+            .iter()
             .flatten()
             .find(|r| r.agent_id == agent_id && r.message_id == target)
-        {
-            Some(reply) if reply.claimed != Some(true) => {
-                reply.claimed = Some(true);
+            .map(|r| r.claimed == Some(true));
+        let claimed = match (row, reply_to) {
+            (Some(true), _) => return TargetClaim::Taken,
+            (Some(false), None) => {
+                for reply in self.replies.iter_mut().flatten() {
+                    if reply.agent_id == agent_id && reply.message_id == target {
+                        reply.claimed = Some(true);
+                    }
+                }
                 true
             }
-            _ => false,
+            // A reply's answer, queued or still to be written.
+            (_, Some(_)) => self.claim_socket_reply(agent_id, endpoint, reply_to),
+            (None, None) => false,
+        };
+        if !claimed {
+            return TargetClaim::Nothing;
         }
+        self.reply_claims
+            .get_or_insert_with(Vec::new)
+            .push(ReplyClaim {
+                agent_id: agent_id.into(),
+                message_id: target.into(),
+                owner: owner.into(),
+            });
+        TargetClaim::Claimed
     }
 
     fn claim_queued_socket_reply(
@@ -2061,6 +2126,11 @@ impl Store {
                 reply.agent_id = to.into();
             }
         }
+        for claim in self.reply_claims.iter_mut().flatten() {
+            if claim.agent_id == from {
+                claim.agent_id = to.into();
+            }
+        }
         for route in self.reply_routes.iter_mut().flatten() {
             if route.agent_id == from {
                 route.agent_id = to.into();
@@ -2099,7 +2169,21 @@ impl Store {
             }
             self.replies = (!list.is_empty()).then_some(list);
         }
+        self.prune_reply_claims();
         self.prune_reply_routes();
+    }
+
+    /// Claim owners are kept only for answers still remembered.
+    fn prune_reply_claims(&mut self) {
+        if let Some(mut claims) = self.reply_claims.take() {
+            let replies = self.replies.as_deref().unwrap_or_default();
+            claims.retain(|c| {
+                replies
+                    .iter()
+                    .any(|r| r.agent_id == c.agent_id && r.message_id == c.message_id)
+            });
+            self.reply_claims = (!claims.is_empty()).then_some(claims);
+        }
     }
 
     fn prune_reply_routes(&mut self) {
@@ -2750,6 +2834,16 @@ impl StoreHandle {
     /// state directory.
     pub fn path(&self) -> PathBuf {
         self.path.clone()
+    }
+
+    /// Makes what is visible in the store file durable: the file, and the
+    /// directory entry its last rename published. Unlike an ordinary save,
+    /// which tolerates an unsynced directory, a failure is reported (a
+    /// protected send's answer claim must be durable before it sends).
+    pub fn settle_durable(&self) -> std::io::Result<()> {
+        let _guard = self.inner.lock().unwrap();
+        fs::File::open(&self.path)?.sync_all()?;
+        crate::platform::fs::sync_dir(self.path.parent().unwrap_or(Path::new(".")))
     }
 
     /// Loads (and if need be migrates) the store at `path`.

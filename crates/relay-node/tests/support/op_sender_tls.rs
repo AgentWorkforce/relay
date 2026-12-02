@@ -271,6 +271,9 @@ pub struct GateState {
     /// listing (a conversation that changed during the renewal).
     pub conversations_after_register: Option<serde_json::Value>,
     pub conversations: Option<serde_json::Value>,
+    /// Bearers relaygate refuses (401) when binding (enroll/renew), though
+    /// it accepts them elsewhere.
+    pub refuse_binding: std::collections::HashSet<String>,
     /// Holds each protected send, once it has arrived, until released.
     pub send_hold: Option<std::sync::Arc<SendHold>>,
 }
@@ -284,13 +287,18 @@ pub struct SendHold {
 }
 
 impl SendHold {
+    /// Bounded: a test that fails before releasing never hangs the fake
+    /// (whose teardown joins this thread).
     fn arrive_and_wait(&self) {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.0 = true;
         self.changed.notify_all();
-        while !g.1 {
-            g = self.changed.wait(g).unwrap();
-        }
+        let _ = self
+            .changed
+            .wait_timeout_while(g, std::time::Duration::from_secs(30), |g| !g.1);
     }
 
     /// Whether a send has arrived, waiting at most `within`.
@@ -304,8 +312,26 @@ impl SendHold {
     }
 
     pub fn release(&self) {
-        self.state.lock().unwrap().1 = true;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = true;
         self.changed.notify_all();
+    }
+
+    /// Releases the hold when dropped, so a failed assertion (a panic)
+    /// releases it before the fake is torn down.
+    pub fn release_on_drop(self: &std::sync::Arc<Self>) -> HoldRelease {
+        HoldRelease(self.clone())
+    }
+}
+
+/// See [`SendHold::release_on_drop`].
+pub struct HoldRelease(std::sync::Arc<SendHold>);
+
+impl Drop for HoldRelease {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -349,6 +375,9 @@ impl GateModel {
             // not accept.
             _ if !g.valid.contains(&bearer) => fail(401, "relaygate_unauthenticated"),
             "/v1/agent/sender-incarnation/challenge" => enrollment(r),
+            "/v1/agent/sender-incarnation/enroll" if g.refuse_binding.contains(&bearer) => {
+                fail(401, "relaygate_unauthenticated")
+            }
             "/v1/agent/sender-incarnation/enroll" => {
                 if g.control_down {
                     return fail(503, "sender_incarnation_unavailable");

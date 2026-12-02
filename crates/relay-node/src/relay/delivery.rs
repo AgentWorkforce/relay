@@ -1314,38 +1314,48 @@ impl Core {
         })
     }
 
-    /// Claims exactly `target` for `agent`
-    /// ([`crate::relay::store::Store::claim_socket_reply_target`]), durably:
-    /// an error means it is not saved, and nothing may be sent.
+    /// Claims exactly `target` for `agent`, for the protected operation
+    /// `owner` ([`crate::relay::store::Store::claim_socket_reply_target`]),
+    /// durably: the claim (a new one, or this operation's own from an
+    /// earlier attempt) is settled to disk before this returns, so nothing
+    /// is sent on a claim a crash could undo. An answer another producer
+    /// claimed is [`TargetClaimError::Taken`]: nothing may be sent.
     pub fn claim_socket_reply_target(
         &self,
         agent: &str,
         endpoint: &Endpoint,
         reply_to: Option<&str>,
         target: Option<&str>,
-    ) -> Result<(), RpcError> {
+        owner: &str,
+    ) -> Result<(), TargetClaimError> {
+        use crate::relay::store::TargetClaim;
         let Some((registration, _)) = self.agent_credential(agent) else {
             return Ok(());
         };
         #[cfg(test)]
         if claim_save_failures::armed(&self.store.path()) {
-            return Err(RpcError::new(
-                crate::relay::protocol::ErrorKind::StoreFailed,
-                "Could not save reply state, so nothing was sent. (injected)",
-            ));
+            return Err(TargetClaimError::NotSaved);
         }
-        self.store
+        let claim = self
+            .store
             .update(|store| {
-                let owner = store.reply_owner(&registration).agent_id.clone();
-                store.claim_socket_reply_target(&owner, endpoint, reply_to, target)
+                let agent = store.reply_owner(&registration).agent_id.clone();
+                store.claim_socket_reply_target(&agent, endpoint, reply_to, target, owner)
             })
-            .map(drop)
-            .map_err(|error| {
-                RpcError::new(
-                    crate::relay::protocol::ErrorKind::StoreFailed,
-                    format!("Could not save reply state, so nothing was sent. {error}"),
-                )
-            })
+            .map_err(|_| TargetClaimError::NotSaved)?;
+        match claim {
+            TargetClaim::Nothing => Ok(()),
+            TargetClaim::Taken => Err(TargetClaimError::Taken),
+            TargetClaim::Claimed | TargetClaim::Owned => {
+                #[cfg(test)]
+                if claim_save_failures::settle_armed(&self.store.path()) {
+                    return Err(TargetClaimError::NotSaved);
+                }
+                self.store
+                    .settle_durable()
+                    .map_err(|_| TargetClaimError::NotSaved)
+            }
+        }
     }
 
     /// The messages a session was shown a reply command for: the parents
@@ -2644,6 +2654,15 @@ impl Core {
 }
 
 /// Tests only: make one core's (by store path) reply-claim saves fail.
+/// Why a protected operation's answer claim stops its send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetClaimError {
+    /// The claim could not be saved (or settled durably).
+    NotSaved,
+    /// Another producer already claimed (gave) that answer.
+    Taken,
+}
+
 #[cfg(test)]
 pub(crate) mod claim_save_failures {
     use std::path::{Path, PathBuf};
@@ -2661,5 +2680,20 @@ pub(crate) mod claim_save_failures {
 
     pub(super) fn armed(store: &Path) -> bool {
         ARMED.lock().unwrap().iter().any(|p| p == store)
+    }
+
+    /// The claim is saved, but settling it durably fails.
+    static SETTLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm_settle(store: &Path, on: bool) {
+        let mut armed = SETTLE.lock().unwrap();
+        armed.retain(|p| p != store);
+        if on {
+            armed.push(store.to_path_buf());
+        }
+    }
+
+    pub(super) fn settle_armed(store: &Path) -> bool {
+        SETTLE.lock().unwrap().iter().any(|p| p == store)
     }
 }

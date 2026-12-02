@@ -192,10 +192,12 @@ fn refusal(status: u16, value: &Value) -> TransportError {
         _ if status == 410 => TransportError::Unavailable,
         _ if status == 401 => TransportError::Refused(Refusal::Unauthorized),
         _ if status == 403 => TransportError::Refused(Refusal::Forbidden),
-        // An unexpected success may have committed; a redirect or server
-        // error says nothing either way: all are no usable answer.
-        _ if (200..400).contains(&status) || status >= 500 => TransportError::Unavailable,
-        _ => TransportError::Refused(Refusal::Other),
+        // An unexpected success may have committed; a redirect, a server
+        // error or any refusal without a documented code says nothing of an
+        // earlier attempt (a proxy's 404, say): all are no usable answer, so
+        // nothing is recorded as refused and the operation stays
+        // recoverable.
+        _ => TransportError::Unavailable,
     }
 }
 
@@ -329,6 +331,10 @@ pub enum SendError {
     /// The operation's automatic-answer claim could not be saved, so its
     /// send was not made (this attempt sent nothing).
     ClaimNotSaved,
+    /// The answer this operation was to claim was already given by another
+    /// producer (the automatic reply), so it was not sent. Every attempt of
+    /// this operation claims before it sends, so none of them was sent.
+    AnswerTaken,
     /// The outcome lookup itself was refused (a bearer refused or forbidden,
     /// rate limited, …). That says nothing of whether the original was
     /// accepted: the operation stays pending and in doubt.
@@ -949,8 +955,10 @@ pub(crate) mod tests {
             "k-3",
         )
         .unwrap();
+        // A refusal without a documented code is no answer: the outcome is
+        // asked (here the fake answers 410 for it), never a recorded refusal.
         let other = reply.send(&client);
-        assert_eq!(other, Err(SendError::Refused(Refusal::Other)));
+        assert_eq!(other, Err(SendError::OriginalUnavailable));
         for error in [format!("{stale:?}"), format!("{other:?}")] {
             assert!(!error.contains(SENTINEL), "{error}");
         }

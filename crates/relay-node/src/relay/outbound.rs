@@ -525,8 +525,14 @@ fn op_send_error(
     use crate::relay::op_sender::http::SendError;
     use crate::relay::op_sender::Refusal;
     const IN_DOUBT: (u16, &str, &str) = (504, "send_in_doubt", "The protected send may have been accepted; retry with the same Idempotency-Key to recover it.");
+    const ANSWERED: (u16, &str, &str) = (
+        409,
+        "reply_already_answered",
+        "The automatic answer to that message was already sent, so this message was not sent.",
+    );
     if dispatched {
         let (status, code, message) = match error {
+            SendError::AnswerTaken => ANSWERED,
             SendError::Refused(refusal)
                 if !matches!(
                     refusal,
@@ -556,6 +562,7 @@ fn op_send_error(
         SendError::Refused(_) => (409, "sender_proof_refused", "Relaycast refused the protected send."),
         SendError::OriginalUnavailable => (410, "sender_original_unavailable", "The original message is no longer available."),
         SendError::Storage | SendError::ClaimNotSaved => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
+        SendError::AnswerTaken => ANSWERED,
         SendError::NotAccepted | SendError::InDoubt | SendError::OutcomeRefused(_) => IN_DOUBT,
     };
     OutboundError::new(status, code, message)
@@ -725,36 +732,192 @@ impl Outbound {
         })?
     }
 
-    /// A reply about to be sent again after a Gate renewal: its parent
-    /// conversation is still confirmed private to the recipient with the
-    /// renewed credential. Not a reply (or a recovery, which never sends):
-    /// true. Anything unconfirmed: false.
+    /// A reply about to be sent again after a Gate renewal: its parent is
+    /// still this session's to answer (the route is read again, so one
+    /// pruned or rebound meanwhile permits only recovery), and its
+    /// conversation is still confirmed private to the recipient by the same
+    /// identity checks as before the first send, with the renewed
+    /// credential. Not a reply: true. Anything unconfirmed: false.
+    #[allow(clippy::too_many_arguments)]
     async fn reply_still_direct(
         &self,
         registration: &Registration,
-        token: &Secret,
+        token: &mut Secret,
+        registration_renewed: &mut bool,
+        gate_token: &(dyn Fn() -> Result<Secret, OutboundError> + Sync),
         reply_binding: Option<&(crate::relay::store::ReplyRoute, bool)>,
         endpoint: Option<&Endpoint>,
     ) -> bool {
         let (Some((route, _)), Some(endpoint)) = (reply_binding, endpoint) else {
             return true;
         };
-        match route.binding(endpoint) {
-            crate::relay::store::ReplyBinding::DirectCandidate { peer_id, channel } => {
-                self.core
-                    .pair_conversation_checked(registration, token, &peer_id, Some(&channel))
-                    .await
-                    .0
-                    == crate::relay::spawn::drive::PairConversation::Private
-            }
+        let Some(current) = self.core.reply_route(&registration.name, &route.message_id) else {
+            return false;
+        };
+        match current.binding(endpoint) {
+            crate::relay::store::ReplyBinding::DirectCandidate { peer_id, channel } => matches!(
+                self.session_pair_conversation(
+                    registration,
+                    token,
+                    registration_renewed,
+                    gate_token,
+                    &peer_id,
+                    &channel,
+                )
+                .await,
+                Ok(crate::relay::spawn::drive::PairConversation::Private)
+            ),
             _ => false,
         }
+    }
+
+    /// Whether the conversation of a direct reply parent (`peer_id` in
+    /// `channel`) is private to this session and the recipient, asked of
+    /// this session's sender and its earlier identities at the same
+    /// Relaycast and workspace. A refused sender token is renewed at most
+    /// once per /send (`registration_renewed`), under the renewal lock the
+    /// caller holds.
+    async fn session_pair_conversation(
+        &self,
+        registration: &Registration,
+        token: &mut Secret,
+        registration_renewed: &mut bool,
+        gate_token: &(dyn Fn() -> Result<Secret, OutboundError> + Sync),
+        peer_id: &String,
+        channel: &String,
+    ) -> Result<crate::relay::spawn::drive::PairConversation, OutboundError> {
+        use crate::relay::spawn::drive::PairConversation;
+        // A DM parent may be in a group, or a 1:1 a third
+        // agent joined: confirm before anything is sent. The
+        // parent may have reached any of this session's
+        // agents (a renamed session keeps its earlier ones),
+        // so each is asked about that one conversation. Only
+        // agents at this send's own Relaycast and workspace
+        // count: conversation and agent ids mean nothing
+        // across servers, so another origin's answer is never
+        // permission to send here.
+        let identities: Vec<(Registration, Secret)> =
+            std::iter::once((registration.clone(), token.clone()))
+                .chain(
+                    self.core
+                        .store
+                        .read(|s| s.credentials())
+                        .into_iter()
+                        .filter(|(other, _)| {
+                            other.target == registration.target
+                                && other.agent_id != registration.agent_id
+                                && other.base_url == registration.base_url
+                                && other.workspace_key == registration.workspace_key
+                        }),
+                )
+                .collect();
+        let mut identities = identities;
+        let mut seen = PairConversation::Unknown;
+        for attempt in 0..2 {
+            seen = PairConversation::Unknown;
+            // Identities whose token relaygate refused.
+            let mut refused: Vec<usize> = Vec::new();
+            for (index, (identity, secret)) in identities.iter().enumerate() {
+                let (answer, unauthenticated) = self
+                    .core
+                    .pair_conversation_checked(identity, secret, peer_id, Some(channel))
+                    .await;
+                if unauthenticated {
+                    refused.push(index);
+                }
+                match answer {
+                    PairConversation::Private => {
+                        seen = PairConversation::Private;
+                        break;
+                    }
+                    PairConversation::Shared => {
+                        seen = PairConversation::Shared;
+                        break;
+                    }
+                    other => {
+                        if seen == PairConversation::Unknown {
+                            seen = other;
+                        }
+                    }
+                }
+            }
+            // A gate agent's token may have expired or been
+            // replaced: renew each refused one once and ask
+            // again before refusing. Only relaygate refusing a
+            // token is renewed; an outage stays a refusal.
+            if seen == PairConversation::Private
+                || seen == PairConversation::Shared
+                || attempt > 0
+                || refused.is_empty()
+            {
+                break;
+            }
+            let mut renewed = false;
+            for index in refused {
+                if index == 0 {
+                    // This session's sender, under the lock
+                    // already held.
+                    if registration.gate.is_some()
+                        && !*registration_renewed
+                        && self
+                            .core
+                            .renew_gate_locked(&registration.name, Some(&*token))
+                            .await
+                            == crate::relay::agents::Renewal::Renewed
+                    {
+                        *registration_renewed = true;
+                        *token = gate_token()?;
+                        identities[0].1 = token.clone();
+                        renewed = true;
+                    }
+                    continue;
+                }
+                // An earlier identity of the session: its own
+                // lock, taken only if free, so two sends never
+                // wait on each other's locks. A busy lock
+                // leaves the refusal standing.
+                let (other, stale) = identities[index].clone();
+                if other.gate.is_none() {
+                    continue;
+                }
+                let Ok(_other_renewal) = self.core.gate_locks.get(&other.name).try_lock_owned()
+                else {
+                    continue;
+                };
+                if self.core.renew_gate_locked(&other.name, Some(&stale)).await
+                    != crate::relay::agents::Renewal::Renewed
+                {
+                    continue;
+                }
+                if let Some(current) = self
+                    .core
+                    .store
+                    .read(|s| s.credential_named(&other.name))
+                    .filter(|(current, _)| {
+                        current.agent_id == other.agent_id
+                            && current.target == other.target
+                            && current.base_url == other.base_url
+                            && current.workspace_key == other.workspace_key
+                    })
+                {
+                    identities[index] = current;
+                    renewed = true;
+                }
+            }
+            if renewed {
+                continue;
+            }
+            break;
+        }
+        Ok(seen)
     }
 
     /// Whether `key` may name a protected operation already journaled for
     /// `registration` (a hint before the actor lock; admission decides). An
     /// unreadable journal may hold it.
-    fn journaled_key(&self, registration: &Registration, key: Option<&str>) -> bool {
+    /// The journal lookup runs off the async runtime (a stalled filesystem
+    /// must not hold a worker); a lookup that cannot finish may hold it.
+    async fn journaled_key(&self, registration: &Registration, key: Option<&str>) -> bool {
         let (Some(key), Some(dir)) = (key, self.core.store.path().parent().map(Path::to_path_buf))
         else {
             return false;
@@ -773,9 +936,14 @@ impl Outbound {
         if FORCED_ABSENT_HINTS.lock().unwrap().iter().any(|k| k == key) {
             return false;
         }
-        crate::relay::op_sender::journal::Outbox::new(&dir)
-            .has_entry(&registration.agent_id, key)
-            .unwrap_or(true)
+        let (agent, key) = (registration.agent_id.clone(), key.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::relay::op_sender::journal::Outbox::new(&dir)
+                .has_entry(&agent, &key)
+                .unwrap_or(true)
+        })
+        .await
+        .unwrap_or(true)
     }
 
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
@@ -1592,7 +1760,10 @@ impl Outbound {
                     // recovered (its saved answer or original outcome; never
                     // a new send), which needs no route. Confirmed under the
                     // actor lock at admission.
-                    None if self.journaled_key(&registration, idempotency_key.as_deref()) => {
+                    None if self
+                        .journaled_key(&registration, idempotency_key.as_deref())
+                        .await =>
+                    {
                         recovery_only = true;
                         Some((
                             parent.to_string(),
@@ -1682,7 +1853,8 @@ impl Outbound {
         if !recovery_only {
             if let (Some((parent, _)), true) = (
                 &reply_to,
-                self.journaled_key(&registration, idempotency_key.as_deref()),
+                self.journaled_key(&registration, idempotency_key.as_deref())
+                    .await,
             ) {
                 let (op, _, journaled) = self
                     .admit_op_sender_renewable(
@@ -1750,132 +1922,16 @@ impl Outbound {
                     ReplyBinding::Thread => false,
                     ReplyBinding::DirectCandidate { peer_id, channel } => {
                         use crate::relay::spawn::drive::PairConversation;
-                        // A DM parent may be in a group, or a 1:1 a third
-                        // agent joined: confirm before anything is sent. The
-                        // parent may have reached any of this session's
-                        // agents (a renamed session keeps its earlier ones),
-                        // so each is asked about that one conversation. Only
-                        // agents at this send's own Relaycast and workspace
-                        // count: conversation and agent ids mean nothing
-                        // across servers, so another origin's answer is never
-                        // permission to send here.
-                        let identities: Vec<(Registration, Secret)> = std::iter::once((
-                            registration.clone(),
-                            token.clone(),
-                        ))
-                        .chain(self.core.store.read(|s| s.credentials()).into_iter().filter(
-                            |(other, _)| {
-                                other.target == registration.target
-                                    && other.agent_id != registration.agent_id
-                                    && other.base_url == registration.base_url
-                                    && other.workspace_key == registration.workspace_key
-                            },
-                        ))
-                        .collect();
-                        let mut identities = identities;
-                        let mut seen = PairConversation::Unknown;
-                        for attempt in 0..2 {
-                            seen = PairConversation::Unknown;
-                            // Identities whose token relaygate refused.
-                            let mut refused: Vec<usize> = Vec::new();
-                            for (index, (identity, secret)) in identities.iter().enumerate() {
-                                let (answer, unauthenticated) = self
-                                    .core
-                                    .pair_conversation_checked(
-                                        identity,
-                                        secret,
-                                        &peer_id,
-                                        Some(&channel),
-                                    )
-                                    .await;
-                                if unauthenticated {
-                                    refused.push(index);
-                                }
-                                match answer {
-                                    PairConversation::Private => {
-                                        seen = PairConversation::Private;
-                                        break;
-                                    }
-                                    PairConversation::Shared => {
-                                        seen = PairConversation::Shared;
-                                        break;
-                                    }
-                                    other => {
-                                        if seen == PairConversation::Unknown {
-                                            seen = other;
-                                        }
-                                    }
-                                }
-                            }
-                            // A gate agent's token may have expired or been
-                            // replaced: renew each refused one once and ask
-                            // again before refusing. Only relaygate refusing a
-                            // token is renewed; an outage stays a refusal.
-                            if seen == PairConversation::Private
-                                || seen == PairConversation::Shared
-                                || attempt > 0
-                                || refused.is_empty()
-                            {
-                                break;
-                            }
-                            let mut renewed = false;
-                            for index in refused {
-                                if index == 0 {
-                                    // This session's sender, under the lock
-                                    // already held.
-                                    if registration.gate.is_some()
-                                        && !registration_renewed
-                                        && self
-                                            .core
-                                            .renew_gate_locked(&registration.name, Some(&token))
-                                            .await
-                                            == crate::relay::agents::Renewal::Renewed
-                                    {
-                                        registration_renewed = true;
-                                        token = gate_token()?;
-                                        identities[0].1 = token.clone();
-                                        renewed = true;
-                                    }
-                                    continue;
-                                }
-                                // An earlier identity of the session: its own
-                                // lock, taken only if free, so two sends never
-                                // wait on each other's locks. A busy lock
-                                // leaves the refusal standing.
-                                let (other, stale) = identities[index].clone();
-                                if other.gate.is_none() {
-                                    continue;
-                                }
-                                let Ok(_other_renewal) =
-                                    self.core.gate_locks.get(&other.name).try_lock_owned()
-                                else {
-                                    continue;
-                                };
-                                if self.core.renew_gate_locked(&other.name, Some(&stale)).await
-                                    != crate::relay::agents::Renewal::Renewed
-                                {
-                                    continue;
-                                }
-                                if let Some(current) = self
-                                    .core
-                                    .store
-                                    .read(|s| s.credential_named(&other.name))
-                                    .filter(|(current, _)| {
-                                        current.agent_id == other.agent_id
-                                            && current.target == other.target
-                                            && current.base_url == other.base_url
-                                            && current.workspace_key == other.workspace_key
-                                    })
-                                {
-                                    identities[index] = current;
-                                    renewed = true;
-                                }
-                            }
-                            if renewed {
-                                continue;
-                            }
-                            break;
-                        }
+                        let seen = self
+                            .session_pair_conversation(
+                                &registration,
+                                &mut token,
+                                &mut registration_renewed,
+                                &gate_token,
+                                &peer_id,
+                                &channel,
+                            )
+                            .await?;
                         match seen {
                             PairConversation::Private => true,
                             PairConversation::Shared => {
@@ -2008,25 +2064,52 @@ impl Outbound {
                     token = gate_token()?;
                     // Admitted again only while a reply's parent conversation
                     // is still confirmed private with the renewed credential.
-                    // Otherwise the key may name an earlier attempt: in doubt,
-                    // and a same-key retry runs every check again.
+                    // Otherwise only an operation already journaled under the
+                    // key may be answered, by its original outcome alone,
+                    // decided under the actor lock; with none, in doubt, and
+                    // a same-key retry runs every check again.
                     if !self
                         .reply_still_direct(
                             &registration,
-                            &token,
+                            &mut token,
+                            &mut registration_renewed,
+                            &gate_token,
                             reply_binding.as_ref(),
                             endpoint.as_ref(),
                         )
                         .await
                     {
-                        return Err(op_send_error(
-                            crate::relay::op_sender::http::SendError::InDoubt,
-                            true,
-                        ));
+                        let in_doubt = || {
+                            op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
+                        };
+                        let (op, _, _) = self
+                            .admit_op_sender_renewable(
+                                &registration,
+                                &token,
+                                None,
+                                endpoint.as_ref(),
+                                reply_to.as_deref(),
+                                text,
+                                false,
+                                false,
+                                false,
+                                idempotency_key.as_deref(),
+                                Admit::Recover,
+                                &renewals,
+                                false,
+                            )
+                            .await
+                            .map_err(|_| in_doubt())?;
+                        let Some(op) = op else {
+                            return Err(in_doubt());
+                        };
+                        recovery_only = true;
+                        (Some(op), None)
+                    } else {
+                        let (op, admission, _) =
+                            admit(token.clone()).await.map_err(|(error, _)| error)?;
+                        (op, admission)
                     }
-                    let (op, admission, _) =
-                        admit(token.clone()).await.map_err(|(error, _)| error)?;
-                    (op, admission)
                 }
                 Err((error, _)) => return Err(error),
             },
@@ -2132,10 +2215,11 @@ impl Outbound {
                 let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| {
                     let renewals = renewals.clone();
                     let core = self.core.clone();
-                    let (name, endpoint, reply_to) = (
+                    let (name, endpoint, reply_to, owner) = (
                         registration.name.clone(),
                         endpoint.clone(),
                         reply_to.clone(),
+                        idempotency_key.clone().unwrap_or_default(),
                     );
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -2150,8 +2234,16 @@ impl Outbound {
                                         endpoint,
                                         reply_to.as_deref(),
                                         Some(target.as_str()),
+                                        &owner,
                                     )
-                                    .map_err(|_| SendError::ClaimNotSaved),
+                                    .map_err(|error| match error {
+                                        crate::relay::delivery::TargetClaimError::Taken => {
+                                            SendError::AnswerTaken
+                                        }
+                                        crate::relay::delivery::TargetClaimError::NotSaved => {
+                                            SendError::ClaimNotSaved
+                                        }
+                                    }),
                                 _ => Ok(()),
                             })
                         })
@@ -2194,7 +2286,9 @@ impl Outbound {
                     let still_direct = self
                         .reply_still_direct(
                             registration,
-                            &token,
+                            &mut token,
+                            &mut registration_renewed,
+                            &gate_token,
                             reply_binding.as_ref(),
                             endpoint.as_ref(),
                         )

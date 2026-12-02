@@ -134,7 +134,16 @@ pub struct FakeSessions(
     /// How long identifying a caller takes (a slow kernel or blocking-pool
     /// wait).
     pub Mutex<Duration>,
+    /// Holds the next caller identification once it has begun (one-shot).
+    pub Mutex<Option<CallerGate>>,
 );
+
+/// A caller identification held: `entered` when it begins, waiting (at
+/// most 30 s) for `resume`.
+pub struct CallerGate {
+    pub entered: std::sync::mpsc::Sender<()>,
+    pub resume: std::sync::mpsc::Receiver<()>,
+}
 
 pub struct CopilotReceiptGate {
     pub entered: std::sync::mpsc::Sender<()>,
@@ -153,6 +162,7 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -268,6 +278,11 @@ impl SessionDirectory for FakeSessions {
     }
 
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        let gate = self.16.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.resume.recv_timeout(Duration::from_secs(30));
+        }
         let delay = *self.15.lock().unwrap();
         if !delay.is_zero() {
             std::thread::sleep(delay);
