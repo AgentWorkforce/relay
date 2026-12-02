@@ -2867,6 +2867,157 @@ fn foreground_events(events: &[Value]) -> usize {
         .count()
 }
 
+/// Compare independent successful HTTP events with the committed operation
+/// claims and sender rows. Iterating claims alone cannot detect an omitted
+/// claim whose message row was also omitted from the sidecar's projection.
+fn validate_committed_sends(state: &Value) -> Result<(), &'static str> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let events = state["events"].as_array().ok_or("missing events")?;
+    let mut observed_keys = BTreeSet::new();
+    let mut successful = BTreeMap::new();
+    for event in events.iter().filter(|event| is_send(event)) {
+        let key = event["request_key"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .ok_or("send without request key")?;
+        observed_keys.insert(key);
+        let status = event["status"].as_u64().ok_or("send without status")?;
+        if (200..300).contains(&status) {
+            let id = event["message_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("success without message id")?;
+            if successful.insert(key, id).is_some() {
+                return Err("duplicate successful operation key");
+            }
+        }
+    }
+    let claims = state["committed"]["claims"]
+        .as_array()
+        .ok_or("missing committed claims")?;
+    let mut claim_keys = BTreeSet::new();
+    let mut committed = BTreeMap::new();
+    for claim in claims {
+        let key = claim["request_key"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .ok_or("claim without request key")?;
+        if !claim_keys.insert(key) {
+            return Err("duplicate committed claim key");
+        }
+        let ids = claim["message_ids"].as_array().ok_or("missing claim ids")?;
+        if ids.len() > 1 {
+            return Err("multiple messages for one claim");
+        }
+        if let Some(id) = ids.first() {
+            let id = id
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("invalid committed message id")?;
+            committed.insert(key, id);
+        }
+    }
+    if claim_keys != observed_keys {
+        return Err("committed operation keys do not match observed sends");
+    }
+    if committed != successful {
+        return Err("committed claims do not match successful key and message id map");
+    }
+    let expected: BTreeSet<_> = successful.values().copied().collect();
+    if expected.len() != successful.len() {
+        return Err("one message belongs to multiple operations");
+    }
+    let rows = state["committed"]["sender_message_ids"]
+        .as_array()
+        .ok_or("missing committed sender rows")?;
+    let mut actual = BTreeSet::new();
+    for row in rows {
+        let id = row.as_str().ok_or("invalid sender message id")?;
+        if !actual.insert(id) {
+            return Err("duplicate sender row");
+        }
+    }
+    if actual != expected {
+        return Err("sender rows do not match successful operation messages");
+    }
+    Ok(())
+}
+
+fn committed_audit_fixture() -> Value {
+    json!({
+        "events": [
+            {"method":"POST","path":"/v1/dm","status":201,"request_key":"dm","message_id":"sent-dm"},
+            {"method":"POST","path":"/v1/messages/parent/replies","status":201,"request_key":"reply","message_id":"sent-reply"},
+            {"method":"POST","path":"/v1/dm","status":503,"request_key":"pending","message_id":null}
+        ],
+        "committed": {
+            "claims": [
+                {"request_key":"dm","message_ids":["sent-dm"]},
+                {"request_key":"reply","message_ids":["sent-reply"]},
+                {"request_key":"pending","message_ids":[]}
+            ],
+            "sender_message_ids":["sent-dm","sent-reply"]
+        }
+    })
+}
+
+#[test]
+fn committed_send_audit_requires_every_successful_key_and_message_id() {
+    let valid = committed_audit_fixture();
+    assert_eq!(validate_committed_sends(&valid), Ok(()));
+    let mut omitted = valid.clone();
+    omitted["committed"]["claims"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    omitted["committed"]["sender_message_ids"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    assert_eq!(omitted["events"], valid["events"], "receipts preserved");
+    assert_eq!(
+        validate_committed_sends(&omitted),
+        Err("committed operation keys do not match observed sends")
+    );
+    let mut wrong_id = valid;
+    wrong_id["committed"]["claims"][1]["message_ids"][0] = json!("other");
+    wrong_id["committed"]["sender_message_ids"][1] = json!("other");
+    assert_eq!(
+        validate_committed_sends(&wrong_id),
+        Err("committed claims do not match successful key and message id map")
+    );
+}
+
+#[test]
+fn committed_send_audit_rejects_duplicate_claim_keys_and_sender_rows() {
+    let valid = committed_audit_fixture();
+    let mut duplicate = valid.clone();
+    let claim = duplicate["committed"]["claims"][1].clone();
+    duplicate["committed"]["claims"]
+        .as_array_mut()
+        .unwrap()
+        .push(claim);
+    assert_eq!(
+        validate_committed_sends(&duplicate),
+        Err("duplicate committed claim key")
+    );
+    let mut rows = valid.clone();
+    rows["committed"]["sender_message_ids"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("sent-reply"));
+    assert_eq!(validate_committed_sends(&rows), Err("duplicate sender row"));
+    let mut extra = valid;
+    extra["committed"]["sender_message_ids"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("unclaimed"));
+    assert_eq!(
+        validate_committed_sends(&extra),
+        Err("sender rows do not match successful operation messages")
+    );
+}
+
 fn sends_for<'a>(events: &'a [Value], key: &str) -> Vec<&'a Value> {
     events
         .iter()
@@ -3449,43 +3600,35 @@ async fn actual_gate_engine_external_bridge() {
             "one acceptance per operation"
         );
     }
-    // Read actual committed SQLite rows through the sidecar, rather than
-    // treating successful HTTP responses as distinct committed messages.
-    let claims = final_state["committed"]["claims"]
-        .as_array()
-        .expect("committed claims");
-    let rows = final_state["committed"]["sender_message_ids"]
-        .as_array()
-        .expect("committed sender messages");
-    let mut expected = std::collections::BTreeSet::new();
-    for claim in claims {
-        let key = claim["request_key"].as_str().expect("claim key");
-        let ids = claim["message_ids"].as_array().expect("claim messages");
-        assert!(ids.len() <= 1, "one committed message per operation");
-        for id in ids {
-            let id = id.as_str().expect("committed message id");
-            assert!(
-                expected.insert(id),
-                "one operation owns each committed message"
-            );
-            for event in sends_for(&all, key).iter().filter(|e| {
-                e["status"]
-                    .as_u64()
-                    .is_some_and(|s| (200..300).contains(&s))
-            }) {
-                assert_eq!(event["message_id"].as_str(), Some(id));
-            }
-        }
-        assert_eq!(ids.len(), usize::from(accepted(&sends_for(&all, key)) > 0));
-    }
-    let actual: std::collections::BTreeSet<&str> = rows
-        .iter()
-        .map(|r| r.as_str().expect("message id"))
-        .collect();
-    assert_eq!(actual.len(), rows.len());
+    // Exact equality in both directions: a successful reply cannot disappear
+    // from the claim and sender-row projections together and still pass.
+    validate_committed_sends(&final_state).expect("exact successful/committed operation map");
+    let reply_id = sends_for(&all, "bridge-reply")
+        .into_iter()
+        .find(|event| {
+            event["status"]
+                .as_u64()
+                .is_some_and(|s| (200..300).contains(&s))
+        })
+        .and_then(|event| event["message_id"].as_str())
+        .expect("the actual accepted reply");
+    let mut omitted_reply = final_state.clone();
+    omitted_reply["committed"]["claims"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|claim| claim["request_key"] != "bridge-reply");
+    omitted_reply["committed"]["sender_message_ids"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|id| id.as_str() != Some(reply_id));
+    assert!(
+        omitted_reply["events"] == final_state["events"],
+        "receipts preserved"
+    );
     assert_eq!(
-        actual, expected,
-        "no extra committed sender messages outside the operation claims"
+        validate_committed_sends(&omitted_reply),
+        Err("committed operation keys do not match observed sends"),
+        "omitting both the actual reply claim and row must fail the audit"
     );
     assert!(
         h.fake.calls("POST", "/v1/dm").is_empty(),
