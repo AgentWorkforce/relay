@@ -648,9 +648,9 @@ pub enum TargetClaim {
     Owned,
     /// Already claimed by another producer: that answer was given.
     Taken,
-    /// The answer this operation fixed is no longer remembered (pruned, or
-    /// it can no longer be written): whether another producer gave it is
-    /// unknown, so the operation may only learn its original outcome.
+    /// The fixed answer or its claim ownership is no longer known (pruned,
+    /// omitted by a legacy writer, or no longer writable): the operation
+    /// may only learn its original outcome.
     Gone,
 }
 

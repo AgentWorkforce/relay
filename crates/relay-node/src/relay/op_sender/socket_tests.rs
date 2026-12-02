@@ -4396,6 +4396,102 @@ async fn a_lost_reply_with_legacy_owner_omission_recovers_without_a_second_send(
     h.stop().await;
 }
 
+#[tokio::test]
+async fn a_pruned_pending_reply_recovers_after_a_legitimate_followup_claims_its_parent() {
+    use crate::relay::store::{Destination, Reply};
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    h.core
+        .store
+        .update(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+            record_private_dm_route(s, &agent, "900");
+        })
+        .unwrap();
+    seed_unclaimed(&h, &agent, "900");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("before-prune".into());
+        g.outcome_down = true;
+    }
+    let first = json!({"to":"alice","text":"original pending reply","reply_to":"900"});
+    assert_eq!(
+        code(socket_send(&h, first.clone(), "before-prune").await),
+        (504, "send_in_doubt".into())
+    );
+    let original = model
+        .state
+        .lock()
+        .unwrap()
+        .accepted
+        .get("before-prune")
+        .cloned()
+        .unwrap();
+    h.core
+        .store
+        .update(|s| {
+            for n in 0..crate::relay::store::REMEMBERED_REPLIES {
+                s.replies.get_or_insert_with(Vec::new).push(Reply {
+                    agent_id: agent.clone(),
+                    message_id: format!("retained-{n}"),
+                    destination: Destination::thread("other"),
+                    claimed: Some(true),
+                    sender_name: Some("bob".into()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                });
+            }
+            s.prune_replies();
+        })
+        .unwrap();
+    assert!(h
+        .core
+        .store
+        .read(|s| s.replies.iter().flatten().all(|r| r.message_id != "900")));
+    assert!(h.core.store.read(|s| s
+        .reply_claims
+        .iter()
+        .flatten()
+        .all(|c| c.message_id != "900")));
+    let followup = socket_send(
+        &h,
+        json!({"to":"alice","text":"legitimate manual followup","reply_to":"900"}),
+        "after-prune",
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        followup["message_id"],
+        original.as_str(),
+        "manual followup remains permitted"
+    );
+    assert!(h.core.store.read(|s| s
+        .reply_claims
+        .iter()
+        .flatten()
+        .any(|c| c.message_id == "900" && c.owner == "after-prune")));
+    let before = requests(&seen, "/v1/messages/900/replies", Some("before-prune")).len();
+    // A current foreign owner must not turn unavailable original outcome
+    // into a terminal claim that the original never sent.
+    assert_eq!(
+        code(socket_send(&h, first.clone(), "before-prune").await),
+        (504, "send_in_doubt".into())
+    );
+    model.state.lock().unwrap().outcome_down = false;
+    let recovered = socket_send(&h, first, "before-prune").await.unwrap();
+    assert_eq!(recovered["message_id"], original.as_str());
+    assert_eq!(
+        requests(&seen, "/v1/messages/900/replies", Some("before-prune")).len(),
+        before,
+        "original A is never POSTed again"
+    );
+    h.stop().await;
+}
+
 // MARK: Independent review 6142834858 (CORED3 at d3a17f6)
 
 // CORED3-1: an operation whose fixed answer the automatic reply gave is

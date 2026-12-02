@@ -55,6 +55,10 @@ pub struct Entry {
     /// entry made without one: nothing is claimed for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     answer: Option<AnswerPlan>,
+    /// Durable pre-HTTP witness. Only explicit false proves this operation
+    /// never dispatched. Missing on older entries means unknown, not false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    may_have_sent: Option<bool>,
     #[serde(flatten)]
     status: Status,
 }
@@ -373,6 +377,7 @@ impl Outbox {
                     incarnation_header: frozen.incarnation_header.clone(),
                     proof_header: frozen.proof_header.clone(),
                     answer,
+                    may_have_sent: Some(false),
                     status: Status::Pending,
                 };
                 // Durable before the first network call.
@@ -451,20 +456,29 @@ impl Outbox {
         }
         let result = if still_bound {
             match before_send() {
-                Ok(()) => frozen.send(client),
-                // Another producer gave the answer this operation fixed.
-                // Every attempt claims before it sends, so none of this
-                // operation was sent: recorded below, so it never sends
-                // later, even once that answer's record is pruned.
-                Err(SendError::AnswerTaken) => Err(SendError::AnswerTaken),
-                // Its fixed answer is no longer remembered: only the
-                // original outcome may answer it (never a send). No accepted
-                // original stays in doubt, never "unsent".
-                Err(SendError::AnswerUnknown) => match frozen.outcome(client) {
-                    Ok(receipt) => Ok(receipt),
-                    Err(SendError::NotAccepted) => Err(SendError::InDoubt),
-                    Err(other) => Err(other),
-                },
+                Ok(()) => {
+                    // Persist possible dispatch BEFORE HTTP. A crash or lost
+                    // answer must never turn this operation into "unsent".
+                    if entry.may_have_sent != Some(true) {
+                        entry.may_have_sent = Some(true);
+                        self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
+                    }
+                    frozen.send(client)
+                }
+                // A current foreign owner proves nothing about a prior send
+                // after retention erased this operation's old ownership.
+                // Only our durable never-dispatched witness permits a
+                // terminal unsent verdict. Legacy entries are uncertain.
+                Err(SendError::AnswerTaken) if entry.may_have_sent == Some(false) => {
+                    Err(SendError::AnswerTaken)
+                }
+                Err(SendError::AnswerTaken | SendError::AnswerUnknown) => {
+                    match frozen.outcome(client) {
+                        Ok(receipt) => Ok(receipt),
+                        Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                        Err(other) => Err(other),
+                    }
+                }
                 Err(other) => return Err(other),
             }
         } else {
@@ -666,6 +680,75 @@ mod tests {
             prepare("deleted"),
             Prepared::Done(Err(SendError::OriginalUnavailable))
         ));
+        let legacy = prepare("legacy-foreign");
+        if let Prepared::Ready {
+            file, mut entry, ..
+        } = legacy
+        {
+            entry.may_have_sent = None;
+            outbox.save(&file, &entry).unwrap();
+        } else {
+            panic!("fresh pending operation");
+        }
+        for mode in [0, 1] {
+            outcome.store(mode, SeqCst);
+            assert_eq!(
+                outbox.dispatch_with(prepare("legacy-foreign"), &client, &mut || Err(
+                    SendError::AnswerTaken
+                )),
+                Err(SendError::InDoubt)
+            );
+            assert!(matches!(prepare("legacy-foreign"), Prepared::Ready { .. }));
+        }
+        outcome.store(2, SeqCst);
+        assert_eq!(
+            outbox
+                .dispatch_with(prepare("legacy-foreign"), &client, &mut || Err(
+                    SendError::AnswerTaken
+                ))
+                .unwrap()
+                .message_id,
+            "77"
+        );
+        assert_eq!(
+            outbox.dispatch_with(prepare("never-dispatched"), &client, &mut || Err(
+                SendError::AnswerTaken
+            )),
+            Err(SendError::AnswerTaken)
+        );
+        assert!(matches!(
+            prepare("never-dispatched"),
+            Prepared::Done(Err(SendError::AnswerTaken))
+        ));
+    }
+
+    #[test]
+    fn a_failed_pre_http_dispatch_witness_save_sends_nothing() {
+        fn failed(_: &Path) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+        let (url, seen, _) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let prepared = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "dispatch-save",
+                &client,
+                &owner,
+            )
+            .unwrap();
+        let failing = Outbox::with_sync(folder.path(), failed);
+        assert_eq!(failing.dispatch(prepared, &client), Err(SendError::InDoubt));
+        assert!(
+            dm_requests(&seen).is_empty(),
+            "no HTTP before durable dispatch witness"
+        );
     }
 
     #[test]
