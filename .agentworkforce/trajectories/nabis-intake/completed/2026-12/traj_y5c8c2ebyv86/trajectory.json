@@ -1,0 +1,44 @@
+{
+  "id": "traj_y5c8c2ebyv86",
+  "version": 1,
+  "task": {
+    "title": "Build the UC2 synthetic intake Relay demo",
+    "source": {
+      "system": "plain",
+      "id": "T615"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-02T06:54:04.565Z",
+  "completedAt": "2026-12-02T07:00:37.644Z",
+  "agents": [
+    {
+      "name": "nabis-demo-intake",
+      "role": "lead",
+      "joinedAt": "2026-12-02T06:54:04.573Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_kxdfvfoggzt1",
+      "title": "Initial work",
+      "agentName": "nabis-demo-intake",
+      "startedAt": "2026-12-02T06:54:04.573Z",
+      "endedAt": "2026-12-02T07:00:37.644Z",
+      "events": []
+    }
+  ],
+  "retrospective": {
+    "summary": "Built and exercised separate local Relay identities for synthetic UC2 intake. Live Slack verification awaits the approved test channel.",
+    "approach": "Used the checkout SDK against a loopback Relaycast engine and cross-checked sender IDs, recipient inbox acknowledgments and two independent replies to one shared thread.",
+    "confidence": 0.95
+  },
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "7d9ed98b6614598ff347119444ba4bff0f0f92bd",
+    "endRef": "7d9ed98b6614598ff347119444ba4bff0f0f92bd"
+  }
+}

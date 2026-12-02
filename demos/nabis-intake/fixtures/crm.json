@@ -1,0 +1,12 @@
+{
+  "contacts": [
+    {
+      "id": "mock-crm-042",
+      "email": "  Arden@Juniper-Demo.Example  "
+    },
+    {
+      "id": "mock-crm-043",
+      "email": "other@juniper-demo.example"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "type": "event_callback",
+  "event_id": "EvUC2Replay",
+  "event": {
+    "type": "message",
+    "channel": "CDEMOONLY",
+    "ts": "1796191200.000100",
+    "text": "[UC2 SYNTHETIC] intake juniper-001"
+  }
+}
