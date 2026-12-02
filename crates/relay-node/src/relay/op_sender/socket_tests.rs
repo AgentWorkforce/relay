@@ -1030,6 +1030,7 @@ async fn cached_answers_take_no_renewal_and_make_no_request() {
     swap_in_unbound_token(&h, &model, "rg_codex-api_background");
     model.state.lock().unwrap().control_down = true;
     let before = (op_requests(&seen), sender_state(&private, &agent));
+    h.core.store.fail_writes(true);
     let again = socket_send(&h, json!({"to": "alice", "text": "a"}), "accepted")
         .await
         .unwrap();
@@ -1044,6 +1045,11 @@ async fn cached_answers_take_no_renewal_and_make_no_request() {
         before.1,
         "no lifecycle change"
     );
+    assert_eq!(
+        code(socket_send(&h, json!({"to": "alice", "text": "fresh"}), "fresh").await),
+        (503, "save_failed".into())
+    );
+    h.core.store.fail_writes(false);
     h.stop().await;
 }
 
@@ -2010,6 +2016,15 @@ async fn a_recorded_reply_is_recovered_before_destination_checks() {
 // with no second send and no claim. A new key there is still refused.
 #[tokio::test]
 async fn an_in_doubt_reply_whose_destination_now_refuses_recovers_its_original_outcome() {
+    check_changed_destination(false).await;
+}
+
+#[tokio::test]
+async fn a_journaled_reply_rebound_to_a_thread_recovers_its_receipt() {
+    check_changed_destination(true).await;
+}
+
+async fn check_changed_destination(thread: bool) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use support::op_sender_tls as tls;
     let (shared, outcome) = (
@@ -2067,6 +2082,12 @@ async fn an_in_doubt_reply_whose_destination_now_refuses_recovers_its_original_o
     let original = accepted.lock().unwrap().clone().expect("accepted");
     // A third participant joins; the outcome route is back. The answer is
     // unclaimed again, so any claim by the recovery shows.
+    if thread {
+        h.core
+            .store
+            .update(|s| record_route(s, &agent_id, "889", "mention", "ch_general"))
+            .unwrap();
+    }
     shared.store(true, SeqCst);
     outcome.store(true, SeqCst);
     seed_unclaimed(&h, &agent_id, "889");
@@ -2086,7 +2107,15 @@ async fn an_in_doubt_reply_whose_destination_now_refuses_recovers_its_original_o
     // A new send there is checked, and refused.
     assert_eq!(
         code(socket_send(&h, body, "new-key-889").await),
-        (409, "reply_target_not_direct".into())
+        (
+            409,
+            if thread {
+                "sender_proof_unsupported"
+            } else {
+                "reply_target_not_direct"
+            }
+            .into()
+        )
     );
     h.stop().await;
 }
@@ -3951,20 +3980,20 @@ fn an_answer_has_one_claim_owner() {
     let alice = Endpoint::Name("alice".into());
     let base = store.clone();
     assert_eq!(
-        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x"),
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x", false),
         TargetClaim::Claimed
     );
     assert_eq!(
-        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x"),
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x", false),
         TargetClaim::Owned
     );
     assert_eq!(
-        store.claim_socket_reply_target("a", &alice, None, Some("m"), "y"),
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "y", false),
         TargetClaim::Taken
     );
     let mut theirs = base.clone();
     assert_eq!(
-        theirs.claim_socket_reply_target("a", &alice, None, Some("m"), "y"),
+        theirs.claim_socket_reply_target("a", &alice, None, Some("m"), "y", false),
         TargetClaim::Claimed
     );
     let merged = Store::merged(&base, &store, &theirs);
@@ -4253,8 +4282,48 @@ async fn a_recovery_decided_at_admission_binds_nothing() {
 // (none: in doubt), never send.
 #[tokio::test]
 async fn a_fixed_answer_pruned_before_any_retry_never_permits_a_send() {
+    check_pruned_answer(false).await;
+}
+
+#[tokio::test]
+async fn a_frozen_explicit_answer_requires_its_original_row() {
+    check_pruned_answer(true).await;
+}
+
+#[tokio::test]
+async fn an_explicit_reply_can_claim_before_the_automatic_row_is_queued() {
+    let (h, agent, _, seen, _fake) = opted_in_over_https(false, Box::new(|r| {
+        if r.path == "/v1/messages/4502/replies" {
+            Some((201, json!({"ok":true,"data":{"id":"500000000000000079","message":{"id":"500000000000000079"}}}).to_string()))
+        } else {
+            support::op_sender_tls::enrollment(r)
+        }
+    })).await;
+    h.core
+        .store
+        .update(|s| {
+            record_private_dm_route(s, &agent, "4502");
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    let body = json!({"to":"alice","text":"early","reply_to":"4502"});
+    let sent = socket_send(&h, body, "early-answer").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000079");
+    assert_eq!(claim_of(&h, "4502"), Some(true));
+    assert_eq!(
+        requests(&seen, "/v1/messages/4502/replies", Some("early-answer")).len(),
+        1
+    );
+    h.stop().await;
+}
+
+async fn check_pruned_answer(explicit: bool) {
     use crate::relay::delivery::claim_save_failures;
-    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+    let (mut h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(|r| match r.path.as_str() {
             "/v1/dm" => Some((
@@ -4271,7 +4340,24 @@ async fn a_fixed_answer_pruned_before_any_retry_never_permits_a_send() {
     .await;
     seed_unclaimed(&h, &agent_id, "4501");
     let store = h.core.store.path().to_path_buf();
-    let body = json!({"to": "alice", "text": "pruned first"});
+    let mut body = json!({"to": "alice", "text": "pruned first"});
+    let path = if explicit {
+        h.core
+            .store
+            .update(|s| {
+                record_private_dm_route(s, &agent_id, "4501");
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == agent_id)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+            })
+            .unwrap();
+        body["reply_to"] = json!("4501");
+        "/v1/messages/4501/replies"
+    } else {
+        "/v1/dm"
+    };
     claim_save_failures::arm(&store, true);
     assert_eq!(
         code(socket_send(&h, body.clone(), "pruned-first").await),
@@ -4304,6 +4390,10 @@ async fn a_fixed_answer_pruned_before_any_retry_never_permits_a_send() {
             s.prune_replies();
         })
         .unwrap();
+    if explicit {
+        h.restart_after(|_| {}).await;
+        assert!(h.core.reply_route("codex-api", "4501").is_some());
+    }
     assert!(h
         .core
         .store
@@ -4313,7 +4403,7 @@ async fn a_fixed_answer_pruned_before_any_retry_never_permits_a_send() {
         (504, "send_in_doubt".into())
     );
     assert!(
-        requests(&seen, "/v1/dm", Some("pruned-first")).is_empty(),
+        requests(&seen, path, Some("pruned-first")).is_empty(),
         "never sent"
     );
     h.stop().await;

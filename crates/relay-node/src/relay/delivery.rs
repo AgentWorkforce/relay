@@ -1310,13 +1310,26 @@ impl Core {
         agent: &str,
         endpoint: &Endpoint,
         reply_to: Option<&str>,
-    ) -> Result<Option<String>, crate::relay::store::StoreError> {
+    ) -> Result<crate::relay::op_sender::journal::AnswerPlan, crate::relay::store::StoreError> {
+        use crate::relay::op_sender::journal::AnswerPlan;
         let Some((registration, _)) = self.agent_credential(agent) else {
-            return Ok(None);
+            return Ok(AnswerPlan {
+                target: None,
+                pre_queue: false,
+            });
         };
         self.store.update_current(|store| {
             let owner = store.reply_owner(&registration).agent_id.clone();
-            store.socket_reply_target(&owner, endpoint, reply_to)
+            let target = store.socket_reply_target(&owner, endpoint, reply_to);
+            let pre_queue = reply_to.is_some_and(|parent| {
+                target.as_deref() == Some(parent)
+                    && !store
+                        .replies
+                        .iter()
+                        .flatten()
+                        .any(|row| row.agent_id == owner && row.message_id == parent)
+            });
+            AnswerPlan { target, pre_queue }
         })
     }
 
@@ -1333,6 +1346,7 @@ impl Core {
         reply_to: Option<&str>,
         target: Option<&str>,
         owner: &str,
+        pre_queue: bool,
     ) -> Result<(), TargetClaimError> {
         use crate::relay::store::TargetClaim;
         let Some((registration, _)) = self.agent_credential(agent) else {
@@ -1347,7 +1361,8 @@ impl Core {
             .store
             .update_current(|store| {
                 let agent = store.reply_owner(&registration).agent_id.clone();
-                store.claim_socket_reply_target(&agent, endpoint, reply_to, target, owner)
+                store
+                    .claim_socket_reply_target(&agent, endpoint, reply_to, target, owner, pre_queue)
             })
             .map_err(|_| TargetClaimError::NotSaved)?;
         match claim {

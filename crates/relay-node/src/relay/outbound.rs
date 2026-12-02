@@ -629,7 +629,7 @@ impl Outbound {
         // A reply whose parent is not a verified private conversation with
         // the recipient (a channel mention or thread reply) is a channel-thread
         // reply: unsupported, like an explicit channel.
-        let unsupported = channel.is_some() || files || owner_approval || non_direct_reply;
+        let unsupported = channel.is_some() || files || owner_approval;
         // Only a send that may go out binds a renewed bearer.
         let gate = registration.gate.is_some() && mode == Admit::New;
         let (agent, base, bearer, text, key) = (
@@ -668,6 +668,7 @@ impl Outbound {
             // may send. A route pruned, replaced or rebound meanwhile permits
             // only the original operation's recovery, never a send.
             let mode = match (mode, &answer_parent) {
+                (Admit::New, Some(_)) if non_direct_reply && admission.journaled => Admit::Recover,
                 (Admit::New, Some(parent)) => {
                     let current = core.reply_route(&name, parent);
                     if current.is_some() && current == verified_route {
@@ -688,7 +689,7 @@ impl Outbound {
                     _ => Err(plain(not_delivered())),
                 };
             }
-            if unsupported {
+            if unsupported || (non_direct_reply && mode != Admit::Recover) {
                 return Err(plain(OutboundError::new(
                     409,
                     "sender_proof_unsupported",
@@ -716,18 +717,14 @@ impl Outbound {
             let journaled = admission.journaled;
             // A new operation fixes the automatic answer it will claim.
             let mut admission = admission;
-            admission.answer = Some(crate::relay::op_sender::journal::AnswerPlan {
-                // Read under the exclusive actor lock: a concurrent send by
-                // this actor has claimed (or not) before this is read.
-                target: match (&answer_endpoint, fixes_answer) {
+            if !journaled {
+                admission.answer = Some(match (&answer_endpoint, fixes_answer) {
                     (Some(endpoint), true) => core
                         .socket_reply_target(&name, endpoint, answer_parent.as_deref())
-                        .map_err(|_| {
-                            plain(op_send_error(SendError::Storage, journaled))
-                        })?,
-                    _ => None,
-                },
-            });
+                        .map_err(|_| plain(op_send_error(SendError::Storage, false)))?,
+                    _ => crate::relay::op_sender::journal::AnswerPlan { target: None, pre_queue: false },
+                });
+            }
             let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key, gate)
                 .map_err(|error| {
                     let refused = matches!(error, SendError::Refused(Refusal::Unauthorized));
@@ -2282,17 +2279,18 @@ impl Outbound {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let _renewals = renewals;
-                            let target = op.answer_target();
+                            let plan = op.answer_plan();
                             // Only an answer fixed as eligible is claimed: a
                             // plan with none touches no claim state.
-                            op.dispatch_with(&mut || match (&endpoint, &target) {
-                                (Some(endpoint), Some(Some(target))) => core
+                            op.dispatch_with(&mut || match (&endpoint, plan.as_ref()) {
+                                (Some(endpoint), Some(plan)) if plan.target.is_some() => core
                                     .claim_socket_reply_target(
                                         &name,
                                         endpoint,
                                         reply_to.as_deref(),
-                                        Some(target.as_str()),
+                                        plan.target.as_deref(),
                                         &owner,
+                                        plan.pre_queue,
                                     )
                                     .map_err(|error| match error {
                                         crate::relay::delivery::TargetClaimError::Taken => {

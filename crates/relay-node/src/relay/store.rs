@@ -2042,6 +2042,7 @@ impl Store {
         reply_to: Option<&str>,
         target: Option<&str>,
         owner: &str,
+        pre_queue: bool,
     ) -> TargetClaim {
         let Some(target) = target else {
             return TargetClaim::Nothing;
@@ -2081,6 +2082,7 @@ impl Store {
                 true
             }
             // A reply's answer, queued or still to be written.
+            (None, Some(_)) if !pre_queue => return TargetClaim::Gone,
             (_, Some(_)) => self.claim_socket_reply(agent_id, endpoint, reply_to),
             (None, None) => false,
         };
@@ -2592,6 +2594,8 @@ pub struct StoreFile {
     /// The file as this process last read or wrote it: the common ancestor
     /// of this process's changes and anyone else's.
     baseline: Store,
+    #[cfg(test)]
+    fail_writes: bool,
     blocked: Option<StoreError>,
 }
 
@@ -2601,6 +2605,8 @@ impl StoreFile {
             path,
             machine_prefix: machine_prefix.into(),
             baseline: Store::default(),
+            #[cfg(test)]
+            fail_writes: false,
             blocked: None,
         }
     }
@@ -2754,6 +2760,10 @@ impl StoreFile {
             path: self.path.clone(),
             reason: error.kind().to_string(),
         };
+        #[cfg(test)]
+        if self.fail_writes {
+            return Err(failed(std::io::ErrorKind::PermissionDenied.into()));
+        }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         let temporary = directory.join(format!(".injectable-agents-{}.json", random_uuid()));
         let result = (|| {
@@ -2876,6 +2886,11 @@ impl HandleState {
 }
 
 impl StoreHandle {
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&self, fail: bool) {
+        self.inner.lock().unwrap().file.fail_writes = fail;
+    }
+
     /// Where the store file lives; its directory is this core's private
     /// state directory.
     pub fn path(&self) -> PathBuf {

@@ -421,8 +421,8 @@ impl ProtectedOp {
 
     /// The automatic answer this operation claims before an actual send:
     /// `Some(target)` when its journal entry fixed one.
-    pub fn answer_target(&self) -> Option<Option<String>> {
-        self.prepared.answer_target()
+    pub fn answer_plan(&self) -> Option<super::journal::AnswerPlan> {
+        self.prepared.answer_plan()
     }
 
     /// An operation awaiting its own same-family renewal first learns its

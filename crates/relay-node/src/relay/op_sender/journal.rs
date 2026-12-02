@@ -63,6 +63,9 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerPlan {
     pub target: Option<String>,
+    /// Only an explicit reply selected before its automatic row existed may create it.
+    #[serde(default)]
+    pub pre_queue: bool,
 }
 
 impl Entry {
@@ -111,9 +114,9 @@ fn refusal_from(name: &str) -> Refusal {
 
 impl Prepared {
     /// The answer claim of the operation this prepares, when it has one.
-    pub(super) fn answer_target(&self) -> Option<Option<String>> {
+    pub(super) fn answer_plan(&self) -> Option<AnswerPlan> {
         match self {
-            Prepared::Ready { entry, .. } => entry.answer.as_ref().map(|a| a.target.clone()),
+            Prepared::Ready { entry, .. } => entry.answer.clone(),
             Prepared::Done(_) => None,
         }
     }
