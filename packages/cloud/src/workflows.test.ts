@@ -898,7 +898,10 @@ describe('runWorkflow code sync', () => {
 
   it.each([true, false])('skips unstaged deletions with a surviving tracked file: %s', async (keepFile) => {
     const workflowPath = path.join(tmpRoot, 'workflow.yaml');
-    await writeFile(workflowPath, 'version: "1.0"\nname: archive\nswarm:\n  pattern: dag\nagents: []\nworkflows: []');
+    await writeFile(
+      workflowPath,
+      'version: "1.0"\nname: archive\nswarm:\n  pattern: dag\nagents: []\nworkflows: []'
+    );
     execFileSync('git', ['init', '-q'], { cwd: tmpRoot });
     await writeFile('deleted.txt', 'removed after staging');
     execFileSync('git', ['add', 'deleted.txt', ...(keepFile ? ['workflow.yaml'] : [])]);
