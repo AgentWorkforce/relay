@@ -291,6 +291,14 @@ fn a_frozen_unsent_answer_keeps_only_the_existing_one_hour_grace() {
         }]),
         ..Store::default()
     };
+    assert!(
+        !awaits_reply(&store, &owner, now),
+        "an absent current owner cannot hold a launch"
+    );
+    store.add(
+        owner.clone(),
+        crate::relay::workspace::Secret::new("at_grace_fixture"),
+    );
     assert!(awaits_reply(&store, &owner, now));
     owner.missing_since = Some("2026-12-02T11:00:00Z".into());
     assert!(

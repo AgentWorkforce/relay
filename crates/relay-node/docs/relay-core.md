@@ -1789,7 +1789,11 @@ Current effective Gate launch bindings remain required after a restart;
 another alias, invocation or origin cannot adopt the old attempt. Known
 unsent owned attempts count as answers still owed for launch release, idle
 cleanup and the existing one-hour final-answer grace, and are excluded from
-the completed-history cap. Only work in the current invocation holds its
+the completed-history cap. All durable unfinished attempts, including a
+possible-HTTP marker, stay outside that cap across store handles until an
+actual finish or safe retirement removes them. A crash or failed finish
+cleanup can retain an uncertain private body indefinitely; the 500-record
+limit describes completed history, not unfinished state. Only work in the current invocation holds its
 launch; missing volatile credentials for that invocation are unknown.
 Same-session alias changes cancel only their exact never-sent nonce and
 requeue for fresh extraction on a later pass. Changed origin, target or

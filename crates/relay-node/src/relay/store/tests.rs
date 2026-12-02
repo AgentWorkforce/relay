@@ -3488,7 +3488,7 @@ fn automatic_row(owner: &Registration, parent: &str, claimed: bool) -> Reply {
 }
 
 #[test]
-fn known_unsent_automatic_work_is_not_counted_as_completed_history() {
+fn unfinished_automatic_work_is_not_counted_as_completed_history_across_both_http_phases() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("store.json");
     let handle = StoreHandle::open(path.clone(), PREFIX);
@@ -3501,13 +3501,12 @@ fn known_unsent_automatic_work_is_not_counted_as_completed_history() {
             for n in 0..REMEMBERED_REPLIES + 3 {
                 let parent = format!("pending-{n}");
                 rows.push(automatic_row(&owner, &parent, true));
-                attempts.push(frozen_automatic(&owner, &parent, false));
+                attempts.push(frozen_automatic(&owner, &parent, n % 2 == 1));
             }
             for n in 0..REMEMBERED_REPLIES + 2 {
                 let parent = format!("sent-{n}");
                 rows.push(automatic_row(&owner, &parent, true));
             }
-            attempts.push(frozen_automatic(&owner, "sent-0", true));
             let mut unrelated = frozen_automatic(&owner, "sent-1", false);
             unrelated.agent_id = "another-owner".into();
             attempts.push(unrelated);
@@ -3536,9 +3535,11 @@ fn known_unsent_automatic_work_is_not_counted_as_completed_history() {
             .any(|r| r.message_id == "sent-0" || r.message_id == "sent-1"));
         let attempts = s.automatic_reply_attempts.as_ref().unwrap();
         assert_eq!(attempts.len(), REMEMBERED_REPLIES + 3);
-        assert!(attempts.iter().all(|a| !a.may_have_sent
-            && a.agent_id == owner.agent_id
-            && a.message_id.starts_with("pending-")));
+        assert!(attempts
+            .iter()
+            .all(|a| a.agent_id == owner.agent_id && a.message_id.starts_with("pending-")));
+        assert!(attempts.iter().any(|a| a.may_have_sent));
+        assert!(attempts.iter().any(|a| !a.may_have_sent));
     });
 }
 
@@ -3835,59 +3836,82 @@ fn only_current_invocation_work_holds_a_launch_and_missing_volatile_authority_is
 }
 
 #[test]
-fn a_definite_local_401_cleanup_survives_history_pruning_without_persisting_authority() {
-    for matching_memo in [false, true] {
+fn a_second_handle_preserves_inflight_and_locally_refused_attempts_without_acquiring_replay_authority(
+) {
+    for memo_kind in ["none", "own", "foreign"] {
         let owner = fresh("worker");
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("store.json");
-        let handle = StoreHandle::open(path.clone(), PREFIX);
-        let attempt = frozen_automatic(&owner, "42", true);
-        handle
+        let first = StoreHandle::open(path.clone(), PREFIX);
+        first
             .update(|s| {
                 s.add(owner.clone(), token("at_owner"));
                 s.replies = Some(vec![automatic_row(&owner, "42", true)]);
-                s.automatic_reply_attempts = Some(vec![attempt.clone()]);
+                s.automatic_reply_attempts = Some(vec![frozen_automatic(&owner, "42", false)]);
             })
             .unwrap();
-        let other = StoreHandle::open(path.clone(), PREFIX);
-        let mut memo = attempt.clone();
-        if !matching_memo {
-            memo.nonce = "foreign".into();
-        }
-        handle.automatic_reply_releases(|r| {
-            r.0.push(AutomaticReplyRelease {
-                attempt: memo,
-                visible: false,
-            })
-        });
-        assert!(other.read(|s| s.automatic_reply_releases.0.is_empty()));
-        handle
+        // The actual pre-HTTP CAS changes false to true; retention must remain
+        // correct if another handle prunes before this handle settles it.
+        first
             .update_current(|s| {
-                assert_eq!(
-                    s.automatic_reply_releases.0.len(),
-                    1,
-                    "same-handle decision sees its own cleanup fact"
+                s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true
+            })
+            .unwrap();
+        let attempt = first.read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].clone());
+        if memo_kind != "none" {
+            let mut memo = attempt.clone();
+            if memo_kind == "foreign" {
+                memo.nonce = "foreign".into();
+            }
+            first.automatic_reply_releases(|r| {
+                r.0.push(AutomaticReplyRelease {
+                    attempt: memo,
+                    visible: false,
+                })
+            });
+        }
+        let second = StoreHandle::open(path.clone(), PREFIX);
+        second
+            .update_current(|s| {
+                assert!(
+                    s.automatic_reply_releases.0.is_empty(),
+                    "no private refusal fact crosses handles"
                 );
                 for i in 0..=REMEMBERED_REPLIES {
                     s.replies.as_mut().unwrap().push(automatic_row(
                         &owner,
-                        &format!("sent-{i}"),
+                        &format!("completed-{i}"),
                         true,
                     ));
                 }
                 s.prune_replies();
+                assert!(s.replies.iter().flatten().any(|r| r.message_id == "42"));
+                assert_eq!(
+                    s.automatic_reply_attempts.as_ref().unwrap(),
+                    &vec![attempt.clone()]
+                );
+                assert_eq!(
+                    s.replies.as_ref().unwrap().len(),
+                    REMEMBERED_REPLIES + 1,
+                    "only completed history is capped"
+                );
             })
             .unwrap();
+        first.update_current(|_| {}).unwrap();
+        first.settle_durable().unwrap();
         assert_eq!(
-            handle.read(|s| s.replies.iter().flatten().any(|r| r.message_id == "42")),
-            matching_memo
+            first.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+            memo_kind == "own"
         );
-        assert_eq!(handle.read(|s| s.automatic_reply_releases.0.len()), 1);
         let reopened = StoreHandle::open(path.clone(), PREFIX);
         assert!(reopened.read(|s| s.automatic_reply_releases.0.is_empty()));
+        assert_eq!(
+            reopened.read(|s| s.automatic_reply_attempts.clone().unwrap()),
+            vec![attempt.clone()]
+        );
         assert!(
             !reopened.read(|s| s.owes_automatic_reply(&owner.agent_id)),
-            "restart has no definite rejection fact and cannot replay may-have-sent work"
+            "durable true alone grants neither replay nor launch lifetime"
         );
         assert!(!std::fs::read_to_string(path)
             .unwrap()

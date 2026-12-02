@@ -6465,6 +6465,34 @@ async fn a_definite_automatic_401_retries_only_its_live_cleanup_and_settles_befo
             phase == "settle",
             "write and directory settlement are distinct"
         );
+        // Another process has no local401 memo and does not hold our owner
+        // lock. Its completed-history pruning must still preserve our work.
+        let competitor = crate::relay::store::StoreHandle::open(path.clone(), "test");
+        competitor
+            .update_current(|s| {
+                assert!(s.automatic_reply_releases.0.is_empty());
+                let template = s
+                    .replies
+                    .iter()
+                    .flatten()
+                    .find(|r| r.message_id == "4722")
+                    .unwrap()
+                    .clone();
+                for n in 0..501 {
+                    let mut row = template.clone();
+                    row.message_id = format!("completed-{n}");
+                    row.claimed = Some(true);
+                    row.destination = crate::relay::store::Destination::thread(&row.message_id);
+                    s.replies.as_mut().unwrap().push(row);
+                }
+                s.prune_replies();
+                assert!(
+                    s.replies.iter().flatten().any(|r| r.message_id == "4722"),
+                    "cross-handle pruning cannot erase refused/inflight work"
+                );
+                assert_eq!(s.automatic_reply_attempts.is_some(), phase != "settle");
+            })
+            .unwrap();
         h.core.check_replies().await;
         assert_eq!(
             posts.load(std::sync::atomic::Ordering::SeqCst),

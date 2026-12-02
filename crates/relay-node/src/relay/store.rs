@@ -2419,24 +2419,19 @@ impl Store {
         })
     }
 
-    /// Drops work that can no longer be sent (its agent is gone or has
-    /// answers off) and all but the most recent sent records.
+    /// Drops unclaimed work whose agent is gone or has answers off, and
+    /// bounds completed history. Durable unfinished attempts remain retained;
+    /// retention alone never grants replay or extends a launch lifetime.
     pub fn prune_replies(&mut self) {
         self.retire_pre_queue_intents();
-        // Reserved is not sent: a known pre-HTTP attempt must survive the
-        // completed-history cap while its durable dispatch is still owed.
-        let unsent: HashSet<_> = self
+        // A retained attempt is unfinished, including possible HTTP. Another
+        // handle cannot know this process's definite401 cleanup fact, and the
+        // true marker is also the durable witness before the first POST.
+        // Only actual finish/safe retirement removes this exemption.
+        let unfinished: HashSet<_> = self
             .automatic_reply_attempts
             .iter()
             .flatten()
-            .filter(|attempt| {
-                !attempt.may_have_sent
-                    || self
-                        .automatic_reply_releases
-                        .0
-                        .iter()
-                        .any(|m| m.attempt == **attempt)
-            })
             .map(|attempt| (attempt.agent_id.clone(), attempt.message_id.clone()))
             .collect();
         if let Some(mut list) = self.replies.take() {
@@ -2452,7 +2447,7 @@ impl Store {
                 .enumerate()
                 .filter(|(_, r)| {
                     r.claimed == Some(true)
-                        && !unsent.contains(&(r.agent_id.clone(), r.message_id.clone()))
+                        && !unfinished.contains(&(r.agent_id.clone(), r.message_id.clone()))
                 })
                 .map(|(index, _)| index)
                 .collect();
