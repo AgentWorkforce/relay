@@ -115,9 +115,14 @@ fn reserve(
 
 impl Core {
     pub(super) fn automatic_reply_lock(&self, reply: &Reply) -> Option<std::fs::File> {
+        self.automatic_owner_lock(&reply.agent_id)
+    }
+
+    /// Nonblocking producer guard; absence means defer, not process exit.
+    pub(crate) fn automatic_owner_lock(&self, agent_id: &str) -> Option<std::fs::File> {
         let path = self.store.path();
         let parent = path.parent()?;
-        let key = crate::relay::op_sender::sha256_hex(reply.agent_id.as_bytes());
+        let key = crate::relay::op_sender::sha256_hex(agent_id.as_bytes());
         crate::platform::fs::try_lock_exclusive(&parent.join(format!("automatic-reply-{key}.lock")))
             .ok()
             .flatten()
@@ -150,6 +155,9 @@ impl Core {
     fn settle_automatic_reply(&self) -> std::io::Result<()> {
         #[cfg(test)]
         if super::claim_save_failures::settle_armed(&self.store.path()) {
+            if super::claim_save_failures::rollback_armed(&self.store.path()) {
+                self.store.fail_writes(true);
+            }
             return Err(std::io::Error::other(
                 "injected automatic claim settlement failure",
             ));
@@ -200,27 +208,16 @@ impl Core {
         if self.settle_automatic_reply().is_ok() {
             return true;
         }
-        // No HTTP occurred in this execution. Use a fresh merged CAS, not
-        // remember/unsaved state that could later overwrite another process.
-        if self
-            .store
-            .update_current(|s| {
-                if let Some(current) = s.automatic_reply_attempts.iter_mut().flatten().find(|a| {
-                    a.agent_id == attempt.agent_id
-                        && a.message_id == attempt.message_id
-                        && a.nonce == attempt.nonce
-                }) {
-                    current.may_have_sent = false;
-                }
-            })
-            .is_ok()
-        {
-            let _ = self.settle_automatic_reply();
-        }
+        // Preserve this execution's zero-HTTP observation even when the
+        // rollback write fails. It grants no other handle a replay right.
+        self.recover_automatic_reply(
+            attempt,
+            crate::relay::store::AutomaticReplyRecovery::RestoreUnsent,
+        );
         false
     }
 
-    /// Process a definite local401 before extracting any new body. A successful
+    /// Process a local zero-HTTP/refusal observation before extracting a body. A successful
     /// CAS and directory settlement are separate phases: an absent nonce alone
     /// never proves this process released it, and a foreign nonce is untouched.
     pub(super) fn cleanup_automatic_release(&self, reply: &Reply) -> bool {
@@ -266,6 +263,20 @@ impl Core {
                 }) else {
                     return Some(false);
                 };
+                if memo.recovery == crate::relay::store::AutomaticReplyRecovery::RestoreUnsent
+                    && scope == AutomaticAttemptScope::Current
+                {
+                    // Keep the claimed row and frozen body/key/nonce. This
+                    // execution knows it did not POST; do not re-extract.
+                    s.automatic_reply_attempts
+                        .as_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|a| a.nonce == *nonce)
+                        .unwrap()
+                        .may_have_sent = false;
+                    return Some(true);
+                }
                 if scope != AutomaticAttemptScope::Replaced {
                     row.claimed = None;
                 }
@@ -364,27 +375,10 @@ impl Core {
         refused_bearer: bool,
     ) {
         if refused_bearer {
-            let mut observed = attempt.clone();
-            observed.may_have_sent = true;
-            self.store.automatic_reply_releases(|r| {
-                if !r.0.iter().any(|m| m.attempt.nonce == observed.nonce) {
-                    r.0.push(crate::relay::store::AutomaticReplyRelease {
-                        attempt: observed,
-                        visible: false,
-                    });
-                }
-            });
-            let reply = Reply {
-                agent_id: attempt.agent_id.clone(),
-                message_id: attempt.message_id.clone(),
-                destination: attempt.destination.clone(),
-                claimed: Some(true),
-                sender_name: None,
-                sender_address: None,
-                channel_id: None,
-                routing_version: Some(1),
-            };
-            self.cleanup_automatic_release(&reply);
+            self.recover_automatic_reply(
+                attempt,
+                crate::relay::store::AutomaticReplyRecovery::RequeueRefused,
+            );
             return;
         }
         let _ = self.store.update_current(|s| {
@@ -398,6 +392,34 @@ impl Core {
                     s.automatic_reply_attempts = None;
                 }
             }
+        });
+    }
+
+    fn recover_automatic_reply(
+        &self,
+        attempt: &AutomaticReplyAttempt,
+        recovery: crate::relay::store::AutomaticReplyRecovery,
+    ) {
+        let mut observed = attempt.clone();
+        observed.may_have_sent = true;
+        self.store.automatic_reply_releases(|r| {
+            if !r.0.iter().any(|m| m.attempt.nonce == observed.nonce) {
+                r.0.push(crate::relay::store::AutomaticReplyRelease {
+                    attempt: observed,
+                    visible: false,
+                    recovery,
+                });
+            }
+        });
+        self.cleanup_automatic_release(&Reply {
+            agent_id: attempt.agent_id.clone(),
+            message_id: attempt.message_id.clone(),
+            destination: attempt.destination.clone(),
+            claimed: Some(true),
+            sender_name: None,
+            sender_address: None,
+            channel_id: None,
+            routing_version: Some(1),
         });
     }
 }

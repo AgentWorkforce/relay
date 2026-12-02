@@ -392,6 +392,7 @@ pub struct FakeInjector {
     pub hint: Mutex<Option<String>>,
     pub note: Mutex<Option<String>>,
     pub answers: Mutex<HashMap<String, String>>,
+    pub answer_reads: Mutex<Vec<String>>,
     pub hold: AtomicBool,
     pub holding: AtomicBool,
     pub cancelled: Mutex<Vec<(Target, String)>>,
@@ -484,6 +485,7 @@ impl Injector for FakeInjector {
     }
 
     fn final_answer(&self, _: &Target, message_ref: &str) -> Option<String> {
+        self.answer_reads.lock().unwrap().push(message_ref.into());
         self.answers.lock().unwrap().get(message_ref).cloned()
     }
 

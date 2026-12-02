@@ -16,6 +16,13 @@ fn accepting_relaycast() -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// Like [`accepting_relaycast`], with `queue` as the deliveries body.
 fn relaycast(queue: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    relaycast_with_queue_hook(queue, None)
+}
+
+fn relaycast_with_queue_hook(
+    queue: String,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let deleted = Arc::new(Mutex::new(Vec::new()));
@@ -50,6 +57,9 @@ fn relaycast(queue: String) -> (String, Arc<Mutex<Vec<String>>>) {
                 let body = if method == "PATCH" {
                     r#"{"ok":true,"data":{"id":"a","name":"a","type":"agent","status":"online"}}"#
                 } else if path.contains("deliveries") {
+                    if let Some(hook) = &hook {
+                        hook();
+                    }
                     // An empty queue is `{"ok":true,"data":[]}`. `data: null`
                     // is an unreadable list, and a failed read keeps an idle
                     // Grok leader.
@@ -90,6 +100,149 @@ fn gone_long_ago(core: &Core, name: &str) {
 fn registered(core: &Core, name: &str) -> bool {
     core.store
         .read(|store| store.registrations.iter().any(|r| r.name == name))
+}
+
+#[tokio::test]
+async fn an_idle_grok_removal_rechecks_late_owed_work_and_drains_its_local_producer() {
+    use crate::relay::store::{
+        AutomaticReplyAttempt, AutomaticReplyRecovery, AutomaticReplyRelease, Destination, Reply,
+    };
+    for late_memo in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let holder: Arc<Mutex<Option<std::sync::Weak<Core>>>> = Arc::default();
+        let callback_core = holder.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let final_reads = Arc::new(AtomicUsize::new(0));
+        let final_count = final_reads.clone();
+        let (base, deleted) = relaycast_with_queue_hook(
+            r#"{"ok":true,"data":[]}"#.into(),
+            Some(Arc::new(move || {
+                let Some(core) = callback_core
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let owner = named(&core, "leader");
+                let removing = core
+                    .target_locks
+                    .get(&owner.target.key())
+                    .try_lock()
+                    .is_err();
+                if removing {
+                    final_count.fetch_add(1, Ordering::SeqCst);
+                }
+                if removing && late_memo {
+                    // Model publication of the local observation while the final
+                    // queue read is in flight. Actual401 creation is socket-tested.
+                    let attempt = core
+                        .store
+                        .read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].clone());
+                    core.store.automatic_reply_releases(|r| {
+                        r.0.push(AutomaticReplyRelease {
+                            attempt,
+                            visible: false,
+                            recovery: AutomaticReplyRecovery::RequeueRefused,
+                        })
+                    });
+                }
+            })),
+        );
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core_at(home.path(), spawner.clone(), &base);
+        let observer = observed(&core);
+        spawn(&core, "leader").await;
+        core.store
+            .update(|s| {
+                let r = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.name == "leader")
+                    .unwrap();
+                r.target.kind = crate::relay::store::SessionKind::Grok;
+                r.spawn.as_mut().unwrap().harness = crate::relay::harness::grok::ID.name().into();
+                r.reply_with_final_answer = Some(true);
+            })
+            .unwrap();
+        observer.set("leader", ProcessLiveness::Running, WorkState::Idle, false);
+        core.observe_spawned().await;
+        core.ledger()
+            .lock()
+            .agents
+            .get_mut("leader")
+            .unwrap()
+            .idle_since = Some(chrono::Utc::now() - chrono::Duration::hours(25));
+        let owner = named(&core, "leader");
+        core.store
+            .update(|s| {
+                s.replies = Some(vec![Reply {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: "owed".into(),
+                    destination: Destination::thread("owed"),
+                    claimed: Some(true),
+                    sender_name: Some("alice".into()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                }]);
+                s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: "owed".into(),
+                    nonce: "local-late401".into(),
+                    sender_agent_id: owner.agent_id.clone(),
+                    invocation_id: owner.spawn.as_ref().map(|s| s.invocation_id.clone()),
+                    base_url: owner.base_url.clone(),
+                    target: owner.target.clone(),
+                    destination: Destination::thread("owed"),
+                    text: "frozen".into(),
+                    request_key: "automatic-owed".into(),
+                    may_have_sent: true,
+                }]);
+            })
+            .unwrap();
+        assert!(
+            !core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+            "without the local observation true remains uncertain"
+        );
+        drop_spawn_receipts(home.path());
+        let producer = if late_memo {
+            None
+        } else {
+            Some(core.automatic_owner_lock(&owner.agent_id).unwrap())
+        };
+        *holder.lock().unwrap() = Some(Arc::downgrade(&core));
+        core.observe_spawned().await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "initial and final queue reads completed"
+        );
+        assert_eq!(
+            final_reads.load(Ordering::SeqCst),
+            1,
+            "the final read ran under the removal target guard"
+        );
+        assert!(registered(&core, "leader"));
+        assert!(spawner.stopped.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+        if late_memo {
+            assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+        }
+        *holder.lock().unwrap() = None;
+        drop(producer);
+        core.store.automatic_reply_releases(|r| r.0.clear());
+        core.store
+            .update(|s| s.automatic_reply_attempts = None)
+            .unwrap();
+        core.observe_spawned().await;
+        assert!(
+            !registered(&core, "leader"),
+            "no owed work or active producer permits ordinary idle end"
+        );
+    }
 }
 
 #[tokio::test]

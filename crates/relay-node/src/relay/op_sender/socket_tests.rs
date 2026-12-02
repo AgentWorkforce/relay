@@ -1494,6 +1494,17 @@ async fn a_retry_of_a_lost_acceptance_never_promises_nothing_was_sent() {
         .await
         .expect_err("in doubt");
     assert_eq!((first.status, first.code.as_str()), (504, "send_in_doubt"));
+    assert!(!first.message.contains("nothing was sent"));
+    assert!(first.message.contains("same Idempotency-Key"));
+    let uncertain = socket_send(&h, body.clone(), "lost")
+        .await
+        .expect_err("outcome still unavailable");
+    assert_eq!(
+        (uncertain.status, uncertain.code.as_str()),
+        (504, "send_in_doubt")
+    );
+    assert!(!uncertain.message.contains("nothing was sent"));
+    assert!(uncertain.message.contains("same Idempotency-Key"));
     // Control stays down, but the immutable original becomes readable.
     model.state.lock().unwrap().outcome_down = false;
     let again = socket_send(&h, body, "lost").await.unwrap();
@@ -1540,11 +1551,10 @@ async fn an_unreadable_journal_on_a_retry_stays_in_doubt() {
     h.stop().await;
 }
 
-// Where directory sync is unsupported (as on Windows), an ordinary Gate
-// agent still sends, with no OP request; a real I/O error still fails
-// closed.
+// An unexpected Unsupported on Unix cannot authorize an ordinary fallback.
+// Native unsupported-platform policy is checked separately on Windows.
 #[tokio::test]
-async fn an_ordinary_gate_agent_sends_where_directory_sync_is_unsupported() {
+async fn an_ordinary_gate_agent_fails_closed_on_unexpected_unsupported_sync() {
     let h = Harness::start_gate().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
@@ -1556,8 +1566,15 @@ async fn an_ordinary_gate_agent_sends_where_directory_sync_is_unsupported() {
             Some(key) => socket_send(&h, body, key).await,
             None => h.call(IN_CODEX, "POST", "/send", body).await,
         }
-        .unwrap();
-        assert!(sent["message_id"].is_string(), "{sent}");
+        .unwrap_err();
+        assert_eq!(
+            (sent.status, sent.code.as_str()),
+            if key.is_some() {
+                (504, "send_in_doubt")
+            } else {
+                (503, "save_failed")
+            }
+        );
     }
     assert!(h
         .fake
@@ -1565,6 +1582,10 @@ async fn an_ordinary_gate_agent_sends_where_directory_sync_is_unsupported() {
         .iter()
         .all(|r| !r.path.starts_with("/v1/agent/sender-incarnation")));
     assert!(!private.join("op-sender-outbox").exists());
+    assert!(
+        h.fake.requests().iter().all(|r| r.path != "/v1/dm"),
+        "no unsigned message POST"
+    );
     drop(unsupported);
     // A real I/O error is no "unsupported": fail closed.
     let state = private.join("op-sender-state");
@@ -2275,6 +2296,7 @@ async fn a_journaled_reply_whose_parent_was_pruned_recovers_its_original() {
     // The outcome becomes known: the original id, with nothing sent.
     known.store(true, std::sync::atomic::Ordering::SeqCst);
     let lookups = requests(&seen, "/v1/dm/conversations", None).len();
+    let self_reads = requests(&seen, "/v1/agent", None).len();
     let recovered = socket_send(&h, body, "pruned").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000055");
     assert_eq!(
@@ -2288,6 +2310,11 @@ async fn a_journaled_reply_whose_parent_was_pruned_recovers_its_original() {
         "no destination lookup"
     );
     assert_eq!(claimed(), None, "no claim");
+    assert_eq!(
+        requests(&seen, "/v1/agent", None).len(),
+        self_reads,
+        "original receipt recovery does not authenticate a new destination"
+    );
     h.stop().await;
 }
 
@@ -3009,7 +3036,10 @@ impl BridgeControl {
     async fn events(&self) -> Vec<Value> {
         let state = self.call("state", None).await;
         assert_eq!(state["test_only"], true);
-        state["events"].as_array().cloned().unwrap_or_default()
+        state["events"]
+            .as_array()
+            .expect("sidecar state must contain an explicit events array")
+            .clone()
     }
 }
 
@@ -3729,7 +3759,10 @@ async fn actual_gate_engine_external_bridge() {
             .unwrap();
     };
     set_origin(moved);
-    let before = op_events(&control.events().await).len();
+    // Drain only this test Core's independent push-token minting before
+    // measuring every foreground request at the two origins.
+    h.core.sync_push(Vec::new()).await;
+    let before = foreground_events(&control.events().await);
     let elsewhere = socket_send(&h, held.clone(), "bridge-auth")
         .await
         .expect_err("refused");
@@ -3738,7 +3771,7 @@ async fn actual_gate_engine_external_bridge() {
         (504, "send_in_doubt")
     );
     assert_eq!(
-        op_events(&control.events().await).len(),
+        foreground_events(&control.events().await),
         before,
         "no request at the original origin"
     );
@@ -5705,6 +5738,122 @@ async fn an_unjournaled_pre_queue_reservation_can_be_reclaimed() {
 }
 
 #[tokio::test]
+async fn a_binding_wait_rechecks_the_route_for_frozen_none_and_legacy_missing_plans() {
+    for legacy in [false, true] {
+        for change in ["same", "prune", "rebind"] {
+            let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+            h.core
+                .store
+                .update(|s| record_private_dm_route(s, &agent, "4731"))
+                .unwrap();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let mut g = model.state.lock().unwrap();
+                g.refuse_send_once.insert("binding-fence".into());
+                if legacy {
+                    let path = private.join("op-sender-outbox").join(format!(
+                        "{}-{}.json",
+                        agent,
+                        &super::sha256_hex(b"binding-fence")[..32]
+                    ));
+                    g.on_register = Some(Box::new(move || {
+                        let mut value: Value =
+                            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                        assert!(
+                            value.as_object_mut().unwrap().remove("answer").is_some(),
+                            "legacy writer omits an actual existing plan"
+                        );
+                        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                    }));
+                }
+                let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+                let actor = agent.clone();
+                let ran = fired.clone();
+                g.on_next_binding = Some(Box::new(move || {
+                    other
+                        .update_current(|s| {
+                            if change == "prune" {
+                                s.reply_routes
+                                    .as_mut()
+                                    .unwrap()
+                                    .retain(|r| !(r.agent_id == actor && r.message_id == "4731"));
+                            } else if change == "rebind" {
+                                let r = s
+                                    .reply_routes
+                                    .as_mut()
+                                    .unwrap()
+                                    .iter_mut()
+                                    .find(|r| r.agent_id == actor && r.message_id == "4731")
+                                    .unwrap();
+                                r.peer_id = Some("different-agent".into());
+                            }
+                        })
+                        .unwrap();
+                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                }));
+            }
+            let body = json!({"to":"alice", "text":"binding route fence", "reply_to":"4731"});
+            let result = socket_send(&h, body.clone(), "binding-fence").await;
+            assert!(
+                fired.load(std::sync::atomic::Ordering::SeqCst),
+                "binding hook actually ran"
+            );
+            assert_eq!(
+                requests(&seen, "/v1/messages/4731/replies", Some("binding-fence")).len(),
+                if change == "same" { 2 } else { 1 },
+                "only same route allows a POST after the real401"
+            );
+            if change == "same" {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert_eq!(code(result), (504, "send_in_doubt".into()));
+                assert!(
+                    !model
+                        .state
+                        .lock()
+                        .unwrap()
+                        .accepted
+                        .contains_key("binding-fence"),
+                    "the original401 was never accepted"
+                );
+                h.core
+                    .store
+                    .update_current(|s| record_private_dm_route(s, &agent, "4731"))
+                    .unwrap();
+                socket_send(&h, body.clone(), "binding-fence")
+                    .await
+                    .unwrap();
+            }
+            let original = model.state.lock().unwrap().accepted["binding-fence"].clone();
+            h.core
+                .store
+                .update_current(|s| {
+                    s.reply_routes
+                        .as_mut()
+                        .unwrap()
+                        .retain(|r| !(r.agent_id == agent && r.message_id == "4731"))
+                })
+                .unwrap();
+            // Push reconnection can mint a node token after the real401
+            // renewal. Drain this private fixture transport rather than
+            // excluding token requests from the negative witness.
+            h.core.sync_push(Vec::new()).await;
+            let before = op_requests(&seen);
+            let observed_before = seen.lock().unwrap().len();
+            let recovered = socket_send(&h, body, "binding-fence").await.unwrap();
+            assert_eq!(recovered["message_id"], original);
+            assert_eq!(
+                op_requests(&seen),
+                before,
+                "cached original bypasses all foreground route/identity/operation requests; added={:?}",
+                seen.lock().unwrap()[observed_before..].iter().map(|r| (&r.method, &r.path)).collect::<Vec<_>>()
+            );
+            h.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn another_store_handle_pruning_during_privacy_check_prevents_a_pending_resend() {
     for prune in [false, true] {
         let (h, model, _, seen, agent, _fake) = gate_over_https().await;
@@ -6018,6 +6167,196 @@ async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
 }
 
 #[tokio::test]
+async fn a_real_automatic_401_with_failed_cleanup_reserves_until_the_protected_winner_claims() {
+    use crate::relay::delivery::policy::MessageRef;
+    let weak: Arc<Mutex<Option<std::sync::Weak<crate::relay::daemon::Core>>>> = Arc::default();
+    let fault_core = weak.clone();
+    let automatic_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let auto_count = automatic_posts.clone();
+    let (h, agent, _, seen, _fake) = opted_in_with_automatic(true, Box::new(move |r| {
+        if r.path == "/v1/messages/4732/replies" {
+            if r.header("Relay-Sender-Proof").is_none() {
+                auto_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                fault_core.lock().unwrap().as_ref().unwrap().upgrade().unwrap().store.fail_writes(true);
+                return support::op_sender_tls::fail(401, "relaygate_unauthenticated");
+            }
+            return Some((201, json!({"ok":true,"data":{"id":"500000000000000092","message":{"id":"500000000000000092"}}}).to_string()));
+        }
+        support::op_sender_tls::enrollment(r)
+    }), Some(("4732", "automatic candidate"))).await;
+    *weak.lock().unwrap() = Some(Arc::downgrade(&h.core));
+    h.core
+        .store
+        .update(|s| {
+            record_private_dm_route(s, &agent, "4732");
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    seed_unclaimed(&h, &agent, "4732");
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(MessageRef::of("4732"), "automatic candidate".into());
+    h.core.check_replies().await;
+    assert_eq!(automatic_posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(h.core.store.read(
+        |s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent
+            && s.automatic_reply_releases.0.len() == 1
+    ));
+    h.core.store.fail_writes(false);
+    let guard = h.core.automatic_owner_lock(&agent).unwrap();
+    let body = json!({"to":"alice", "text":"protected winner", "reply_to":"4732"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "401-winner").await),
+        (409, "reply_answer_pending".into())
+    );
+    assert_eq!(requests(&seen, "/v1/messages/4732/replies", None).len(), 1);
+    drop(guard);
+    let reads = h.injector.answer_reads.lock().unwrap().len();
+    h.core.check_replies().await;
+    assert_eq!(
+        h.injector.answer_reads.lock().unwrap().len(),
+        reads,
+        "401 cleanup does not extract"
+    );
+    assert!(h.core.store.read(|s| s.automatic_reply_attempts.is_none()));
+    let guard = h.core.automatic_owner_lock(&agent).unwrap();
+    socket_send(&h, body, "401-winner").await.unwrap();
+    drop(guard);
+    h.core.check_replies().await;
+    assert_eq!(
+        automatic_posts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no automatic duplicate after the protected claim"
+    );
+    assert_eq!(requests(&seen, "/v1/messages/4732/replies", None).len(), 2);
+    socket_send(
+        &h,
+        json!({"to":"alice", "text":"legitimate later followup", "reply_to":"4732"}),
+        "401-followup",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        requests(&seen, "/v1/messages/4732/replies", None).len(),
+        3,
+        "completed no-attempt row permits claim-free followup"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_pre_http_rollback_recovers_only_the_live_frozen_attempt() {
+    use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
+    for restart in [false, true] {
+        let (mut h, agent, _, seen, _fake) = opted_in_with_automatic(false, Box::new(|r| {
+            if r.path == "/v1/messages/4730/replies" {
+                support::op_sender_tls::ok(json!({"id":"500000000000000091", "agent_id":"fixture-automatic", "agent_name":"codex-api", "text":"frozen rollback answer", "blocks":null, "created_at":"2026-12-02T00:00:00Z"}))
+            } else { support::op_sender_tls::enrollment(r) }
+        }), Some(("4730", "frozen rollback answer"))).await;
+        h.core
+            .store
+            .update(|s| {
+                record_private_dm_route(s, &agent, "4730");
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == agent)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+            })
+            .unwrap();
+        seed_unclaimed(&h, &agent, "4730");
+        h.injector
+            .answers
+            .lock()
+            .unwrap()
+            .insert(MessageRef::of("4730"), "frozen rollback answer".into());
+        let path = h.core.store.path();
+        claim_save_failures::arm_settle(&path, true);
+        claim_save_failures::arm_rollback(&path, true);
+        h.core.check_replies().await;
+        let attempt = h
+            .core
+            .store
+            .read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].clone());
+        assert!(attempt.may_have_sent, "rollback write actually failed");
+        assert!(h.core.store.read(|s| matches!(
+            s.automatic_reply_releases.0[0].recovery,
+            crate::relay::store::AutomaticReplyRecovery::RestoreUnsent
+        )));
+        assert!(requests(&seen, "/v1/messages/4730/replies", None).is_empty());
+        assert!(
+            crate::relay::store::StoreHandle::open(path.clone(), "test")
+                .read(|s| s.automatic_reply_releases.0.is_empty()),
+            "other handles cannot inherit zero-HTTP knowledge"
+        );
+        claim_save_failures::arm_rollback(&path, false);
+        claim_save_failures::arm_settle(&path, false);
+        h.core.store.fail_writes(false);
+        h.injector.answers.lock().unwrap().insert(
+            MessageRef::of("4730"),
+            "changed transcript must not replace frozen body".into(),
+        );
+        if restart {
+            h.restart_after(|_| {}).await;
+            h.core.check_replies().await;
+            assert!(
+                requests(&seen, "/v1/messages/4730/replies", None).is_empty(),
+                "restart lost the memo; uncertain true never replays"
+            );
+            assert!(h
+                .core
+                .store
+                .read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent));
+        } else {
+            let reads = h.injector.answer_reads.lock().unwrap().len();
+            h.core.check_replies().await;
+            assert_eq!(
+                h.injector.answer_reads.lock().unwrap().len(),
+                reads,
+                "cleanup does not extract"
+            );
+            let restored = h
+                .core
+                .store
+                .read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].clone());
+            let mut expected = attempt.clone();
+            expected.may_have_sent = false;
+            assert_eq!(restored, expected);
+            assert!(h
+                .core
+                .store
+                .read(|s| s.automatic_reply_releases.0.is_empty()));
+            h.core.check_replies().await;
+            assert_eq!(
+                h.injector.answer_reads.lock().unwrap().len(),
+                reads,
+                "retry reuses frozen text"
+            );
+            let posts = requests(&seen, "/v1/messages/4730/replies", None);
+            assert_eq!(posts.len(), 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&posts[0].body).unwrap()["text"],
+                "frozen rollback answer"
+            );
+            assert_eq!(
+                posts[0].header("Idempotency-Key"),
+                Some(attempt.request_key.as_str())
+            );
+            assert!(h.core.activity_list(None).iter().any(|a| a.outcome
+                == crate::relay::delivery::DeliveryOutcome::Answered
+                && a.preview == "frozen rollback answer"));
+        }
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_restart() {
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     let accepted_automatic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6081,6 +6420,50 @@ async fn an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_r
         (504, "send_in_doubt".into())
     );
     assert!(requests(&seen, "/v1/messages/4710/replies", None).is_empty());
+    // A fresh protected operation and an opted-out ordinary send must both
+    // respect unfinished automatic ownership, even when its phase is true.
+    // Write through a different handle so this also tests fresh selection.
+    let private = path.parent().unwrap();
+    let states = super::SenderStates::new(private);
+    let approved = states
+        .load(&agent)
+        .unwrap()
+        .approved_enrollment_ref
+        .unwrap();
+    let automatic_guard = crate::platform::fs::try_lock_exclusive(&private.join(format!(
+        "automatic-reply-{}.lock",
+        super::sha256_hex(agent.as_bytes())
+    )))
+    .unwrap()
+    .unwrap();
+    claim_save_failures::arm_settle(&path, false);
+    for ordinary in [false, true] {
+        states
+            .set_approved_ref(&agent, if ordinary { None } else { Some(&approved) })
+            .unwrap();
+        for may_have_sent in [false, true] {
+            let other = crate::relay::store::StoreHandle::open(path.clone(), "test");
+            other
+                .update_current(|s| {
+                    s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = may_have_sent;
+                })
+                .unwrap();
+            let key = format!("fresh-reserved-{ordinary}-{may_have_sent}");
+            assert_eq!(
+                code(socket_send(&h, body.clone(), &key).await),
+                (409, "reply_answer_pending".into())
+            );
+            assert!(requests(&seen, "/v1/messages/4710/replies", None).is_empty());
+        }
+    }
+    states.set_approved_ref(&agent, Some(&approved)).unwrap();
+    crate::relay::store::StoreHandle::open(path.clone(), "test")
+        .update_current(|s| {
+            s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = false;
+        })
+        .unwrap();
+    claim_save_failures::arm_settle(&path, true);
+    drop(automatic_guard);
     h.injector.answers.lock().unwrap().clear();
     h.restart_after(|_| {}).await;
     let reopened = h
@@ -6697,7 +7080,13 @@ async fn obsolete_automatic_scope_retires_before_body_extraction_and_only_aliase
             .lock()
             .unwrap()
             .insert(MessageRef::of("4723"), "fresh after alias".into());
+        let reads = h.injector.answer_reads.lock().unwrap().len();
         h.core.check_replies().await;
+        assert_eq!(
+            h.injector.answer_reads.lock().unwrap().len(),
+            reads,
+            "retirement does not extract a body"
+        );
         assert_eq!(
             posts.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -6716,6 +7105,10 @@ async fn obsolete_automatic_scope_retires_before_body_extraction_and_only_aliase
                 Some(true)
             );
             h.core.check_replies().await;
+            assert!(
+                h.injector.answer_reads.lock().unwrap().len() > reads,
+                "alias successor extracts afresh"
+            );
             assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(h.core.activity_list(None).iter().any(|a| a.outcome
                 == crate::relay::delivery::DeliveryOutcome::Answered

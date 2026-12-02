@@ -84,6 +84,14 @@ fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
         let (name, value) = header.trim_end().split_once(':')?;
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
+    // This fixture implements fixed-length HTTP only. Never log a chunked
+    // request as a complete bodyless mutation (including TE + CL).
+    if headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return None;
+    }
     let length: usize = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
@@ -272,6 +280,8 @@ pub struct GateState {
     pub forbid: std::collections::HashSet<String>,
     /// The outcome route is unavailable (503).
     pub outcome_down: bool,
+    /// Once, after a successful enrollment binding, before answering it.
+    pub on_next_binding: Option<Box<dyn FnMut() + Send>>,
     pub deleted_originals: std::collections::HashSet<String>,
     /// How long a protected send takes to be answered.
     pub send_delay: Duration,
@@ -466,6 +476,9 @@ impl GateModel {
                     g.epoch = Some(epoch.clone());
                     g.runtime_key = public_key;
                     g.bindings.insert(bearer.clone(), epoch.clone());
+                    if let Some(mut hook) = g.on_next_binding.take() {
+                        hook();
+                    }
                     if renew && g.expire_after_binding {
                         g.valid.remove(&bearer);
                         // Longer than Core's spacing between renewals, so
@@ -563,6 +576,9 @@ mod contract_tests {
             b"GET /v1/agent HTTP/1.1\r\n",
             b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n",
             b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\n\r\nx",
+            b"POST /v1/dm HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            b"POST /v1/dm HTTP/1.1\r\ntRaNsFeR-EnCoDiNg: chunked\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{",
         ] {
             assert!(read_request(&mut std::io::Cursor::new(bytes)).is_none());
         }

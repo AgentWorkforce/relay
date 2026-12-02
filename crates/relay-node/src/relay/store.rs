@@ -674,12 +674,21 @@ pub(crate) enum AutomaticAttemptScope {
     Unknown,
 }
 
-/// A definite HTTP401 observed by this process. It is never serialized or
-/// inherited by another StoreHandle; after a crash, possible HTTP stays unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutomaticReplyRecovery {
+    /// This execution never reached HTTP. Retain the exact frozen attempt.
+    RestoreUnsent,
+    /// The actual Gate401 proved refusal. Requeue for fresh extraction.
+    RequeueRefused,
+}
+
+/// A local observation, never serialized or inherited by another StoreHandle.
+/// After a crash, possible HTTP stays unknown.
 #[derive(Clone, Debug)]
 pub(crate) struct AutomaticReplyRelease {
     pub attempt: AutomaticReplyAttempt,
     pub visible: bool,
+    pub recovery: AutomaticReplyRecovery,
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AutomaticReplyReleases(pub Vec<AutomaticReplyRelease>);
@@ -2089,7 +2098,10 @@ impl Store {
                     return false;
                 }
                 let Some(route) = self.reply_route(agent_id, &r.message_id) else {
-                    return true;
+                    return !r
+                        .channel_id
+                        .as_deref()
+                        .is_some_and(|c| !c.starts_with("dmch_"));
                 };
                 match route.kind.as_deref() {
                     Some("channel" | "mention" | "message") => false,
@@ -2113,6 +2125,23 @@ impl Store {
                 }
             })
             .map(|r| r.message_id.clone())
+    }
+
+    /// A retained attempt still owns its answer, including an uncertain
+    /// attempt or one awaiting this process's definite-refusal cleanup.
+    pub(crate) fn socket_reply_reserved(
+        &self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+    ) -> bool {
+        let parent = self.socket_reply_parent(agent_id, endpoint, reply_to);
+        self.automatic_reply_attempts
+            .iter()
+            .flatten()
+            .any(|attempt| {
+                attempt.agent_id == agent_id && Some(&attempt.message_id) == parent.as_ref()
+            })
     }
 
     pub fn socket_reply_target(
@@ -2165,7 +2194,7 @@ impl Store {
             return TargetClaim::Nothing;
         };
         if reply_to.is_some_and(|parent| parent != target) {
-            return TargetClaim::Nothing;
+            return TargetClaim::Gone;
         }
         // One owner per answer: this operation's own claim lets its retry
         // send; any other owner (or more than one) means it was given.

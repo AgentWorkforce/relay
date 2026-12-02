@@ -1288,17 +1288,23 @@ impl Core {
         // Read in the same change as the claim: during a rename the old
         // name still sends, but its answers are already the new agent's.
         self.store
-            .update(|store| {
+            .update_current(|store| {
                 let owner = store.reply_owner(&registration).agent_id.clone();
-                store.claim_socket_reply(&owner, endpoint, reply_to)
+                if store.socket_reply_reserved(&owner, endpoint, reply_to) {
+                    return Err(RpcError::new(
+                        crate::relay::protocol::ErrorKind::Conflict,
+                        "An unfinished automatic attempt owns this answer; nothing was sent.",
+                    ));
+                }
+                Ok(store.claim_socket_reply(&owner, endpoint, reply_to))
             })
-            .map(drop)
             .map_err(|error| {
                 RpcError::new(
                     crate::relay::protocol::ErrorKind::StoreFailed,
                     format!("Could not save reply state, so nothing was sent. {error}"),
                 )
-            })
+            })?
+            .map(drop)
     }
 
     /// [`crate::relay::store::Store::socket_reply_target`] for `agent`,
@@ -1343,12 +1349,7 @@ impl Core {
         self.store
             .update_current(|store| {
                 let owner = store.reply_owner(&registration).agent_id.clone();
-                let selected_parent = store.socket_reply_parent(&owner, endpoint, reply_to);
-                if store.automatic_reply_attempts.iter().flatten().any(|a| {
-                    a.agent_id == owner
-                        && Some(&a.message_id) == selected_parent.as_ref()
-                        && !a.may_have_sent
-                }) {
+                if store.socket_reply_reserved(&owner, endpoint, reply_to) {
                     return Err(SendError::AnswerReserved);
                 }
                 let target = store.socket_reply_target(&owner, endpoint, reply_to);
@@ -1433,6 +1434,32 @@ impl Core {
         pre_queue: bool,
         journal_actor: &str,
     ) -> Result<(), TargetClaimError> {
+        self.claim_socket_reply_target_on_route(
+            agent,
+            endpoint,
+            reply_to,
+            target,
+            owner,
+            pre_queue,
+            journal_actor,
+            None,
+        )
+    }
+
+    /// The socket's before-POST boundary. Revalidate its authenticated route
+    /// in the same fresh store decision as the claim, including frozen None
+    /// plans. Outcome-only recovery never calls this boundary.
+    pub(crate) fn claim_socket_reply_target_on_route(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        target: Option<&str>,
+        owner: &str,
+        pre_queue: bool,
+        journal_actor: &str,
+        verified_route: Option<&crate::relay::store::ReplyRoute>,
+    ) -> Result<(), TargetClaimError> {
         use crate::relay::store::TargetClaim;
         let Some((registration, _)) = self.agent_credential(agent) else {
             return Err(TargetClaimError::Gone);
@@ -1441,7 +1468,7 @@ impl Core {
             return Err(TargetClaimError::Gone);
         }
         #[cfg(test)]
-        if claim_save_failures::armed(&self.store.path()) {
+        if target.is_some() && claim_save_failures::armed(&self.store.path()) {
             claim_save_failures::protected_hit(&self.store.path());
             return Err(TargetClaimError::NotSaved);
         }
@@ -1450,7 +1477,18 @@ impl Core {
             .store
             .update_current(|store| {
                 let agent = store.reply_owner(&registration).agent_id.clone();
-                store.claim_socket_reply_target(
+                if let Some(expected) = verified_route {
+                    if reply_to != Some(expected.message_id.as_str())
+                        || store.reply_route(&agent, &expected.message_id).as_ref()
+                            != Some(expected)
+                    {
+                        return Err(TargetClaimError::Gone);
+                    }
+                }
+                if store.socket_reply_reserved(&agent, endpoint, reply_to) {
+                    return Err(TargetClaimError::Reserved);
+                }
+                Ok(store.claim_socket_reply_target(
                     &agent,
                     endpoint,
                     reply_to,
@@ -1458,9 +1496,9 @@ impl Core {
                     owner,
                     pre_queue,
                     journal_actor,
-                )
+                ))
             })
-            .map_err(|_| TargetClaimError::NotSaved)?;
+            .map_err(|_| TargetClaimError::NotSaved)??;
         match claim {
             TargetClaim::Nothing => Ok(()),
             TargetClaim::Taken => Err(TargetClaimError::Taken),
@@ -2799,6 +2837,8 @@ impl Core {
 /// Why a protected operation's answer claim stops its send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetClaimError {
+    /// An unfinished automatic attempt still owns the answer.
+    Reserved,
     /// The claim could not be saved (or settled durably).
     NotSaved,
     /// Another producer already claimed (gave) that answer.
@@ -2857,5 +2897,17 @@ pub(crate) mod claim_save_failures {
 
     pub(super) fn settle_armed(store: &Path) -> bool {
         SETTLE.lock().unwrap().iter().any(|p| p == store)
+    }
+
+    static ROLLBACK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    pub(crate) fn arm_rollback(store: &Path, on: bool) {
+        let mut armed = ROLLBACK.lock().unwrap();
+        armed.retain(|p| p != store);
+        if on {
+            armed.push(store.to_path_buf());
+        }
+    }
+    pub(super) fn rollback_armed(store: &Path) -> bool {
+        ROLLBACK.lock().unwrap().iter().any(|p| p == store)
     }
 }

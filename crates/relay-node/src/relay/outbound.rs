@@ -738,7 +738,11 @@ impl Outbound {
             #[cfg(test)]
             observe_lookup(&core.store.path());
             let admission = hook::admit(&dir, &agent, key.as_deref())
-                .map_err(|error| plain(op_send_error(error, key.is_some())))?;
+                .map_err(|error| {
+                    #[cfg(test)]
+                    eprintln!("[op-admit] namespace={} phase=admission category={error:?}", &crate::relay::op_sender::sha256_hex(dir.to_string_lossy().as_bytes())[..16]);
+                    plain(op_send_error(error, key.is_some()))
+                })?;
             if admission.mode == hook::Mode::Ordinary {
                 return match mode {
                     Admit::Recover => Err(plain(not_delivered())),
@@ -2289,7 +2293,16 @@ impl Outbound {
         if let (Some(endpoint), None) = (&endpoint, &protected_op) {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
+                .map_err(|error| {
+                    if error.data.kind == ErrorKind::Conflict {
+                        op_send_error(
+                            crate::relay::op_sender::http::SendError::AnswerReserved,
+                            false,
+                        )
+                    } else {
+                        OutboundError::from_rpc(&error, "save_failed")
+                    }
+                })?;
         }
         let base = &registration.base_url;
         let (channel, endpoint, reply_to, attachments, registration) =
@@ -2370,6 +2383,7 @@ impl Outbound {
                     let attempted_send = attempted_send.clone();
                     let renewals = renewals.clone();
                     let core = self.core.clone();
+                    let verified_route = verified_route.clone();
                     let (name, endpoint, reply_to, owner) = (
                         registration.name.clone(),
                         endpoint.clone(),
@@ -2381,21 +2395,29 @@ impl Outbound {
                             let _renewals = renewals;
                             let plan = op.answer_plan();
                             let journal_actor = op.journal_actor().to_string();
-                            // Only an answer fixed as eligible is claimed: a
-                            // plan with none touches no claim state.
+                            // Every actual reply POST rechecks the verified
+                            // route after all binding/outcome waits. A frozen
+                            // None plan still requires that fresh decision.
                             op.dispatch_with(&mut || {
-                                let claim = match (&endpoint, plan.as_ref()) {
-                                    (Some(endpoint), Some(plan)) if plan.target.is_some() => core
-                                        .claim_socket_reply_target(
+                                if reply_to.is_some() && verified_route.is_none() {
+                                    return Err(SendError::AnswerUnknown);
+                                }
+                                let claim = match &endpoint {
+                                    Some(endpoint) => core
+                                        .claim_socket_reply_target_on_route(
                                             &name,
                                             endpoint,
                                             reply_to.as_deref(),
-                                            plan.target.as_deref(),
+                                            plan.as_ref().and_then(|p| p.target.as_deref()),
                                             &owner,
-                                            plan.pre_queue,
+                                            plan.as_ref().is_some_and(|p| p.pre_queue),
                                             &journal_actor,
+                                            verified_route.as_ref(),
                                         )
                                         .map_err(|error| match error {
+                                            crate::relay::delivery::TargetClaimError::Reserved => {
+                                                SendError::AnswerReserved
+                                            }
                                             crate::relay::delivery::TargetClaimError::Taken => {
                                                 SendError::AnswerTaken
                                             }

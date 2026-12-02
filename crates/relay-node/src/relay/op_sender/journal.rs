@@ -225,13 +225,30 @@ impl Outbox {
     }
 
     fn load(&self, path: &Path) -> Result<Option<Entry>, SendError> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| SendError::Storage),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(SendError::Storage),
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(SendError::Storage),
+        };
+        if !metadata.is_file() {
+            return Err(SendError::Storage);
         }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path).map_err(|_| SendError::Storage)?;
+        if !file.metadata().map_err(|_| SendError::Storage)?.is_file() {
+            return Err(SendError::Storage);
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| SendError::Storage)?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| SendError::Storage)
     }
 
     /// Durably replaces one entry; only then may the caller go on.
@@ -580,13 +597,16 @@ impl Outbox {
                 Err(SendError::AnswerTaken) if entry.may_have_sent == Some(false) => {
                     Err(SendError::AnswerTaken)
                 }
-                Err(SendError::AnswerTaken | SendError::AnswerUnknown) => {
-                    match frozen.outcome(client) {
-                        Ok(receipt) => Ok(receipt),
-                        Err(SendError::NotAccepted) => Err(SendError::InDoubt),
-                        Err(other) => Err(other),
-                    }
+                Err(SendError::AnswerReserved) if entry.may_have_sent == Some(false) => {
+                    Err(SendError::AnswerReserved)
                 }
+                Err(
+                    SendError::AnswerTaken | SendError::AnswerUnknown | SendError::AnswerReserved,
+                ) => match frozen.outcome(client) {
+                    Ok(receipt) => Ok(receipt),
+                    Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                    Err(other) => Err(other),
+                },
                 Err(other) => return Err(other),
             }
         } else {
@@ -759,6 +779,36 @@ mod tests {
             .filter(|r| r.path == "/v1/dm")
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn a_present_symlink_or_nonregular_journal_never_releases_a_reservation() {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::new(folder.path());
+        let guard = states.lock("actor").unwrap();
+        let outbox = Outbox::new(folder.path());
+        std::fs::create_dir(&outbox.dir).unwrap();
+        outbox.settle().unwrap();
+        let path = outbox.path("actor", "key").unwrap();
+        assert_eq!(
+            outbox.reservation_needed("actor", "key", "42", &guard),
+            Ok(false)
+        );
+        for target in [folder.path().join("missing"), folder.path().join("present")] {
+            std::fs::write(folder.path().join("present"), b"{}").unwrap();
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            assert!(outbox.has_entry("actor", "key").unwrap());
+            assert!(matches!(
+                outbox.reservation_needed("actor", "key", "42", &guard),
+                Err(SendError::Storage)
+            ));
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            outbox.reservation_needed("actor", "key", "42", &guard),
+            Err(SendError::Storage)
+        ));
     }
 
     #[test]

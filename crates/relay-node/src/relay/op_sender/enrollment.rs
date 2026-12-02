@@ -239,7 +239,7 @@ impl SenderStates {
     }
 
     fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<std::fs::File, EnrollError> {
-        use fs2::FileExt as _;
+        use fs2::FileExt;
         let path = self.dir.join(format!("{}.lock", local_id(agent)?));
         // A lock file needs no durability, only its directory: create it
         // private (never through a symlink) without a directory sync, so
@@ -257,9 +257,25 @@ impl SenderStates {
             .open(&path)
             .map_err(|_| EnrollError::State("OP sender lock could not be opened"))?;
         if exclusive {
-            file.try_lock_exclusive().map_err(|_| EnrollError::Busy)?;
+            FileExt::try_lock_exclusive(&file).map_err(|_error| {
+                #[cfg(test)]
+                eprintln!(
+                    "[op-admit] phase=exclusive-lock kind={:?} errno={:?}",
+                    _error.kind(),
+                    _error.raw_os_error()
+                );
+                EnrollError::Busy
+            })?;
         } else {
-            file.try_lock_shared().map_err(|_| EnrollError::Busy)?;
+            FileExt::try_lock_shared(&file).map_err(|_error| {
+                #[cfg(test)]
+                eprintln!(
+                    "[op-admit] phase=shared-lock kind={:?} errno={:?}",
+                    _error.kind(),
+                    _error.raw_os_error()
+                );
+                EnrollError::Busy
+            })?;
         }
         Ok(file)
     }
@@ -335,8 +351,9 @@ impl SenderStates {
     }
 
     /// Operator recovery: drops a pending enroll or renew that failed
-    /// definitively (marked terminal by `run`), so a new operation can
-    /// start. Nothing is sent. One whose answer was lost or unavailable may
+    /// definitively (marked terminal by `run`), or never reached its signed
+    /// enrollment step, so a new operation can start. Nothing is sent.
+    /// One whose signed enrollment answer was lost or unavailable may
     /// already have succeeded and is never dropped: only `run` resumes it.
     /// Neither is a pending retirement (the Engine may already have retired
     /// the incarnation). Returns the dropped operation, if any.
@@ -346,7 +363,10 @@ impl SenderStates {
         let mut state = self.load(agent)?;
         match &state.pending {
             None => Ok(None),
-            Some(pending) if pending.operation == Operation::Retire || !pending.terminal => {
+            Some(pending)
+                if pending.operation == Operation::Retire
+                    || (!pending.terminal && pending.signature.is_some()) =>
+            {
                 Err(EnrollError::OtherOperationPending(pending.operation))
             }
             Some(pending) => {
@@ -364,7 +384,8 @@ impl SenderStates {
 /// Each step is saved before the network call it precedes, so a crash or a
 /// lost answer resumes the same request. On any error the pending operation
 /// stays as it was for a later retry; a definitive failure also marks it
-/// terminal, which is the only state an operator may abandon.
+/// terminal. An operator may also abandon before the signed enrollment
+/// was saved, when no enrollment POST could have been dispatched.
 pub fn run(
     states: &SenderStates,
     keys: &KeyStore,
@@ -676,6 +697,71 @@ mod tests {
     }
 
     const AGENT: &str = "gate-local-1";
+
+    #[test]
+    fn an_operator_can_clear_an_unsigned_challenge_failure_but_not_a_sent_enrollment() {
+        use super::super::http::tests::{enrollment_answer, fake_engine};
+        for challenge_fails in [true, false] {
+            let (_folder, states, keys) = setup();
+            states
+                .set_approved_ref(AGENT, Some("enrollment-test"))
+                .unwrap();
+            let (url, seen) = fake_engine(Box::new(move |r| {
+                if (challenge_fails && r.path.ends_with("/challenge"))
+                    || (!challenge_fails && r.path.ends_with("/enroll"))
+                {
+                    return Some((400, r#"{"ok":false,"error":{"code":"invalid_request","message":"undocumented"}}"#.into()));
+                }
+                enrollment_answer(r)
+            }));
+            let client = super::super::http::Client::loopback_for_tests(&url, "at_test");
+            assert!(matches!(
+                run(&states, &keys, AGENT, Operation::Enroll, &client),
+                Err(EnrollError::Transport(TransportError::Unavailable))
+            ));
+            let pending = states.load(AGENT).unwrap().pending.unwrap();
+            assert_eq!(pending.signature.is_none(), challenge_fails);
+            assert!(!pending.terminal);
+            let enroll_posts = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path.ends_with("/enroll"))
+                .count();
+            assert_eq!(enroll_posts, usize::from(!challenge_fails));
+            if challenge_fails {
+                assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Enroll)));
+                assert_eq!(
+                    states
+                        .load(AGENT)
+                        .unwrap()
+                        .approved_enrollment_ref
+                        .as_deref(),
+                    Some("enrollment-test"),
+                    "abandon never silently opts out"
+                );
+                states.set_approved_ref(AGENT, None).unwrap();
+            } else {
+                assert_eq!(
+                    states.abandon_pending(AGENT),
+                    Err(EnrollError::OtherOperationPending(Operation::Enroll))
+                );
+                assert_eq!(
+                    states.set_approved_ref(AGENT, None),
+                    Err(EnrollError::OtherOperationPending(Operation::Enroll))
+                );
+            }
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.path.ends_with("/enroll"))
+                    .count(),
+                enroll_posts,
+                "operator recovery sends nothing"
+            );
+        }
+    }
 
     #[test]
     fn without_an_operator_ref_enrollment_is_unconfigured_and_calls_nothing() {

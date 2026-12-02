@@ -3865,6 +3865,7 @@ fn a_second_handle_preserves_inflight_and_locally_refused_attempts_without_acqui
             }
             first.automatic_reply_releases(|r| {
                 r.0.push(AutomaticReplyRelease {
+                    recovery: AutomaticReplyRecovery::RequeueRefused,
                     attempt: memo,
                     visible: false,
                 })
@@ -3962,4 +3963,66 @@ fn plain_dm_selection_excludes_known_channel_work_but_keeps_unknown_routes_conse
             eligible
         );
     }
+}
+
+#[test]
+fn an_automatic_only_channel_row_does_not_reserve_a_private_send_without_a_route() {
+    let owner = fresh("worker");
+    let endpoint = Endpoint::Name("alice".into());
+    for (channel, eligible) in [
+        (Some("channel"), false),
+        (Some("gdm_team"), false),
+        (Some("dmch_candidate"), true),
+        (None, true),
+    ] {
+        let mut s = Store::default();
+        s.add(owner.clone(), token("at_owner"));
+        let mut incoming = delivery("42", "dm");
+        incoming.channel_id = channel.map(str::to_string);
+        s.record_reply_opportunity(&incoming, &owner, false, PREFIX);
+        assert!(s.reply_route(&owner.agent_id, "42").is_none());
+        assert_eq!(
+            s.socket_reply_parent(&owner.agent_id, &endpoint, None)
+                .is_some(),
+            eligible
+        );
+        assert_eq!(
+            s.socket_reply_parent(&owner.agent_id, &endpoint, Some("42")),
+            Some("42".into())
+        );
+    }
+}
+
+#[test]
+fn a_fixed_answer_cannot_be_claimed_through_a_different_explicit_parent() {
+    let owner = fresh("worker");
+    let endpoint = Endpoint::Name("alice".into());
+    let mut s = Store::default();
+    s.replies = Some(vec![automatic_row(&owner, "42", false)]);
+    assert_eq!(
+        s.claim_socket_reply_target(
+            &owner.agent_id,
+            &endpoint,
+            Some("43"),
+            Some("42"),
+            "key",
+            false,
+            &owner.agent_id
+        ),
+        TargetClaim::Gone
+    );
+    assert_ne!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
+    assert_eq!(
+        s.claim_socket_reply_target(
+            &owner.agent_id,
+            &endpoint,
+            None,
+            Some("42"),
+            "key",
+            false,
+            &owner.agent_id
+        ),
+        TargetClaim::Claimed,
+        "plain DM can still claim an earlier exact answer"
+    );
 }

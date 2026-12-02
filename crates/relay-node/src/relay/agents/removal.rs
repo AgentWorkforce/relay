@@ -434,6 +434,34 @@ impl Core {
             {
                 return Ok(false);
             }
+            // Queue awaits can finish after an already dispatched automatic
+            // request publishes a local refusal/recovery memo. Drain that
+            // producer nonblockingly, then decide against the fresh store.
+            // Our target guard excludes new producers in this Core. This is
+            // not evidence of another process's exit or invisible memo.
+            let Some(_automatic) = self.automatic_owner_lock(&registration.agent_id) else {
+                return Ok(false);
+            };
+            let keep = self
+                .store
+                .update_current(|store| {
+                    let Some(current) = store
+                        .registrations
+                        .iter()
+                        .find(|r| r.agent_id == registration.agent_id)
+                    else {
+                        return true;
+                    };
+                    current.target != registration.target
+                        || current.spawn.as_ref().map(|s| &s.invocation_id)
+                            != registration.spawn.as_ref().map(|s| &s.invocation_id)
+                        || store.owes_automatic_reply(&registration.agent_id)
+                })
+                .unwrap_or(true);
+            if keep || !self.idle_grok_unchanged(registration, mark) {
+                return Ok(false);
+            }
+            // Drop before keep_spawn_receipt/end_spawned or any remote await.
         }
         self.keep_spawn_receipt(registration)?;
         if mode.ends_owned_spawn() {

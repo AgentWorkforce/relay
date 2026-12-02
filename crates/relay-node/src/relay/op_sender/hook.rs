@@ -131,19 +131,27 @@ fn admit_with_transition(
     let outbox = Outbox::with_sync(private_dir, sync);
     let decide = |lock: AdmissionLock| -> Result<Admission, SendError> {
         // Settle everything the mode decision reads (state, journal). A
-        // platform without directory sync (Unsupported) can still send
-        // ordinarily, but never in protected mode, whose guarantees need it;
-        // any other failure is an error. Runtime keys matter only to a
+        // Windows explicitly lacks directory sync and may still send
+        // ordinarily. Unexpected Unsupported on Unix is a storage failure,
+        // including after a visible but unsettled opt-out. Runtime keys matter only to a
         // protected operation, so they are settled only for one: an ordinary
         // send never depends on them.
         let mut durable = true;
         let mut settled = |result: std::io::Result<()>| match result {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::Unsupported => {
                 durable = false;
                 Ok(())
             }
-            Err(_) => Err(SendError::Storage),
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!(
+                    "[op-admit] phase=settle kind={:?} errno={:?}",
+                    _error.kind(),
+                    _error.raw_os_error()
+                );
+                Err(SendError::Storage)
+            }
         };
         settled(states.settle_io())?;
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
@@ -1076,24 +1084,59 @@ mod tests {
     }
 
     #[test]
-    fn without_directory_sync_ordinary_sends_still_admit_and_protected_ones_fail_closed() {
+    fn unexpected_unsupported_directory_sync_cannot_downgrade_to_ordinary() {
         let (url, _seen) = fake_engine(dm_answer());
         let (folder, states, _keys, _client) = enrolled(&url);
         let dir = folder.path();
-        // Like a platform without directory sync (Windows): ordinary sends
-        // keep working...
-        assert_eq!(
-            admit_with_sync(dir, "local-9", None, unsupported)
-                .unwrap()
-                .mode,
-            Mode::Ordinary
-        );
+        // This test module runs on Unix: Unsupported is unexpected here,
+        // rather than evidence of Windows's explicitly weaker policy.
+        assert!(matches!(
+            admit_with_sync(dir, "local-9", None, unsupported),
+            Err(SendError::Storage)
+        ));
         // ...a protected actor is refused rather than sent unsigned.
         assert!(matches!(
             admit_with_sync(dir, "local-1", None, unsupported),
             Err(SendError::Storage)
         ));
         let _ = states;
+    }
+
+    #[test]
+    fn an_opt_out_visible_before_failed_directory_sync_stays_closed() {
+        fn after_opt_out(dir: &Path) -> std::io::Result<()> {
+            let state = std::fs::read(dir.join("local-1.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if state.is_some_and(|s| s["approved_enrollment_ref"].is_null()) {
+                unsupported(dir)
+            } else {
+                super::super::sync_dir(dir)
+            }
+        }
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let broken = SenderStates::with_sync(folder.path(), after_opt_out);
+        assert!(broken.set_approved_ref("local-1", None).is_err());
+        assert!(
+            states
+                .load("local-1")
+                .unwrap()
+                .approved_enrollment_ref
+                .is_none(),
+            "rename was visible"
+        );
+        let before = seen.lock().unwrap().len();
+        assert!(matches!(
+            admit_with_sync(folder.path(), "local-1", None, after_opt_out),
+            Err(SendError::Storage)
+        ));
+        assert_eq!(seen.lock().unwrap().len(), before, "no unsigned HTTP");
+        assert_eq!(
+            admit(folder.path(), "local-1", None).unwrap().mode,
+            Mode::Ordinary,
+            "successful settlement permits explicit opt-out"
+        );
     }
 
     #[test]
