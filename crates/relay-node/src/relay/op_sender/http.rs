@@ -37,10 +37,27 @@ fn bearer_ok(bearer: &str) -> bool {
     !bearer.is_empty() && bearer.len() <= 4096 && bearer.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
+/// Local transport setup failure; distinct from Engine enrollment refusals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientConfigurationError {
+    InvalidOrigin,
+    InvalidBearer,
+    UnsafeTrust,
+}
+impl ClientConfigurationError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::InvalidOrigin => "Protected sending requires an HTTPS origin without a path, credentials, query or fragment.",
+            Self::InvalidBearer => "Protected sending requires a nonempty visible-ASCII bearer.",
+            Self::UnsafeTrust => "Remove SSL_CERT_FILE/SSL_CERT_DIR overrides and use the operating system trust store for protected sending.",
+        }
+    }
+}
+
 impl Client {
     /// Exactly an HTTPS origin (no path, user info, query or fragment) and a
     /// non-empty visible-ASCII bearer. Nothing is sent in the clear.
-    pub fn new(base_url: &str, bearer: &str) -> Result<Client, TransportError> {
+    pub fn new(base_url: &str, bearer: &str) -> Result<Client, ClientConfigurationError> {
         Client::new_checked(
             base_url,
             bearer,
@@ -55,22 +72,24 @@ impl Client {
         base_url: &str,
         bearer: &str,
         environment_is_safe: bool,
-    ) -> Result<Client, TransportError> {
-        let refused = TransportError::Refused(Refusal::Other);
-        let url = url::Url::parse(base_url).map_err(|_| refused.clone())?;
+    ) -> Result<Client, ClientConfigurationError> {
+        let url = url::Url::parse(base_url).map_err(|_| ClientConfigurationError::InvalidOrigin)?;
         let origin_only = (url.path() == "/" || url.path().is_empty())
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
             && url.host().is_some();
-        if url.scheme() != "https" || !origin_only || !bearer_ok(bearer) {
-            return Err(refused);
+        if url.scheme() != "https" || !origin_only {
+            return Err(ClientConfigurationError::InvalidOrigin);
+        }
+        if !bearer_ok(bearer) {
+            return Err(ClientConfigurationError::InvalidBearer);
         }
         // The same platform trust as every other Cloud and SDK client:
         // file-selected roots (SSL_CERT_FILE/DIR) are refused, as there.
         if !environment_is_safe {
-            return Err(refused);
+            return Err(ClientConfigurationError::UnsafeTrust);
         }
         Ok(Client::build(url.origin().ascii_serialization(), bearer))
     }
@@ -329,6 +348,7 @@ pub struct ProtectedSend {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError {
+    Configuration(ClientConfigurationError),
     /// No enrolled incarnation, no key, or the operator's approval no longer
     /// names it: OP sending is unconfigured. Ordinary messaging is a
     /// separate, unqualified path.
@@ -804,7 +824,13 @@ pub(crate) mod tests {
             );
         }
         // File-selected trust roots (SSL_CERT_FILE/DIR) are refused.
-        assert!(Client::new_checked("https://engine.example", "at_live_x", false).is_err());
+        assert!(matches!(
+            Client::new_checked("https://engine.example", "at_live_x", false),
+            Err(ClientConfigurationError::UnsafeTrust)
+        ));
+        assert!(ClientConfigurationError::UnsafeTrust
+            .message()
+            .contains("SSL_CERT_FILE/SSL_CERT_DIR"));
     }
 
     #[test]

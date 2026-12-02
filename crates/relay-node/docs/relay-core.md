@@ -1097,7 +1097,7 @@ upstream request and is deleted once the SDK has it.
 | `GET /v1/agents?status=`                                            | `rk_` | `RelayCast::list_agents` — **gap**: `Agent` has no `address` (`sdk_gaps::list_agents`)                                                                                                                                                                                             |
 | `GET /v1/agents/{name}`                                             | `rk_` | `RelayCast::get_agent` — **gap**: `Agent` has no `address` (`sdk_gaps::get_agent`)                                                                                                                                                                                                 |
 | `POST /v1/agents/heartbeat`                                         | `at_` | `AgentClient::heartbeat`                                                                                                                                                                                                                                                           |
-| `GET /v1/agent`                                                     | `at_` | `AgentClient::me`; authenticated conversation-domain id (`at_` / `rg_`) via `sdk_gaps::conversation_self_id` stays separate from a Gate registration's local id                                                                                                                                                                                                                                                                  |
+| `GET /v1/agent`                                                     | `at_` / `rg_` | `AgentClient::me`; authenticated conversation-domain id (`at_` / `rg_`) via `sdk_gaps::conversation_self_id` stays separate from a Gate registration's local id                                                                                                                                                                                                                                                                  |
 | `GET /v1/workspace`                                                 | `rk_` | `RelayCast::workspace_info` — **gap**: `Workspace` requires `api_key_hash`, which the server no longer sends (`sdk_gaps::workspace_identity`)                                                                                                                                      |
 | `POST /v1/agent/node-token`                                         | `at_` | **gap**: no public method (`sdk_gaps::mint_node_token`, over the SDK's `HttpClient`)                                                                                                                                                                                               |
 | `WS /v1/node/ws`                                                    | `nt_` | **gap**: `WsClient` acks every `deliver` on the socket (terminal, before injection), omits `machine_id` from `node.register`, heartbeats every 30 s instead of 15 s, signals `Open` before the registration reply, and cannot send `origin_surface` (`sdk_gaps::open_node_socket`) |
@@ -1761,13 +1761,22 @@ channel.
 ### Protected reply recovery responses
 
 A newly sent reply includes `reply` metadata describing the parent and the
-recipient check performed for that send. Recovery of a protected operation
-from its durable receipt or canonical outcome returns the original message
-ID and available Engine receipt fields. It omits `reply`: recovery performs
-no current parent or recipient check, and older journal entries do not retain
-the original validation metadata. Clients must accept this recovery variant
-and must not interpret the omitted field as a new recipient validation.
+recipient check performed for that send attempt. Recovery of a protected
+operation returns the original message ID and available Engine receipt
+fields. An outcome-only or cached recovery omits `reply`: it makes no current
+send attempt, and older journal entries do not retain the original validation
+metadata. A currently checked send attempt may include `reply` even if a
+lost HTTP answer is recovered from the canonical outcome. Clients must accept
+the omitted-field variant and never infer historical validation from it.
 The same `Idempotency-Key` identifies the original operation throughout.
+
+An automatic-answer reservation also records the actual journal actor:
+aliases share reply ownership but have separate actor/key journals. Missing
+legacy actor evidence stays unknown. A competing request cannot displace a
+pending reservation; an orphan can be reclaimed only after checking the
+original actor's journal under its nonblocking exclusive lock, retained
+through the store decision. A distinct manual follow-up can still send
+without claiming that automatic answer.
 
 ### Sender delivery snapshots
 

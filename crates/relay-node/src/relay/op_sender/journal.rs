@@ -209,6 +209,10 @@ impl Outbox {
 
     /// Durably replaces one entry; only then may the caller go on.
     fn save(&self, path: &Path, entry: &Entry) -> Result<(), SendError> {
+        #[cfg(test)]
+        if test_save_failure::armed(&self.dir, &entry.intent.request_key) {
+            return Err(SendError::Storage);
+        }
         let bytes = serde_json::to_vec(entry).expect("entry always serializes");
         let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
         if write_private(&self.dir, &temp, &bytes, self.sync).is_err() {
@@ -239,6 +243,36 @@ impl Outbox {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(_) => Err(SendError::Storage),
+        }
+    }
+
+    /// Called under this exact actor's exclusive guard when deciding if a
+    /// prequeue reservation can be reclaimed. Unknown/corrupt storage is an
+    /// error, never evidence that its operation no longer needs the right.
+    pub(crate) fn reservation_needed(
+        &self,
+        actor: &str,
+        key: &str,
+        parent: &str,
+        guard: &super::ActorLock,
+    ) -> Result<bool, SendError> {
+        if guard.actor() != actor {
+            return Err(SendError::Unconfigured);
+        }
+        self.settle().map_err(|_| SendError::Storage)?;
+        match self.load(&self.path(actor, key)?)? {
+            None => Ok(false),
+            Some(entry)
+                if entry.agent == actor
+                    && entry.intent.request_key == key
+                    && entry.consistent() =>
+            {
+                Ok(matches!(entry.status, Status::Pending)
+                    && entry.answer.as_ref().is_some_and(|plan| {
+                        plan.pre_queue && plan.target.as_deref() == Some(parent)
+                    }))
+            }
+            Some(_) => Err(SendError::Storage),
         }
     }
 
@@ -534,6 +568,39 @@ impl Outbox {
             }
             // No definite answer: the entry stays pending for an exact retry.
             Err(other) => Err(other),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_save_failure {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    static FAILURES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    pub struct Guard(PathBuf, String);
+    pub fn arm(private: &Path, key: &str) -> Guard {
+        let dir = private.join("op-sender-outbox");
+        FAILURES.lock().unwrap().push((dir.clone(), key.into()));
+        Guard(dir, key.into())
+    }
+    pub(super) fn armed(dir: &Path, key: &str) -> bool {
+        FAILURES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(d, k)| d == dir && k == key)
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut failures = FAILURES.lock().unwrap();
+            if let Some(i) = failures
+                .iter()
+                .position(|(d, k)| d == &self.0 && k == &self.1)
+            {
+                failures.remove(i);
+            }
         }
     }
 }

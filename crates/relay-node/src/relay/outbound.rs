@@ -537,6 +537,16 @@ fn observe_lookup(path: &Path) {
     }
 }
 
+/// Preserve detailed same-key uncertainty guidance from protected admission;
+/// every other post-dispatch error must remain an uncertain original outcome.
+fn op_recovery_error(error: OutboundError) -> OutboundError {
+    if error.status == 504 && error.code == "send_in_doubt" {
+        error
+    } else {
+        op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
+    }
+}
+
 /// A Gate sender's renewal lock, held for one `/send` and shared with the
 /// blocking work it starts (None for a workspace-key agent).
 type RenewalGuard = Arc<Option<tokio::sync::OwnedMutexGuard<()>>>;
@@ -583,8 +593,27 @@ fn op_send_error(
         "reply_already_answered",
         "The automatic answer to that message was already claimed by another sender, so this message was not sent.",
     );
+    if let SendError::Configuration(problem) = &error {
+        return if dispatched {
+            OutboundError::new(504, "send_in_doubt", format!("{} Earlier delivery remains uncertain; retry with the same Idempotency-Key after correcting the transport configuration.", problem.message()))
+        } else {
+            OutboundError::new(
+                409,
+                if matches!(
+                    problem,
+                    crate::relay::op_sender::http::ClientConfigurationError::UnsafeTrust
+                ) {
+                    "sender_proof_tls"
+                } else {
+                    "sender_proof_transport"
+                },
+                problem.message(),
+            )
+        };
+    }
     if dispatched {
         let (status, code, message) = match error {
+            SendError::LifecycleTerminal => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator must explicitly clear the definitively failed enroll or renew before resending; retry with the same Idempotency-Key to recover the original outcome."),
             SendError::AnswerTaken => ANSWERED,
             SendError::Refused(refusal)
                 if !matches!(
@@ -608,6 +637,7 @@ fn op_send_error(
         return OutboundError::new(status, code, message);
     }
     let (status, code, message) = match error {
+        SendError::Configuration(_) => unreachable!("handled above"),
         SendError::Unconfigured => (409, "sender_proof_unconfigured", "This agent is opted in to protected sending but has no usable enrollment, so nothing was sent."),
         SendError::LifecyclePending => (409, "sender_proof_pending", "An enrollment operation for this agent is pending, so nothing was sent."),
         SendError::LifecycleTerminal => (409, "sender_proof_pending", "An enrollment operation failed definitively; an operator must explicitly abandon that failed enroll or renew before retrying. Nothing was sent."),
@@ -692,6 +722,7 @@ impl Outbound {
         );
         let plain = |error: OutboundError| (error, false);
         let renewals = renewals.clone();
+        let route_registration = registration.clone();
         let (core, name, answer_endpoint, answer_parent) = (
             self.core.clone(),
             registration.name.clone(),
@@ -723,7 +754,8 @@ impl Outbound {
             let mode = match (mode, &answer_parent) {
                 (Admit::New, Some(_)) if non_direct_reply && admission.journaled => Admit::Recover,
                 (Admit::New, Some(parent)) => {
-                    let current = core.reply_route(&name, parent);
+                    let current = core.reply_route_current(&route_registration, parent)
+                        .map_err(|_| plain(op_send_error(SendError::Storage, admission.journaled)))?;
                     if current.is_some() && current == verified_route {
                         Admit::New
                     } else {
@@ -777,9 +809,11 @@ impl Outbound {
             // A new operation fixes the automatic answer it will claim.
             let mut admission = admission;
             if !journaled {
+                crate::relay::op_sender::bounded(&request_key, "request_key")
+                    .map_err(|error| plain(op_send_error(SendError::Proof(error), false)))?;
                 admission.answer = Some(match (&answer_endpoint, fixes_answer) {
                     (Some(endpoint), true) => core
-                        .socket_reply_target(&name, endpoint, answer_parent.as_deref(), &request_key)
+                        .socket_reply_target(&name, endpoint, answer_parent.as_deref(), &request_key, admission.actor_lock().map_err(|error| plain(op_send_error(error, false)))?)
                         .map_err(|_| plain(op_send_error(SendError::Storage, false)))?,
                     _ => crate::relay::op_sender::journal::AnswerPlan { target: None, pre_queue: false },
                 });
@@ -2211,7 +2245,7 @@ impl Outbound {
                                 None,
                             )
                             .await
-                            .map_err(|_| in_doubt())?;
+                            .map_err(|(error, _)| op_recovery_error(error))?;
                         let Some(op) = op else {
                             return Err(in_doubt());
                         };
@@ -2320,6 +2354,8 @@ impl Outbound {
             }
         };
         send_trace::mark(send_trace::Stage::Writing);
+        let was_protected = protected_op.is_some();
+        let attempted_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut first = match protected_op {
             Some(op) => {
                 use crate::relay::op_sender::http::SendError;
@@ -2329,6 +2365,7 @@ impl Outbound {
                 // same key recovers it.
                 let in_doubt = || op_send_error(SendError::InDoubt, true);
                 let dispatch = |op: crate::relay::op_sender::hook::ProtectedOp| {
+                    let attempted_send = attempted_send.clone();
                     let renewals = renewals.clone();
                     let core = self.core.clone();
                     let (name, endpoint, reply_to, owner) = (
@@ -2341,30 +2378,37 @@ impl Outbound {
                         tokio::task::spawn_blocking(move || {
                             let _renewals = renewals;
                             let plan = op.answer_plan();
+                            let journal_actor = op.journal_actor().to_string();
                             // Only an answer fixed as eligible is claimed: a
                             // plan with none touches no claim state.
-                            op.dispatch_with(&mut || match (&endpoint, plan.as_ref()) {
-                                (Some(endpoint), Some(plan)) if plan.target.is_some() => core
-                                    .claim_socket_reply_target(
-                                        &name,
-                                        endpoint,
-                                        reply_to.as_deref(),
-                                        plan.target.as_deref(),
-                                        &owner,
-                                        plan.pre_queue,
-                                    )
-                                    .map_err(|error| match error {
-                                        crate::relay::delivery::TargetClaimError::Taken => {
-                                            SendError::AnswerTaken
-                                        }
-                                        crate::relay::delivery::TargetClaimError::Gone => {
-                                            SendError::AnswerUnknown
-                                        }
-                                        crate::relay::delivery::TargetClaimError::NotSaved => {
-                                            SendError::ClaimNotSaved
-                                        }
-                                    }),
-                                _ => Ok(()),
+                            op.dispatch_with(&mut || {
+                                let claim = match (&endpoint, plan.as_ref()) {
+                                    (Some(endpoint), Some(plan)) if plan.target.is_some() => core
+                                        .claim_socket_reply_target(
+                                            &name,
+                                            endpoint,
+                                            reply_to.as_deref(),
+                                            plan.target.as_deref(),
+                                            &owner,
+                                            plan.pre_queue,
+                                            &journal_actor,
+                                        )
+                                        .map_err(|error| match error {
+                                            crate::relay::delivery::TargetClaimError::Taken => {
+                                                SendError::AnswerTaken
+                                            }
+                                            crate::relay::delivery::TargetClaimError::Gone => {
+                                                SendError::AnswerUnknown
+                                            }
+                                            crate::relay::delivery::TargetClaimError::NotSaved => {
+                                                SendError::ClaimNotSaved
+                                            }
+                                        }),
+                                    _ => Ok(()),
+                                };
+                                claim?;
+                                attempted_send.store(true, std::sync::atomic::Ordering::SeqCst);
+                                Ok(())
                             })
                         })
                         .await
@@ -2441,10 +2485,13 @@ impl Outbound {
                             verified.flatten(),
                         )
                         .await
-                        .map_err(|_| in_doubt())?;
+                        .map_err(|(error, _)| op_recovery_error(error))?;
                     let Some(again) = again else {
                         return Err(in_doubt());
                     };
+                    if again.outcome_only() {
+                        recovery_only = true;
+                    }
                     result = dispatch(again).await?;
                 }
                 match result {
@@ -2529,16 +2576,21 @@ impl Outbound {
                 });
                 if let (Some(parent), Some((route, verified_direct))) = (&reply_to, &reply_binding)
                 {
-                    answer["reply"] = json!({
-                        "parent": parent,
-                        "requested_to": endpoint.value(),
-                        // Only a conversation Relaycast confirmed private to
-                        // the recipient is direct; otherwise the parent's own.
-                        "destination": if *verified_direct { "direct" } else { route.destination() },
-                        "parent_kind": route.kind,
-                        "channel_id": route.channel_id,
-                        "recipient_checked": verified_direct,
-                    });
+                    if !was_protected
+                        || (!recovery_only
+                            && attempted_send.load(std::sync::atomic::Ordering::SeqCst))
+                    {
+                        answer["reply"] = json!({
+                            "parent": parent,
+                            "requested_to": endpoint.value(),
+                            // Only a conversation Relaycast confirmed private to
+                            // the recipient is direct; otherwise the parent's own.
+                            "destination": if *verified_direct { "direct" } else { route.destination() },
+                            "parent_kind": route.kind,
+                            "channel_id": route.channel_id,
+                            "recipient_checked": verified_direct,
+                        });
+                    }
                 }
                 answer
             }
@@ -3482,6 +3534,32 @@ async fn accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_tls_setup_guidance_is_distinct_and_preserves_same_key_uncertainty() {
+        use crate::relay::op_sender::http::{ClientConfigurationError, SendError};
+        let fresh = op_send_error(
+            SendError::Configuration(ClientConfigurationError::UnsafeTrust),
+            false,
+        );
+        assert_eq!(
+            (fresh.status, fresh.code.as_str()),
+            (409, "sender_proof_tls")
+        );
+        assert!(fresh.message.contains("SSL_CERT_FILE/SSL_CERT_DIR"));
+        let pending = op_send_error(
+            SendError::Configuration(ClientConfigurationError::UnsafeTrust),
+            true,
+        );
+        let recovered = op_recovery_error(pending);
+        assert_eq!(
+            (recovered.status, recovered.code.as_str()),
+            (504, "send_in_doubt")
+        );
+        assert!(recovered.message.contains("SSL_CERT_FILE/SSL_CERT_DIR"));
+        assert!(recovered.message.contains("same Idempotency-Key"));
+        assert!(!recovered.message.contains("nothing was sent"));
+    }
 
     // curl carries the token in the query; the probe, which Windows always
     // uses and which needs an installed helper, carries `--session-token`

@@ -3311,7 +3311,7 @@ async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels()
             )
             .await
         ),
-        (409, "sender_proof_unconfigured".into())
+        (409, "sender_proof_transport".into())
     );
     assert_eq!(
         h.fake.calls("POST", "/v1/dm").len(),

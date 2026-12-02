@@ -633,8 +633,16 @@ pub struct ReplyClaim {
     pub agent_id: String,
     #[serde(rename = "messageID")]
     pub message_id: String,
-    /// The operation's idempotency key.
+    /// The operation's idempotency key, scoped to its actual OP journal actor.
     pub owner: String,
+    /// Core actor/lock/outbox namespace, distinct from this reply's owner
+    /// when a session sends through an alias. Missing legacy scope is unknown.
+    #[serde(
+        rename = "journalActorID",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub journal_actor_id: Option<String>,
 }
 
 /// What a protected operation's claim of its fixed answer found.
@@ -2050,6 +2058,7 @@ impl Store {
         target: Option<&str>,
         owner: &str,
         pre_queue: bool,
+        journal_actor: &str,
     ) -> TargetClaim {
         let Some(target) = target else {
             return TargetClaim::Nothing;
@@ -2059,15 +2068,23 @@ impl Store {
         }
         // One owner per answer: this operation's own claim lets its retry
         // send; any other owner (or more than one) means it was given.
-        let owners: Vec<&str> = self
+        let owners: Vec<&ReplyClaim> = self
             .reply_claims
             .iter()
             .flatten()
             .filter(|c| c.agent_id == agent_id && c.message_id == target)
-            .map(|c| c.owner.as_str())
             .collect();
-        if owners.iter().any(|o| *o != owner) {
+        if owners.iter().any(|claim| {
+            claim.owner != owner
+                || claim
+                    .journal_actor_id
+                    .as_deref()
+                    .is_some_and(|actor| actor != journal_actor)
+        }) {
             return TargetClaim::Taken;
+        }
+        if owners.iter().any(|claim| claim.journal_actor_id.is_none()) {
+            return TargetClaim::Gone;
         }
         if !owners.is_empty() {
             return TargetClaim::Owned;
@@ -2093,7 +2110,8 @@ impl Store {
             }
             // A reply's answer, queued or still to be written.
             (None, Some(_))
-                if !pre_queue || !self.has_pre_queue_intent(agent_id, target, owner) =>
+                if !pre_queue
+                    || !self.has_pre_queue_intent(agent_id, target, owner, journal_actor) =>
             {
                 return TargetClaim::Gone;
             }
@@ -2109,6 +2127,7 @@ impl Store {
                 agent_id: agent_id.into(),
                 message_id: target.into(),
                 owner: owner.into(),
+                journal_actor_id: Some(journal_actor.into()),
             });
         TargetClaim::Claimed
     }
@@ -2172,7 +2191,13 @@ impl Store {
 
     // Missing or conflicting evidence cannot distinguish an unwritten
     // answer from a forgotten winner. This also covers older journals.
-    fn has_pre_queue_intent(&self, agent: &str, parent: &str, owner: &str) -> bool {
+    fn has_pre_queue_intent(
+        &self,
+        agent: &str,
+        parent: &str,
+        owner: &str,
+        journal_actor: &str,
+    ) -> bool {
         if !self
             .reply_routes
             .iter()
@@ -2186,7 +2211,9 @@ impl Store {
             .iter()
             .flatten()
             .filter(|intent| intent.agent_id == agent && intent.message_id == parent);
-        intents.next().is_some_and(|intent| intent.owner == owner) && intents.next().is_none()
+        intents.next().is_some_and(|intent| {
+            intent.owner == owner && intent.journal_actor_id.as_deref() == Some(journal_actor)
+        }) && intents.next().is_none()
     }
 
     fn retire_pre_queue_intents(&mut self) {
@@ -2751,9 +2778,12 @@ impl StoreFile {
             return Err(blocked.clone());
         }
         self.with_lock(|file| {
-            let mut merged = match file.read() {
-                Contents::Missing => ours.clone(),
-                Contents::Store(theirs) => Store::merged(&file.baseline, ours, &theirs.store),
+            let (mut merged, disk, migrated) = match file.read() {
+                Contents::Missing => (ours.clone(), None, false),
+                Contents::Store(theirs) => {
+                    let merged = Store::merged(&file.baseline, ours, &theirs.store);
+                    (merged, Some(theirs.store), theirs.migrated)
+                }
                 Contents::Undecodable => {
                     return Err(StoreError::ChangedUnreadable {
                         path: file.path.clone(),
@@ -2768,7 +2798,12 @@ impl StoreFile {
             };
             let result = change(&mut merged);
             merged.retire_pre_queue_intents();
-            file.write(&merged)?;
+            // Store equality excludes its memory-only launch gates. Real
+            // remembered changes and migrations still require persistence;
+            // a read-only decision must not rewrite/sync the whole store.
+            if migrated || disk.as_ref() != Some(&merged) {
+                file.write(&merged)?;
+            }
             file.baseline = merged.clone();
             Ok((merged, result))
         })

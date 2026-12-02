@@ -195,6 +195,12 @@ pub struct SenderStates {
 /// stale-lock takeover, and a live one is never stolen.
 pub struct ActorLock {
     _file: std::fs::File,
+    actor: String,
+}
+impl ActorLock {
+    pub(crate) fn actor(&self) -> &str {
+        &self.actor
+    }
 }
 
 /// Shared admission for ordinary sends. It cannot authorize enrollment,
@@ -217,8 +223,10 @@ impl SenderStates {
 
     /// Takes the actor's lock without waiting: `Busy` while another call owns it.
     pub fn lock(&self, agent: &str) -> Result<ActorLock, EnrollError> {
-        self.lock_mode(agent, true)
-            .map(|file| ActorLock { _file: file })
+        self.lock_mode(agent, true).map(|file| ActorLock {
+            _file: file,
+            actor: agent.to_string(),
+        })
     }
 
     /// The actor's lock, shared: ordinary (unprotected) sends hold it so an

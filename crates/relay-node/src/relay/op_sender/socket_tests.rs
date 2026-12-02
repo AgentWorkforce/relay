@@ -718,22 +718,16 @@ async fn a_protected_reply_never_guesses_self_after_a_failed_or_malformed_lookup
 }
 
 #[tokio::test]
-async fn a_protected_reply_shares_one_budget_for_self_and_conversation_reads() {
+async fn a_protected_reply_completes_both_authenticated_reads_before_sending() {
     use support::op_sender_tls as tls;
     let (h, local_id, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(|r| match r.path.as_str() {
-            "/v1/agent" => {
-                std::thread::sleep(Duration::from_secs(2));
-                tls::ok(json!({"id":"300000000000000001"}))
-            }
-            "/v1/dm/conversations" => {
-                std::thread::sleep(Duration::from_secs(2));
-                tls::ok(json!([{
-                    "id":format!("dm_{PRIVATE_PAIR}"),"type":"1:1",
-                    "participants":[{"agent_id":"300000000000000001"},{"agent_id":ALICE_ID}]
-                }]))
-            }
+            "/v1/agent" => tls::ok(json!({"id":"300000000000000001"})),
+            "/v1/dm/conversations" => tls::ok(json!([{
+                "id":format!("dm_{PRIVATE_PAIR}"),"type":"1:1",
+                "participants":[{"agent_id":"300000000000000001"},{"agent_id":ALICE_ID}]
+            }])),
             "/v1/messages/4603/replies" => tls::ok(json!({"id":"500000000000000079"})),
             _ => tls::enrollment(r),
         }),
@@ -744,25 +738,22 @@ async fn a_protected_reply_shares_one_budget_for_self_and_conversation_reads() {
         .update(|s| record_private_dm_route(s, &local_id, "4603"))
         .unwrap();
     seed_unclaimed(&h, &local_id, "4603");
-    assert_eq!(
-        code(
-            socket_send(
-                &h,
-                json!({"to":"alice","text":"bounded","reply_to":"4603"}),
-                "self-budget"
-            )
-            .await
-        ),
-        (409, "reply_target_unverified".into())
-    );
+    let sent = socket_send(
+        &h,
+        json!({"to":"alice","text":"bounded","reply_to":"4603"}),
+        "self-budget",
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000079");
     assert_eq!(requests(&seen, "/v1/agent", None).len(), 1);
     assert_eq!(
         requests(&seen, "/v1/dm/conversations", None).len(),
         1,
         "both reads were entered"
     );
-    assert!(requests(&seen, "/v1/messages/4603/replies", None).is_empty());
-    assert_eq!(claim_of(&h, "4603"), None);
+    assert_eq!(requests(&seen, "/v1/messages/4603/replies", None).len(), 1);
+    assert_eq!(claim_of(&h, "4603"), Some(true));
     h.stop().await;
 }
 
@@ -1277,7 +1268,9 @@ async fn cached_answers_take_no_renewal_and_make_no_request() {
     );
     assert_eq!(
         code(socket_send(&h, json!({"to": "alice", "text": "fresh"}), "fresh").await),
-        (503, "save_failed".into())
+        // A read-only answer selection no longer rewrites an unchanged
+        // store. The fresh request reaches the unavailable binding instead.
+        (409, "sender_proof_pending".into())
     );
     h.core.store.fail_writes(false);
     h.stop().await;
@@ -2324,8 +2317,9 @@ async fn check_changed_destination(thread: bool) {
         (504, "send_in_doubt".into())
     );
     let original = accepted.lock().unwrap().clone().expect("accepted");
-    // A third participant joins; the outcome route is back. The answer is
-    // unclaimed again, so any claim by the recovery shows.
+    // A third participant joins (or the route becomes a thread). First
+    // retry while the original outcome is still unavailable: the route
+    // fence itself must prevent another POST, not an accepted receipt.
     if thread {
         h.core
             .store
@@ -2333,15 +2327,28 @@ async fn check_changed_destination(thread: bool) {
             .unwrap();
     }
     shared.store(!thread, SeqCst);
-    outcome.store(true, SeqCst);
     seed_unclaimed(&h, &agent_id, "889");
     let (sends, claimed) = (
         requests(&seen, "/v1/messages/889/replies", None).len(),
         claim_of(&h, "889"),
     );
     assert_eq!(claimed, None);
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "in-doubt").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/889/replies", None).len(),
+        sends
+    );
+    assert_eq!(claim_of(&h, "889"), claimed);
+    outcome.store(true, SeqCst);
     let recovered = socket_send(&h, body.clone(), "in-doubt").await.unwrap();
     assert_eq!(recovered["message_id"], original.as_str());
+    assert!(
+        recovered.get("reply").is_none(),
+        "outcome-only recovery has no current send metadata"
+    );
     assert_eq!(
         requests(&seen, "/v1/messages/889/replies", None).len(),
         sends,
@@ -2537,12 +2544,10 @@ async fn a_reply_awaiting_its_own_renewal_resumes_after_control_recovers() {
     h.stop().await;
 }
 
-// A wrong pre-lock hint (a key that only seems journaled) never makes a
-// recovery prepare a fresh operation: with no lock-held journal entry,
-// nothing is journaled and the reply to a parent this session lacks is
-// refused as before.
+// A stale positive hint reaches a lock-held Peek that journals nothing.
+// The normal fresh admission then journals and sends the valid reply once.
 #[tokio::test]
-async fn a_wrong_journal_hint_never_journals_a_fresh_operation() {
+async fn a_stale_positive_hint_peeks_without_journaling_then_fresh_admission_sends() {
     let (h, agent, private, seen, _fake) = opted_in_over_https(
         false,
         Box::new(|r| {
@@ -3448,6 +3453,16 @@ async fn actual_gate_engine_external_bridge() {
         "refused, then resent"
     );
     assert_eq!(accepted(&attempts), 1);
+    let accepted_id = attempts
+        .iter()
+        .find(|e| {
+            e["status"]
+                .as_u64()
+                .is_some_and(|s| (200..300).contains(&s))
+        })
+        .and_then(|e| id_of(&e["message_id"]))
+        .expect("the accepted renewed message id");
+    assert_eq!(id_of(&renewed["message_id"]), Some(accepted_id));
     for e in &attempts {
         for field in ["body_sha256", "proof_sha256"] {
             assert!(
@@ -4556,6 +4571,7 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
                     agent_id: agent_id.clone(),
                     message_id: "4301".into(),
                     owner: "other-producer".into(),
+                    journal_actor_id: Some(agent_id.clone()),
                 });
             for r in s.replies.iter_mut().flatten() {
                 if r.message_id == "4301" {
@@ -4657,6 +4673,7 @@ async fn a_claim_is_decided_against_the_store_on_disk_not_a_stale_copy() {
                     agent_id: agent_id.clone(),
                     message_id: "4401".into(),
                     owner: "other-producer".into(),
+                    journal_actor_id: Some(agent_id.clone()),
                 });
             for r in s.replies.iter_mut().flatten() {
                 if r.message_id == "4401" {
@@ -4695,20 +4712,20 @@ fn an_answer_has_one_claim_owner() {
     let alice = Endpoint::Name("alice".into());
     let base = store.clone();
     assert_eq!(
-        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x", false),
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x", false, "a"),
         TargetClaim::Claimed
     );
     assert_eq!(
-        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x", false),
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x", false, "a"),
         TargetClaim::Owned
     );
     assert_eq!(
-        store.claim_socket_reply_target("a", &alice, None, Some("m"), "y", false),
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "y", false, "a"),
         TargetClaim::Taken
     );
     let mut theirs = base.clone();
     assert_eq!(
-        theirs.claim_socket_reply_target("a", &alice, None, Some("m"), "y", false),
+        theirs.claim_socket_reply_target("a", &alice, None, Some("m"), "y", false, "a"),
         TargetClaim::Claimed
     );
     let merged = Store::merged(&base, &store, &theirs);
@@ -5343,4 +5360,395 @@ async fn a_recovery_decided_under_the_lock_survives_a_gate_renewal() {
     );
     model.state.lock().unwrap().on_register = None;
     h.stop().await;
+}
+
+// A reservation belongs to the exact actor/key whose journal can resume it.
+// A competing invalid request, failed journal write, or manual follow-up
+// cannot steal a still-pending pre-queue automatic answer.
+#[tokio::test]
+async fn competing_pre_queue_requests_preserve_the_pending_original() {
+    for variant in 0..3 {
+        use crate::relay::delivery::claim_save_failures;
+        let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+        h.core
+            .store
+            .update(|s| {
+                record_private_dm_route(s, &agent, "4701");
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == agent)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+            })
+            .unwrap();
+        let body_a = json!({"to":"alice", "text":"original", "reply_to":"4701"});
+        let path = h.core.store.path();
+        claim_save_failures::arm(&path, true);
+        assert_eq!(
+            code(socket_send(&h, body_a.clone(), "reserved-a").await),
+            (503, "save_failed".into())
+        );
+        claim_save_failures::arm(&path, false);
+        assert!(requests(&seen, "/v1/messages/4701/replies", Some("reserved-a")).is_empty());
+        let body_b = json!({"to":"alice", "text":"follow-up", "reply_to":"4701"});
+        match variant {
+            0 => {
+                assert_eq!(
+                    code(socket_send(&h, body_b, &"k".repeat(256)).await),
+                    (400, "sender_proof_unsupported".into())
+                );
+            }
+            1 => {
+                let _failure = crate::relay::op_sender::journal::test_save_failure::arm(
+                    &private,
+                    "reserved-b",
+                );
+                assert_eq!(
+                    code(socket_send(&h, body_b, "reserved-b").await),
+                    (503, "save_failed".into())
+                );
+            }
+            _ => {
+                socket_send(&h, body_b, "reserved-b").await.unwrap();
+                assert!(
+                    h.core.store.read(|s| s
+                        .reply_claims
+                        .iter()
+                        .flatten()
+                        .all(|c| c.message_id != "4701")),
+                    "manual follow-up did not claim A's answer"
+                );
+            }
+        }
+        let reservation = h.core.store.read(|s| s.pre_queue_intents.clone().unwrap());
+        assert_eq!(reservation.len(), 1);
+        assert_eq!(reservation[0].owner, "reserved-a");
+        assert_eq!(
+            reservation[0].journal_actor_id.as_deref(),
+            Some(agent.as_str())
+        );
+        let original = socket_send(&h, body_a, "reserved-a").await.unwrap();
+        assert_eq!(
+            original["message_id"],
+            model.state.lock().unwrap().accepted["reserved-a"]
+        );
+        assert_eq!(
+            requests(&seen, "/v1/messages/4701/replies", Some("reserved-a")).len(),
+            1
+        );
+        assert_eq!(claim_of(&h, "4701"), Some(true));
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn an_unjournaled_pre_queue_reservation_can_be_reclaimed() {
+    let (h, _, private, seen, agent, _fake) = gate_over_https().await;
+    h.core
+        .store
+        .update(|s| {
+            record_private_dm_route(s, &agent, "4702");
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    let body = json!({"to":"alice", "text":"answer", "reply_to":"4702"});
+    {
+        let _failure =
+            crate::relay::op_sender::journal::test_save_failure::arm(&private, "orphan-a");
+        assert_eq!(
+            code(socket_send(&h, body.clone(), "orphan-a").await),
+            (503, "save_failed".into())
+        );
+    }
+    assert!(requests(&seen, "/v1/messages/4702/replies", Some("orphan-a")).is_empty());
+    socket_send(&h, body, "replacement-b").await.unwrap();
+    assert_eq!(claim_of(&h, "4702"), Some(true));
+    assert!(h.core.store.read(|s| s
+        .reply_claims
+        .iter()
+        .flatten()
+        .any(|c| c.message_id == "4702" && c.owner == "replacement-b")));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn another_store_handle_pruning_during_privacy_check_prevents_a_pending_resend() {
+    for prune in [false, true] {
+        let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+        // No automatic-answer row: the journal freezes target=None, so
+        // claim lookup cannot accidentally mask a stale route admission.
+        h.core
+            .store
+            .update(|s| record_private_dm_route(s, &agent, "4703"))
+            .unwrap();
+        {
+            let mut g = model.state.lock().unwrap();
+            g.drop_answer.insert("route-fence".into());
+            g.outcome_down = true;
+        }
+        let body = json!({"to":"alice", "text":"route fence", "reply_to":"4703"});
+        assert_eq!(
+            code(socket_send(&h, body.clone(), "route-fence").await),
+            (504, "send_in_doubt".into())
+        );
+        let posts = requests(&seen, "/v1/messages/4703/replies", Some("route-fence")).len();
+        let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+        let actor = agent.clone();
+        model.state.lock().unwrap().on_next_conversations = Some(Box::new(move || {
+            other
+                .update(|s| {
+                    if prune {
+                        s.reply_routes
+                            .as_mut()
+                            .unwrap()
+                            .retain(|r| !(r.agent_id == actor && r.message_id == "4703"));
+                    }
+                })
+                .unwrap();
+        }));
+        let retry = socket_send(&h, body.clone(), "route-fence").await;
+        if prune {
+            assert_eq!(code(retry), (504, "send_in_doubt".into()));
+        } else {
+            assert_eq!(
+                retry.unwrap()["reply"]["recipient_checked"],
+                true,
+                "a current checked resend retains current attempt metadata"
+            );
+        }
+        assert!(model.state.lock().unwrap().on_next_conversations.is_none());
+        assert_eq!(
+            requests(&seen, "/v1/messages/4703/replies", Some("route-fence")).len(),
+            posts + usize::from(!prune),
+            "only the unchanged route permits a resend while outcome is unavailable"
+        );
+        let original = model.state.lock().unwrap().accepted["route-fence"].clone();
+        model.state.lock().unwrap().outcome_down = false;
+        let final_posts = requests(&seen, "/v1/messages/4703/replies", Some("route-fence")).len();
+        let recovered = socket_send(&h, body, "route-fence").await.unwrap();
+        assert_eq!(recovered["message_id"], original);
+        assert!(recovered.get("reply").is_none());
+        assert_eq!(
+            requests(&seen, "/v1/messages/4703/replies", Some("route-fence")).len(),
+            final_posts
+        );
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn terminal_renewal_preserves_operator_guidance_and_original_recovery() {
+    for after_401 in [false, true] {
+        let (h, model, _, seen, _, _fake) = gate_over_https().await;
+        let body = json!({"to":"alice", "text":"terminal renewal"});
+        {
+            let mut g = model.state.lock().unwrap();
+            g.drop_answer.insert("terminal-guide".into());
+            g.outcome_down = true;
+            if after_401 {
+                g.expire_on_accept = true;
+                g.renew_changes_epoch = true;
+            }
+        }
+        let initial = socket_send(&h, body.clone(), "terminal-guide")
+            .await
+            .expect_err("uncertain original");
+        assert_eq!(
+            (initial.status, initial.code.as_str()),
+            (504, "send_in_doubt")
+        );
+        if after_401 {
+            assert!(initial.message.contains("operator"), "{}", initial.message);
+            assert!(initial.message.contains("same Idempotency-Key"));
+        }
+        if !after_401 {
+            swap_in_unbound_token(&h, &model, "rg_terminal_background");
+            model.state.lock().unwrap().renew_changes_epoch = true;
+        }
+        let error = socket_send(&h, body.clone(), "terminal-guide")
+            .await
+            .expect_err("operator intervention");
+        assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+        assert!(error.message.contains("operator"), "{}", error.message);
+        assert!(error.message.contains("same Idempotency-Key"));
+        assert!(!error.message.contains("nothing was sent"));
+        let original = model.state.lock().unwrap().accepted["terminal-guide"].clone();
+        model.state.lock().unwrap().outcome_down = false;
+        let posts = requests(&seen, "/v1/dm", Some("terminal-guide")).len();
+        let recovered = socket_send(&h, body, "terminal-guide").await.unwrap();
+        assert_eq!(recovered["message_id"], original);
+        assert_eq!(
+            requests(&seen, "/v1/dm", Some("terminal-guide")).len(),
+            posts
+        );
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pending_key_for_another_parent_does_not_keep_an_orphan_reservation() {
+    use crate::relay::delivery::claim_save_failures;
+    let (h, _, private, _, agent, _fake) = gate_over_https().await;
+    h.core
+        .store
+        .update(|s| {
+            record_private_dm_route(s, &agent, "4704");
+            record_private_dm_route(s, &agent, "4705");
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == agent)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    {
+        let _failure =
+            crate::relay::op_sender::journal::test_save_failure::arm(&private, "orphan-reused");
+        assert_eq!(
+            code(
+                socket_send(
+                    &h,
+                    json!({"to":"alice", "text":"old", "reply_to":"4704"}),
+                    "orphan-reused"
+                )
+                .await
+            ),
+            (503, "save_failed".into())
+        );
+    }
+    // The key never journaled P1 and may legitimately first journal P2.
+    let path = h.core.store.path();
+    claim_save_failures::arm(&path, true);
+    assert_eq!(
+        code(
+            socket_send(
+                &h,
+                json!({"to":"alice", "text":"new", "reply_to":"4705"}),
+                "orphan-reused"
+            )
+            .await
+        ),
+        (503, "save_failed".into())
+    );
+    claim_save_failures::arm(&path, false);
+    socket_send(
+        &h,
+        json!({"to":"alice", "text":"replacement", "reply_to":"4704"}),
+        "original-parent-b",
+    )
+    .await
+    .unwrap();
+    assert_eq!(claim_of(&h, "4704"), Some(true));
+    assert!(h.core.store.read(|s| s
+        .reply_claims
+        .iter()
+        .flatten()
+        .any(|c| c.message_id == "4704" && c.owner == "original-parent-b")));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
+    for pending in [false, true] {
+        use crate::relay::delivery::claim_save_failures;
+        let (h, _, private, _, actor, _fake) = gate_over_https().await;
+        h.core
+            .store
+            .update(|s| {
+                record_private_dm_route(s, &actor, "4706");
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+            })
+            .unwrap();
+        let states = crate::relay::op_sender::SenderStates::new(&private);
+        let endpoint = crate::relay::links::Endpoint::Name("alice".into());
+        let mut original_guard = None;
+        if pending {
+            let path = h.core.store.path();
+            claim_save_failures::arm(&path, true);
+            assert_eq!(
+                code(
+                    socket_send(
+                        &h,
+                        json!({"to":"alice", "text":"A", "reply_to":"4706"}),
+                        "same-key"
+                    )
+                    .await
+                ),
+                (503, "save_failed".into())
+            );
+            claim_save_failures::arm(&path, false);
+        } else {
+            let guard = states.lock(&actor).unwrap();
+            let plan = h
+                .core
+                .socket_reply_target("codex-api", &endpoint, Some("4706"), "same-key", &guard)
+                .unwrap();
+            assert!(plan.pre_queue);
+            original_guard = Some(guard);
+        }
+        h.core
+            .store
+            .update(|s| {
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .alias = Some(crate::relay::store::AgentAlias {
+                    name: "new-alias".into(),
+                    agent_id: "alias-actor".into(),
+                    token: crate::relay::workspace::Secret::new("at_alias"),
+                    registered_at: "2026-12-02T10:00:00Z".into(),
+                    gate: None,
+                });
+            })
+            .unwrap();
+        let alias_guard = states.lock("alias-actor").unwrap();
+        let plan = h
+            .core
+            .socket_reply_target(
+                "new-alias",
+                &endpoint,
+                Some("4706"),
+                "same-key",
+                &alias_guard,
+            )
+            .unwrap();
+        assert_eq!(
+            plan.target, None,
+            "same raw key in another actor namespace cannot own A"
+        );
+        assert!(h.core.store.read(|s| s
+            .pre_queue_intents
+            .iter()
+            .flatten()
+            .any(|c| c.journal_actor_id.as_deref() == Some(actor.as_str()))));
+        drop(original_guard);
+        if !pending {
+            let replacement = h
+                .core
+                .socket_reply_target(
+                    "new-alias",
+                    &endpoint,
+                    Some("4706"),
+                    "same-key",
+                    &alias_guard,
+                )
+                .unwrap();
+            assert_eq!(
+                replacement.target.as_deref(),
+                Some("4706"),
+                "only an unlocked, absent original journal permits reclaim"
+            );
+        }
+        drop(alias_guard);
+        h.stop().await;
+    }
 }

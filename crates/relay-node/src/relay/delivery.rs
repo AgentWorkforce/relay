@@ -1311,7 +1311,11 @@ impl Core {
         endpoint: &Endpoint,
         reply_to: Option<&str>,
         key: &str,
-    ) -> Result<crate::relay::op_sender::journal::AnswerPlan, crate::relay::store::StoreError> {
+        held_actor: &crate::relay::op_sender::ActorLock,
+    ) -> Result<
+        crate::relay::op_sender::journal::AnswerPlan,
+        crate::relay::op_sender::http::SendError,
+    > {
         use crate::relay::op_sender::journal::AnswerPlan;
         let Some((registration, _)) = self.agent_credential(agent) else {
             return Ok(AnswerPlan {
@@ -1319,28 +1323,91 @@ impl Core {
                 pre_queue: false,
             });
         };
-        self.store.update_current(|store| {
-            let owner = store.reply_owner(&registration).agent_id.clone();
-            let target = store.socket_reply_target(&owner, endpoint, reply_to);
-            let pre_queue = reply_to.is_some_and(|parent| {
-                target.as_deref() == Some(parent)
-                    && !store
-                        .replies
+        use crate::relay::op_sender::{http::SendError, journal::Outbox, SenderStates};
+        if registration.agent_id != held_actor.actor() {
+            return Err(SendError::Unconfigured);
+        }
+        let private = self
+            .store
+            .path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or(SendError::Storage)?;
+        let states = SenderStates::new(&private);
+        let outbox = Outbox::new(&private);
+        // Cross-alias actor guards are NONBLOCKING and retained through the
+        // Core-file save/CAS. Never wait for another actor while holding the
+        // shared Core-store lock; an in-flight pre-journal owner is retained.
+        let mut retained_guards = Vec::new();
+        self.store
+            .update_current(|store| {
+                let owner = store.reply_owner(&registration).agent_id.clone();
+                let target = store.socket_reply_target(&owner, endpoint, reply_to);
+                let pre_queue = reply_to.is_some_and(|parent| {
+                    target.as_deref() == Some(parent)
+                        && !store
+                            .replies
+                            .iter()
+                            .flatten()
+                            .any(|row| row.agent_id == owner && row.message_id == parent)
+                });
+                if let Some(parent) = reply_to.filter(|_| pre_queue) {
+                    let existing: Vec<_> = store
+                        .pre_queue_intents
                         .iter()
                         .flatten()
-                        .any(|row| row.agent_id == owner && row.message_id == parent)
-            });
-            if let Some(parent) = reply_to.filter(|_| pre_queue) {
-                let intents = store.pre_queue_intents.get_or_insert_with(Vec::new);
-                intents.retain(|c| c.agent_id != owner || c.message_id != parent);
-                intents.push(crate::relay::store::ReplyClaim {
-                    agent_id: owner,
-                    message_id: parent.into(),
-                    owner: key.into(),
-                });
-            }
-            AnswerPlan { target, pre_queue }
-        })
+                        .filter(|intent| intent.agent_id == owner && intent.message_id == parent)
+                        .cloned()
+                        .collect();
+                    for reservation in &existing {
+                        if reservation.journal_actor_id.as_deref() == Some(held_actor.actor())
+                            && reservation.owner == key
+                        {
+                            continue;
+                        }
+                        let needed = match reservation.journal_actor_id.as_deref() {
+                            None => true,
+                            Some(actor) if actor == held_actor.actor() => outbox
+                                .reservation_needed(actor, &reservation.owner, parent, held_actor)
+                                .unwrap_or(true),
+                            Some(actor) => match states.lock(actor) {
+                                Err(_) => true,
+                                Ok(guard) => {
+                                    let needed = outbox
+                                        .reservation_needed(
+                                            actor,
+                                            &reservation.owner,
+                                            parent,
+                                            &guard,
+                                        )
+                                        .unwrap_or(true);
+                                    retained_guards.push(guard);
+                                    needed
+                                }
+                            },
+                        };
+                        if needed {
+                            // Another operation retains the automatic-answer
+                            // right. A distinct explicit manual follow-up may
+                            // still send, but freezes no claim and steals none.
+                            return AnswerPlan {
+                                target: None,
+                                pre_queue: false,
+                            };
+                        }
+                    }
+                    let intents = store.pre_queue_intents.get_or_insert_with(Vec::new);
+                    intents.retain(|c| c.agent_id != owner || c.message_id != parent);
+                    intents.push(crate::relay::store::ReplyClaim {
+                        agent_id: owner,
+                        message_id: parent.into(),
+                        owner: key.into(),
+                        journal_actor_id: Some(held_actor.actor().into()),
+                    });
+                }
+                AnswerPlan { target, pre_queue }
+            })
+            .map_err(|_| SendError::Storage)
     }
 
     /// Claims exactly `target` for `agent`, for the protected operation
@@ -1357,11 +1424,15 @@ impl Core {
         target: Option<&str>,
         owner: &str,
         pre_queue: bool,
+        journal_actor: &str,
     ) -> Result<(), TargetClaimError> {
         use crate::relay::store::TargetClaim;
         let Some((registration, _)) = self.agent_credential(agent) else {
             return Err(TargetClaimError::Gone);
         };
+        if registration.agent_id != journal_actor {
+            return Err(TargetClaimError::Gone);
+        }
         #[cfg(test)]
         if claim_save_failures::armed(&self.store.path()) {
             return Err(TargetClaimError::NotSaved);
@@ -1371,8 +1442,15 @@ impl Core {
             .store
             .update_current(|store| {
                 let agent = store.reply_owner(&registration).agent_id.clone();
-                store
-                    .claim_socket_reply_target(&agent, endpoint, reply_to, target, owner, pre_queue)
+                store.claim_socket_reply_target(
+                    &agent,
+                    endpoint,
+                    reply_to,
+                    target,
+                    owner,
+                    pre_queue,
+                    journal_actor,
+                )
             })
             .map_err(|_| TargetClaimError::NotSaved)?;
         match claim {
@@ -1411,6 +1489,19 @@ impl Core {
         let (registration, _) = self.agent_credential(agent)?;
         self.store
             .read(|s| s.reply_route(&s.reply_owner(&registration).agent_id, parent))
+    }
+
+    /// The latest merged parent route, decided under the Core file lock.
+    /// The caller already holds this operation's actor admission; taking it
+    /// does not itself refresh this handle's independently saved Core store.
+    pub(crate) fn reply_route_current(
+        &self,
+        registration: &Registration,
+        parent: &str,
+    ) -> Result<Option<crate::relay::store::ReplyRoute>, crate::relay::store::StoreError> {
+        self.store.update_current(|store| {
+            store.reply_route(&store.reply_owner(registration).agent_id, parent)
+        })
     }
 
     /// Whether the session sent `delivery` itself, as its name or its alias.
@@ -1572,7 +1663,8 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
-        if self.native_settlement_reservation(registration, &delivery.id)
+        if self
+            .native_settlement_reservation(registration, &delivery.id)
             .is_some_and(|attempt| !attempt.ready_to_submit)
         {
             // The independent settlement lane owns this attempt even if

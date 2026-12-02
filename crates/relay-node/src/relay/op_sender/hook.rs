@@ -81,6 +81,15 @@ pub struct Admission {
     lock: AdmissionLock,
 }
 
+impl Admission {
+    pub(crate) fn actor_lock(&self) -> Result<&ActorLock, SendError> {
+        match &self.lock {
+            AdmissionLock::Exclusive(lock) if self.mode == Mode::Protected => Ok(lock),
+            _ => Err(SendError::Unconfigured),
+        }
+    }
+}
+
 fn lock_error(error: EnrollError) -> SendError {
     match error {
         EnrollError::Busy => SendError::Busy,
@@ -105,6 +114,16 @@ pub fn admit_with_sync(
     agent: &str,
     request_key: Option<&str>,
     sync: super::SyncDir,
+) -> Result<Admission, SendError> {
+    admit_with_transition(private_dir, agent, request_key, sync, || {})
+}
+
+fn admit_with_transition(
+    private_dir: &Path,
+    agent: &str,
+    request_key: Option<&str>,
+    sync: super::SyncDir,
+    mut after_shared: impl FnMut(),
 ) -> Result<Admission, SendError> {
     let states = SenderStates::with_sync(private_dir, sync);
     let keys = KeyStore::with_sync(private_dir, sync);
@@ -158,18 +177,27 @@ pub fn admit_with_sync(
             lock,
         })
     };
-    let shared = decide(AdmissionLock::Shared {
-        _guard: states.lock_shared(agent).map_err(lock_error)?,
-    })?;
-    if shared.mode == Mode::Ordinary {
-        return Ok(shared);
+    // An opt-out between checks must not return an ordinary send holding
+    // exclusive authority. Retry under shared admission; bound repeated
+    // operator toggling rather than retaining a blocking exclusive guard.
+    for _ in 0..4 {
+        let shared = decide(AdmissionLock::Shared {
+            _guard: states.lock_shared(agent).map_err(lock_error)?,
+        })?;
+        if shared.mode == Mode::Ordinary {
+            return Ok(shared);
+        }
+        drop(shared);
+        after_shared();
+        let exclusive = decide(AdmissionLock::Exclusive(
+            states.lock(agent).map_err(lock_error)?,
+        ))?;
+        if exclusive.mode == Mode::Protected {
+            return Ok(exclusive);
+        }
+        drop(exclusive);
     }
-    // Protected: re-decide under the exclusive lock (nothing else can be
-    // mid-operation for this actor then).
-    drop(shared);
-    decide(AdmissionLock::Exclusive(
-        states.lock(agent).map_err(lock_error)?,
-    ))
+    Err(SendError::Busy)
 }
 
 /// A protected operation prepared under its admission's exclusive lock:
@@ -214,7 +242,7 @@ pub fn prepare(
     gate: bool,
 ) -> Result<ProtectedOp, SendError> {
     debug_assert_eq!(admission.mode, Mode::Protected);
-    let client = Client::new(base_url, bearer).map_err(|_| SendError::Unconfigured)?;
+    let client = Client::new(base_url, bearer).map_err(SendError::Configuration)?;
     prepare_with(admission, client, target, text, request_key, gate)
 }
 
@@ -422,6 +450,10 @@ fn bind_failure(error: &EnrollError, pending: Option<bool>) -> SendError {
 }
 
 impl ProtectedOp {
+    pub(crate) fn journal_actor(&self) -> &str {
+        &self.source.agent
+    }
+
     /// The caller's key named an operation journaled before this call: an
     /// earlier attempt may already have been accepted, so no failure of
     /// this call may promise that nothing was sent.
@@ -559,9 +591,27 @@ impl ProtectedOp {
         before_send: &mut dyn FnMut() -> Result<(), SendError>,
     ) -> Result<Receipt, SendError> {
         if !self.resumable {
-            return self
+            let result = self
                 .outbox
                 .dispatch_with(self.prepared, &self.client, before_send);
+            // Preserve original-outcome priority: a known accepted/deleted
+            // original wins without lifecycle intervention. If recovery
+            // remains uncertain, expose a settled terminal renewal's
+            // operator guidance rather than suggesting endless retries.
+            let uncertain = matches!(&result, Err(SendError::InDoubt | SendError::Unconfigured))
+                || matches!(&result, Err(SendError::OutcomeRefused(refusal))
+                    if *refusal != super::Refusal::Unauthorized);
+            if self.journaled && uncertain {
+                let states = SenderStates::new(&self.source.private_dir);
+                states.settle_io().map_err(|_| SendError::Storage)?;
+                let state = states
+                    .load(&self.source.agent)
+                    .map_err(|_| SendError::Storage)?;
+                if let Some(pending) = state.pending.as_ref().filter(|p| p.terminal) {
+                    return Err(super::http::lifecycle_error(pending));
+                }
+            }
+            return result;
         }
         let resume = &self.source;
         match self.outbox.dispatch(self.prepared, &self.client) {
@@ -604,6 +654,27 @@ impl ProtectedOp {
 mod tests {
     use super::super::http::tests::{enrolled, enrollment_answer, fake_engine};
     use super::*;
+
+    #[test]
+    fn opting_out_between_shared_and_exclusive_checks_returns_shared_ordinary_admission() {
+        let (url, _seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let admission = admit_with_transition(
+            folder.path(),
+            "local-1",
+            None,
+            super::super::sync_dir,
+            || states.set_approved_ref("local-1", None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(admission.mode, Mode::Ordinary);
+        assert!(matches!(admission.lock, AdmissionLock::Shared { .. }));
+        let second = states
+            .lock_shared("local-1")
+            .expect("ordinary sends coexist under shared locks");
+        drop(second);
+        drop(admission);
+    }
 
     fn dm_answer() -> super::super::http::tests::Responder {
         Box::new(|r| match r.path.as_str() {
@@ -929,7 +1000,9 @@ mod tests {
                 "k3",
                 false
             ),
-            Err(SendError::Unconfigured)
+            Err(SendError::Configuration(
+                super::super::http::ClientConfigurationError::InvalidOrigin
+            ))
         ));
         // Non-numeric parent: not a proof operation.
         assert!(matches!(

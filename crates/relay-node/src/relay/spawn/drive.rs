@@ -111,6 +111,82 @@ pub(crate) enum PairConversation {
 /// How long the conversation lookup may take.
 const PAIR_LOOKUP_WAIT: Duration = Duration::from_secs(3);
 
+/// The second authenticated read uses the first read's remaining budget.
+async fn pair_reads<A, B, E, F, G, H>(
+    first: F,
+    second: G,
+) -> Result<Result<(A, B), E>, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = Result<A, E>>,
+    G: FnOnce() -> H,
+    H: std::future::Future<Output = Result<B, E>>,
+{
+    tokio::time::timeout(PAIR_LOOKUP_WAIT, async {
+        let a = first.await?;
+        let b = second().await?;
+        Ok((a, b))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod pair_budget_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    async fn controlled_reads(expire: bool) {
+        let (first_entered, first_seen) = oneshot::channel();
+        let (release_first, first_ready) = oneshot::channel();
+        let (second_entered, second_seen) = oneshot::channel();
+        let (release_second, second_ready) = oneshot::channel();
+        let task = tokio::spawn(pair_reads(
+            async move {
+                first_entered.send(()).unwrap();
+                first_ready.await.unwrap();
+                Ok::<_, ()>("self")
+            },
+            move || async move {
+                second_entered.send(()).unwrap();
+                second_ready.await.unwrap();
+                Ok::<_, ()>("conversations")
+            },
+        ));
+        first_seen.await.unwrap();
+        tokio::time::advance(Duration::from_secs(if expire { 2 } else { 1 })).await;
+        release_first.send(()).unwrap();
+        second_seen.await.unwrap();
+        tokio::time::advance(Duration::from_millis(if expire { 1100 } else { 1000 })).await;
+        if expire {
+            // Keep the second read blocked. A reset deadline would still
+            // be pending here; awaiting it would let paused time hide that.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                task.is_finished(),
+                "both reads must share the original deadline"
+            );
+            assert!(task.await.unwrap().is_err());
+        } else {
+            release_second.send(()).unwrap();
+            assert_eq!(
+                task.await.unwrap().unwrap().unwrap(),
+                ("self", "conversations")
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_read_cannot_restart_the_budget() {
+        controlled_reads(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_reads_complete_within_the_shared_budget() {
+        controlled_reads(false).await;
+    }
+}
+
 pub(crate) enum ReplyDecision {
     Approve,
     Deny,
@@ -730,10 +806,8 @@ impl Core {
         };
         // Gate's local registration id is not the upstream participant id.
         // Both authenticated reads share this one bounded lookup budget.
-        let list = tokio::time::timeout(PAIR_LOOKUP_WAIT, async {
-            let me = sdk_gaps::conversation_self_id(&http).await?;
-            let list = sdk_gaps::dm_conversations(&http).await?;
-            Ok::<_, relaycast::RelayError>((me, list))
+        let list = pair_reads(sdk_gaps::conversation_self_id(&http), || {
+            sdk_gaps::dm_conversations(&http)
         })
         .await;
         let (me, list) = match list {

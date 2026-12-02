@@ -248,11 +248,10 @@ impl Store {
                 theirs.reply_routes.as_deref().unwrap_or_default(),
                 |r| (r.agent_id.clone(), r.message_id.clone()),
             )),
-            pre_queue_intents: non_empty(merge_keyed(
+            pre_queue_intents: non_empty(merge_pre_queue_intents(
                 base.pre_queue_intents.as_deref().unwrap_or_default(),
                 ours.pre_queue_intents.as_deref().unwrap_or_default(),
                 theirs.pre_queue_intents.as_deref().unwrap_or_default(),
-                |c| (c.agent_id.clone(), c.message_id.clone(), c.owner.clone()),
             )),
             reply_claims: non_empty(merge_keyed(
                 base.reply_claims.as_deref().unwrap_or_default(),
@@ -454,6 +453,43 @@ fn union(ours: &Option<Vec<String>>, theirs: &Option<Vec<String>>) -> Option<Vec
         }
     }
     Some(all)
+}
+
+/// Retirement of a baseline-known operation also retires a stale rekeyed
+/// form. The immutable journal actor/key/parent identifies the operation;
+/// its answer owner may move. Two different owner moves are ambiguous and
+/// authorize neither. This does not reconstruct unobserved migration history.
+fn merge_pre_queue_intents(
+    base: &[ReplyClaim],
+    ours: &[ReplyClaim],
+    theirs: &[ReplyClaim],
+) -> Vec<ReplyClaim> {
+    let same_operation = |a: &ReplyClaim, b: &ReplyClaim| {
+        a.journal_actor_id == b.journal_actor_id
+            && a.owner == b.owner
+            && a.message_id == b.message_id
+    };
+    let merged = merge_keyed(base, ours, theirs, |c| {
+        (
+            c.agent_id.clone(),
+            c.message_id.clone(),
+            c.journal_actor_id.clone(),
+            c.owner.clone(),
+        )
+    });
+    merged
+        .iter()
+        .filter(|intent| {
+            !base.iter().any(|old| {
+                same_operation(old, intent)
+                    && (!ours.iter().any(|c| same_operation(c, old))
+                        || !theirs.iter().any(|c| same_operation(c, old)))
+            }) && !merged
+                .iter()
+                .any(|other| same_operation(other, intent) && other.agent_id != intent.agent_id)
+        })
+        .cloned()
+        .collect()
 }
 
 fn pick<T: Clone + PartialEq>(base: &T, ours: &T, theirs: &T) -> T {

@@ -873,12 +873,21 @@ fn pre_queue_synthesis_requires_one_live_intent_for_the_exact_operation() {
     store.add(agent, token("test"));
     let endpoint = Endpoint::Name("peer".into());
     let claim = |store: &mut Store| {
-        store.claim_socket_reply_target(&id, &endpoint, Some("parent"), Some("parent"), "key", true)
+        store.claim_socket_reply_target(
+            &id,
+            &endpoint,
+            Some("parent"),
+            Some("parent"),
+            "key",
+            true,
+            &id,
+        )
     };
     let intent = |owner: &str| ReplyClaim {
         agent_id: id.clone(),
         message_id: "parent".into(),
         owner: owner.into(),
+        journal_actor_id: Some(id.clone()),
     };
     store.reply_routes = Some(vec![ReplyRoute {
         agent_id: id.clone(),
@@ -898,8 +907,39 @@ fn pre_queue_synthesis_requires_one_live_intent_for_the_exact_operation() {
         "an orphan intent is not eligibility"
     );
     store.reply_routes = route;
+    store.pre_queue_intents.as_mut().unwrap()[0].journal_actor_id = None;
+    assert_eq!(
+        claim(&mut store),
+        TargetClaim::Gone,
+        "legacy journal namespace is unknown"
+    );
+    store.pre_queue_intents.as_mut().unwrap()[0].journal_actor_id = Some("another-alias".into());
+    assert_eq!(
+        claim(&mut store),
+        TargetClaim::Gone,
+        "raw keys across actors do not identify one operation"
+    );
+    store.pre_queue_intents.as_mut().unwrap()[0].journal_actor_id = Some(id.clone());
     assert_eq!(claim(&mut store), TargetClaim::Claimed);
     assert_eq!(claim(&mut store), TargetClaim::Owned);
+    assert_eq!(
+        store.claim_socket_reply_target(
+            &id,
+            &endpoint,
+            Some("parent"),
+            Some("parent"),
+            "key",
+            true,
+            "another-alias"
+        ),
+        TargetClaim::Taken
+    );
+    store.reply_claims.as_mut().unwrap()[0].journal_actor_id = None;
+    assert_eq!(
+        claim(&mut store),
+        TargetClaim::Gone,
+        "legacy ownership never becomes proven own ownership"
+    );
 }
 
 #[test]
@@ -919,16 +959,31 @@ fn legacy_owner_omission_is_unknown_after_merge_and_reopen_and_never_restores_a_
         agent_id: "a".into(),
         message_id: "m".into(),
         owner: "original".into(),
+        journal_actor_id: Some("a".into()),
     }]);
     let endpoint = Endpoint::Name("alice".into());
     assert_eq!(
-        base.clone()
-            .claim_socket_reply_target("a", &endpoint, None, Some("m"), "original", false),
+        base.clone().claim_socket_reply_target(
+            "a",
+            &endpoint,
+            None,
+            Some("m"),
+            "original",
+            false,
+            "a"
+        ),
         TargetClaim::Owned
     );
     assert_eq!(
-        base.clone()
-            .claim_socket_reply_target("a", &endpoint, None, Some("m"), "foreign", false),
+        base.clone().claim_socket_reply_target(
+            "a",
+            &endpoint,
+            None,
+            Some("m"),
+            "foreign",
+            false,
+            "a"
+        ),
         TargetClaim::Taken
     );
     let mut legacy = base.clone();
@@ -939,7 +994,15 @@ fn legacy_owner_omission_is_unknown_after_merge_and_reopen_and_never_restores_a_
     ] {
         let mut reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
         assert_eq!(
-            reopened.claim_socket_reply_target("a", &endpoint, None, Some("m"), "original", false),
+            reopened.claim_socket_reply_target(
+                "a",
+                &endpoint,
+                None,
+                Some("m"),
+                "original",
+                false,
+                "a"
+            ),
             TargetClaim::Gone
         );
         assert!(
@@ -956,7 +1019,7 @@ fn legacy_owner_omission_is_unknown_after_merge_and_reopen_and_never_restores_a_
     let mut merged = Store::merged(&base, &base, &reinserted);
     assert!(merged.reply_claims.is_none());
     assert_eq!(
-        merged.claim_socket_reply_target("a", &endpoint, None, Some("m"), "original", false),
+        merged.claim_socket_reply_target("a", &endpoint, None, Some("m"), "original", false, "a"),
         TargetClaim::Gone
     );
 }
@@ -1118,11 +1181,12 @@ fn the_old_name_claims_answers_the_rename_moved() {
     let mut store = Store::default();
     store.add(old.clone(), token("at_live_old"));
     store.record_reply_opportunity(&delivery("m1", "dm"), &old, true, PREFIX);
-    store.record_reply_opportunity(&delivery("m2", "dm"), &old, true, PREFIX);
+    store.record_reply_route("a-old", "m2");
     store.pre_queue_intents = Some(vec![ReplyClaim {
         agent_id: "a-old".into(),
         message_id: "m2".into(),
         owner: "rename-key".into(),
+        journal_actor_id: Some("op-rename".into()),
     }]);
     let renamed = old.renamed("new", "a-new");
     store.remove("old");
@@ -1142,6 +1206,7 @@ fn the_old_name_claims_answers_the_rename_moved() {
             Some("m2"),
             "rename-key",
             true,
+            "op-rename",
         ),
         TargetClaim::Claimed
     );
@@ -1153,6 +1218,7 @@ fn the_old_name_claims_answers_the_rename_moved() {
             Some("m2"),
             "rename-key",
             true,
+            "op-rename",
         ),
         TargetClaim::Gone
     );
@@ -1885,6 +1951,37 @@ fn a_failed_save_leaves_memory_as_disk_has_it() {
     assert!(handle.error().is_some());
     dir.chmod(0o600);
     assert_eq!(dir.on_disk().registration_for(&saved.target), Some(&saved));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_current_noop_does_not_rewrite_but_unsaved_remembered_changes_do() {
+    use std::os::unix::fs::MetadataExt;
+    if running_as_root() {
+        return;
+    }
+    let dir = Dir::new();
+    dir.write(&Store::default());
+    let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+    let original = fs::File::open(&dir.path).unwrap();
+    let inode = original.metadata().unwrap().ino();
+    handle.update_current(|_| ()).unwrap();
+    assert_eq!(
+        fs::metadata(&dir.path).unwrap().ino(),
+        inode,
+        "no atomic replacement for an unchanged decision"
+    );
+    dir.chmod(0o000);
+    assert!(handle
+        .remember(|store| store.record_injected("unsaved"))
+        .is_err());
+    dir.chmod(0o600);
+    handle.update_current(|_| ()).unwrap();
+    assert!(
+        dir.on_disk().was_injected("unsaved"),
+        "latest merged decision still persists unsaved memory"
+    );
+    assert_ne!(fs::metadata(&dir.path).unwrap().ino(), inode);
 }
 
 #[cfg(unix)]
@@ -3161,5 +3258,73 @@ fn unknown_parents_are_refused_and_old_stores_stay_readable() {
     assert_eq!(
         saved,
         serde_json::json!({"agentID": "a1", "messageID": "m"})
+    );
+}
+
+#[test]
+fn a_retired_pre_queue_intent_stays_retired_after_a_stale_owner_rekey() {
+    let mut agent = fresh("old");
+    agent.agent_id = "old-id".into();
+    agent.reply_with_final_answer = Some(true);
+    let mut base = Store::default();
+    base.add(agent.clone(), token("test"));
+    base.record_reply_route("old-id", "parent");
+    base.pre_queue_intents = Some(vec![ReplyClaim {
+        agent_id: "old-id".into(),
+        message_id: "parent".into(),
+        owner: "key".into(),
+        journal_actor_id: Some("journal-actor".into()),
+    }]);
+    let move_to = |name: &str| {
+        let mut moved = base.clone();
+        moved.rekey_replies("old-id", name);
+        moved.registrations[0].agent_id = name.into();
+        moved
+    };
+    let mut retired = base.clone();
+    assert!(retired.claim_socket_reply("old-id", &Endpoint::Name("alice".into()), Some("parent")));
+    retired.retire_pre_queue_intents();
+    for (ours, theirs) in [
+        (move_to("new-id"), retired.clone()),
+        (retired.clone(), move_to("new-id")),
+    ] {
+        let merged = Store::merged(&base, &ours, &theirs);
+        let mut reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+        assert!(reopened.pre_queue_intents.is_none());
+        assert_eq!(
+            reopened.claim_socket_reply_target(
+                "new-id",
+                &Endpoint::Name("alice".into()),
+                Some("parent"),
+                Some("parent"),
+                "key",
+                true,
+                "journal-actor"
+            ),
+            TargetClaim::Gone
+        );
+    }
+    let positive = Store::merged(&base, &move_to("new-id"), &base);
+    assert_eq!(
+        positive.pre_queue_intents.as_ref().unwrap()[0].agent_id,
+        "new-id"
+    );
+    let conflict = Store::merged(&base, &move_to("new-id"), &move_to("other-id"));
+    assert!(
+        conflict.pre_queue_intents.is_none(),
+        "conflicting owner moves authorize neither"
+    );
+    let mut independent = retired.clone();
+    independent.pre_queue_intents = Some(vec![ReplyClaim {
+        agent_id: "new-id".into(),
+        message_id: "parent".into(),
+        owner: "different-key".into(),
+        journal_actor_id: Some("journal-actor".into()),
+    }]);
+    let unrelated = Store::merged(&base, &move_to("new-id"), &independent);
+    assert_eq!(unrelated.pre_queue_intents.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        unrelated.pre_queue_intents.as_ref().unwrap()[0].owner,
+        "different-key"
     );
 }
