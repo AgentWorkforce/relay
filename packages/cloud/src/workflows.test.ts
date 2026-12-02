@@ -865,7 +865,10 @@ describe('runWorkflow code sync', () => {
   it('rejects a workflow snapshot rooted at Relay home before uploading', async () => {
     vi.stubEnv('AGENT_RELAY_HOME', tmpRoot);
     const workflowPath = path.join(tmpRoot, 'workflow.yaml');
-    await writeFile(workflowPath, 'version: "1.0"\nname: home-root\nswarm:\n  pattern: dag\nagents: []\nworkflows: []');
+    await writeFile(
+      workflowPath,
+      'version: "1.0"\nname: home-root\nswarm:\n  pattern: dag\nagents: []\nworkflows: []'
+    );
     mockPrepareAndRun([]);
     await expect(runWorkflow(workflowPath)).rejects.toThrow('inside AGENT_RELAY_HOME');
     expect(s3SendMock).not.toHaveBeenCalled();

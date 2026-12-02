@@ -1045,7 +1045,12 @@ async function resolveRelativeRelayHome(
   const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
   const realHome = await fs.realpath(configured).catch(() => path.resolve(configured));
   const rootWithinHome = path.relative(realHome, realRoot);
-  if (!rootWithinHome || (rootWithinHome !== '..' && !rootWithinHome.startsWith(`..${path.sep}`) && !path.isAbsolute(rootWithinHome))) {
+  if (
+    !rootWithinHome ||
+    (rootWithinHome !== '..' &&
+      !rootWithinHome.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(rootWithinHome))
+  ) {
     throw new Error('Cannot archive a workflow inside AGENT_RELAY_HOME.');
   }
   const rel = path.relative(realRoot, realHome);
@@ -1109,7 +1114,10 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
       const files = rawFiles.filter((file) => !isRelayCredentialExcluded(file));
       if (files.length > 0) {
         // A relative prefix keeps tar from interpreting a leading POSIX backslash as a Windows root.
-        const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files.map(file => `./${file}`));
+        const tarStream = tar.create(
+          { gzip: true, cwd: absoluteRoot, portable: true },
+          files.map((file) => `./${file}`)
+        );
         const chunks: Buffer[] = [];
         for await (const chunk of tarStream) {
           chunks.push(Buffer.from(chunk as Uint8Array));
