@@ -86,7 +86,9 @@ pub struct Pending {
 /// An actor's OP sender state, saved beside its runtime key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SenderState {
-    /// Operator-supplied, per actor. `None` means OP sending is unconfigured.
+    /// Operator-supplied, per actor. Explicit null means unconfigured;
+    /// omitting this persisted authority field is not an opt-out.
+    #[serde(deserialize_with = "required_approval_ref")]
     pub approved_enrollment_ref: Option<String>,
     pub incarnation: Option<Incarnation>,
     pub pending: Option<Pending>,
@@ -96,6 +98,15 @@ pub struct SenderState {
     /// before it carries a protected send. Never the token itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_bearer_sha256: Option<String>,
+}
+
+// Unlike a bare Option field, deserialize_with requires field presence while
+// preserving explicit null and the derived duplicate-field refusal.
+fn required_approval_ref<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

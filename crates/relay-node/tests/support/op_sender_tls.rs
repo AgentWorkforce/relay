@@ -55,6 +55,9 @@ impl Seen {
     }
 }
 
+/// A bounded local fixture request, not the production message-size policy.
+const MAX_REQUEST_BODY: usize = 256 * 1024;
+
 /// Returns only a complete HTTP request; a closed TLS probe is not one.
 fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
     let mut line = String::new();
@@ -106,7 +109,7 @@ fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
         }
         None => 0,
     };
-    if lengths.next().is_some() {
+    if lengths.next().is_some() || length > MAX_REQUEST_BODY {
         return None;
     }
     let mut body = vec![0; length];
@@ -321,7 +324,7 @@ impl AcceptedOperation {
 /// - a protected send needs its bearer bound to the proof's incarnation
 ///   (403 `sender_incarnation_invalid` otherwise) and asks the outcome
 ///   first: an accepted original is answered again, never sent twice;
-/// - the outcome route needs a valid token only.
+/// - the outcome route needs POST and a valid token, without a current binding.
 #[derive(Default)]
 pub struct GateModel {
     pub state: Mutex<GateState>,
@@ -488,6 +491,9 @@ impl GateModel {
             // relaygate's own authentication answer for a bearer it does
             // not accept.
             _ if !g.valid.contains(&bearer) => fail(401, "relaygate_unauthenticated"),
+            "/v1/agent/sender-incarnation/outcome" if r.method != "POST" => {
+                fail(405, "method_not_allowed")
+            }
             "/v1/agent" => g
                 .conversation_self_response
                 .clone()
@@ -691,6 +697,44 @@ mod contract_tests {
         assert_eq!(body.body, b"{}");
     }
 
+    #[test]
+    fn oversized_bodies_are_refused_before_reading_and_small_requests_still_parse() {
+        for length in [MAX_REQUEST_BODY + 1, (isize::MAX as usize) + 1, usize::MAX] {
+            let head = format!("POST /v1/dm HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+            let mut bytes = head.as_bytes().to_vec();
+            bytes.push(b'x');
+            let mut reader = std::io::Cursor::new(bytes);
+            assert!(read_request(&mut reader).is_none());
+            assert_eq!(
+                reader.position(),
+                head.len() as u64,
+                "oversize body is not read or allocated"
+            );
+        }
+        let mut boundary = format!(
+            "POST /v1/dm HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_REQUEST_BODY
+        )
+        .into_bytes();
+        boundary.extend(std::iter::repeat_n(b'x', MAX_REQUEST_BODY));
+        assert_eq!(
+            read_request(&mut std::io::Cursor::new(boundary))
+                .unwrap()
+                .body
+                .len(),
+            MAX_REQUEST_BODY
+        );
+        for bytes in [
+            b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        ] {
+            assert!(
+                read_request(&mut std::io::Cursor::new(bytes)).is_some(),
+                "valid after oversized input"
+            );
+        }
+    }
+
     fn signed_gate_request(
         pair: &ring::signature::Ed25519KeyPair,
         request_key: &str,
@@ -844,6 +888,79 @@ mod contract_tests {
             serde_json::from_str::<Value>(&body).unwrap()["data"]["status"],
             "missing"
         );
+    }
+
+    #[test]
+    fn outcomes_require_post_before_faults_and_keep_replacement_bearer_recovery() {
+        for phase in [
+            "accepted",
+            "missing",
+            "deleted",
+            "unavailable",
+            "refused-once",
+        ] {
+            let (model, pair) = gate_with_signing_key();
+            let (post, intent) = signed_gate_request(&pair, "original", "si_fixture", "frozen");
+            assert_eq!(model.answer(&post).unwrap().0, 201);
+            let original_id = model.state.lock().unwrap().accepted["original"].clone();
+            {
+                let mut g = model.state.lock().unwrap();
+                g.valid.remove("rg_fixture");
+                g.valid.insert("rg_replacement".into());
+                g.epoch = Some("si_replacement".into());
+                g.outcome_down = phase == "unavailable";
+                g.refuse_outcome_once = phase == "refused-once";
+                if phase == "deleted" {
+                    g.deleted_originals.insert("original".into());
+                }
+            }
+            let body = serde_json::json!({
+                "request_key":if phase == "missing" { "never-accepted" } else { "original" },
+                "incarnation_id":"si_fixture", "original_proof_sha256":intent.digest(),
+            });
+            let lookup = |method| {
+                let mut r = request(method, "/v1/agent/sender-incarnation/outcome", body.clone());
+                r.headers[0].1 = "Bearer rg_replacement".into();
+                r
+            };
+            for method in ["GET", "HEAD", "PUT", "DELETE"] {
+                let (status, body) = model.answer(&lookup(method)).unwrap();
+                assert_eq!(status, 405, "{method}/{phase}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+                    "method_not_allowed"
+                );
+                let g = model.state.lock().unwrap();
+                assert_eq!(
+                    g.refuse_outcome_once,
+                    phase == "refused-once",
+                    "non-POST cannot consume fault injection"
+                );
+                assert_eq!(g.accepted.len(), 1, "no new acceptance");
+            }
+            let (status, answer) = model.answer(&lookup("POST")).unwrap();
+            let expected = match phase {
+                "deleted" => 410,
+                "unavailable" => 503,
+                "refused-once" => 401,
+                _ => 200,
+            };
+            assert_eq!(status, expected, "valid replacement POST/{phase}");
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            if phase == "accepted" {
+                assert_eq!(answer["data"]["message_id"], original_id);
+            } else if phase == "missing" {
+                assert_eq!(answer["data"]["status"], "missing");
+            } else if phase == "refused-once" {
+                assert!(!model.state.lock().unwrap().refuse_outcome_once);
+                let (status, body) = model.answer(&lookup("POST")).unwrap();
+                assert_eq!(status, 200);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&body).unwrap()["data"]["message_id"],
+                    original_id
+                );
+            }
+        }
     }
 
     #[test]

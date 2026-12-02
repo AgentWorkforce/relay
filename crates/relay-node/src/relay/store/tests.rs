@@ -4116,3 +4116,119 @@ fn strict_store_settlement_flushes_without_truncating_persisted_attempts() {
     );
     assert!(reopened.error().is_none());
 }
+
+#[test]
+fn cr15_quarantine_never_reconstructs_a_known_store_from_a_stale_handle() {
+    for empty in [false, true] {
+        for deciding in [false, true] {
+            let dir = Dir::new();
+            let mut initial = Store::default();
+            if !empty {
+                let mut owner = fresh("worker");
+                owner.reply_with_final_answer = Some(true);
+                initial.add(owner.clone(), token("at_owner"));
+                initial.replies = Some(vec![automatic_row(&owner, "42", true)]);
+                initial.automatic_reply_attempts =
+                    Some(vec![frozen_automatic(&owner, "42", false)]);
+            }
+            dir.write(&initial);
+            let stale = StoreHandle::open(dir.path.clone(), PREFIX);
+            let before = stale.snapshot();
+            let corrupt = b"not a decodable store";
+            fs::write(&dir.path, corrupt).unwrap();
+            let mut other = dir.file();
+            assert!(matches!(other.load().1, Some(StoreError::SetAside { .. })));
+            assert!(!dir.path.exists());
+            let called = std::sync::atomic::AtomicBool::new(false);
+            let result = if deciding {
+                stale.update_current(|s| {
+                    called.store(true, std::sync::atomic::Ordering::Relaxed);
+                    s.cloud = Some(cloud());
+                })
+            } else {
+                stale.update(|s| s.cloud = Some(cloud()))
+            };
+            assert!(
+                matches!(result, Err(StoreError::Unreadable { .. })),
+                "empty={empty}, deciding={deciding}"
+            );
+            assert!(
+                !called.load(std::sync::atomic::Ordering::Relaxed),
+                "no current-state decision from stale memory"
+            );
+            assert_eq!(
+                stale.snapshot(),
+                before,
+                "failed ordinary save rolls back too"
+            );
+            assert!(
+                !dir.path.exists(),
+                "no stale credentials or unsent attempt reconstructed"
+            );
+            assert_eq!(dir.set_aside().len(), 1);
+            assert_eq!(fs::read(&dir.set_aside()[0]).unwrap(), corrupt);
+        }
+    }
+}
+
+#[test]
+fn cr15_first_creation_and_valid_independent_updates_still_work_but_deleted_saved_files_refuse() {
+    let dir = Dir::new();
+    let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+    handle.update_current(|s| s.cloud = Some(cloud())).unwrap();
+    let other = StoreHandle::open(dir.path.clone(), PREFIX);
+    other
+        .update_current(|s| s.auto_activate = Some(true))
+        .unwrap();
+    handle
+        .update_current(|s| assert_eq!(s.auto_activate, Some(true)))
+        .unwrap();
+    assert_eq!(dir.on_disk().cloud, Some(cloud()));
+    // Even an explicitly saved empty file establishes presence. Baseline !=
+    // default is not an adequate disappearance guard.
+    let empty = Dir::new();
+    let mut file = empty.file();
+    file.save(&Store::default()).unwrap();
+    fs::remove_file(&empty.path).unwrap();
+    assert!(matches!(
+        file.save(&Store::default()),
+        Err(StoreError::Unreadable { .. })
+    ));
+    assert!(!empty.path.exists());
+}
+
+#[test]
+fn cr15_terminal_cleanup_is_not_owed_but_real_rollback_and_refusal_recovery_are() {
+    let mut owner = fresh("worker");
+    owner.reply_with_final_answer = Some(true);
+    for may_have_sent in [false, true] {
+        for recovery in [
+            AutomaticReplyRecovery::FinishTerminal,
+            AutomaticReplyRecovery::RestoreUnsent,
+            AutomaticReplyRecovery::RequeueRefused,
+        ] {
+            let mut store = Store::default();
+            store.add(owner.clone(), token("at_owner"));
+            store.replies = Some(vec![automatic_row(&owner, "42", true)]);
+            let attempt = frozen_automatic(&owner, "42", may_have_sent);
+            store.automatic_reply_attempts = Some(vec![attempt.clone()]);
+            store
+                .automatic_reply_releases
+                .0
+                .push(AutomaticReplyRelease {
+                    attempt,
+                    visible: false,
+                    recovery,
+                });
+            assert_eq!(
+                store.owes_automatic_reply(&owner.agent_id),
+                recovery != AutomaticReplyRecovery::FinishTerminal
+            );
+            assert_eq!(
+                store.automatic_reply_releases.0.len(),
+                1,
+                "owed check never consumes cleanup work"
+            );
+        }
+    }
+}

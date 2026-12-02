@@ -430,13 +430,24 @@ impl KeyStore {
 
     /// `settle` with the underlying I/O error kind kept.
     pub fn settle_io(&self) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "runtime key directory is not a directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
         settle_dir(&self.dir, self.sync)
     }
 
     /// Makes whatever key entries are visible durable (see
     /// `SenderStates::settle`). A missing directory has nothing to settle.
     pub fn settle(&self) -> Result<(), ProofError> {
-        settle_dir(&self.dir, self.sync)
+        self.settle_io()
             .map_err(|_| ProofError::Key("runtime key could not be made durable"))
     }
 

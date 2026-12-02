@@ -2425,6 +2425,9 @@ impl Outbound {
                             idempotency_key.clone().unwrap_or_default(),
                         );
                         async move {
+                            // This flag belongs to the attempt producing the
+                            // result, not an earlier A attempt before renewal.
+                            attempted_send.store(false, std::sync::atomic::Ordering::SeqCst);
                             tokio::task::spawn_blocking(move || {
                                 let _renewals = renewals;
                                 let plan = op.answer_plan();

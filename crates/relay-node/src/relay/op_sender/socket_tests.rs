@@ -1001,6 +1001,8 @@ async fn a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal() {
         g.drop_answer.insert("lost".into());
         g.expire_on_accept = true;
     }
+    let challenges_before = requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len();
+    let enrollments_before = requests(&seen, ENROLL, None).len();
     let sent = socket_send(&h, json!({"to":"alice","text":"lost"}), "lost")
         .await
         .unwrap();
@@ -1011,6 +1013,16 @@ async fn a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal() {
         "one expired refusal then original recovery"
     );
     assert_eq!(model.state.lock().unwrap().registers, 1);
+    assert_eq!(
+        requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len(),
+        challenges_before,
+        "original recovery does not challenge the renewed bearer"
+    );
+    assert_eq!(
+        requests(&seen, ENROLL, None).len(),
+        enrollments_before,
+        "original recovery does not bind the renewed bearer"
+    );
     assert_eq!(
         requests(&seen, "/v1/dm", Some("lost")).len(),
         1,
@@ -3927,7 +3939,7 @@ async fn actual_gate_engine_external_bridge() {
     control
         .call("authority", Some(json!({"active": true})))
         .await;
-    socket_send(&h, held, "bridge-auth")
+    let restored_receipt = socket_send(&h, held, "bridge-auth")
         .await
         .expect("sent once approved");
     let restored_events = control.events().await;
@@ -3952,7 +3964,16 @@ async fn actual_gate_engine_external_bridge() {
                     .is_some_and(|status| (200..300).contains(&status))
         })
         .expect("a distinct successful POST occurred after authority restoration");
-    assert!(id_of(&success["message_id"]).is_some_and(|id| !id.is_empty()));
+    let accepted_id = id_of(&success["message_id"])
+        .filter(|id| !id.is_empty())
+        .expect("the accepted event has a message id");
+    let returned_id = id_of(&restored_receipt["message_id"])
+        .filter(|id| !id.is_empty())
+        .expect("the restored socket receipt has a message id");
+    assert_eq!(
+        returned_id, accepted_id,
+        "the socket caller received the accepted original"
+    );
     for field in ["body_sha256", "proof_sha256"] {
         assert_eq!(
             success[field], refused[field],
@@ -5204,10 +5225,43 @@ async fn a_post_send_renewal_spends_the_one_renewal() {
         g.expire_after_binding = true;
         g.conversations_refused_after_register = Some(Duration::from_millis(1_300));
     }
+    let registration_attempts_before = requests(&seen, "/v1/register", None).len();
     let body = json!({"to": "alice", "text": "d32", "reply_to": "901"});
     let doubt = socket_send(&h, body, "d32").await.expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
     assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal only");
+    assert_eq!(
+        requests(&seen, "/v1/register", None).len(),
+        registration_attempts_before + 1,
+        "one registration attempt, including any refused attempt"
+    );
+    let renewed = format!("Bearer {}", gate_token_of(&h));
+    let snapshot = seen.lock().unwrap().clone();
+    let refused_send = snapshot
+        .iter()
+        .position(|r| {
+            r.method == "POST"
+                && r.path == "/v1/messages/901/replies"
+                && r.header("Idempotency-Key") == Some("d32")
+        })
+        .expect("the original reply POST reached the configured 401");
+    let registered = snapshot
+        .iter()
+        .enumerate()
+        .skip(refused_send + 1)
+        .find(|(_, r)| r.method == "POST" && r.path == "/v1/register")
+        .map(|(index, _)| index)
+        .expect("registration followed the refused POST");
+    let destination = snapshot[registered + 1..]
+        .iter()
+        .find(|r| {
+            r.method == "GET"
+                && r.path == "/v1/dm/conversations"
+                && r.header("Authorization") == Some(renewed.as_str())
+        })
+        .expect("the renewed bearer reached the configured destination 401 after registration");
+    assert_eq!(destination.header("Relay-Sender-Proof"), None);
+    assert_eq!(destination.header("Relay-Sender-Incarnation"), None);
     assert_eq!(
         requests(&seen, "/v1/messages/901/replies", Some("d32")).len(),
         1,
@@ -6924,7 +6978,9 @@ async fn a_valid_replacement_bearer_recovers_originals_without_recreating_a_miss
         }
         let posts_before = requests(&seen, "/v1/dm", Some(&key)).len();
         let enroll_before = requests(&seen, ENROLL, None).len();
-        let registers_before = model.state.lock().unwrap().registers;
+        let registers_before = requests(&seen, "/v1/register", None).len();
+        let challenges_before =
+            requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len();
         swap_in_unbound_token(&h, &model, &format!("rg_codex-api_{outcome}"));
         let key_path = private
             .join("op-sender-keys")
@@ -6978,9 +7034,14 @@ async fn a_valid_replacement_bearer_recovers_originals_without_recreating_a_miss
             "no enrollment/renewal POST on {outcome}"
         );
         assert_eq!(
-            model.state.lock().unwrap().registers,
+            requests(&seen, "/v1/register", None).len(),
             registers_before,
-            "no registration on {outcome}"
+            "no registration attempt on {outcome}"
+        );
+        assert_eq!(
+            requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len(),
+            challenges_before,
+            "no standalone challenge on {outcome}"
         );
         h.stop().await;
     }
@@ -7369,3 +7430,6 @@ async fn obsolete_automatic_scope_retires_before_body_extraction_and_only_aliase
 
 #[path = "new31_tests.rs"]
 mod new31_regressions;
+
+#[path = "cr15_tests.rs"]
+mod cr15_regressions;

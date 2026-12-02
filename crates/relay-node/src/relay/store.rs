@@ -2455,12 +2455,19 @@ impl Store {
                     attempt.agent_id == agent_id
                         && attempt.message_id == reply.message_id
                         && attempt.destination == reply.destination
+                        && !self.automatic_reply_releases.0.iter().any(|r| {
+                            r.attempt == *attempt
+                                && r.recovery == AutomaticReplyRecovery::FinishTerminal
+                        })
                         && (!attempt.may_have_sent
-                            || self
-                                .automatic_reply_releases
-                                .0
-                                .iter()
-                                .any(|r| r.attempt == *attempt))
+                            || self.automatic_reply_releases.0.iter().any(|r| {
+                                r.attempt == *attempt
+                                    && matches!(
+                                        r.recovery,
+                                        AutomaticReplyRecovery::RestoreUnsent
+                                            | AutomaticReplyRecovery::RequeueRefused
+                                    )
+                            }))
                         && !matches!(
                             self.automatic_attempt_scope(attempt),
                             AutomaticAttemptScope::Replaced
@@ -2936,6 +2943,9 @@ pub struct StoreFile {
     /// The file as this process last read or wrote it: the common ancestor
     /// of this process's changes and anyone else's.
     baseline: Store,
+    /// Once this handle observed a valid file, disappearance cannot authorize
+    /// rebuilding a stale snapshot (another handle may have quarantined it).
+    observed_present: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_writes: bool,
     blocked: Option<StoreError>,
@@ -2979,6 +2989,7 @@ impl StoreFile {
             path,
             machine_prefix: machine_prefix.into(),
             baseline: Store::default(),
+            observed_present: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_writes: false,
             blocked: None,
@@ -3120,11 +3131,24 @@ impl StoreFile {
         }
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Contents::Missing,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return if self
+                    .observed_present
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    Contents::Unreadable("previously observed store is missing".into())
+                } else {
+                    Contents::Missing
+                };
+            }
             Err(error) => return Contents::Unreadable(error.kind().to_string()),
         };
         match Store::decode(&bytes, &self.machine_prefix) {
-            Ok(decoded) => Contents::Store(Box::new(decoded)),
+            Ok(decoded) => {
+                self.observed_present
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Contents::Store(Box::new(decoded))
+            }
             Err(_) => Contents::Undecodable,
         }
     }
@@ -3178,6 +3202,10 @@ impl StoreFile {
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
+        }
+        if result.is_ok() {
+            self.observed_present
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         result.map_err(failed)
     }

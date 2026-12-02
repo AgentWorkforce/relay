@@ -345,7 +345,7 @@ impl Core {
                 .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
                 .cloned()
             else {
-                return false;
+                return None;
             };
             if old.may_have_sent
                 || s.reply_claims
@@ -353,7 +353,7 @@ impl Core {
                     .flatten()
                     .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
             {
-                return false;
+                return None;
             }
             let scope = s.automatic_attempt_scope(&old);
             let policy_off = s
@@ -367,7 +367,7 @@ impl Core {
                     AutomaticAttemptScope::AliasChanged | AutomaticAttemptScope::Replaced
                 )
             {
-                return false;
+                return None;
             }
             let Some(row) = s.replies.iter_mut().flatten().find(|r| {
                 r.agent_id == reply.agent_id
@@ -375,7 +375,7 @@ impl Core {
                     && r.claimed == Some(true)
                     && r.destination == old.destination
             }) else {
-                return false;
+                return None;
             };
             if scope == AutomaticAttemptScope::AliasChanged
                 || (policy_off && scope != AutomaticAttemptScope::Replaced)
@@ -387,15 +387,25 @@ impl Core {
             if attempts.is_empty() {
                 s.automatic_reply_attempts = None;
             }
-            true
+            Some(old)
         });
         match changed {
-            Ok(true) => {
-                let _ = self.settle_automatic_reply();
+            Ok(Some(attempt)) => {
+                // The removal is visible but not yet strictly settled. Keep
+                // this process behind a cleanup-only barrier until it is.
+                // This is not a durable cancellation receipt across fsync failure.
+                self.store.automatic_reply_releases(|r| {
+                    r.0.push(crate::relay::store::AutomaticReplyRelease {
+                        attempt,
+                        visible: true,
+                        recovery: crate::relay::store::AutomaticReplyRecovery::FinishTerminal,
+                    })
+                });
+                self.cleanup_automatic_release(reply);
                 true
             }
             Err(_) => true,
-            Ok(false) => false,
+            Ok(None) => false,
         }
     }
 

@@ -2629,20 +2629,41 @@ impl Core {
         if self.store.update_current(|_| ()).is_err() {
             return;
         }
+        // Cleanup is driven by process-local memos, independently of retained
+        // reply history. An orphan memo can settle/remove only its exact work;
+        // it never authorizes extraction or another POST.
+        let releases = self.store.read(|s| s.automatic_reply_releases.0.clone());
+        let releasing: std::collections::HashSet<_> = releases
+            .iter()
+            .map(|m| (m.attempt.agent_id.clone(), m.attempt.message_id.clone()))
+            .collect();
+        for memo in releases {
+            let reply = Reply {
+                agent_id: memo.attempt.agent_id.clone(),
+                message_id: memo.attempt.message_id.clone(),
+                destination: memo.attempt.destination.clone(),
+                claimed: Some(true),
+                sender_name: None,
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            };
+            if let Some(_guard) = self.automatic_reply_lock(&reply) {
+                self.cleanup_automatic_release(&reply);
+            }
+        }
         let pending: Vec<Reply> = self.store.read(|s| {
             s.replies
                 .iter()
                 .flatten()
                 .filter(|r| {
-                    r.claimed != Some(true)
-                        || s.automatic_reply_releases.0.iter().any(|m| {
-                            m.attempt.agent_id == r.agent_id && m.attempt.message_id == r.message_id
-                        })
-                        || s.automatic_reply_attempts.iter().flatten().any(|a| {
-                            a.agent_id == r.agent_id
-                                && a.message_id == r.message_id
-                                && !a.may_have_sent
-                        })
+                    !releasing.contains(&(r.agent_id.clone(), r.message_id.clone()))
+                        && (r.claimed != Some(true)
+                            || s.automatic_reply_attempts.iter().flatten().any(|a| {
+                                a.agent_id == r.agent_id
+                                    && a.message_id == r.message_id
+                                    && !a.may_have_sent
+                            }))
                 })
                 .cloned()
                 .collect()

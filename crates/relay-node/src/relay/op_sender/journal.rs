@@ -384,11 +384,10 @@ impl Outbox {
         owner: &super::ActorLock,
         answer: Option<AnswerPlan>,
     ) -> Result<Prepared, SendError> {
-        // Everything read below must be durable, not merely visible: the
-        // journal, the actor's state and its keys.
+        // Recovery reads state and journal, both durable. Runtime keys are
+        // needed for new signing/binding/resend, never to learn an original.
         settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
         states.settle().map_err(|_| SendError::Storage)?;
-        keys.settle().map_err(|_| SendError::Storage)?;
         let file = self.path(agent, request_key)?;
         let body_bytes = serde_json::to_vec(body).expect("body always serializes");
         let entry = match self.load(&file)? {
@@ -475,7 +474,8 @@ impl Outbox {
         // The actor's approved enrollment or incarnation changed since this
         // was signed: never resend it; only learn what became of it.
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
-        let still_bound = state.pending.is_none()
+        let still_bound = keys.settle().is_ok()
+            && state.pending.is_none()
             && state.approved_enrollment_ref.as_deref()
                 == Some(entry.approved_enrollment_ref.as_str())
             && state.incarnation.as_ref().is_some_and(|i| {
@@ -584,11 +584,22 @@ impl Outbox {
                 Ok(()) => {
                     // Persist possible dispatch BEFORE HTTP. A crash or lost
                     // answer must never turn this operation into "unsent".
+                    let earlier_dispatch_possible = entry.may_have_sent != Some(false);
                     if entry.may_have_sent != Some(true) {
                         entry.may_have_sent = Some(true);
                         self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                     }
-                    frozen.send(client)
+                    match frozen.send(client) {
+                        Err(SendError::Refused(Refusal::Forbidden))
+                            if earlier_dispatch_possible =>
+                        {
+                            match frozen.outcome(client) {
+                                Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                                other => other,
+                            }
+                        }
+                        other => other,
+                    }
                 }
                 // A current foreign owner proves nothing about a prior send
                 // after retention erased this operation's old ownership.

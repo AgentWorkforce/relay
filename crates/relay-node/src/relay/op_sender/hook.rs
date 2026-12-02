@@ -127,15 +127,13 @@ fn admit_with_transition(
     mut after_shared: impl FnMut(),
 ) -> Result<Admission, SendError> {
     let states = SenderStates::with_sync(private_dir, sync);
-    let keys = KeyStore::with_sync(private_dir, sync);
     let outbox = Outbox::with_sync(private_dir, sync);
     let decide = |lock: AdmissionLock| -> Result<Admission, SendError> {
         // Settle everything the mode decision reads (state, journal). A
         // Windows explicitly lacks directory sync and may still send
         // ordinarily. Unexpected Unsupported on Unix is a storage failure,
-        // including after a visible but unsettled opt-out. Runtime keys matter only to a
-        // protected operation, so they are settled only for one: an ordinary
-        // send never depends on them.
+        // including after a visible but unsettled opt-out. Runtime keys are
+        // settled before signing/binding/resend, not before receipt recovery.
         let mut durable = true;
         let mut settled = |result: std::io::Result<()>| match result {
             Ok(()) => Ok(()),
@@ -170,11 +168,8 @@ fn admit_with_transition(
         } else {
             Mode::Ordinary
         };
-        if mode == Mode::Protected {
-            settled(keys.settle_io())?;
-            if !durable {
-                return Err(SendError::Storage);
-            }
+        if mode == Mode::Protected && !durable {
+            return Err(SendError::Storage);
         }
         Ok(Admission {
             mode,

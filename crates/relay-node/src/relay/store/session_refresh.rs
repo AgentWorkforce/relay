@@ -351,10 +351,21 @@ mod tests {
         handle
             .update_latest(|s| s.cloud_session = Some(session("access-1", "refresh-1")))
             .unwrap();
+        let valid = fs::read(&path).unwrap();
         fs::write(&path, b"{ not a store").unwrap();
         assert!(handle.reload().is_err());
         assert!(handle.error().is_some());
         fs::remove_file(&path).unwrap();
+        assert!(
+            handle.update_latest(|_| ()).is_err(),
+            "disappearance is not a valid repair"
+        );
+        assert!(
+            !path.exists(),
+            "never reconstruct the stale session automatically"
+        );
+        // The operator supplies a readable authoritative file before retrying.
+        fs::write(&path, valid).unwrap();
         let next = session("access-2", "refresh-2");
         handle
             .update_latest(|s| s.cloud_session = Some(next.clone()))
