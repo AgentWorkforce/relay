@@ -599,12 +599,37 @@ async fn an_idle_connect_inbox_backs_off_and_a_delivery_or_send_makes_it_fast_ag
                 .is_some_and(|delivery| delivery.state == "acked")
     })
     .await;
-    let after_delivery = reads();
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    assert!(
-        reads() >= after_delivery + 2,
-        "a delivery puts the inbox back on the fast poll"
+    // ACK observation can lag the first empty read after delivery. Anchor
+    // the unchanged window to the fake's recorded ACK, not a later counter
+    // sample that could already include that first fast read.
+    let authorization = format!("Bearer {token}");
+    let acknowledgements: Vec<_> = h
+        .connect_fake
+        .calls("POST", &format!("/v1/deliveries/{delivery}/ack"))
+        .into_iter()
+        .filter(|r| r.authorization.as_deref() == Some(authorization.as_str()))
+        .collect();
+    assert_eq!(
+        acknowledgements.len(),
+        1,
+        "one exact delivery acknowledgement"
     );
+    let acknowledged_at = acknowledgements[0].received_at;
+    let deadline = acknowledged_at + Duration::from_millis(450);
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    let fast_reads: Vec<_> = h
+        .connect_fake
+        .calls("GET", "/v1/deliveries")
+        .into_iter()
+        .filter(|r| {
+            r.authorization.as_deref() == Some(authorization.as_str())
+                && r.received_at > acknowledged_at
+                && r.received_at <= deadline
+        })
+        .map(|r| r.received_at.duration_since(acknowledged_at).as_millis())
+        .collect();
+    assert!(fast_reads.len() >= 2,
+        "a delivery puts the inbox back on the fast poll; reads within450ms after its ACK: {fast_reads:?}");
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     h.call_text(IN_CODEX, "POST", "/connect/send?to=connect-host", "Yes.")
