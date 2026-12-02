@@ -5,6 +5,9 @@
   "engines": {
     "node": ">=22.14.0"
   },
+  "scripts": {
+    "test": "node --test intake.test.mjs"
+  },
   "dependencies": {
     "@agent-relay/sdk": "18.18.0",
     "@hono/node-server": "2.1.11",

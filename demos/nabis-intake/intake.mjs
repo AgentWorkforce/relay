@@ -99,7 +99,7 @@ export function reviewCrm(draft, sources, contacts) {
   for (const field of fields) {
     const claim = draft.fields[field];
     const trustedSources = sources.filter(
-      (source) => trustedKinds.has(source.kind) && source.fields[field] !== undefined
+      (source) => trustedKinds.has(source.kind) && Boolean(source.fields[field])
     );
     const corroborated =
       claim &&

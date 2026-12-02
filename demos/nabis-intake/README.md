@@ -17,10 +17,12 @@ From the repository root with Node.js 22.14 or newer:
 
 ```sh
 npm --prefix demos/nabis-intake ci
-node --test demos/nabis-intake/intake.test.mjs
+npm --prefix demos/nabis-intake test
 mkdir -p .tmp/nabis-intake
 env -i PATH="$PATH" node demos/nabis-intake/run.mjs > .tmp/nabis-intake/replay.json
 ```
+
+The demo pins `@hono/node-server` 2.1.11 to clear the audit finding in the engine's 1.x dependency. The clean-install replay validates that version against the in-memory Relaycast engine over loopback.
 
 The JSON on stdout marks the event as `fixture_replay`. Relaycast diagnostics go to stderr. In this run the processes poll the durable inbox. A provider push deferred message in stderr is expected, and the `read` state in stdout records each recipient's acknowledgment.
 
@@ -31,7 +33,7 @@ jq '{event, sharedReview, status: .review.status, dedupe: .review.dedupe, phone:
 
 The expected draft targets `mock-crm-042` after comparing case-insensitive, trimmed email addresses. The independent reviewer rejects the candidate phone because its only source is an unattributed note. The result records the field as `unverifiable`, leaves it out of the draft, and records zero CRM writes.
 
-To rehearse the Relayfile adapter locally, construct a synthetic Slack record and use the canonical timestamp format in its path:
+To rehearse the Relayfile adapter locally, construct a synthetic Slack record and use the canonical timestamp format in its path. Relayfile's Slack message record already supplies `channel`, `ts`, `text`, `user_is_bot`, `edited_ts`, `thread_ts`, and `has_files`.
 
 ```sh
 jq '.event | {channel:"CEXAMPLE01",ts,text,user_is_bot:false,edited_ts:null,thread_ts:null,has_files:false}' \
@@ -43,7 +45,7 @@ jq '.event | {channel:"CEXAMPLE01",ts,text,user_is_bot:false,edited_ts:null,thre
 
 ## Run with an approved Slack test channel
 
-Use a dedicated local Agent Relay Desktop session as the Slack entry point. Set `UC2_APPROVED_CHANNEL` and `UC2_APPROVED_CHANNEL_NAME` to the explicitly approved test channel. Set `RELAY_PROBE` to the installed `agent-relay-probe` executable and `AGENT_RELAY_SOCKET` to that session's Desktop socket. The session needs an existing Relayfile connection for read access.
+Use a dedicated local Agent Relay Desktop session as the Slack entry point. Set `UC2_APPROVED_CHANNEL` and `UC2_APPROVED_CHANNEL_NAME` to the explicitly approved test channel. Set `RELAY_PROBE` to the installed `agent-relay-probe` executable and `AGENT_RELAY_SOCKET` to that session's Desktop socket. Set `UC2_RELAYFILE_WORKSPACE` to the existing connected Relayfile workspace for the test channel.
 
 ```sh
 test -n "${UC2_APPROVED_CHANNEL:?Set the approved Slack channel ID}"
@@ -62,7 +64,8 @@ done
 Have the authorized test operator post exactly `[UC2 SYNTHETIC] intake juniper-001` as a new top-level message. When Relay delivers the `__relay_webhook__` notice to the local session, take its `Relayfile path:` for that message and set `UC2_MESSAGE_PATH` to it. Have the session run this command from the repository root:
 
 ```sh
-relayfile read "${UC2_MESSAGE_PATH:?Set the message path from the matching Relay notice}" |
+relayfile read "${UC2_RELAYFILE_WORKSPACE:?Set the connected Relayfile workspace}" \
+  "${UC2_MESSAGE_PATH:?Set the message path from the matching Relay notice}" |
   env -i PATH="$PATH" node demos/nabis-intake/run.mjs \
     --slack-record "$UC2_APPROVED_CHANNEL" "$UC2_MESSAGE_PATH" > .tmp/nabis-intake/test-slack.json
 ```
@@ -75,11 +78,11 @@ The Node 22.14 replay on 2026-12-02 UTC produced the following local Relay recor
 
 | Handoff                  | Message ID           | Recipient delivery ID    | State |
 | ------------------------ | -------------------- | ------------------------ | ----- |
-| Router → researcher      | `253780103800500224` | `del_253780103800500225` | read  |
-| Researcher → CRM drafter | `253780104203153408` | `del_253780104203153409` | read  |
-| CRM drafter → reviewer   | `253780104505143296` | `del_253780104505143297` | read  |
-| Reviewer → router        | `253780104928768000` | `del_253780104928768001` | read  |
+| Router → researcher      | `253780924020191232` | `del_253780924020191233` | read  |
+| Researcher → CRM drafter | `253780924435427328` | `del_253780924435427329` | read  |
+| CRM drafter → reviewer   | `253780924779360256` | `del_253780924779360257` | read  |
+| Reviewer → router        | `253780924989075456` | `del_253780924989075457` | read  |
 
-Both viewers read post `253780105029431296`. Relay returned thread replies `253780105151066112` from `uc2-presenter` and `253780105222369280` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
+Both viewers read post `253780925291065344`. Relay returned thread replies `253780925433671680` from `uc2-presenter` and `253780925471420416` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
 
-All four fixture tests passed. The synthetic Relayfile adapter run used the canonical Slack record path and got four acknowledged handoffs and shared post `253780175739518976`. Live Slack delivery awaits an approved test channel and provider receipt.
+The synthetic Relayfile adapter run used the canonical Slack record path and got four acknowledged handoffs and shared post `253780924941824000`. Live Slack delivery awaits an approved test channel and provider receipt.

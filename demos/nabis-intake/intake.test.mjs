@@ -90,3 +90,16 @@ test('zero CRM matches creates a proposed record and multiple matches require hu
   assert.equal(draft.existingRecordId, null);
   assert.equal(reviewCrm(draft, sources, ambiguous).status, 'hold');
 });
+
+test('a blank field from a trusted source leaves a corroborated value intact', async () => {
+  const { sources } = await fixture('sources');
+  const blank = { id: 'fictional-blank-roster', kind: 'opt_in_roster', fields: { email: '' } };
+  const sourceSet = [blank, ...sources];
+  const packet = research(sourceSet);
+  assert.equal(packet.email.value, 'arden@juniper-demo.example');
+
+  const review = reviewCrm(draftCrm(packet, []), sourceSet, []);
+  assert.equal(review.fields.email, packet.email.value);
+  assert.equal(review.findings.email.status, 'verified');
+  assert.deepEqual(review.findings.email.citations, packet.email.citations);
+});
