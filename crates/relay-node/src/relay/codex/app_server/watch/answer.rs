@@ -46,6 +46,11 @@ pub(crate) struct AnswerTap {
 }
 
 impl AnswerTap {
+    pub(crate) fn is_armed(&self, thread: &str, turn: &str) -> bool {
+        self.active
+            .contains_key(&(thread.to_ascii_lowercase(), turn.to_ascii_lowercase()))
+    }
+
     pub fn arm(&mut self, thread: &str, turn: &str, message_id: &str, request_id: &str) -> bool {
         let (Some(thread), Some(turn)) = (uuid(thread), uuid(turn)) else {
             return false;
