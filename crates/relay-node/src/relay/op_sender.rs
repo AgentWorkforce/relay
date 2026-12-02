@@ -407,6 +407,7 @@ pub(crate) mod test_sync {
 /// Runtime keys by Core-local actor id, in the core's private directory.
 /// Callers outside `enrollment::run` must hold the actor's lock
 /// (`SenderStates::lock`).
+#[derive(Clone)]
 pub struct KeyStore {
     dir: PathBuf,
     sync: SyncDir,

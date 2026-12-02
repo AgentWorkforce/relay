@@ -2108,6 +2108,7 @@ mod tests {
         // Another writer left a store this core cannot read: nothing saves.
         let store_file = dir.join(crate::relay::app_store::STORE_FILE);
         std::fs::create_dir_all(&dir).unwrap();
+        let valid_store = std::fs::read(&store_file).unwrap();
         std::fs::write(&store_file, b"{not json").unwrap();
         let host = CoreHost(Arc::downgrade(&core));
         let listed = |host: &CoreHost| {
@@ -2141,6 +2142,13 @@ mod tests {
         // Saved on the live connection's next inventory once the store can
         // be written, with no reconnection.
         std::fs::remove_file(&store_file).unwrap();
+        assert_eq!(listed(&host), w1());
+        assert!(!store_file.exists(), "missing authority does not reconstruct cached state");
+        assert!(!intents::load(&dir).is_empty());
+        assert_eq!(core.spawn_slots().held, 1);
+        assert!(spawner.stopped.lock().unwrap().is_empty());
+        // An explicit readable-file repair, not deletion alone, permits retry.
+        std::fs::write(&store_file, valid_store).unwrap();
         assert_eq!(listed(&host), w1());
         assert_eq!(named(&core, "w1").target, thread);
         assert!(intents::load(&dir).is_empty());

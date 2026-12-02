@@ -92,14 +92,15 @@ impl Core {
         let lock = self.gate_locks.get(name);
         let _renewals = lock.lock().await;
         if let Some(agent_id) = owing {
-            let owes_answer = self.store.read(|store| {
+            let owes_answer = self.store.update_current(|store| {
                 store.registrations.iter().any(|r| {
                     r.agent_id == agent_id
                         && r.spawn
                             .as_ref()
                             .is_some_and(|s| s.invocation_id == invocation_id)
                 }) && store.owes_automatic_reply(agent_id)
-            });
+            }).unwrap_or(true); // Unknown persisted work retains the credential.
+
             if owes_answer {
                 return;
             }

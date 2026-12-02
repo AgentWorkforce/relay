@@ -5166,7 +5166,7 @@ async fn a_claim_is_decided_against_the_store_on_disk_not_a_stale_copy() {
 }
 
 // CORED3-3: one owner per answer. A second protected owner is refused, and
-// a merge of two copies that each recorded a different owner keeps one.
+// a conflicting merge preserves both tuples and cannot elect a winner.
 #[test]
 fn an_answer_has_one_claim_owner() {
     use crate::relay::links::Endpoint;
@@ -5201,9 +5201,12 @@ fn an_answer_has_one_claim_owner() {
         theirs.claim_socket_reply_target("a", &alice, None, Some("m"), "y", false, "a"),
         TargetClaim::Claimed
     );
-    let merged = Store::merged(&base, &store, &theirs);
+    let mut merged = Store::merged(&base, &store, &theirs);
     let owners: Vec<&ReplyClaim> = merged.reply_claims.iter().flatten().collect();
-    assert_eq!(owners.len(), 1, "{owners:?}");
+    assert_eq!(owners.len(), 2, "{owners:?}");
+    for key in ["x", "y"] {
+        assert_eq!(merged.claim_socket_reply_target("a", &alice, None, Some("m"), key, false, "a"), TargetClaim::Taken);
+    }
 }
 
 // CORED3-2: a post-send Gate renewal spends this /send's one renewal: a
@@ -7433,3 +7436,6 @@ mod new31_regressions;
 
 #[path = "cr15_tests.rs"]
 mod cr15_regressions;
+
+#[path = "b609_four_tests.rs"]
+mod b609_four_regressions;

@@ -2435,7 +2435,8 @@ impl Outbound {
                                 // Every actual reply POST rechecks the verified
                                 // route after all binding/outcome waits. A frozen
                                 // None plan still requires that fresh decision.
-                                op.dispatch_with(&mut || {
+                                let outcome_observer = dispatch_recovery_only.clone();
+                                op.dispatch_with_recovery_observer(&mut || {
                                     if reply_to.is_some() && verified_route.is_none() {
                                         dispatch_recovery_only
                                             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2483,6 +2484,8 @@ impl Outbound {
                                     claim?;
                                     attempted_send.store(true, std::sync::atomic::Ordering::SeqCst);
                                     Ok(())
+                                }, &mut || {
+                                    outcome_observer.store(true, std::sync::atomic::Ordering::SeqCst);
                                 })
                             })
                             .await

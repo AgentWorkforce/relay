@@ -363,15 +363,17 @@ pub fn prepare_with(
         body,
         request_key: request_key.to_string(),
     };
+    let resumable = gate && awaits_renewal;
+    let outcome_only = !resumable && !matches!(prepared, Prepared::Ready { still_bound: true, .. });
     Ok(ProtectedOp {
         outbox,
         client,
         prepared,
-        resumable: gate && awaits_renewal,
+        resumable,
         source,
         journaled: admission.journaled,
         awaits_renewal,
-        outcome_only: false,
+        outcome_only,
         lock,
     })
 }
@@ -614,7 +616,7 @@ impl ProtectedOp {
     /// approval, still under this lock) and the frozen request sent, after
     /// it has been prepared and checked again.
     pub fn dispatch(self) -> Result<Receipt, SendError> {
-        self.dispatch_inner(None)
+        self.dispatch_inner(None, None)
     }
 
     /// [`ProtectedOp::dispatch`], running `before_send` (the operation's
@@ -625,20 +627,35 @@ impl ProtectedOp {
         self,
         before_send: &mut dyn FnMut() -> Result<(), SendError>,
     ) -> Result<Receipt, SendError> {
-        self.dispatch_inner(Some(before_send))
+        self.dispatch_inner(Some(before_send), None)
+    }
+
+    /// Reports a permanent dispatch downgrade before an outcome request can
+    /// return401 and release the actor guard for Gate renewal.
+    pub(crate) fn dispatch_with_recovery_observer(
+        self,
+        before_send: &mut dyn FnMut() -> Result<(), SendError>,
+        on_outcome_only: &mut dyn FnMut(),
+    ) -> Result<Receipt, SendError> {
+        self.dispatch_inner(Some(before_send), Some(on_outcome_only))
     }
 
     fn dispatch_inner(
-        self,
-        mut before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
+        mut self,
+        before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
+        mut on_outcome_only: Option<&mut dyn FnMut()>,
     ) -> Result<Receipt, SendError> {
+        if self.resumable && !self.prepared.own_renewal_allowed_now()? {
+            self.resumable = false;
+            self.outcome_only = true;
+        }
+        if self.outcome_only {
+            if let Some(observe) = on_outcome_only.as_mut() { observe(); }
+        }
         if !self.resumable {
-            let result = match before_send.as_mut() {
-                Some(claim) => self
-                    .outbox
-                    .dispatch_with(self.prepared, &self.client, *claim),
-                None => self.outbox.dispatch(self.prepared, &self.client),
-            };
+            let result = self.outbox.dispatch_observed(
+                self.prepared, &self.client, before_send, on_outcome_only,
+            );
             // Preserve original-outcome priority: a known accepted/deleted
             // original wins without lifecycle intervention. If recovery
             // remains uncertain, expose a settled terminal renewal's
@@ -684,10 +701,7 @@ impl ProtectedOp {
                 ) {
                     return Err(SendError::Unconfigured);
                 }
-                match before_send.as_mut() {
-                    Some(claim) => self.outbox.dispatch_with(again, &self.client, *claim),
-                    None => self.outbox.dispatch(again, &self.client),
-                }
+                self.outbox.dispatch_observed(again, &self.client, before_send, on_outcome_only)
             }
             other => other,
         }

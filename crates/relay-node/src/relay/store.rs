@@ -2231,15 +2231,15 @@ impl Store {
         if owners.iter().any(|claim| claim.journal_actor_id.is_none()) {
             return TargetClaim::Gone;
         }
-        if !owners.is_empty() {
-            return TargetClaim::Owned;
-        }
         let row = self
             .replies
             .iter()
             .flatten()
             .find(|r| r.agent_id == agent_id && r.message_id == target)
             .map(|r| r.claimed == Some(true));
+        if !owners.is_empty() {
+            return if row.is_some() { TargetClaim::Owned } else { TargetClaim::Gone };
+        }
         let claimed = match (row, reply_to) {
             // A legacy writer may retain the claimed bit while omitting its
             // owner. That bit cannot prove this operation never sent: only
@@ -2943,8 +2943,9 @@ pub struct StoreFile {
     /// The file as this process last read or wrote it: the common ancestor
     /// of this process's changes and anyone else's.
     baseline: Store,
-    /// Once this handle observed a valid file, disappearance cannot authorize
-    /// rebuilding a stale snapshot (another handle may have quarantined it).
+    /// A known file cannot be rebuilt from a stale snapshot after disappearance.
+    /// Only this handle's successful quarantine, returning an empty replacement,
+    /// resets the guard; other handles retain their own presence observations.
     observed_present: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_writes: bool,
@@ -3021,6 +3022,9 @@ impl StoreFile {
             Contents::Undecodable => {
                 let aside = file.set_aside()?;
                 file.baseline = Store::default();
+                // This handle deliberately returns fresh empty authority. It
+                // may publish that replacement; other stale handles may not.
+                file.observed_present.store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok((Store::default(), Some(StoreError::SetAside { aside })))
             }
             Contents::Unreadable(reason) => {

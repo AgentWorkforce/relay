@@ -117,6 +117,26 @@ fn refusal_from(name: &str) -> Refusal {
     }
 }
 
+fn runtime_key_matches(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
+    state.incarnation.as_ref().is_some_and(|incarnation| {
+        keys.settle().is_ok()
+            && keys.load(&entry.agent).ok().flatten()
+                .is_some_and(|key| key.public_key() == incarnation.runtime_public_key)
+    })
+}
+
+fn resend_authorized(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
+    state.pending.is_none()
+        && state.approved_enrollment_ref.as_deref() == Some(entry.approved_enrollment_ref.as_str())
+        && state.incarnation.as_ref().is_some_and(|i| {
+            i.id == entry.incarnation_id
+                && i.approved_enrollment_ref == entry.approved_enrollment_ref
+                && i.workspace_id == entry.intent.workspace_id
+                && i.agent_id == entry.intent.agent_id
+        })
+        && runtime_key_matches(entry, state, keys)
+}
+
 impl Prepared {
     /// The answer claim of the operation this prepares, when it has one.
     pub(super) fn answer_plan(&self) -> Option<AnswerPlan> {
@@ -133,6 +153,7 @@ impl Prepared {
     pub(super) fn awaits_same_family_renewal(&self, state: &super::SenderState) -> bool {
         let Prepared::Ready {
             entry,
+            keys,
             still_bound: false,
             ..
         } = self
@@ -153,6 +174,14 @@ impl Prepared {
             && incarnation.id == entry.incarnation_id
             && incarnation.workspace_id == entry.intent.workspace_id
             && incarnation.agent_id == entry.intent.agent_id
+            && runtime_key_matches(entry, state, keys)
+    }
+
+    pub(super) fn own_renewal_allowed_now(&self) -> Result<bool, SendError> {
+        let Prepared::Ready { states, entry, .. } = self else { return Ok(false); };
+        states.settle().map_err(|_| SendError::Storage)?;
+        let state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
+        Ok(self.awaits_same_family_renewal(&state))
     }
 }
 
@@ -168,6 +197,8 @@ pub enum Prepared {
         entry: Entry,
         frozen: ProtectedSend,
         still_bound: bool,
+        states: SenderStates,
+        keys: KeyStore,
     },
 }
 
@@ -474,23 +505,14 @@ impl Outbox {
         // The actor's approved enrollment or incarnation changed since this
         // was signed: never resend it; only learn what became of it.
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
-        let still_bound = keys.settle().is_ok()
-            && state.pending.is_none()
-            && state.approved_enrollment_ref.as_deref()
-                == Some(entry.approved_enrollment_ref.as_str())
-            && state.incarnation.as_ref().is_some_and(|i| {
-                i.id == entry.incarnation_id
-                    // Issued (last renewed) under the frozen approval too,
-                    // not merely configured with it again.
-                    && i.approved_enrollment_ref == entry.approved_enrollment_ref
-                    && i.workspace_id == entry.intent.workspace_id
-                    && i.agent_id == entry.intent.agent_id
-            });
+        let still_bound = resend_authorized(&entry, &state, keys);
         Ok(Prepared::Ready {
             file,
             entry,
             frozen,
             still_bound,
+            states: states.clone(),
+            keys: keys.clone(),
         })
     }
 
@@ -498,7 +520,7 @@ impl Outbox {
     /// Once the request may have reached the Engine, a failure to record an
     /// acceptance is reported as in doubt, never as "nothing was sent".
     pub fn dispatch(&self, prepared: Prepared, client: &Client) -> Result<Receipt, SendError> {
-        self.dispatch_inner(prepared, client, None)
+        self.dispatch_inner(prepared, client, None, None)
     }
 
     /// [`Outbox::dispatch`], running `before_send` (the operation's answer
@@ -510,7 +532,17 @@ impl Outbox {
         client: &Client,
         before_send: &mut dyn FnMut() -> Result<(), SendError>,
     ) -> Result<Receipt, SendError> {
-        self.dispatch_inner(prepared, client, Some(before_send))
+        self.dispatch_inner(prepared, client, Some(before_send), None)
+    }
+
+    pub(crate) fn dispatch_observed(
+        &self,
+        prepared: Prepared,
+        client: &Client,
+        before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
+        on_outcome_only: Option<&mut dyn FnMut()>,
+    ) -> Result<Receipt, SendError> {
+        self.dispatch_inner(prepared, client, before_send, on_outcome_only)
     }
 
     fn dispatch_inner(
@@ -518,15 +550,18 @@ impl Outbox {
         prepared: Prepared,
         client: &Client,
         mut before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
+        mut on_outcome_only: Option<&mut dyn FnMut()>,
     ) -> Result<Receipt, SendError> {
-        let (file, mut entry, frozen, still_bound) = match prepared {
+        let (file, mut entry, frozen, still_bound, states, keys) = match prepared {
             Prepared::Done(result) => return result,
             Prepared::Ready {
                 file,
                 entry,
                 frozen,
                 still_bound,
-            } => (file, entry, frozen, still_bound),
+                states,
+                keys,
+            } => (file, entry, frozen, still_bound, states, keys),
         };
         // More than one Ready snapshot can exist under the same valid
         // caller-held guard. Use the latest durable witness/status, never
@@ -565,6 +600,20 @@ impl Outbox {
                 })
             }
             Status::Pending => {}
+        }
+        // The caller may reuse its guard for lifecycle work between prepare
+        // and dispatch. A prior denial stays denied; fresh authority may only
+        // narrow the captured permission, never upgrade it.
+        states.settle().map_err(|_| SendError::Storage)?;
+        let current_state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
+        if current_state.incarnation.as_ref().is_some_and(|i| {
+            i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
+        }) {
+            return Err(SendError::Unconfigured);
+        }
+        let still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
+        if !still_bound {
+            if let Some(observe) = on_outcome_only.as_mut() { observe(); }
         }
         if still_bound
             && entry

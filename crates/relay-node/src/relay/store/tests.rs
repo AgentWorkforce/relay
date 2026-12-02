@@ -4232,3 +4232,522 @@ fn cr15_terminal_cleanup_is_not_owed_but_real_rollback_and_refusal_recovery_are(
         }
     }
 }
+
+#[test]
+fn cr15_same_file_quarantine_allows_a_fresh_replacement_without_reviving_other_handles() {
+    let dir = Dir::new();
+    let mut initial = Store::default();
+    let owner = fresh("old-owner");
+    initial.add(owner.clone(), token("at_old_owner"));
+    dir.write(&initial);
+    let mut file = dir.file();
+    let (loaded, error) = file.load();
+    assert!(error.is_none());
+    assert!(loaded
+        .registrations
+        .iter()
+        .any(|r| r.agent_id == owner.agent_id));
+    let stale = StoreHandle::open(dir.path.clone(), PREFIX);
+    let broken = b"corruption after this exact file instance loaded successfully";
+    fs::write(&dir.path, broken).unwrap();
+    let (mut replacement, error) = file.load();
+    assert_eq!(
+        replacement,
+        Store::default(),
+        "own quarantine explicitly returns an empty replacement"
+    );
+    assert!(matches!(error, Some(StoreError::SetAside { .. })));
+    assert!(!dir.path.exists());
+    assert!(stale
+        .update_current(|_| panic!("a stale handle must not decide from cache"))
+        .is_err());
+    assert!(
+        !dir.path.exists(),
+        "other handle still cannot reconstruct old authority"
+    );
+    replacement.cloud = Some(cloud());
+    file.save(&replacement)
+        .expect("the handle that deliberately quarantined may create its fresh replacement");
+    assert_eq!(dir.on_disk().cloud, Some(cloud()));
+    assert!(
+        dir.on_disk().registrations.is_empty(),
+        "old bearer/registration not restored"
+    );
+    stale
+        .update_current(|s| {
+            assert!(
+                s.registrations.is_empty(),
+                "valid new authority replaces stale data"
+            );
+            assert_eq!(s.cloud, Some(cloud()));
+        })
+        .unwrap();
+    assert_eq!(dir.set_aside().len(), 1);
+    assert_eq!(fs::read(&dir.set_aside()[0]).unwrap(), broken);
+    fs::remove_file(&dir.path).unwrap();
+    assert!(file.save(&replacement).is_err(), "successful replacement restores the presence guard");
+    assert!(!dir.path.exists());
+}
+
+// Concurrent ownership and completed-history regression controls.
+#[test]
+fn b609_owned_requires_a_live_reply_while_a_fresh_exact_prequeue_intent_can_synthesize() {
+    let mut owner = fresh("b609-live-owner");
+    owner.reply_with_final_answer = Some(true);
+    let endpoint = Endpoint::Name("alice".into());
+    let mut live = Store::default();
+    live.add(owner.clone(), token("at_fixture"));
+    live.replies = Some(vec![automatic_row(&owner, "b609-live", false)]);
+    let claim = |s: &mut Store| {
+        s.claim_socket_reply_target(
+            &owner.agent_id,
+            &endpoint,
+            Some("b609-live"),
+            Some("b609-live"),
+            "b609-key",
+            false,
+            &owner.agent_id,
+        )
+    };
+    assert_eq!(claim(&mut live), TargetClaim::Claimed);
+    assert_eq!(
+        claim(&mut live),
+        TargetClaim::Owned,
+        "live own retry remains authorized"
+    );
+    let mut orphan = live.clone();
+    orphan.replies = None;
+    let claims_before = orphan.reply_claims.clone();
+    assert_eq!(
+        claim(&mut orphan),
+        TargetClaim::Gone,
+        "a retained own tuple is not a live answer"
+    );
+    assert!(
+        orphan.replies.is_none(),
+        "orphan retry cannot fabricate a row"
+    );
+    assert_eq!(
+        orphan.reply_claims, claims_before,
+        "outcome-only refusal preserves evidence"
+    );
+    assert!(!orphan.owes_automatic_reply(&owner.agent_id));
+
+    let mut prequeue = Store::default();
+    prequeue.add(owner.clone(), token("at_fixture"));
+    prequeue.reply_routes = Some(vec![ReplyRoute {
+        agent_id: owner.agent_id.clone(),
+        message_id: "b609-prequeue".into(),
+        ..ReplyRoute::default()
+    }]);
+    prequeue.pre_queue_intents = Some(vec![ReplyClaim {
+        agent_id: owner.agent_id.clone(),
+        message_id: "b609-prequeue".into(),
+        owner: "b609-prequeue-key".into(),
+        journal_actor_id: Some(owner.agent_id.clone()),
+    }]);
+    let prequeue_claim = |s: &mut Store| {
+        s.claim_socket_reply_target(
+            &owner.agent_id,
+            &endpoint,
+            Some("b609-prequeue"),
+            Some("b609-prequeue"),
+            "b609-prequeue-key",
+            true,
+            &owner.agent_id,
+        )
+    };
+    assert!(prequeue.replies.is_none());
+    assert_eq!(
+        prequeue_claim(&mut prequeue),
+        TargetClaim::Claimed,
+        "one live exact intent may create its placeholder"
+    );
+    assert!(prequeue
+        .replies
+        .iter()
+        .flatten()
+        .any(|r| r.agent_id == owner.agent_id
+            && r.message_id == "b609-prequeue"
+            && r.claimed == Some(true)));
+    assert_eq!(
+        prequeue_claim(&mut prequeue),
+        TargetClaim::Owned,
+        "the newly live row supports its own retry"
+    );
+}
+
+#[test]
+fn b609_full_merges_preserve_distinct_actor_key_conflicts_and_authorize_neither_tuple() {
+    let mut owner = fresh("b609-conflict-owner");
+    owner.reply_with_final_answer = Some(true);
+    let endpoint = Endpoint::Name("alice".into());
+    for tuples in [
+        [("same-key", "actor-a"), ("same-key", "actor-b")],
+        [("key-a", "same-actor"), ("key-b", "same-actor")],
+        [("key-a", "actor-a"), ("key-b", "actor-b")],
+    ] {
+        let mut base = Store::default();
+        base.add(owner.clone(), token("at_fixture"));
+        base.replies = Some(vec![automatic_row(&owner, "b609-conflict", false)]);
+        let mut persisted = base.clone();
+        persisted.reply_claims = Some(
+            tuples
+                .map(|(key, actor)| ReplyClaim {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: "b609-conflict".into(),
+                    owner: key.into(),
+                    journal_actor_id: Some(actor.into()),
+                })
+                .to_vec(),
+        );
+        let mut conflicted = Store::decode(&persisted.encode(), PREFIX).unwrap().store;
+        conflicted.registrations[0].title = "claim-side independent metadata".into();
+        let mut unrelated = base.clone();
+        unrelated.auto_activate = Some(true);
+        unrelated.record_injected("b609-unrelated-delivery");
+        assert_ne!(conflicted, base);
+        assert_ne!(unrelated, base);
+        assert_ne!(
+            conflicted, unrelated,
+            "both inputs force the full merge path"
+        );
+        let mut before_merge = conflicted.clone();
+        for (key, actor) in tuples {
+            assert_eq!(
+                before_merge.claim_socket_reply_target(
+                    &owner.agent_id,
+                    &endpoint,
+                    Some("b609-conflict"),
+                    Some("b609-conflict"),
+                    key,
+                    false,
+                    actor,
+                ),
+                TargetClaim::Taken,
+                "decoded conflict is already refused before merge"
+            );
+        }
+        let expected: std::collections::BTreeSet<_> = tuples
+            .into_iter()
+            .map(|(key, actor)| (key.to_string(), Some(actor.to_string())))
+            .collect();
+        for reverse in [false, true] {
+            let merged = if reverse {
+                Store::merged(&base, &unrelated, &conflicted)
+            } else {
+                Store::merged(&base, &conflicted, &unrelated)
+            };
+            let mut reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+            let actual: std::collections::BTreeSet<_> = reopened
+                .reply_claims
+                .iter()
+                .flatten()
+                .filter(|c| c.agent_id == owner.agent_id && c.message_id == "b609-conflict")
+                .map(|c| (c.owner.clone(), c.journal_actor_id.clone()))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "reverse={reverse}: no arbitrary winning tuple"
+            );
+            assert!(!reopened.owes_automatic_reply(&owner.agent_id));
+            for (key, actor) in tuples {
+                assert_eq!(
+                    reopened.claim_socket_reply_target(
+                        &owner.agent_id,
+                        &endpoint,
+                        Some("b609-conflict"),
+                        Some("b609-conflict"),
+                        key,
+                        false,
+                        actor,
+                    ),
+                    TargetClaim::Taken,
+                    "reverse={reverse}: conflict cannot become Owned"
+                );
+            }
+            assert_eq!(
+                reopened.claim_socket_reply_target(
+                    &owner.agent_id,
+                    &endpoint,
+                    Some("b609-conflict"),
+                    Some("b609-conflict"),
+                    "third-key",
+                    false,
+                    "third-actor",
+                ),
+                TargetClaim::Taken
+            );
+        }
+    }
+}
+
+#[test]
+fn b609_uncontested_claim_survives_full_merge_directions_and_an_unrelated_stale_save() {
+    let mut owner = fresh("b609-uncontested-owner");
+    owner.reply_with_final_answer = Some(true);
+    let endpoint = Endpoint::Name("alice".into());
+    let mut base = Store::default();
+    base.add(owner.clone(), token("at_fixture"));
+    base.replies = Some(vec![automatic_row(&owner, "b609-uncontested", false)]);
+    let claim = |s: &mut Store| {
+        s.claim_socket_reply_target(
+            &owner.agent_id,
+            &endpoint,
+            Some("b609-uncontested"),
+            Some("b609-uncontested"),
+            "only-key",
+            false,
+            "only-actor",
+        )
+    };
+    let mut claimed = base.clone();
+    assert_eq!(claim(&mut claimed), TargetClaim::Claimed);
+    claimed.registrations[0].title = "claim-side metadata".into();
+    let mut unrelated = base.clone();
+    unrelated.auto_activate = Some(true);
+    unrelated.record_injected("b609-save-control");
+    for reverse in [false, true] {
+        let merged = if reverse {
+            Store::merged(&base, &unrelated, &claimed)
+        } else {
+            Store::merged(&base, &claimed, &unrelated)
+        };
+        let mut reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+        assert_eq!(reopened.reply_claims.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            claim(&mut reopened),
+            TargetClaim::Owned,
+            "reverse={reverse}: no blanket refusal"
+        );
+        assert!(!reopened.owes_automatic_reply(&owner.agent_id));
+    }
+    let dir = Dir::new();
+    dir.write(&base);
+    let stale = StoreHandle::open(dir.path.clone(), PREFIX);
+    let winner = StoreHandle::open(dir.path.clone(), PREFIX);
+    assert_eq!(winner.update_current(claim).unwrap(), TargetClaim::Claimed);
+    stale
+        .update(|s| {
+            s.auto_activate = Some(true);
+            s.registrations[0].title = "unrelated stale save".into();
+        })
+        .unwrap();
+    let current = StoreHandle::open(dir.path.clone(), PREFIX);
+    assert_eq!(current.update_current(claim).unwrap(), TargetClaim::Owned);
+    current.read(|s| assert_eq!(s.reply_claims.as_ref().unwrap().len(), 1));
+}
+
+#[test]
+fn b609_completed_history_deletion_beats_stale_reply_metadata_and_claim_flips_in_both_directions() {
+    let mut owner = fresh("b609-pruned-owner");
+    owner.reply_with_final_answer = Some(true);
+    let endpoint = Endpoint::Name("alice".into());
+    for (baseline_claimed, stale_claimed) in
+        [(false, false), (false, true), (true, true), (true, false)]
+    {
+        let mut base = Store::default();
+        base.add(owner.clone(), token("at_fixture"));
+        base.replies = Some(vec![automatic_row(&owner, "b609-pruned", baseline_claimed)]);
+        let mut stale = base.clone();
+        let stale_row = &mut stale.replies.as_mut().unwrap()[0];
+        stale_row.sender_address = Some("alice@stale-metadata".into());
+        stale_row.claimed = stale_claimed.then_some(true);
+        let mut completed = base.clone();
+        completed.replies.as_mut().unwrap()[0].claimed = Some(true);
+        assert!(completed.automatic_reply_attempts.is_none());
+        assert!(completed.reply_claims.is_none());
+        for n in 0..=REMEMBERED_REPLIES {
+            completed.replies.as_mut().unwrap().push(automatic_row(
+                &owner,
+                &format!("b609-newer-{n}"),
+                true,
+            ));
+        }
+        completed.prune_replies();
+        assert!(
+            !completed
+                .replies
+                .iter()
+                .flatten()
+                .any(|r| r.message_id == "b609-pruned"),
+            "actual completed-history pruning removed the baseline row"
+        );
+        assert!(!completed.owes_automatic_reply(&owner.agent_id));
+        for reverse in [false, true] {
+            let merged = if reverse {
+                Store::merged(&base, &completed, &stale)
+            } else {
+                Store::merged(&base, &stale, &completed)
+            };
+            let mut reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+            assert!(!reopened.replies.iter().flatten().any(|r| r.agent_id == owner.agent_id && r.message_id == "b609-pruned"),
+                "baseline={baseline_claimed},stale={stale_claimed},reverse={reverse}: deleted membership wins");
+            assert!(
+                !reopened.owes_automatic_reply(&owner.agent_id),
+                "stale metadata never reopens completed work"
+            );
+            assert_eq!(
+                reopened.claim_socket_reply_target(
+                    &owner.agent_id,
+                    &endpoint,
+                    Some("b609-pruned"),
+                    Some("b609-pruned"),
+                    "old-operation",
+                    false,
+                    &owner.agent_id,
+                ),
+                TargetClaim::Gone,
+                "a forgotten original stays recovery-only"
+            );
+            reopened.prune_replies();
+            assert!(!reopened
+                .replies
+                .iter()
+                .flatten()
+                .any(|r| r.message_id == "b609-pruned"));
+        }
+    }
+}
+
+#[test]
+fn b609_real_releases_remain_eligible_when_both_sides_retain_the_reply() {
+    let mut owner = fresh("b609-release-owner");
+    owner.reply_with_final_answer = Some(true);
+    for both_release in [false, true] {
+        let mut base = Store::default();
+        base.add(owner.clone(), token("at_fixture"));
+        base.replies = Some(vec![automatic_row(&owner, "b609-release", true)]);
+        let mut released = base.clone();
+        released.replies.as_mut().unwrap()[0].claimed = None;
+        released.replies.as_mut().unwrap()[0].sender_address = Some("alice@released".into());
+        let mut retained = base.clone();
+        retained.replies.as_mut().unwrap()[0].sender_address = Some("alice@other-retained".into());
+        if both_release {
+            retained.replies.as_mut().unwrap()[0].claimed = None;
+        }
+        for reverse in [false, true] {
+            let merged = if reverse {
+                Store::merged(&base, &retained, &released)
+            } else {
+                Store::merged(&base, &released, &retained)
+            };
+            let reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+            let row = reopened
+                .replies
+                .iter()
+                .flatten()
+                .find(|r| r.message_id == "b609-release")
+                .expect("both sides kept the row");
+            assert_ne!(
+                row.claimed,
+                Some(true),
+                "both_release={both_release},reverse={reverse}: genuine release survives"
+            );
+            assert!(reopened.owes_automatic_reply(&owner.agent_id));
+        }
+    }
+}
+
+#[test]
+fn b609_independent_new_reply_rows_survive_both_full_merge_directions() {
+    let mut owner = fresh("b609-independent-owner");
+    owner.reply_with_final_answer = Some(true);
+    let mut base = Store::default();
+    base.add(owner.clone(), token("at_fixture"));
+    assert!(base.replies.is_none());
+    let mut left = base.clone();
+    left.replies = Some(vec![automatic_row(&owner, "b609-new-left", false)]);
+    let mut right = base.clone();
+    right.replies = Some(vec![automatic_row(&owner, "b609-new-right", false)]);
+    for reverse in [false, true] {
+        let merged = if reverse {
+            Store::merged(&base, &right, &left)
+        } else {
+            Store::merged(&base, &left, &right)
+        };
+        let reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+        let ids: std::collections::BTreeSet<_> = reopened
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| r.message_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            std::collections::BTreeSet::from(["b609-new-left", "b609-new-right"]),
+            "reverse={reverse}: deletion precedence does not drop new independent work"
+        );
+        assert!(reopened.owes_automatic_reply(&owner.agent_id));
+    }
+}
+
+#[test]
+fn b609_known_conflict_survives_selective_legacy_omission_until_row_retirement() {
+    let owner = fresh("known-conflict");
+    let endpoint = Endpoint::Name("alice".into());
+    for legacy_actor in [false, true] {
+        let mut base = Store::default();
+        base.add(owner.clone(), token("at_fixture"));
+        base.replies = Some(vec![automatic_row(&owner, "conflicted", true)]);
+        let a = ReplyClaim {
+            agent_id: owner.agent_id.clone(),
+            message_id: "conflicted".into(),
+            owner: "key-a".into(),
+            journal_actor_id: Some("actor-a".into()),
+        };
+        let b = ReplyClaim {
+            owner: if legacy_actor {
+                "key-a".into()
+            } else {
+                "key-b".into()
+            },
+            journal_actor_id: if legacy_actor {
+                None
+            } else {
+                Some("actor-b".into())
+            },
+            ..a.clone()
+        };
+        base.reply_claims = Some(vec![a.clone(), b.clone()]);
+        for fast in [false, true] {
+            for reverse in [false, true] {
+                let mut ours = base.clone();
+                if !fast {
+                    ours.registrations[0].title = "unrelated metadata".into();
+                }
+                let mut theirs = base.clone();
+                theirs.auto_activate = Some(true);
+                theirs.reply_claims = Some(vec![a.clone()]);
+                let mut merged = if reverse {
+                    Store::merged(&base, &theirs, &ours)
+                } else {
+                    Store::merged(&base, &ours, &theirs)
+                };
+                let claims = merged.reply_claims.as_ref().unwrap();
+                assert!(
+                    claims.contains(&a) && claims.contains(&b),
+                    "fast={fast},reverse={reverse}: no implicit conflict resolution"
+                );
+                assert_ne!(
+                    merged.claim_socket_reply_target(
+                        &owner.agent_id,
+                        &endpoint,
+                        Some("conflicted"),
+                        Some("conflicted"),
+                        "key-a",
+                        false,
+                        "actor-a"
+                    ),
+                    TargetClaim::Owned
+                );
+                merged.replies = None;
+                merged.prune_replies();
+                assert!(
+                    merged.reply_claims.is_none(),
+                    "actual row retirement clears conflict evidence"
+                );
+            }
+        }
+    }
+}

@@ -195,6 +195,7 @@ impl From<ProofError> for EnrollError {
 }
 
 /// Per-actor state files, beside the runtime keys.
+#[derive(Clone)]
 pub struct SenderStates {
     dir: PathBuf,
     sync: SyncDir,
