@@ -55,6 +55,52 @@ impl Seen {
     }
 }
 
+/// Returns only a complete HTTP request; a closed TLS probe is not one.
+fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 || !line.ends_with('\n') {
+        return None;
+    }
+    let mut fields = line.split_whitespace();
+    let method = fields.next()?.to_string();
+    let path = fields.next()?.to_string();
+    let version = fields.next()?;
+    if method.is_empty()
+        || !path.starts_with('/')
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || fields.next().is_some()
+    {
+        return None;
+    }
+    let mut headers = Vec::new();
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).ok()? == 0 || !header.ends_with('\n') {
+            return None;
+        }
+        if matches!(header.as_str(), "\r\n" | "\n") {
+            break;
+        }
+        let (name, value) = header.trim_end().split_once(':')?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    let length: usize = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.parse())
+        .transpose()
+        .ok()?
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).ok()?;
+    Some(Seen {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
 /// Answers a request with `(status, JSON body)`, or `None` to drop the
 /// connection without answering (a lost response).
 pub type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
@@ -122,41 +168,8 @@ pub fn start_with(identity: &Identity, trusted: Option<&[u8]>, responder: Respon
                 continue;
             };
             let mut reader = BufReader::new(rustls::StreamOwned::new(conn, tcp));
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
+            let Some(request) = read_request(&mut reader) else {
                 continue;
-            }
-            let mut request_line = line.split_whitespace();
-            let method = request_line.next().unwrap_or_default().to_string();
-            let path = request_line.next().unwrap_or_default().to_string();
-            let mut headers = Vec::new();
-            loop {
-                let mut h = String::new();
-                if reader.read_line(&mut h).is_err() {
-                    break;
-                }
-                let h = h.trim_end();
-                if h.is_empty() {
-                    break;
-                }
-                if let Some((n, v)) = h.split_once(':') {
-                    headers.push((n.trim().to_string(), v.trim().to_string()));
-                }
-            }
-            let length = headers
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, v)| v.parse().ok())
-                .unwrap_or(0);
-            let mut body = vec![0; length];
-            if reader.read_exact(&mut body).is_err() {
-                continue;
-            }
-            let request = Seen {
-                method,
-                path,
-                headers,
-                body,
             };
             log.lock().unwrap().push(request.clone());
             let tls = reader.get_mut();
@@ -253,10 +266,13 @@ pub struct GateState {
     pub drop_answer: std::collections::HashSet<String>,
     /// Expire the bearer right after accepting (before the lost answer).
     pub expire_on_accept: bool,
+    /// Reject exactly one protected send before acceptance.
+    pub refuse_send_once: std::collections::HashSet<String>,
     /// Keys refused with a plain 403 (no documented code).
     pub forbid: std::collections::HashSet<String>,
     /// The outcome route is unavailable (503).
     pub outcome_down: bool,
+    pub deleted_originals: std::collections::HashSet<String>,
     /// How long a protected send takes to be answered.
     pub send_delay: Duration,
     /// Control goes down as soon as a registration renewal is issued.
@@ -467,6 +483,12 @@ impl GateModel {
             "/v1/dm/conversations" if g.conversations.is_some() => {
                 ok(g.conversations.clone().unwrap_or_default())
             }
+            "/v1/agent/sender-incarnation/outcome"
+                if g.deleted_originals
+                    .contains(body["request_key"].as_str().unwrap_or("")) =>
+            {
+                fail(410, "sender_original_unavailable")
+            }
             "/v1/agent/sender-incarnation/outcome" if g.outcome_down => {
                 fail(503, "sender_incarnation_unavailable")
             }
@@ -480,6 +502,10 @@ impl GateModel {
                 }
             }
             path if path == "/v1/dm" || path.ends_with("/replies") => {
+                if g.refuse_send_once.remove(&key) {
+                    g.valid.remove(&bearer);
+                    return fail(401, "relaygate_unauthenticated");
+                }
                 if g.forbid.contains(&key) {
                     return fail(403, "forbidden");
                 }
@@ -529,6 +555,32 @@ mod contract_tests {
             body: serde_json::to_vec(&body).unwrap(),
         }
     }
+    #[test]
+    fn eof_and_incomplete_headers_are_not_http_requests() {
+        for bytes in [
+            b"".as_slice(),
+            b"GET /v1/agent",
+            b"GET /v1/agent HTTP/1.1\r\n",
+            b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n",
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\n\r\nx",
+        ] {
+            assert!(read_request(&mut std::io::Cursor::new(bytes)).is_none());
+        }
+        let empty = read_request(&mut std::io::Cursor::new(
+            b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            (empty.method.as_str(), empty.path.as_str(), empty.body),
+            ("GET", "/v1/agent", vec![])
+        );
+        let body = read_request(&mut std::io::Cursor::new(
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+        ))
+        .unwrap();
+        assert_eq!(body.body, b"{}");
+    }
+
     #[test]
     fn conversation_hooks_preserve_a_configured_shared_listing() {
         for after_register in [false, true] {

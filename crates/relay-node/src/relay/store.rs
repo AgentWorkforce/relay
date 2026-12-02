@@ -664,6 +664,32 @@ pub struct AutomaticReplyAttempt {
     pub may_have_sent: bool,
 }
 
+/// Fresh authority comparison for a frozen automatic answer. Missing volatile
+/// credentials are unknown, not proof that another invocation replaced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutomaticAttemptScope {
+    Current,
+    AliasChanged,
+    Replaced,
+    Unknown,
+}
+
+/// A definite HTTP401 observed by this process. It is never serialized or
+/// inherited by another StoreHandle; after a crash, possible HTTP stays unknown.
+#[derive(Clone, Debug)]
+pub(crate) struct AutomaticReplyRelease {
+    pub attempt: AutomaticReplyAttempt,
+    pub visible: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutomaticReplyReleases(pub Vec<AutomaticReplyRelease>);
+impl PartialEq for AutomaticReplyReleases {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for AutomaticReplyReleases {}
+
 /// What a protected operation's claim of its fixed answer found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetClaim {
@@ -1292,6 +1318,8 @@ pub struct Store {
     /// never saved.
     #[serde(skip)]
     pub launch_gates: LaunchGates,
+    #[serde(skip)]
+    pub(crate) automatic_reply_releases: AutomaticReplyReleases,
 }
 
 /// A launched agent's relaygate registration ([`Store::launch_gates`]):
@@ -2031,6 +2059,62 @@ impl Store {
     /// queued answer to that endpoint, if still unclaimed. A protected
     /// operation records it at its first attempt so every later attempt
     /// claims exactly this one (or none), never a newer opportunity.
+    /// Latest matching answer opportunity for a plain DM. Known channel
+    /// work does not reserve an unrelated private DM to the same sender.
+    /// Unknown routes remain conservative; a dmch prefix is only a candidate,
+    /// never proof of a private conversation (the network check still decides).
+    pub(crate) fn socket_reply_parent(
+        &self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+    ) -> Option<String> {
+        if let Some(parent) = reply_to {
+            return Some(parent.into());
+        }
+        self.replies
+            .iter()
+            .flatten()
+            .rfind(|r| {
+                if r.agent_id != agent_id {
+                    return false;
+                }
+                let matched = match endpoint {
+                    Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
+                    Endpoint::Address(address) => {
+                        r.sender_address.as_deref() == Some(address.as_str())
+                    }
+                };
+                if !matched {
+                    return false;
+                }
+                let Some(route) = self.reply_route(agent_id, &r.message_id) else {
+                    return true;
+                };
+                match route.kind.as_deref() {
+                    Some("channel" | "mention" | "message") => false,
+                    Some("thread-reply")
+                        if route
+                            .channel_id
+                            .as_deref()
+                            .is_some_and(|c| !c.starts_with("dmch_")) =>
+                    {
+                        false
+                    }
+                    Some("dm")
+                        if route
+                            .channel_id
+                            .as_deref()
+                            .is_some_and(|c| c.starts_with("gdm_")) =>
+                    {
+                        false
+                    }
+                    _ => true,
+                }
+            })
+            .map(|r| r.message_id.clone())
+    }
+
     pub fn socket_reply_target(
         &self,
         agent_id: &str,
@@ -2051,17 +2135,13 @@ impl Store {
             };
             return eligible.then(|| parent.to_string());
         }
-        let replies = self.replies.as_ref()?;
-        let index = replies.iter().rposition(|r| {
-            r.agent_id == agent_id
-                && match endpoint {
-                    Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
-                    Endpoint::Address(address) => {
-                        r.sender_address.as_deref() == Some(address.as_str())
-                    }
-                }
-        })?;
-        (replies[index].claimed != Some(true)).then(|| replies[index].message_id.clone())
+        let parent = self.socket_reply_parent(agent_id, endpoint, None)?;
+        self.replies
+            .iter()
+            .flatten()
+            .find(|r| r.agent_id == agent_id && r.message_id == parent)
+            .filter(|r| r.claimed != Some(true))
+            .map(|r| r.message_id.clone())
     }
 
     /// Claims exactly `target` (`socket_reply_target` at the operation's
@@ -2159,23 +2239,15 @@ impl Store {
         endpoint: &Endpoint,
         reply_to: Option<&str>,
     ) -> bool {
+        let Some(parent) = self.socket_reply_parent(agent_id, endpoint, reply_to) else {
+            return false;
+        };
         let Some(replies) = self.replies.as_mut() else {
             return false;
         };
-        let index = match reply_to {
-            Some(parent) => replies
-                .iter()
-                .rposition(|r| r.agent_id == agent_id && r.message_id == parent),
-            None => replies.iter().rposition(|r| {
-                r.agent_id == agent_id
-                    && match endpoint {
-                        Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
-                        Endpoint::Address(address) => {
-                            r.sender_address.as_deref() == Some(address.as_str())
-                        }
-                    }
-            }),
-        };
+        let index = replies
+            .iter()
+            .rposition(|r| r.agent_id == agent_id && r.message_id == parent);
         match index {
             Some(index) if replies[index].claimed != Some(true) => {
                 replies[index].claimed = Some(true);
@@ -2258,15 +2330,92 @@ impl Store {
     /// A remembered automatic answer is still owed while unclaimed or
     /// while its owned dispatch is known to be pre-HTTP. A possibly sent
     /// attempt is terminal here, and an orphan record never holds a launch.
+    pub(crate) fn automatic_attempt_scope(
+        &self,
+        attempt: &AutomaticReplyAttempt,
+    ) -> AutomaticAttemptScope {
+        use AutomaticAttemptScope::*;
+        let Some(owner) = self
+            .registrations
+            .iter()
+            .find(|r| r.agent_id == attempt.agent_id)
+        else {
+            return Replaced;
+        };
+        if owner.target != attempt.target
+            || owner.spawn.as_ref().map(|s| &s.invocation_id) != attempt.invocation_id.as_ref()
+        {
+            return Replaced;
+        }
+        let Some((effective, _)) = self.credential_named(&owner.name) else {
+            return Unknown;
+        };
+        if effective.base_url != attempt.base_url {
+            return Replaced;
+        }
+        let sender = effective
+            .alias
+            .as_ref()
+            .map(|a| a.agent_id.as_str())
+            .or_else(|| self.launch_gate_of(owner).map(|g| g.agent_id.as_str()))
+            .unwrap_or(&effective.agent_id);
+        if sender == attempt.sender_agent_id {
+            return Current;
+        }
+        // A rename explicitly stays within this canonical session. A changed
+        // launched actor without alias evidence is replacement, not requeue.
+        if owner.alias.is_some()
+            || owner
+                .retired()
+                .any(|a| a.agent_id == attempt.sender_agent_id)
+        {
+            AliasChanged
+        } else {
+            Replaced
+        }
+    }
+
     pub fn owes_automatic_reply(&self, agent_id: &str) -> bool {
+        if !self
+            .registrations
+            .iter()
+            .any(|r| r.agent_id == agent_id && r.final_answers_on())
+        {
+            return false;
+        }
         self.replies.iter().flatten().any(|reply| {
-            reply.agent_id == agent_id
-                && (reply.claimed != Some(true)
-                    || self.automatic_reply_attempts.iter().flatten().any(|attempt| {
-                        attempt.agent_id == agent_id
-                            && attempt.message_id == reply.message_id
-                            && !attempt.may_have_sent
-                    }))
+            if reply.agent_id != agent_id {
+                return false;
+            }
+            if reply.claimed != Some(true) {
+                return true;
+            }
+            if self
+                .reply_claims
+                .iter()
+                .flatten()
+                .any(|c| c.agent_id == agent_id && c.message_id == reply.message_id)
+            {
+                return false;
+            }
+            self.automatic_reply_attempts
+                .iter()
+                .flatten()
+                .any(|attempt| {
+                    attempt.agent_id == agent_id
+                        && attempt.message_id == reply.message_id
+                        && attempt.destination == reply.destination
+                        && (!attempt.may_have_sent
+                            || self
+                                .automatic_reply_releases
+                                .0
+                                .iter()
+                                .any(|r| r.attempt == *attempt))
+                        && !matches!(
+                            self.automatic_attempt_scope(attempt),
+                            AutomaticAttemptScope::Replaced
+                        )
+                })
         })
     }
 
@@ -2274,6 +2423,22 @@ impl Store {
     /// answers off) and all but the most recent sent records.
     pub fn prune_replies(&mut self) {
         self.retire_pre_queue_intents();
+        // Reserved is not sent: a known pre-HTTP attempt must survive the
+        // completed-history cap while its durable dispatch is still owed.
+        let unsent: HashSet<_> = self
+            .automatic_reply_attempts
+            .iter()
+            .flatten()
+            .filter(|attempt| {
+                !attempt.may_have_sent
+                    || self
+                        .automatic_reply_releases
+                        .0
+                        .iter()
+                        .any(|m| m.attempt == **attempt)
+            })
+            .map(|attempt| (attempt.agent_id.clone(), attempt.message_id.clone()))
+            .collect();
         if let Some(mut list) = self.replies.take() {
             let replying: HashSet<&str> = self
                 .registrations
@@ -2285,7 +2450,10 @@ impl Store {
             let sent: Vec<usize> = list
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.claimed == Some(true))
+                .filter(|(_, r)| {
+                    r.claimed == Some(true)
+                        && !unsent.contains(&(r.agent_id.clone(), r.message_id.clone()))
+                })
                 .map(|(index, _)| index)
                 .collect();
             if sent.len() > REMEMBERED_REPLIES {
@@ -2845,6 +3013,7 @@ impl StoreFile {
             // The decision still runs under this handle's lock and must see
             // its current volatile bindings, never another handle's or disk's.
             merged.launch_gates = ours.launch_gates.clone();
+            merged.automatic_reply_releases = ours.automatic_reply_releases.clone();
             let result = change(&mut merged);
             merged.retire_pre_queue_intents();
             // Store equality excludes its memory-only launch gates. Real
@@ -3014,8 +3183,10 @@ impl HandleState {
         crate::relay::session_tokens::set_enabled(saved.session_send_tokens_on());
         // The launch registrations are never saved: they stay as they are.
         let launch_gates = std::mem::take(&mut self.store.launch_gates);
+        let automatic_releases = std::mem::take(&mut self.store.automatic_reply_releases);
         self.store = saved;
         self.store.launch_gates = launch_gates;
+        self.store.automatic_reply_releases = automatic_releases;
         self.save_error = None;
         // A migration that could not be written back is written now.
         if matches!(self.load_error, Some(StoreError::Write { .. })) {
@@ -3182,6 +3353,13 @@ impl StoreHandle {
     /// memory alone: nothing is saved.
     pub fn launch_gates<T>(&self, change: impl FnOnce(&mut LaunchGates) -> T) -> T {
         change(&mut self.inner.lock().unwrap().store.launch_gates)
+    }
+
+    pub(crate) fn automatic_reply_releases<T>(
+        &self,
+        change: impl FnOnce(&mut AutomaticReplyReleases) -> T,
+    ) -> T {
+        change(&mut self.inner.lock().unwrap().store.automatic_reply_releases)
     }
 
     /// Why the store could not be saved last time, or could not be read.

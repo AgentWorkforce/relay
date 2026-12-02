@@ -143,6 +143,15 @@ pub struct FakeSessions(
 pub struct CallerGate {
     pub entered: std::sync::mpsc::Sender<()>,
     pub resume: std::sync::mpsc::Receiver<()>,
+    pub outcome: std::sync::mpsc::Sender<Result<(), std::sync::mpsc::RecvTimeoutError>>,
+}
+impl CallerGate {
+    pub fn wait(self, timeout: Duration) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
+        let _ = self.entered.send(());
+        let result = self.resume.recv_timeout(timeout);
+        let _ = self.outcome.send(result.clone());
+        result
+    }
 }
 
 pub struct CopilotReceiptGate {
@@ -280,8 +289,7 @@ impl SessionDirectory for FakeSessions {
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
         let gate = self.16.lock().unwrap().take();
         if let Some(gate) = gate {
-            let _ = gate.entered.send(());
-            let _ = gate.resume.recv_timeout(Duration::from_secs(30));
+            let _ = gate.wait(Duration::from_secs(30));
         }
         let delay = *self.15.lock().unwrap();
         if !delay.is_zero() {
@@ -622,5 +630,40 @@ pub async fn eventually_for(what: &str, wait: Duration, condition: impl Fn() -> 
             "timed out waiting for {what}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn caller_gate_reports_resume_disconnect_and_timeout_explicitly() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    for mode in ["resume", "disconnect", "timeout"] {
+        let (entered, entered_rx) = channel();
+        let (resume_tx, resume) = channel();
+        let (outcome, outcome_rx) = channel();
+        let expected = match mode {
+            "resume" => {
+                resume_tx.send(()).unwrap();
+                Ok(())
+            }
+            "disconnect" => {
+                drop(resume_tx);
+                Err(RecvTimeoutError::Disconnected)
+            }
+            _ => Err(RecvTimeoutError::Timeout),
+        };
+        assert_eq!(
+            CallerGate {
+                entered,
+                resume,
+                outcome
+            }
+            .wait(Duration::ZERO),
+            expected
+        );
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(1)), Ok(()));
+        assert_eq!(
+            outcome_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(expected)
+        );
     }
 }

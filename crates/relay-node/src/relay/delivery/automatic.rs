@@ -44,16 +44,13 @@ fn current_scope(
     registration: &Registration,
     attempt: &AutomaticReplyAttempt,
 ) -> bool {
-    if registration.target != attempt.target {
-        return false;
-    }
-    // The invocation-bound launch view determines both actual token actor
-    // and Gate origin; a raw persisted registration can name another URL.
-    sender_scope(store, &attempt.agent_id, &attempt.target).is_some_and(|(effective, scope)| {
-        effective.base_url == attempt.base_url
-            && scope.sender_agent_id == attempt.sender_agent_id
-            && scope.invocation_id == attempt.invocation_id
-    })
+    registration.target == attempt.target
+        && store
+            .registrations
+            .iter()
+            .any(|r| r.agent_id == attempt.agent_id && r.final_answers_on())
+        && store.automatic_attempt_scope(attempt)
+            == crate::relay::store::AutomaticAttemptScope::Current
 }
 
 fn reserve(
@@ -223,38 +220,185 @@ impl Core {
         false
     }
 
-    /// Called only after actual HTTP. A definite 401 may release this own
-    /// attempt for the existing Gate renewal behavior; other outcomes keep
-    /// the claimed row and can never replay an uncertain automatic POST.
+    /// Process a definite local401 before extracting any new body. A successful
+    /// CAS and directory settlement are separate phases: an absent nonce alone
+    /// never proves this process released it, and a foreign nonce is untouched.
+    pub(super) fn cleanup_automatic_release(&self, reply: &Reply) -> bool {
+        use crate::relay::store::AutomaticAttemptScope;
+        let Some(memo) = self.store.read(|s| {
+            s.automatic_reply_releases
+                .0
+                .iter()
+                .find(|r| {
+                    r.attempt.agent_id == reply.agent_id && r.attempt.message_id == reply.message_id
+                })
+                .cloned()
+        }) else {
+            return false;
+        };
+        let nonce = &memo.attempt.nonce;
+        if !memo.visible {
+            let changed = self.store.update_current(|s| {
+                if s.reply_claims
+                    .iter()
+                    .flatten()
+                    .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
+                {
+                    return Some(false);
+                }
+                let current = s
+                    .automatic_reply_attempts
+                    .iter()
+                    .flatten()
+                    .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id);
+                if current != Some(&memo.attempt) {
+                    return Some(false);
+                }
+                let scope = s.automatic_attempt_scope(&memo.attempt);
+                if scope == AutomaticAttemptScope::Unknown {
+                    return None;
+                }
+                let Some(row) = s.replies.iter_mut().flatten().find(|r| {
+                    r.agent_id == reply.agent_id
+                        && r.message_id == reply.message_id
+                        && r.claimed == Some(true)
+                        && r.destination == memo.attempt.destination
+                }) else {
+                    return Some(false);
+                };
+                if scope != AutomaticAttemptScope::Replaced {
+                    row.claimed = None;
+                }
+                let attempts = s.automatic_reply_attempts.as_mut().unwrap();
+                attempts.retain(|a| &a.nonce != nonce);
+                if attempts.is_empty() {
+                    s.automatic_reply_attempts = None;
+                }
+                Some(true)
+            });
+            match changed {
+                Ok(Some(true)) => self.store.automatic_reply_releases(|r| {
+                    if let Some(m) = r.0.iter_mut().find(|r| &r.attempt.nonce == nonce) {
+                        m.visible = true;
+                    }
+                }),
+                Ok(Some(false)) => {
+                    self.store
+                        .automatic_reply_releases(|r| r.0.retain(|r| &r.attempt.nonce != nonce));
+                    return true;
+                }
+                Ok(None) | Err(_) => return true,
+            }
+        }
+        if self.settle_automatic_reply().is_ok() {
+            self.store
+                .automatic_reply_releases(|r| r.0.retain(|r| &r.attempt.nonce != nonce));
+        }
+        true
+    }
+
+    /// Retire only proven obsolete, still-unsent ownership. Alias-only changes
+    /// requeue for a later fresh extraction; a new origin/target/invocation
+    /// retires the row. Missing credentials and possible HTTP remain closed.
+    pub(super) fn retire_obsolete_automatic(&self, reply: &Reply) -> bool {
+        use crate::relay::store::AutomaticAttemptScope;
+        let changed = self.store.update_current(|s| {
+            let Some(old) = s
+                .automatic_reply_attempts
+                .iter()
+                .flatten()
+                .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
+                .cloned()
+            else {
+                return false;
+            };
+            if old.may_have_sent
+                || s.reply_claims
+                    .iter()
+                    .flatten()
+                    .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
+            {
+                return false;
+            }
+            let scope = s.automatic_attempt_scope(&old);
+            if !matches!(
+                scope,
+                AutomaticAttemptScope::AliasChanged | AutomaticAttemptScope::Replaced
+            ) {
+                return false;
+            }
+            let Some(row) = s.replies.iter_mut().flatten().find(|r| {
+                r.agent_id == reply.agent_id
+                    && r.message_id == reply.message_id
+                    && r.claimed == Some(true)
+                    && r.destination == old.destination
+            }) else {
+                return false;
+            };
+            if scope == AutomaticAttemptScope::AliasChanged {
+                row.claimed = None;
+            }
+            let attempts = s.automatic_reply_attempts.as_mut().unwrap();
+            attempts.retain(|a| a.nonce != old.nonce);
+            if attempts.is_empty() {
+                s.automatic_reply_attempts = None;
+            }
+            true
+        });
+        match changed {
+            Ok(true) => {
+                let _ = self.settle_automatic_reply();
+                true
+            }
+            Err(_) => true,
+            Ok(false) => false,
+        }
+    }
+
+    /// Called only after actual HTTP, under the owner/Gate guards. A definite
+    ///401 grants this process an exact nonce cleanup intention, never a disk
+    /// replay right. Every other result stays terminal, even if cleanup fails.
     pub(super) fn finish_automatic_reply(
         &self,
         attempt: &AutomaticReplyAttempt,
         refused_bearer: bool,
     ) {
-        let _ =
-            self.store.update_current(|s| {
-                let ours = s.automatic_reply_attempts.iter().flatten().any(|a| {
-                    a.agent_id == attempt.agent_id
-                        && a.message_id == attempt.message_id
-                        && a.nonce == attempt.nonce
-                });
-                if !ours {
-                    return;
-                }
-                if refused_bearer {
-                    if let Some(row) = s.replies.iter_mut().flatten().find(|r| {
-                        r.agent_id == attempt.agent_id && r.message_id == attempt.message_id
-                    }) {
-                        row.claimed = None;
-                    }
-                }
-                if let Some(attempts) = s.automatic_reply_attempts.as_mut() {
-                    attempts.retain(|a| a.nonce != attempt.nonce);
-                    if attempts.is_empty() {
-                        s.automatic_reply_attempts = None;
-                    }
+        if refused_bearer {
+            let mut observed = attempt.clone();
+            observed.may_have_sent = true;
+            self.store.automatic_reply_releases(|r| {
+                if !r.0.iter().any(|m| m.attempt.nonce == observed.nonce) {
+                    r.0.push(crate::relay::store::AutomaticReplyRelease {
+                        attempt: observed,
+                        visible: false,
+                    });
                 }
             });
+            let reply = Reply {
+                agent_id: attempt.agent_id.clone(),
+                message_id: attempt.message_id.clone(),
+                destination: attempt.destination.clone(),
+                claimed: Some(true),
+                sender_name: None,
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            };
+            self.cleanup_automatic_release(&reply);
+            return;
+        }
+        let _ = self.store.update_current(|s| {
+            if let Some(attempts) = s.automatic_reply_attempts.as_mut() {
+                attempts.retain(|a| {
+                    !(a.agent_id == attempt.agent_id
+                        && a.message_id == attempt.message_id
+                        && a.nonce == attempt.nonce)
+                });
+                if attempts.is_empty() {
+                    s.automatic_reply_attempts = None;
+                }
+            }
+        });
     }
 }
 
@@ -424,5 +568,53 @@ mod tests {
             assert_eq!(current.text, "current body");
             assert!(store.read(|s| s.replies.as_ref().unwrap()[0].claimed == Some(true)));
         }
+    }
+    #[test]
+    fn a_policy_change_after_capture_cannot_reserve_or_admit_the_old_body() {
+        use crate::relay::store::{Destination, StoreHandle};
+        let folder = tempfile::tempdir().unwrap();
+        let store = StoreHandle::open(folder.path().join("store.json"), "test");
+        let owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","baseURL":"https://gate.example","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},"registeredAt":"2026-12-02T00:00:00Z","replyWithFinalAnswer":true})).unwrap();
+        let reply = Reply {
+            agent_id: owner.agent_id.clone(),
+            message_id: "42".into(),
+            destination: Destination::thread("42"),
+            claimed: None,
+            sender_name: Some("alice".into()),
+            sender_address: None,
+            channel_id: None,
+            routing_version: Some(1),
+        };
+        store
+            .update(|s| {
+                s.add(owner.clone(), Secret::new("at_owner"));
+                s.replies = Some(vec![reply.clone()]);
+            })
+            .unwrap();
+        let (registration, captured) =
+            store.read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+        store
+            .update_current(|s| s.registrations[0].reply_with_final_answer = Some(false))
+            .unwrap();
+        assert!(
+            reserve(&store, &reply, &registration, "old body", &captured)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .update_current(|s| s.registrations[0].reply_with_final_answer = Some(true))
+            .unwrap();
+        let attempt = reserve(&store, &reply, &registration, "frozen body", &captured)
+            .unwrap()
+            .unwrap();
+        assert!(store.read(|s| current_scope(s, &registration, &attempt)));
+        store
+            .update_current(|s| s.registrations[0].reply_with_final_answer = Some(false))
+            .unwrap();
+        assert!(
+            !store.read(|s| current_scope(s, &registration, &attempt)),
+            "admission uses the same fresh policy predicate"
+        );
+        assert!(!store.read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent));
     }
 }

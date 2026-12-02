@@ -518,7 +518,11 @@ impl Harness {
             headers: [("idempotency-key".to_string(), key.to_string())]
                 .into_iter()
                 .collect(),
-            body: body.to_string().into_bytes(),
+            body: if body.is_null() {
+                Vec::new()
+            } else {
+                body.to_string().into_bytes()
+            },
         };
         self.outbound.handle(pid, self.me, &request).await
     }

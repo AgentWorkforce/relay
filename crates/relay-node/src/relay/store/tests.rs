@@ -3382,6 +3382,7 @@ fn only_a_remembered_unsent_automatic_answer_extends_its_owners_lifetime() {
         replies: Some(vec![reply]),
         ..Store::default()
     };
+    store.add(owner.clone(), token("at_owner"));
     assert!(store.owes_automatic_reply(&owner.agent_id));
     store.replies.as_mut().unwrap()[0].claimed = Some(true);
     assert!(!store.owes_automatic_reply(&owner.agent_id));
@@ -3447,5 +3448,494 @@ fn a_current_store_decision_sees_only_its_handles_live_launch_binding() {
     assert!(!bytes.contains("rg_memory_only"));
     assert!(!bytes.contains("launchGates"));
     assert!(!bytes.contains("rotated-actor"));
-    assert_eq!(handle.read(|s| s.launch_gate_of(&owner).unwrap().agent_id.clone()), "rotated-actor");
+    assert_eq!(
+        handle.read(|s| s.launch_gate_of(&owner).unwrap().agent_id.clone()),
+        "rotated-actor"
+    );
+}
+
+fn frozen_automatic(
+    owner: &Registration,
+    parent: &str,
+    may_have_sent: bool,
+) -> AutomaticReplyAttempt {
+    AutomaticReplyAttempt {
+        agent_id: owner.agent_id.clone(),
+        message_id: parent.into(),
+        nonce: format!("nonce-{parent}"),
+        sender_agent_id: owner.agent_id.clone(),
+        invocation_id: owner.spawn.as_ref().map(|s| s.invocation_id.clone()),
+        base_url: owner.base_url.clone(),
+        target: owner.target.clone(),
+        destination: Destination::thread(parent),
+        text: format!("answer-{parent}"),
+        request_key: format!("key-{parent}"),
+        may_have_sent,
+    }
+}
+
+fn automatic_row(owner: &Registration, parent: &str, claimed: bool) -> Reply {
+    Reply {
+        agent_id: owner.agent_id.clone(),
+        message_id: parent.into(),
+        destination: Destination::thread(parent),
+        claimed: claimed.then_some(true),
+        sender_name: Some("alice".into()),
+        sender_address: None,
+        channel_id: None,
+        routing_version: Some(1),
+    }
+}
+
+#[test]
+fn known_unsent_automatic_work_is_not_counted_as_completed_history() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    let handle = StoreHandle::open(path.clone(), PREFIX);
+    let owner = fresh("worker");
+    handle
+        .update(|s| {
+            s.add(owner.clone(), token("at_owner"));
+            let mut rows = Vec::new();
+            let mut attempts = Vec::new();
+            for n in 0..REMEMBERED_REPLIES + 3 {
+                let parent = format!("pending-{n}");
+                rows.push(automatic_row(&owner, &parent, true));
+                attempts.push(frozen_automatic(&owner, &parent, false));
+            }
+            for n in 0..REMEMBERED_REPLIES + 2 {
+                let parent = format!("sent-{n}");
+                rows.push(automatic_row(&owner, &parent, true));
+            }
+            attempts.push(frozen_automatic(&owner, "sent-0", true));
+            let mut unrelated = frozen_automatic(&owner, "sent-1", false);
+            unrelated.agent_id = "another-owner".into();
+            attempts.push(unrelated);
+            attempts.push(frozen_automatic(&owner, "unremembered-parent", false));
+            s.replies = Some(rows);
+            s.automatic_reply_attempts = Some(attempts);
+        })
+        .unwrap();
+    handle.update_current(Store::prune_replies).unwrap();
+    StoreHandle::open(path, PREFIX).read(|s| {
+        let rows = s.replies.as_ref().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.message_id.starts_with("pending-"))
+                .count(),
+            REMEMBERED_REPLIES + 3
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.message_id.starts_with("sent-"))
+                .count(),
+            REMEMBERED_REPLIES
+        );
+        assert!(!rows
+            .iter()
+            .any(|r| r.message_id == "sent-0" || r.message_id == "sent-1"));
+        let attempts = s.automatic_reply_attempts.as_ref().unwrap();
+        assert_eq!(attempts.len(), REMEMBERED_REPLIES + 3);
+        assert!(attempts.iter().all(|a| !a.may_have_sent
+            && a.agent_id == owner.agent_id
+            && a.message_id.starts_with("pending-")));
+    });
+}
+
+#[test]
+fn a_stale_injection_preserves_current_owned_claims_without_fabricating_rows() {
+    for kind in ["protected", "automatic", "unclaimed"] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let owner = fresh("worker");
+        let initial = StoreHandle::open(path.clone(), PREFIX);
+        initial
+            .update(|s| s.add(owner.clone(), token("at_owner")))
+            .unwrap();
+        let stale = StoreHandle::open(path.clone(), PREFIX);
+        let winner = StoreHandle::open(path.clone(), PREFIX);
+        winner
+            .update_current(|s| {
+                s.replies = Some(vec![automatic_row(&owner, "42", kind == "automatic")]);
+                if kind == "protected" {
+                    assert_eq!(
+                        s.claim_socket_reply_target(
+                            &owner.agent_id,
+                            &Endpoint::Name("alice".into()),
+                            Some("42"),
+                            Some("42"),
+                            "winner",
+                            false,
+                            "actual-actor"
+                        ),
+                        TargetClaim::Claimed
+                    );
+                } else if kind == "automatic" {
+                    s.automatic_reply_attempts = Some(vec![frozen_automatic(&owner, "42", false)]);
+                }
+            })
+            .unwrap();
+        stale
+            .update(|s| s.replies = Some(vec![automatic_row(&owner, "42", false)]))
+            .unwrap();
+        StoreHandle::open(path.clone(), PREFIX).read(|s| {
+            let claimed = kind != "unclaimed";
+            assert_eq!(
+                s.replies.as_ref().unwrap()[0].claimed,
+                claimed.then_some(true)
+            );
+            assert_eq!(
+                s.socket_reply_target(&owner.agent_id, &Endpoint::Name("alice".into()), None),
+                (!claimed).then(|| "42".into())
+            );
+            assert_eq!(s.owes_automatic_reply(&owner.agent_id), kind != "protected");
+            if kind == "protected" {
+                assert_eq!(s.reply_claims.as_ref().unwrap()[0].owner, "winner");
+                assert_eq!(
+                    s.reply_claims.as_ref().unwrap()[0]
+                        .journal_actor_id
+                        .as_deref(),
+                    Some("actual-actor")
+                );
+            }
+        });
+        winner
+            .update_current(|s| {
+                s.replies = None;
+            })
+            .unwrap();
+        assert!(
+            StoreHandle::open(path, PREFIX).read(|s| s.replies.is_none()),
+            "orphan ownership never fabricates an answer row"
+        );
+    }
+}
+
+#[test]
+fn legacy_automatic_evidence_loss_never_restores_a_stale_unsent_phase() {
+    for phase in [
+        "pending-omission",
+        "possible-http-omission",
+        "completed",
+        "row-omission",
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let owner = fresh("worker");
+        let initial = StoreHandle::open(path.clone(), PREFIX);
+        initial
+            .update(|s| {
+                s.add(owner.clone(), token("at_owner"));
+                s.replies = Some(vec![automatic_row(&owner, "42", true)]);
+                s.automatic_reply_attempts = Some(vec![frozen_automatic(&owner, "42", false)]);
+            })
+            .unwrap();
+        let stale = StoreHandle::open(path.clone(), PREFIX);
+        let producer = StoreHandle::open(path.clone(), PREFIX);
+        if phase != "pending-omission" {
+            producer
+                .update_current(|s| {
+                    s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true
+                })
+                .unwrap();
+        }
+        if phase == "completed" {
+            producer
+                .update_current(|s| s.automatic_reply_attempts = None)
+                .unwrap();
+        } else {
+            let mut legacy: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .remove("automaticReplyAttempts");
+            if phase == "row-omission" {
+                legacy.as_object_mut().unwrap().remove("replies");
+            }
+            std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        }
+        stale
+            .update(|s| s.registrations[0].title = "unrelated stale save".into())
+            .unwrap();
+        StoreHandle::open(path, PREFIX).read(|s| {
+            assert!(
+                s.automatic_reply_attempts.is_none(),
+                "{phase}: never restore cached false after evidence loss"
+            );
+            assert!(!s.owes_automatic_reply(&owner.agent_id));
+            if phase == "row-omission" {
+                assert!(s.replies.is_none());
+            } else {
+                assert_eq!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
+            }
+        });
+    }
+}
+
+#[test]
+fn both_merge_fastpaths_reconcile_persisted_protected_ownership() {
+    let owner = fresh("worker");
+    let mut inconsistent = Store::default();
+    inconsistent.add(owner.clone(), token("at_owner"));
+    inconsistent.replies = Some(vec![automatic_row(&owner, "42", false)]);
+    inconsistent.reply_claims = Some(vec![ReplyClaim {
+        agent_id: owner.agent_id.clone(),
+        message_id: "42".into(),
+        owner: "winner".into(),
+        journal_actor_id: Some("actual-actor".into()),
+    }]);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.json");
+    std::fs::write(&path, serde_json::to_vec(&inconsistent).unwrap()).unwrap();
+    let handle = StoreHandle::open(path.clone(), PREFIX);
+    handle
+        .update_current(|s| {
+            assert_eq!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
+            assert!(!s.owes_automatic_reply(&owner.agent_id));
+            assert_eq!(
+                s.socket_reply_target(&owner.agent_id, &Endpoint::Name("alice".into()), None),
+                None
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        StoreHandle::open(path, PREFIX).read(|s| s.replies.as_ref().unwrap()[0].claimed),
+        Some(true)
+    );
+    let mut base = inconsistent.clone();
+    base.reply_claims = None;
+    let repaired = Store::merged(&base, &inconsistent, &base);
+    assert_eq!(repaired.replies.as_ref().unwrap()[0].claimed, Some(true));
+    assert!(!repaired.owes_automatic_reply(&owner.agent_id));
+}
+
+#[test]
+fn completed_automatic_claim_survives_stale_metadata_but_a_real_release_propagates() {
+    let owner = fresh("worker");
+    for initially_present in [false, true] {
+        for reverse in [false, true] {
+            let mut base = Store::default();
+            base.add(owner.clone(), token("at_owner"));
+            if initially_present {
+                base.replies = Some(vec![automatic_row(&owner, "42", false)]);
+            }
+            let mut injected = base.clone();
+            let mut stale_row = automatic_row(&owner, "42", false);
+            stale_row.sender_address = Some("alice@host".into());
+            injected.replies = Some(vec![stale_row]);
+            let mut completed = base.clone();
+            completed.replies = Some(vec![automatic_row(&owner, "42", true)]);
+            assert!(
+                completed.automatic_reply_attempts.is_none(),
+                "completed HTTP leaves no phase record"
+            );
+            let merged = if reverse {
+                Store::merged(&base, &completed, &injected)
+            } else {
+                Store::merged(&base, &injected, &completed)
+            };
+            assert_eq!(merged.replies.as_ref().unwrap()[0].claimed, Some(true));
+            assert!(!merged.owes_automatic_reply(&owner.agent_id));
+            if initially_present {
+                let mut deleted = injected.clone();
+                deleted.replies = None;
+                assert!(
+                    Store::merged(&base, &deleted, &completed).replies.is_none(),
+                    "ownership cannot resurrect deleted membership"
+                );
+            }
+        }
+    }
+    for reverse in [false, true] {
+        let mut base = Store::default();
+        base.add(owner.clone(), token("at_owner"));
+        base.replies = Some(vec![automatic_row(&owner, "42", true)]);
+        let mut released = base.clone();
+        released.replies.as_mut().unwrap()[0].claimed = None;
+        let mut metadata = base.clone();
+        metadata.replies.as_mut().unwrap()[0].sender_address = Some("alice@host".into());
+        let merged = if reverse {
+            Store::merged(&base, &metadata, &released)
+        } else {
+            Store::merged(&base, &released, &metadata)
+        };
+        assert_ne!(merged.replies.as_ref().unwrap()[0].claimed, Some(true));
+        assert!(merged.owes_automatic_reply(&owner.agent_id));
+    }
+}
+
+#[test]
+fn only_current_invocation_work_holds_a_launch_and_missing_volatile_authority_is_unknown() {
+    let mut owner = fresh("worker");
+    owner.reply_with_final_answer = Some(true);
+    owner.spawn = Some(serde_json::from_value(serde_json::json!({"nodeID":"n", "nodeName":"h", "invocationID":"new", "harness":"codex", "gateLaunch":true})).unwrap());
+    let mut store = Store::default();
+    store.add(owner.clone(), token("at_unused"));
+    store.replies = Some(vec![automatic_row(&owner, "42", true)]);
+    let mut attempt = frozen_automatic(&owner, "42", false);
+    attempt.invocation_id = Some("old".into());
+    store.automatic_reply_attempts = Some(vec![attempt.clone()]);
+    assert_eq!(
+        store.automatic_attempt_scope(&attempt),
+        AutomaticAttemptScope::Replaced
+    );
+    assert!(!store.owes_automatic_reply(&owner.agent_id));
+    attempt.invocation_id = Some("new".into());
+    attempt.base_url = "https://actual-gate.example".into();
+    store.automatic_reply_attempts = Some(vec![attempt.clone()]);
+    assert_eq!(
+        store.automatic_attempt_scope(&attempt),
+        AutomaticAttemptScope::Unknown
+    );
+    assert!(
+        store.owes_automatic_reply(&owner.agent_id),
+        "same invocation missing its volatile Gate is unknown, not replaced"
+    );
+    store.launch_gates.0.insert(
+        owner.name.clone(),
+        LaunchGate {
+            invocation_id: "new".into(),
+            gate_url: attempt.base_url.clone(),
+            agent_id: attempt.sender_agent_id.clone(),
+            token: token("rg_memory"),
+            gate: GateEnrolment {
+                recovery: None,
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                renew_at: "2098-01-01T00:00:00Z".into(),
+            },
+        },
+    );
+    assert_eq!(
+        store.automatic_attempt_scope(&attempt),
+        AutomaticAttemptScope::Current
+    );
+    store.registrations[0].alias = Some(AgentAlias {
+        name: "new-alias".into(),
+        agent_id: "new-sender".into(),
+        token: token("rg_alias"),
+        registered_at: owner.registered_at.clone(),
+        gate: None,
+    });
+    assert_eq!(
+        store.automatic_attempt_scope(&attempt),
+        AutomaticAttemptScope::AliasChanged
+    );
+    assert!(
+        store.owes_automatic_reply(&owner.agent_id),
+        "same-invocation alias requeue still needs its Gate"
+    );
+    store.registrations[0].spawn.as_mut().unwrap().invocation_id = "replacement".into();
+    assert!(!store.owes_automatic_reply(&owner.agent_id));
+    store.replies.as_mut().unwrap()[0].claimed = None;
+    assert!(
+        store.owes_automatic_reply(&owner.agent_id),
+        "legacy unclaimed row retains its existing grace behavior"
+    );
+}
+
+#[test]
+fn a_definite_local_401_cleanup_survives_history_pruning_without_persisting_authority() {
+    for matching_memo in [false, true] {
+        let owner = fresh("worker");
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let handle = StoreHandle::open(path.clone(), PREFIX);
+        let attempt = frozen_automatic(&owner, "42", true);
+        handle
+            .update(|s| {
+                s.add(owner.clone(), token("at_owner"));
+                s.replies = Some(vec![automatic_row(&owner, "42", true)]);
+                s.automatic_reply_attempts = Some(vec![attempt.clone()]);
+            })
+            .unwrap();
+        let other = StoreHandle::open(path.clone(), PREFIX);
+        let mut memo = attempt.clone();
+        if !matching_memo {
+            memo.nonce = "foreign".into();
+        }
+        handle.automatic_reply_releases(|r| {
+            r.0.push(AutomaticReplyRelease {
+                attempt: memo,
+                visible: false,
+            })
+        });
+        assert!(other.read(|s| s.automatic_reply_releases.0.is_empty()));
+        handle
+            .update_current(|s| {
+                assert_eq!(
+                    s.automatic_reply_releases.0.len(),
+                    1,
+                    "same-handle decision sees its own cleanup fact"
+                );
+                for i in 0..=REMEMBERED_REPLIES {
+                    s.replies.as_mut().unwrap().push(automatic_row(
+                        &owner,
+                        &format!("sent-{i}"),
+                        true,
+                    ));
+                }
+                s.prune_replies();
+            })
+            .unwrap();
+        assert_eq!(
+            handle.read(|s| s.replies.iter().flatten().any(|r| r.message_id == "42")),
+            matching_memo
+        );
+        assert_eq!(handle.read(|s| s.automatic_reply_releases.0.len()), 1);
+        let reopened = StoreHandle::open(path.clone(), PREFIX);
+        assert!(reopened.read(|s| s.automatic_reply_releases.0.is_empty()));
+        assert!(
+            !reopened.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+            "restart has no definite rejection fact and cannot replay may-have-sent work"
+        );
+        assert!(!std::fs::read_to_string(path)
+            .unwrap()
+            .contains("automaticReplyReleases"));
+    }
+}
+
+#[test]
+fn plain_dm_selection_excludes_known_channel_work_but_keeps_unknown_routes_conservative() {
+    let owner = fresh("worker");
+    let endpoint = Endpoint::Name("alice".into());
+    for (kind, channel, eligible) in [
+        ("mention", "channel", false),
+        ("thread-reply", "channel", false),
+        ("dm", "gdm_team", false),
+        ("dm", "dmch_candidate", true),
+        ("unknown", "unknown", true),
+    ] {
+        let mut s = Store::default();
+        s.add(owner.clone(), token("at_owner"));
+        s.replies = Some(vec![automatic_row(&owner, "42", false)]);
+        s.reply_routes = Some(vec![ReplyRoute {
+            agent_id: owner.agent_id.clone(),
+            message_id: "42".into(),
+            kind: Some(kind.into()),
+            channel_id: Some(channel.into()),
+            peer_name: Some("alice".into()),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            s.socket_reply_parent(&owner.agent_id, &endpoint, None)
+                .is_some(),
+            eligible,
+            "{kind}/{channel}"
+        );
+        assert_eq!(
+            s.socket_reply_target(&owner.agent_id, &endpoint, None)
+                .is_some(),
+            eligible
+        );
+        assert_eq!(
+            s.socket_reply_parent(&owner.agent_id, &endpoint, Some("42")),
+            Some("42".into()),
+            "explicit parent always selects itself"
+        );
+        assert_eq!(
+            s.claim_socket_reply(&owner.agent_id, &endpoint, None),
+            eligible
+        );
+    }
 }

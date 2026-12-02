@@ -821,7 +821,8 @@ impl Outbound {
             }
             let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key, gate)
                 .map_err(|error| {
-                    let refused = matches!(error, SendError::Refused(Refusal::Unauthorized));
+                    let refused = matches!(error, SendError::Refused(Refusal::Unauthorized)
+                        | SendError::OutcomeRefused(Refusal::Unauthorized));
                     (op_send_error(error, journaled), refused)
                 })?;
             match mode {

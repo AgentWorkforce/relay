@@ -36,6 +36,7 @@ impl Store {
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.normalize_reply_ownership();
             return result;
         }
         if theirs == base && preserves_journals(ours) {
@@ -46,6 +47,7 @@ impl Store {
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.normalize_reply_ownership();
             return result;
         }
         let (registrations, tokens) = merge_agents(base, ours, theirs);
@@ -339,7 +341,10 @@ impl Store {
             ),
             // Never saved: the holder keeps its own (`HandleState::saved`).
             launch_gates: Default::default(),
+            automatic_reply_releases: Default::default(),
         };
+        result.merge_reply_claimed(base, ours, theirs);
+        result.normalize_reply_ownership();
         for list in [
             &mut result.in_doubt_delivery_ids,
             &mut result.refused_delivery_ids,
@@ -372,6 +377,54 @@ impl Store {
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
         result
+    }
+
+    fn merge_reply_claimed(&mut self, base: &Store, ours: &Store, theirs: &Store) {
+        // Membership and routing still use the normal keyed merge. A stale
+        // routing edit must not undo a concurrent completed automatic claim,
+        // whose attempt record has already been removed. Conversely, a genuine
+        // baseline-claimed -> unclaimed release remains a change, not a claim.
+        for row in self.replies.iter_mut().flatten() {
+            let same = |r: &&Reply| r.agent_id == row.agent_id && r.message_id == row.message_id;
+            let Some(our_row) = ours.replies.iter().flatten().find(same) else {
+                continue;
+            };
+            let Some(their_row) = theirs.replies.iter().flatten().find(same) else {
+                continue;
+            };
+            let before = base.replies.iter().flatten().find(same);
+            let ours_claimed = our_row.claimed == Some(true);
+            let theirs_claimed = their_row.claimed == Some(true);
+            let claimed = match before {
+                None => ours_claimed || theirs_claimed,
+                Some(before) if ours_claimed == (before.claimed == Some(true)) => theirs_claimed,
+                Some(_) => ours_claimed,
+            };
+            row.claimed = claimed.then_some(true);
+        }
+    }
+
+    fn normalize_reply_ownership(&mut self) {
+        // A stale injection can add an unclaimed row concurrently with a
+        // claimed placeholder. Preserved ownership is authoritative for an
+        // existing row; never fabricate an answer from an orphan claim.
+        let owned: std::collections::HashSet<_> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .map(|claim| (claim.agent_id.clone(), claim.message_id.clone()))
+            .chain(
+                self.automatic_reply_attempts
+                    .iter()
+                    .flatten()
+                    .map(|attempt| (attempt.agent_id.clone(), attempt.message_id.clone())),
+            )
+            .collect();
+        for row in self.replies.iter_mut().flatten() {
+            if owned.contains(&(row.agent_id.clone(), row.message_id.clone())) {
+                row.claimed = Some(true);
+            }
+        }
     }
 
     /// Two processes that each registered the same session leave two agents

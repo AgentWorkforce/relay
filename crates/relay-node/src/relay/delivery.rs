@@ -1343,24 +1343,7 @@ impl Core {
         self.store
             .update_current(|store| {
                 let owner = store.reply_owner(&registration).agent_id.clone();
-                let selected_parent = reply_to.map(str::to_string).or_else(|| {
-                    store
-                        .replies
-                        .iter()
-                        .flatten()
-                        .rfind(|r| {
-                            r.agent_id == owner
-                                && match endpoint {
-                                    Endpoint::Name(name) => {
-                                        r.sender_name.as_deref() == Some(name.as_str())
-                                    }
-                                    Endpoint::Address(address) => {
-                                        r.sender_address.as_deref() == Some(address.as_str())
-                                    }
-                                }
-                        })
-                        .map(|r| r.message_id.clone())
-                });
+                let selected_parent = store.socket_reply_parent(&owner, endpoint, reply_to);
                 if store.automatic_reply_attempts.iter().flatten().any(|a| {
                     a.agent_id == owner
                         && Some(&a.message_id) == selected_parent.as_ref()
@@ -1459,6 +1442,7 @@ impl Core {
         }
         #[cfg(test)]
         if claim_save_failures::armed(&self.store.path()) {
+            claim_save_failures::protected_hit(&self.store.path());
             return Err(TargetClaimError::NotSaved);
         }
         // Decided against the store as it is on disk now, under its lock.
@@ -2604,6 +2588,9 @@ impl Core {
                 .flatten()
                 .filter(|r| {
                     r.claimed != Some(true)
+                        || s.automatic_reply_releases.0.iter().any(|m| {
+                            m.attempt.agent_id == r.agent_id && m.attempt.message_id == r.message_id
+                        })
                         || s.automatic_reply_attempts.iter().flatten().any(|a| {
                             a.agent_id == r.agent_id
                                 && a.message_id == r.message_id
@@ -2623,6 +2610,10 @@ impl Core {
         let Some(_automatic_guard) = self.automatic_reply_lock(reply) else {
             return;
         };
+
+        if self.cleanup_automatic_release(reply) || self.retire_obsolete_automatic(reply) {
+            return;
+        }
 
         let owner = self.store.read(|s| {
             let name = &s
@@ -2737,6 +2728,7 @@ impl Core {
                 }
             };
         if !self.admit_automatic_reply(&attempt, &registration) {
+            self.retire_obsolete_automatic(reply);
             return;
         }
         let key = attempt.request_key.clone();
@@ -2832,6 +2824,24 @@ pub(crate) mod claim_save_failures {
 
     pub(super) fn armed(store: &Path) -> bool {
         ARMED.lock().unwrap().iter().any(|p| p == store)
+    }
+
+    static PROTECTED_HITS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    pub(super) fn protected_hit(store: &Path) {
+        let mut hits = PROTECTED_HITS.lock().unwrap();
+        if let Some((_, count)) = hits.iter_mut().find(|(path, _)| path == store) {
+            *count += 1;
+        } else {
+            hits.push((store.to_path_buf(), 1));
+        }
+    }
+    pub(crate) fn protected_hits(store: &Path) -> usize {
+        PROTECTED_HITS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(path, _)| path == store)
+            .map_or(0, |(_, n)| *n)
     }
 
     /// The claim is saved, but settling it durably fails.

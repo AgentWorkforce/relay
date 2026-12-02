@@ -19,6 +19,7 @@
 //! and owner approvals are refused, and nothing ever falls back to an
 //! unsigned send.
 
+use super::enrollment::EnrollmentTransport;
 use super::enrollment::{ActorLock, EnrollError, SenderStates, SharedActorLock};
 use super::http::{Client, Receipt, SendError};
 use super::journal::{Outbox, Prepared};
@@ -241,9 +242,19 @@ pub fn prepare(
     request_key: &str,
     gate: bool,
 ) -> Result<ProtectedOp, SendError> {
-    debug_assert_eq!(admission.mode, Mode::Protected);
+    validate_admission(&admission, request_key)?;
     let client = Client::new(base_url, bearer).map_err(SendError::Configuration)?;
     prepare_with(admission, client, target, text, request_key, gate)
+}
+
+fn validate_admission(admission: &Admission, request_key: &str) -> Result<(), SendError> {
+    admission.actor_lock()?;
+    if admission.request_key.as_deref() != Some(request_key) {
+        return Err(SendError::Proof(super::ProofError::InvalidField(
+            "request_key",
+        )));
+    }
+    Ok(())
 }
 
 /// `prepare` over a given client (tests use a loopback one).
@@ -255,17 +266,10 @@ pub fn prepare_with(
     request_key: &str,
     gate: bool,
 ) -> Result<ProtectedOp, SendError> {
-    if admission.request_key.as_deref() != Some(request_key) {
-        return Err(SendError::Proof(super::ProofError::InvalidField(
-            "request_key",
-        )));
-    }
+    validate_admission(&admission, request_key)?;
     let AdmissionLock::Exclusive(lock) = admission.lock else {
         return Err(SendError::Unconfigured);
     };
-    if admission.mode != Mode::Protected {
-        return Err(SendError::Unconfigured);
-    }
     let (path, body) = request(target, text);
     let dir = &admission.private_dir;
     let outbox = Outbox::new(dir);
@@ -282,7 +286,7 @@ pub fn prepare_with(
     test_hold::wait_if_armed(dir);
     // The keyed operation is selected and checked first (origin, actor,
     // cached answer, original or changed authority) ...
-    let prepared = outbox.prepare_locked_with(
+    let mut prepared = outbox.prepare_locked_with(
         &states,
         &keys,
         &admission.agent,
@@ -306,7 +310,42 @@ pub fn prepare_with(
             }
         )
     {
-        bind_locked(&states, &keys, &admission.agent, &client, &lock)?;
+        let current = states
+            .load(&admission.agent)
+            .map_err(|_| SendError::Storage)?;
+        if current.bound_bearer_sha256 != client.bearer_sha256() {
+            // A valid bearer can learn an immutable original even when the
+            // local runtime key is gone. New binding is a resend condition,
+            // not a prerequisite for recovering an accepted/deleted result.
+            if let Prepared::Ready { still_bound, .. } = &mut prepared {
+                *still_bound = false;
+            }
+            prepared = match outbox.dispatch(prepared, &client) {
+                Ok(receipt) => Prepared::Done(Ok(receipt)),
+                Err(SendError::OriginalUnavailable) => {
+                    Prepared::Done(Err(SendError::OriginalUnavailable))
+                }
+                // Only the canonical missing outcome reaches binding. Any
+                // eventual POST still goes through current route/claim gates.
+                Err(SendError::Unconfigured) => {
+                    bind_locked(&states, &keys, &admission.agent, &client, &lock)?;
+                    outbox.prepare_locked_with(
+                        &states,
+                        &keys,
+                        &admission.agent,
+                        &path,
+                        &body,
+                        request_key,
+                        &client,
+                        &lock,
+                        admission.answer.clone(),
+                    )?
+                }
+                Err(other) => return Err(other),
+            };
+        } else {
+            bind_locked(&states, &keys, &admission.agent, &client, &lock)?;
+        }
     }
     let awaits_renewal = admission.journaled
         && prepared.awaits_same_family_renewal(
@@ -572,14 +611,7 @@ impl ProtectedOp {
     /// approval, still under this lock) and the frozen request sent, after
     /// it has been prepared and checked again.
     pub fn dispatch(self) -> Result<Receipt, SendError> {
-        if self
-            .answer_plan()
-            .is_some_and(|answer| answer.target.is_some())
-            && !self.answers_without_sending()
-        {
-            return Err(SendError::AnswerUnknown);
-        }
-        self.dispatch_with(&mut || Ok(()))
+        self.dispatch_inner(None)
     }
 
     /// [`ProtectedOp::dispatch`], running `before_send` (the operation's
@@ -590,10 +622,20 @@ impl ProtectedOp {
         self,
         before_send: &mut dyn FnMut() -> Result<(), SendError>,
     ) -> Result<Receipt, SendError> {
+        self.dispatch_inner(Some(before_send))
+    }
+
+    fn dispatch_inner(
+        self,
+        mut before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
+    ) -> Result<Receipt, SendError> {
         if !self.resumable {
-            let result = self
-                .outbox
-                .dispatch_with(self.prepared, &self.client, before_send);
+            let result = match before_send.as_mut() {
+                Some(claim) => self
+                    .outbox
+                    .dispatch_with(self.prepared, &self.client, *claim),
+                None => self.outbox.dispatch(self.prepared, &self.client),
+            };
             // Preserve original-outcome priority: a known accepted/deleted
             // original wins without lifecycle intervention. If recovery
             // remains uncertain, expose a settled terminal renewal's
@@ -639,7 +681,10 @@ impl ProtectedOp {
                 ) {
                     return Err(SendError::Unconfigured);
                 }
-                self.outbox.dispatch_with(again, &self.client, before_send)
+                match before_send.as_mut() {
+                    Some(claim) => self.outbox.dispatch_with(again, &self.client, *claim),
+                    None => self.outbox.dispatch(again, &self.client),
+                }
             }
             other => other,
         }
@@ -992,7 +1037,7 @@ mod tests {
         // Plain-HTTP base: refused by the production client constructor.
         assert!(matches!(
             prepare(
-                admit(dir, "local-1", None).unwrap(),
+                admit(dir, "local-1", Some("k3")).unwrap(),
                 &url,
                 "at_test",
                 &Target::Name("w"),
@@ -1106,6 +1151,137 @@ mod tests {
             seen.lock().unwrap().len(),
             sends,
             "no network for a completed operation"
+        );
+    }
+
+    #[test]
+    fn public_prepare_checks_ordinary_mode_and_key_before_constructing_a_client() {
+        let folder = tempfile::tempdir().unwrap();
+        let ordinary = admit(folder.path(), "ordinary", None).unwrap();
+        assert!(matches!(
+            prepare(
+                ordinary,
+                "not a URL",
+                "",
+                &Target::Name("alice"),
+                "text",
+                "key",
+                false
+            ),
+            Err(SendError::Unconfigured)
+        ));
+        let mut shared = admit(folder.path(), "ordinary", Some("key")).unwrap();
+        shared.mode = Mode::Protected;
+        assert!(matches!(
+            prepare(
+                shared,
+                "not a URL",
+                "",
+                &Target::Name("alice"),
+                "text",
+                "key",
+                false
+            ),
+            Err(SendError::Unconfigured)
+        ));
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, _states, _keys, _client) = enrolled(&url);
+        let before = seen.lock().unwrap().len();
+        assert!(matches!(
+            prepare(
+                admit(folder.path(), "local-1", Some("key")).unwrap(),
+                "not a URL",
+                "",
+                &Target::Name("alice"),
+                "text",
+                "other-key",
+                false
+            ),
+            Err(SendError::Proof(super::super::ProofError::InvalidField(
+                "request_key"
+            )))
+        ));
+        assert!(matches!(
+            prepare(
+                admit(folder.path(), "local-1", Some("key")).unwrap(),
+                "not a URL",
+                "",
+                &Target::Name("alice"),
+                "text",
+                "key",
+                false
+            ),
+            Err(SendError::Configuration(_))
+        ));
+        assert_eq!(seen.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn protected_wrapper_reloads_a_cached_answer_before_requiring_a_callback() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let mut admission = admit(folder.path(), "local-1", Some("stale-wrapper")).unwrap();
+        admission.answer = Some(super::super::journal::AnswerPlan {
+            target: Some("42".into()),
+            pre_queue: false,
+        });
+        let (path, body) = request(&Target::Name("alice"), "text");
+        let first = outbox
+            .prepare_locked_with(
+                &states,
+                &keys,
+                "local-1",
+                &path,
+                &body,
+                "stale-wrapper",
+                &client,
+                admission.actor_lock().unwrap(),
+                admission.answer.clone(),
+            )
+            .unwrap();
+        let stale = prepare_with(
+            admission,
+            Client::loopback_for_tests(&url, "at_test"),
+            &Target::Name("alice"),
+            "text",
+            "stale-wrapper",
+            false,
+        )
+        .unwrap();
+        let receipt = outbox
+            .dispatch_with(first, &client, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(stale.dispatch().unwrap(), receipt);
+        let before = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/v1/dm")
+            .count();
+        assert_eq!(before, 1);
+        let mut pending = admit(folder.path(), "local-1", Some("pending-wrapper")).unwrap();
+        pending.answer = Some(super::super::journal::AnswerPlan {
+            target: Some("43".into()),
+            pre_queue: false,
+        });
+        let pending = prepare_with(
+            pending,
+            client,
+            &Target::Name("alice"),
+            "text",
+            "pending-wrapper",
+            false,
+        )
+        .unwrap();
+        assert_eq!(pending.dispatch(), Err(SendError::AnswerUnknown));
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/v1/dm")
+                .count(),
+            before
         );
     }
 }

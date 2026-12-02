@@ -1788,8 +1788,27 @@ attempt, while a possibly dispatched answer is never blindly replayed.
 Current effective Gate launch bindings remain required after a restart;
 another alias, invocation or origin cannot adopt the old attempt. Known
 unsent owned attempts count as answers still owed for launch release, idle
-cleanup and the existing one-hour final-answer grace; possible HTTP stays
-terminal for that cleanup. These
+cleanup and the existing one-hour final-answer grace, and are excluded from
+the completed-history cap. Only work in the current invocation holds its
+launch; missing volatile credentials for that invocation are unknown.
+Same-session alias changes cancel only their exact never-sent nonce and
+requeue for fresh extraction on a later pass. Changed origin, target or
+invocation retires the old attempt without reusing its body.
+
+A definite `relaygate_unauthenticated` HTTP401 records a process-local,
+exact-attempt cleanup intention. Failed cleanup writes remain distinct from
+visible writes awaiting directory settlement; neither permits another POST
+before settlement. A competing nonce or protected claim is untouched. This
+rejection fact is never serialized or acquired by another handle, so a
+restart with only a possible-HTTP marker stays unknown. Legacy omission of
+an attempt likewise cannot restore a cached never-sent flag. Ordinary
+uncertain HTTP remains terminal for automatic replay. A stale metadata-only
+save cannot unset a completed answer's claimed flag.
+
+For a previously journaled protected operation, a changed valid Gate bearer
+can recover its accepted or deleted original before loading a missing local
+runtime key. Only a canonical missing outcome proceeds to new binding;
+unavailable evidence stays in doubt. These
 checks retain each native platform's filesystem-settlement implementation;
 the Unix fault tests are not Windows power-loss qualification.
 

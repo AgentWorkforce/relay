@@ -198,6 +198,32 @@ impl Outbox {
         )))
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_plan(
+        &self,
+        agent: &str,
+        key: &str,
+    ) -> Result<Option<(String, String, String, AnswerPlan, Option<bool>)>, SendError> {
+        let Some(entry) = self.load(&self.path(agent, key)?)? else {
+            return Ok(None);
+        };
+        if !entry.consistent() {
+            return Err(SendError::Storage);
+        }
+        if !matches!(entry.status, Status::Pending) {
+            return Ok(None);
+        }
+        Ok(entry.answer.map(|answer| {
+            (
+                entry.agent,
+                entry.intent.request_key,
+                entry.path,
+                answer,
+                entry.may_have_sent,
+            )
+        }))
+    }
+
     fn load(&self, path: &Path) -> Result<Option<Entry>, SendError> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -455,15 +481,7 @@ impl Outbox {
     /// Once the request may have reached the Engine, a failure to record an
     /// acceptance is reported as in doubt, never as "nothing was sent".
     pub fn dispatch(&self, prepared: Prepared, client: &Client) -> Result<Receipt, SendError> {
-        // A fixed answer requires the caller's live claim callback. This
-        // convenience API must not silently turn that requirement into a
-        // successful no-op. Cached and outcome-only recovery need no claim.
-        if matches!(&prepared, Prepared::Ready { entry, still_bound: true, .. }
-            if entry.answer.as_ref().is_some_and(|answer| answer.target.is_some()))
-        {
-            return Err(SendError::AnswerUnknown);
-        }
-        self.dispatch_with(prepared, client, &mut || Ok(()))
+        self.dispatch_inner(prepared, client, None)
     }
 
     /// [`Outbox::dispatch`], running `before_send` (the operation's answer
@@ -474,6 +492,15 @@ impl Outbox {
         prepared: Prepared,
         client: &Client,
         before_send: &mut dyn FnMut() -> Result<(), SendError>,
+    ) -> Result<Receipt, SendError> {
+        self.dispatch_inner(prepared, client, Some(before_send))
+    }
+
+    fn dispatch_inner(
+        &self,
+        prepared: Prepared,
+        client: &Client,
+        mut before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
     ) -> Result<Receipt, SendError> {
         let (file, mut entry, frozen, still_bound) = match prepared {
             Prepared::Done(result) => return result,
@@ -504,6 +531,11 @@ impl Outbox {
             return Err(SendError::Storage);
         }
         entry = current;
+        // Recheck the transport at dispatch too: split callers cannot move
+        // a prepared request to another origin between preparation and HTTP.
+        if entry.origin != client.origin() {
+            return Err(SendError::Unconfigured);
+        }
         match &entry.status {
             Status::Accepted { receipt } => return Ok(receipt.clone()),
             Status::Refused { refusal } if refusal == ANSWERED => {
@@ -517,13 +549,21 @@ impl Outbox {
             }
             Status::Pending => {}
         }
-        // Recheck the transport at dispatch too: split callers cannot move
-        // a prepared request to another origin between preparation and HTTP.
-        if entry.origin != client.origin() {
-            return Err(SendError::Unconfigured);
+        if still_bound
+            && entry
+                .answer
+                .as_ref()
+                .is_some_and(|answer| answer.target.is_some())
+            && before_send.is_none()
+        {
+            return Err(SendError::AnswerUnknown);
         }
         let result = if still_bound {
-            match before_send() {
+            let claimed = match before_send.as_mut() {
+                Some(claim) => (*claim)(),
+                None => Ok(()),
+            };
+            match claimed {
                 Ok(()) => {
                     // Persist possible dispatch BEFORE HTTP. A crash or lost
                     // answer must never turn this operation into "unsent".
@@ -613,18 +653,41 @@ pub(crate) mod test_save_failure {
         sync::Mutex,
     };
     static FAILURES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-    pub struct Guard(PathBuf, String);
+    static HITS: Mutex<Vec<(PathBuf, String, usize)>> = Mutex::new(Vec::new());
+    pub struct Guard(PathBuf, String, usize);
+    fn hit_count(dir: &Path, key: &str) -> usize {
+        HITS.lock()
+            .unwrap()
+            .iter()
+            .find(|(d, k, _)| d == dir && k == key)
+            .map_or(0, |(_, _, n)| *n)
+    }
+    impl Guard {
+        pub fn hits(&self) -> usize {
+            hit_count(&self.0, &self.1) - self.2
+        }
+    }
     pub fn arm(private: &Path, key: &str) -> Guard {
         let dir = private.join("op-sender-outbox");
         FAILURES.lock().unwrap().push((dir.clone(), key.into()));
-        Guard(dir, key.into())
+        let before = hit_count(&dir, key);
+        Guard(dir, key.into(), before)
     }
     pub(super) fn armed(dir: &Path, key: &str) -> bool {
-        FAILURES
+        let armed = FAILURES
             .lock()
             .unwrap()
             .iter()
-            .any(|(d, k)| d == dir && k == key)
+            .any(|(d, k)| d == dir && k == key);
+        if armed {
+            let mut hits = HITS.lock().unwrap();
+            if let Some((_, _, count)) = hits.iter_mut().find(|(d, k, _)| d == dir && k == key) {
+                *count += 1;
+            } else {
+                hits.push((dir.to_path_buf(), key.into(), 1));
+            }
+        }
+        armed
     }
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1654,5 +1717,81 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cached, receipt);
+    }
+
+    #[test]
+    fn a_stale_ready_accepted_answer_can_recover_without_a_claim_callback() {
+        let (url, seen, _) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let guard = states.lock("local-1").unwrap();
+        let prepare = |key: &str| {
+            outbox
+                .prepare_locked_with(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    key,
+                    &client,
+                    &guard,
+                    Some(AnswerPlan {
+                        target: Some("42".into()),
+                        pre_queue: false,
+                    }),
+                )
+                .unwrap()
+        };
+        let pending = prepare("callback-missing");
+        assert_eq!(
+            outbox.dispatch(pending, &client),
+            Err(SendError::AnswerUnknown)
+        );
+        assert!(dm_requests(&seen).is_empty());
+        let first = prepare("two-fixed-ready");
+        let stale = prepare("two-fixed-ready");
+        let receipt = outbox
+            .dispatch_with(first, &client, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(outbox.dispatch(stale, &client).unwrap(), receipt);
+        assert_eq!(dm_requests(&seen).len(), 1);
+    }
+
+    #[test]
+    fn a_stale_ready_terminal_result_still_requires_its_original_client_origin() {
+        let (url, seen, _) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let (other_url, other_seen) =
+            fake_engine(Box::new(|_| panic!("foreign origin must receive nothing")));
+        let other = Client::loopback_for_tests(&other_url, "at_other");
+        let outbox = Outbox::new(folder.path());
+        let guard = states.lock("local-1").unwrap();
+        for (key, path, body) in [
+            ("terminal-accepted", "/v1/dm", dm()),
+            (
+                "terminal-refused",
+                "/v1/messages/9/replies",
+                serde_json::json!({"text":"no"}),
+            ),
+        ] {
+            let prepare = || {
+                outbox
+                    .prepare_locked(&states, &keys, "local-1", path, &body, key, &client, &guard)
+                    .unwrap()
+            };
+            let first = prepare();
+            let stale = prepare();
+            let result = outbox.dispatch(first, &client);
+            assert!(result.is_ok() || matches!(result, Err(SendError::Refused(_))));
+            let before = seen.lock().unwrap().len();
+            assert_eq!(
+                outbox.dispatch_with(stale, &other, &mut || panic!("origin checked before claim")),
+                Err(SendError::Unconfigured)
+            );
+            assert_eq!(seen.lock().unwrap().len(), before);
+            assert!(other_seen.lock().unwrap().is_empty());
+            assert_eq!(outbox.dispatch(prepare(), &client), result);
+        }
     }
 }
