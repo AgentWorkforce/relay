@@ -670,6 +670,9 @@ async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservatio
     assert_eq!(pending.3.target.as_deref(), Some("4825"));
     assert_eq!(pending.4, Some(false));
     assert!(requests(&seen, "/v1/dm", Some("frozen-A")).is_empty());
+    // The real harness runs a background reply loop. Retain the actual
+    // producer guard so B cannot finish while the two manual sends arbitrate.
+    let _automatic_owner = h.core.automatic_owner_lock(&agent).unwrap();
     seed_unclaimed(&h, &agent, "4826");
     h.core
         .store
@@ -701,6 +704,17 @@ async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservatio
                 request_key: format!("desktop-reply-{agent}-4826"),
                 may_have_sent: false,
             }]);
+        })
+        .unwrap();
+    h.core
+        .store
+        .update_current(|s| {
+            let endpoint = crate::relay::links::Endpoint::Name("alice".into());
+            assert_eq!(
+                s.socket_reply_parent(&agent, &endpoint, None).as_deref(),
+                Some("4826")
+            );
+            assert!(s.socket_reply_reserved(&agent, &endpoint, None));
         })
         .unwrap();
     let before_b = h.core.store.read(|s| s.automatic_reply_attempts.clone());
