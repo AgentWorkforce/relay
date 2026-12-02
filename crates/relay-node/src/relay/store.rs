@@ -648,6 +648,10 @@ pub enum TargetClaim {
     Owned,
     /// Already claimed by another producer: that answer was given.
     Taken,
+    /// The answer this operation fixed is no longer remembered (pruned, or
+    /// it can no longer be written): whether another producer gave it is
+    /// unknown, so the operation may only learn its original outcome.
+    Gone,
 }
 
 /// Automatic-answer work, created only for a message that reached (or may
@@ -2029,8 +2033,8 @@ impl Store {
     /// claimed) for the protected operation `owner` (its idempotency key).
     /// A reply claims its parent as `claim_socket_reply` does. The same
     /// operation's retry finds its own claim (`Owned`); an answer another
-    /// producer claimed (the automatic reply) is `Taken`; an answer no longer
-    /// remembered has nothing to claim.
+    /// producer claimed (the automatic reply) is `Taken`; a fixed answer no
+    /// longer remembered is `Gone` (never permission to send).
     pub fn claim_socket_reply_target(
         &mut self,
         agent_id: &str,
@@ -2081,7 +2085,7 @@ impl Store {
             (None, None) => false,
         };
         if !claimed {
-            return TargetClaim::Nothing;
+            return TargetClaim::Gone;
         }
         self.reply_claims
             .get_or_insert_with(Vec::new)

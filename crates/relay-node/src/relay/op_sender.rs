@@ -579,9 +579,33 @@ mod unsupported_platform_tests {
     #[test]
     fn protected_mode_is_refused_where_directory_sync_is_unsupported() {
         let folder = tempfile::tempdir().unwrap();
+        // Opting in is refused natively ...
         assert!(SenderStates::new(folder.path())
             .set_approved_ref("local-1", Some("ref"))
             .is_err());
+        // ... and an approved state written by other means still never
+        // admits a protected operation: it fails closed.
+        let states = folder.path().join("op-sender-state");
+        std::fs::create_dir_all(&states).unwrap();
+        let approved = SenderState {
+            approved_enrollment_ref: Some("ref".into()),
+            ..Default::default()
+        };
+        std::fs::write(
+            states.join("local-2.json"),
+            serde_json::to_vec(&approved).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            hook::admit(folder.path(), "local-2", Some("k")),
+            Err(http::SendError::Storage)
+        ));
+    }
+
+    // Ordinary sends are unaffected.
+    #[test]
+    fn ordinary_admission_works_where_directory_sync_is_unsupported() {
+        let folder = tempfile::tempdir().unwrap();
         let admission = hook::admit(folder.path(), "local-1", None).unwrap();
         assert_eq!(admission.mode, hook::Mode::Ordinary);
     }

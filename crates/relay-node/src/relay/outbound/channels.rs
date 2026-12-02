@@ -636,6 +636,12 @@ pub fn channel_subscription_command(
     )
 }
 
+/// Tests only: the stores whose channel-thread reply has read its first
+/// credential and reached the renewal-lock wait.
+#[cfg(test)]
+pub(crate) static RENEWAL_WAITS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,9 +822,3 @@ mod tests {
         assert!(cli.starts_with("curl "), "{cli}");
     }
 }
-
-/// Tests only: the stores whose channel-thread reply has read its first
-/// credential and reached the renewal-lock wait.
-#[cfg(test)]
-pub(crate) static RENEWAL_WAITS: std::sync::Mutex<Vec<std::path::PathBuf>> =
-    std::sync::Mutex::new(Vec::new());

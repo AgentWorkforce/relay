@@ -3230,6 +3230,9 @@ async fn a_session_replies_only_beneath_what_it_was_sent() {
     h.stop().await;
 }
 
+// Opting in needs real directory sync, which protected mode requires and
+// which is Unsupported off Unix (where opt-in is refused instead).
+#[cfg(unix)]
 #[tokio::test]
 async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels() {
     // OP#106: once an operator sets an agent's approved enrollment ref, its

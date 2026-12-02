@@ -567,7 +567,10 @@ fn op_send_error(
         SendError::OriginalUnavailable => (410, "sender_original_unavailable", "The original message is no longer available."),
         SendError::Storage | SendError::ClaimNotSaved => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
         SendError::AnswerTaken => ANSWERED,
-        SendError::NotAccepted | SendError::InDoubt | SendError::OutcomeRefused(_) => IN_DOUBT,
+        SendError::NotAccepted
+        | SendError::InDoubt
+        | SendError::OutcomeRefused(_)
+        | SendError::AnswerUnknown => IN_DOUBT,
     };
     OutboundError::new(status, code, message)
 }
@@ -717,9 +720,11 @@ impl Outbound {
                 // Read under the exclusive actor lock: a concurrent send by
                 // this actor has claimed (or not) before this is read.
                 target: match (&answer_endpoint, fixes_answer) {
-                    (Some(endpoint), true) => {
-                        core.socket_reply_target(&name, endpoint, answer_parent.as_deref())
-                    }
+                    (Some(endpoint), true) => core
+                        .socket_reply_target(&name, endpoint, answer_parent.as_deref())
+                        .map_err(|_| {
+                            plain(op_send_error(SendError::Storage, journaled))
+                        })?,
                     _ => None,
                 },
             });
@@ -1765,6 +1770,9 @@ impl Outbound {
                 "A channel post cannot carry \"reply_to\"; reply in its thread with \"thread_id\".",
             ));
         }
+        // The session's send budget first, before any reply-route or
+        // journal lookup (one charge per request).
+        self.admit(&session.target.key())?;
         let mut recovery_only = false;
         let reply_to = match request.get("reply_to") {
             None => None,
@@ -1788,10 +1796,14 @@ impl Outbound {
                     // recovered (its saved answer or original outcome; never
                     // a new send), which needs no route. Confirmed under the
                     // actor lock at admission.
-                    None if self
-                        .journaled_key(&registration, idempotency_key.as_deref())
-                        .await =>
-                    {
+                    // Only the lock-held admission can tell whether the key
+                    // names an operation (journaled, or still being prepared
+                    // under the actor lock): a keyed request is decided
+                    // there, as a recovery (its saved answer or original
+                    // outcome, or in doubt while another holds the lock;
+                    // never a new send), never from an unlocked hint. An
+                    // unkeyed request cannot name one.
+                    None if idempotency_key.is_some() => {
                         recovery_only = true;
                         Some((
                             parent.to_string(),
@@ -1826,7 +1838,6 @@ impl Outbound {
                 "Files cannot be attached to a reply; send them in a message without \"reply_to\".",
             ));
         }
-        self.admit(&session.target.key())?;
         // A gate agent's token is read again under its renewal lock, held
         // through the uploads and the send: a renewal revokes the token it
         // replaces, and a send refused with that one would leave a claimed
@@ -2153,6 +2164,14 @@ impl Outbound {
                 Err((error, _)) => return Err(error),
             },
         };
+        // A recovery decided anywhere (here, or under the actor lock) stays
+        // one for the rest of this request: no later re-admission may send.
+        if protected_op
+            .as_ref()
+            .is_some_and(crate::relay::op_sender::hook::ProtectedOp::outcome_only)
+        {
+            recovery_only = true;
+        }
         // Admission decided: a journaled protected operation keeps the
         // uncertainty a keyed request started with (Trace::start); an
         // ordinary or fresh protected one sent nothing yet.
@@ -2278,6 +2297,9 @@ impl Outbound {
                                     .map_err(|error| match error {
                                         crate::relay::delivery::TargetClaimError::Taken => {
                                             SendError::AnswerTaken
+                                        }
+                                        crate::relay::delivery::TargetClaimError::Gone => {
+                                            SendError::AnswerUnknown
                                         }
                                         crate::relay::delivery::TargetClaimError::NotSaved => {
                                             SendError::ClaimNotSaved

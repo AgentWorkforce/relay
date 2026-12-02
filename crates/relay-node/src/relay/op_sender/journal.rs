@@ -437,6 +437,14 @@ impl Outbox {
                 // operation was sent: recorded below, so it never sends
                 // later, even once that answer's record is pruned.
                 Err(SendError::AnswerTaken) => Err(SendError::AnswerTaken),
+                // Its fixed answer is no longer remembered: only the
+                // original outcome may answer it (never a send). No accepted
+                // original stays in doubt, never "unsent".
+                Err(SendError::AnswerUnknown) => match frozen.outcome(client) {
+                    Ok(receipt) => Ok(receipt),
+                    Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                    Err(other) => Err(other),
+                },
                 Err(other) => return Err(other),
             }
         } else {

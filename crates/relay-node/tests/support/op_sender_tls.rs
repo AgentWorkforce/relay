@@ -280,6 +280,10 @@ pub struct GateState {
     /// Runs on the first conversation lookup after a registration is issued
     /// (fault injection during a post-renewal destination check).
     pub on_conversations_after_register: Option<Box<dyn FnMut() + Send>>,
+    /// Runs on the next conversation lookup (authenticated), once.
+    pub on_next_conversations: Option<Box<dyn FnMut() + Send>>,
+    /// The next outcome lookup is refused (401), once.
+    pub refuse_outcome_once: bool,
     /// Holds each protected send, once it has arrived, until released.
     pub send_hold: Option<std::sync::Arc<SendHold>>,
 }
@@ -377,12 +381,27 @@ impl GateModel {
                     "agent_id": g.agent_id, "user_id": "user_fake",
                 }))
             }
+            // relaygate's own authentication answer for a bearer it does
+            // not accept.
+            _ if !g.valid.contains(&bearer) => fail(401, "relaygate_unauthenticated"),
+            // Authenticated fault injection: only a bearer relaygate accepts
+            // reaches (or consumes) these.
             "/v1/dm/conversations"
                 if g.registers > 0 && g.conversations_refused_after_register.is_some() =>
             {
                 let wait = g.conversations_refused_after_register.unwrap_or_default();
                 drop(g);
                 std::thread::sleep(wait);
+                fail(401, "relaygate_unauthenticated")
+            }
+            "/v1/dm/conversations" if g.on_next_conversations.is_some() => {
+                if let Some(mut hook) = g.on_next_conversations.take() {
+                    hook();
+                }
+                None
+            }
+            "/v1/agent/sender-incarnation/outcome" if g.refuse_outcome_once => {
+                g.refuse_outcome_once = false;
                 fail(401, "relaygate_unauthenticated")
             }
             "/v1/dm/conversations"
@@ -394,9 +413,6 @@ impl GateModel {
                 // The listing itself is the fake's (still private).
                 None
             }
-            // relaygate's own authentication answer for a bearer it does
-            // not accept.
-            _ if !g.valid.contains(&bearer) => fail(401, "relaygate_unauthenticated"),
             "/v1/agent/sender-incarnation/challenge" => enrollment(r),
             "/v1/agent/sender-incarnation/enroll" if g.refuse_binding.contains(&bearer) => {
                 fail(401, "relaygate_unauthenticated")

@@ -41,6 +41,21 @@ impl Client {
     /// Exactly an HTTPS origin (no path, user info, query or fragment) and a
     /// non-empty visible-ASCII bearer. Nothing is sent in the clear.
     pub fn new(base_url: &str, bearer: &str) -> Result<Client, TransportError> {
+        Client::new_checked(
+            base_url,
+            bearer,
+            crate::relay::websocket_tls::platform_root_environment_is_safe(),
+        )
+    }
+
+    /// [`Client::new`] given whether the platform trust environment is safe
+    /// (no file-selected roots), so the origin checks can be tested apart
+    /// from the process environment.
+    fn new_checked(
+        base_url: &str,
+        bearer: &str,
+        environment_is_safe: bool,
+    ) -> Result<Client, TransportError> {
         let refused = TransportError::Refused(Refusal::Other);
         let url = url::Url::parse(base_url).map_err(|_| refused.clone())?;
         let origin_only = (url.path() == "/" || url.path().is_empty())
@@ -54,7 +69,7 @@ impl Client {
         }
         // The same platform trust as every other Cloud and SDK client:
         // file-selected roots (SSL_CERT_FILE/DIR) are refused, as there.
-        if !crate::relay::websocket_tls::platform_root_environment_is_safe() {
+        if !environment_is_safe {
             return Err(refused);
         }
         Ok(Client::build(url.origin().ascii_serialization(), bearer))
@@ -335,6 +350,10 @@ pub enum SendError {
     /// producer (the automatic reply), so it was not sent. Every attempt of
     /// this operation claims before it sends, so none of them was sent.
     AnswerTaken,
+    /// The answer this operation fixed is no longer remembered, so whether
+    /// another producer gave it is unknown: the operation may only learn its
+    /// original outcome, never send.
+    AnswerUnknown,
     /// The outcome lookup itself was refused (a bearer refused or forbidden,
     /// rate limited, …). That says nothing of whether the original was
     /// accepted: the operation stays pending and in doubt.
@@ -750,8 +769,8 @@ pub(crate) mod tests {
 
     #[test]
     fn production_clients_require_an_https_origin_and_a_bearer() {
-        assert!(Client::new("https://engine.example", "at_live_x").is_ok());
-        assert!(Client::new("https://engine.example/", "at_live_x").is_ok());
+        assert!(Client::new_checked("https://engine.example", "at_live_x", true).is_ok());
+        assert!(Client::new_checked("https://engine.example/", "at_live_x", true).is_ok());
         for bad in [
             "http://engine.example",
             "http://127.0.0.1:9",
@@ -762,14 +781,19 @@ pub(crate) mod tests {
             "ftp://engine.example",
             "nope",
         ] {
-            assert!(Client::new(bad, "at_live_x").is_err(), "{bad}");
+            assert!(
+                Client::new_checked(bad, "at_live_x", true).is_err(),
+                "{bad}"
+            );
         }
         for bearer in ["", "has space", "line\nbreak"] {
             assert!(
-                Client::new("https://engine.example", bearer).is_err(),
+                Client::new_checked("https://engine.example", bearer, true).is_err(),
                 "{bearer:?}"
             );
         }
+        // File-selected trust roots (SSL_CERT_FILE/DIR) are refused.
+        assert!(Client::new_checked("https://engine.example", "at_live_x", false).is_err());
     }
 
     #[test]

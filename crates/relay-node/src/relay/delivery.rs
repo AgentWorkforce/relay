@@ -1300,15 +1300,21 @@ impl Core {
             })
     }
 
-    /// [`crate::relay::store::Store::socket_reply_target`] for `agent`.
+    /// [`crate::relay::store::Store::socket_reply_target`] for `agent`,
+    /// selected from the store as it is on disk now (what any other handle
+    /// or process wrote, merged in), under its file lock: a stale copy never
+    /// freezes "no answer" over one another writer recorded. An error means
+    /// the store could not be read; nothing may be fixed from a guess.
     pub fn socket_reply_target(
         &self,
         agent: &str,
         endpoint: &Endpoint,
         reply_to: Option<&str>,
-    ) -> Option<String> {
-        let (registration, _) = self.agent_credential(agent)?;
-        self.store.read(|store| {
+    ) -> Result<Option<String>, crate::relay::store::StoreError> {
+        let Some((registration, _)) = self.agent_credential(agent) else {
+            return Ok(None);
+        };
+        self.store.update_current(|store| {
             let owner = store.reply_owner(&registration).agent_id.clone();
             store.socket_reply_target(&owner, endpoint, reply_to)
         })
@@ -1347,6 +1353,7 @@ impl Core {
         match claim {
             TargetClaim::Nothing => Ok(()),
             TargetClaim::Taken => Err(TargetClaimError::Taken),
+            TargetClaim::Gone => Err(TargetClaimError::Gone),
             TargetClaim::Claimed | TargetClaim::Owned => {
                 #[cfg(test)]
                 if claim_save_failures::settle_armed(&self.store.path()) {
@@ -2663,6 +2670,8 @@ pub enum TargetClaimError {
     NotSaved,
     /// Another producer already claimed (gave) that answer.
     Taken,
+    /// The fixed answer is no longer remembered: outcome only.
+    Gone,
 }
 
 #[cfg(test)]

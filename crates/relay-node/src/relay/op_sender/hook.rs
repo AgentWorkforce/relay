@@ -176,6 +176,9 @@ pub struct ProtectedOp {
     journaled: bool,
     /// Outcome-only only because its own same-family renewal is unfinished.
     awaits_renewal: bool,
+    /// Made a recovery (`recovery_only`): for the rest of its request it may
+    /// only learn its original outcome, never be admitted to send.
+    outcome_only: bool,
     lock: ActorLock,
 }
 
@@ -225,6 +228,8 @@ pub fn prepare_with(
         super::bounded(request_key, "request_key").map_err(SendError::Proof)?;
         bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
     }
+    #[cfg(test)]
+    test_hold::wait_if_armed(dir);
     // The keyed operation is selected and checked first (origin, actor,
     // cached answer, original or changed authority) ...
     let prepared = outbox.prepare_locked_with(
@@ -274,6 +279,7 @@ pub fn prepare_with(
         source,
         journaled: admission.journaled,
         awaits_renewal,
+        outcome_only: false,
         lock: admission.lock,
     })
 }
@@ -328,6 +334,44 @@ fn bind_locked(
     }
 }
 
+/// Tests only: holds a protected operation after its lock-held admission,
+/// before anything of it is journaled, until released.
+#[cfg(test)]
+pub(crate) mod test_hold {
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Mutex;
+
+    type Hold = (PathBuf, Sender<()>, Receiver<()>);
+    static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+
+    /// The next operation under `dir` signals `entered` and waits (at most
+    /// 30 s) for `release`.
+    pub(crate) fn arm(dir: &Path) -> (Receiver<()>, Sender<()>) {
+        let (entered, entering) = channel();
+        let (release, releasing) = channel();
+        HOLDS
+            .lock()
+            .unwrap()
+            .push((dir.to_path_buf(), entered, releasing));
+        (entering, release)
+    }
+
+    pub(super) fn wait_if_armed(dir: &Path) {
+        let hold = {
+            let mut holds = HOLDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = holds.iter().position(|(d, _, _)| d == dir);
+            at.map(|at| holds.remove(at))
+        };
+        if let Some((_, entered, release)) = hold {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+        }
+    }
+}
+
 /// A binding renewal's failure, given whether a durable pending operation
 /// exists (None: the state could not be settled or read). Pending: lifecycle
 /// work to wait for. None pending: a missing or corrupt runtime key is an
@@ -365,7 +409,14 @@ impl ProtectedOp {
             *still_bound = false;
         }
         self.resumable = false;
+        self.outcome_only = true;
         Some(self)
+    }
+
+    /// A recovery: its request may never re-admit it to send (even if, say,
+    /// a Gate renewal finds its reply's parent route again).
+    pub fn outcome_only(&self) -> bool {
+        self.outcome_only
     }
 
     /// The automatic answer this operation claims before an actual send:
@@ -407,6 +458,12 @@ impl ProtectedOp {
                     &self.client,
                     &self.lock,
                 ) {
+                    // Settled meanwhile (a recorded acceptance or refusal):
+                    // answered from the journal, awaiting nothing.
+                    Ok(again @ Prepared::Done(_)) => {
+                        self.prepared = again;
+                        self.awaits_renewal = false;
+                    }
                     Ok(again) => self.prepared = again,
                     Err(error) => {
                         self.prepared = Prepared::Done(Err(error));
@@ -424,14 +481,16 @@ impl ProtectedOp {
     /// is unfinished: that one may yet be sent (after the renewal and the
     /// current destination checks), so it is no recovery.
     pub fn answers_without_sending(&self) -> bool {
-        !self.awaits_renewal
-            && !matches!(
-                self.prepared,
-                Prepared::Ready {
-                    still_bound: true,
-                    ..
-                }
-            )
+        // A settled result (recorded acceptance or refusal) always answers.
+        matches!(self.prepared, Prepared::Done(_))
+            || !self.awaits_renewal
+                && !matches!(
+                    self.prepared,
+                    Prepared::Ready {
+                        still_bound: true,
+                        ..
+                    }
+                )
     }
 
     /// Already answered from the journal (a recorded acceptance or
@@ -659,6 +718,38 @@ mod tests {
             bind_failure(&durable, Some(true)),
             SendError::LifecyclePending
         );
+    }
+
+    // COREF828-9: a settled result (here a recorded acceptance) answers
+    // without sending even when the operation was left marked as awaiting
+    // its renewal (as after a reprepare that settled it).
+    #[test]
+    fn a_settled_result_always_answers_without_sending() {
+        let (url, _seen) = fake_engine(dm_answer());
+        let (folder, _states, _keys, client) = enrolled(&url);
+        let dir = folder.path();
+        let op = prepare_with(
+            admit(dir, "local-1", Some("k-settled")).unwrap(),
+            Client::loopback_for_tests(&url, "at_test"),
+            &Target::Name("w"),
+            "hi",
+            "k-settled",
+            false,
+        )
+        .unwrap();
+        assert_eq!(op.dispatch().unwrap().message_id, "77");
+        let mut again = prepare_with(
+            admit(dir, "local-1", Some("k-settled")).unwrap(),
+            client,
+            &Target::Name("w"),
+            "hi",
+            "k-settled",
+            false,
+        )
+        .unwrap();
+        assert!(again.completed());
+        again.awaits_renewal = true;
+        assert!(again.answers_without_sending());
     }
 
     #[test]
