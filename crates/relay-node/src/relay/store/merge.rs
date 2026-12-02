@@ -36,6 +36,7 @@ impl Store {
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
             result.normalize_reply_ownership();
             return result;
@@ -48,6 +49,7 @@ impl Store {
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
             result.normalize_reply_ownership();
             return result;
@@ -346,6 +348,7 @@ impl Store {
             launch_gates: Default::default(),
             automatic_reply_releases: Default::default(),
         };
+        result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
         result.merge_reply_claimed(base, ours, theirs);
         result.preserve_baseline_claim_conflicts(base);
         result.normalize_reply_ownership();
@@ -387,30 +390,31 @@ impl Store {
         // Deletion of a baseline answer dominates stale edits to its metadata
         // or claimed bit. Independent new rows still use the keyed merge, and
         // genuine releases remain changes while both sides retain the row.
-        let before: HashSet<_> = base.replies.iter().flatten()
-            .map(|r| (r.agent_id.as_str(), r.message_id.as_str())).collect();
-        let ours_live: HashSet<_> = ours.replies.iter().flatten()
-            .map(|r| (r.agent_id.as_str(), r.message_id.as_str())).collect();
-        let theirs_live: HashSet<_> = theirs.replies.iter().flatten()
-            .map(|r| (r.agent_id.as_str(), r.message_id.as_str())).collect();
+        fn index(store: &Store) -> HashMap<(&str, &str), &Reply> {
+            let mut rows = HashMap::new();
+            for row in store.replies.iter().flatten() {
+                rows.entry((row.agent_id.as_str(), row.message_id.as_str())).or_insert(row);
+            }
+            rows
+        }
+        // Keep the original first-match semantics for duplicate keys.
+        let before = index(base);
+        let ours_live = index(ours);
+        let theirs_live = index(theirs);
         if let Some(rows) = self.replies.as_mut() {
             rows.retain(|r| {
                 let key = (r.agent_id.as_str(), r.message_id.as_str());
-                !before.contains(&key) || (ours_live.contains(&key) && theirs_live.contains(&key))
+                !before.contains_key(&key) || (ours_live.contains_key(&key) && theirs_live.contains_key(&key))
             });
             if rows.is_empty() { self.replies = None; }
         }
         // A retained stale routing edit cannot undo a completed automatic
         // claim. A baseline-claimed -> unclaimed release remains a real change.
         for row in self.replies.iter_mut().flatten() {
-            let same = |r: &&Reply| r.agent_id == row.agent_id && r.message_id == row.message_id;
-            let Some(our_row) = ours.replies.iter().flatten().find(same) else {
-                continue;
-            };
-            let Some(their_row) = theirs.replies.iter().flatten().find(same) else {
-                continue;
-            };
-            let before = base.replies.iter().flatten().find(same);
+            let key = (row.agent_id.as_str(), row.message_id.as_str());
+            let Some(our_row) = ours_live.get(&key) else { continue; };
+            let Some(their_row) = theirs_live.get(&key) else { continue; };
+            let before = before.get(&key);
             let ours_claimed = our_row.claimed == Some(true);
             let theirs_claimed = their_row.claimed == Some(true);
             let claimed = match before {
@@ -419,6 +423,28 @@ impl Store {
                 Some(_) => ours_claimed,
             };
             row.claimed = claimed.then_some(true);
+        }
+    }
+
+    fn retire_duplicate_pre_queue_intents(&mut self, inputs: &[&Store]) {
+        fn identity(c: &ReplyClaim) -> (&str, Option<&str>, &str) {
+            (&c.message_id, c.journal_actor_id.as_deref(), &c.owner)
+        }
+        let mut duplicate = HashSet::new();
+        for input in inputs {
+            let mut seen = HashSet::new();
+            for intent in input.pre_queue_intents.iter().flatten() {
+                let key = identity(intent);
+                if !seen.insert(key) { duplicate.insert(key); }
+            }
+        }
+        // Duplicate persisted intents are invalid, not two equivalent
+        // authorization grants. A merge may retire them, never deduplicate
+        // them into a newly authorizing single operation. The immutable
+        // operation identity survives a supported canonical-owner rekey.
+        if let Some(mut intents) = self.pre_queue_intents.take() {
+            intents.retain(|c| !duplicate.contains(&identity(c)));
+            self.pre_queue_intents = (!intents.is_empty()).then_some(intents);
         }
     }
 

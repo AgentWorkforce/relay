@@ -432,7 +432,7 @@ fn bind_locked(
             }
             Err(bind_failure(
                 &error,
-                state.map(|state| state.pending.is_some()),
+                state.as_ref().map(|state| state.pending.as_ref()),
             ))
         }
     }
@@ -481,11 +481,11 @@ pub(crate) mod test_hold {
 /// work to wait for. None pending: a missing or corrupt runtime key is an
 /// unusable enrollment (never replaced); any other failure, a key or state
 /// that could not be read or made durable included, is storage.
-fn bind_failure(error: &EnrollError, pending: Option<bool>) -> SendError {
+fn bind_failure(error: &EnrollError, pending: Option<Option<&super::enrollment::Pending>>) -> SendError {
     match (pending, error) {
-        (Some(true), _) => SendError::LifecyclePending,
+        (Some(Some(pending)), _) => super::http::lifecycle_error(pending),
         (
-            Some(false),
+            Some(None),
             EnrollError::State("runtime key is missing")
             | EnrollError::Proof(super::ProofError::Key("unreadable runtime key")),
         ) => SendError::Unconfigured,
@@ -962,16 +962,27 @@ mod tests {
         let unread = EnrollError::Proof(ProofError::Key("runtime key could not be read"));
         let corrupt = EnrollError::Proof(ProofError::Key("unreadable runtime key"));
         let missing = EnrollError::State("runtime key is missing");
-        assert_eq!(bind_failure(&durable, Some(false)), SendError::Storage);
-        assert_eq!(bind_failure(&unread, Some(false)), SendError::Storage);
-        assert_eq!(bind_failure(&corrupt, Some(false)), SendError::Unconfigured);
-        assert_eq!(bind_failure(&missing, Some(false)), SendError::Unconfigured);
+        assert_eq!(bind_failure(&durable, Some(None)), SendError::Storage);
+        assert_eq!(bind_failure(&unread, Some(None)), SendError::Storage);
+        assert_eq!(bind_failure(&corrupt, Some(None)), SendError::Unconfigured);
+        assert_eq!(bind_failure(&missing, Some(None)), SendError::Unconfigured);
         // Pending state that could not be settled is no lifecycle work.
         assert_eq!(bind_failure(&missing, None), SendError::Storage);
-        assert_eq!(
-            bind_failure(&durable, Some(true)),
-            SendError::LifecyclePending
-        );
+        let mut pending = super::super::enrollment::Pending {
+            operation: super::super::Operation::Renew,
+            enrollment_request_id: "classification".into(),
+            approved_enrollment_ref: "approved".into(), runtime_public_key: "public".into(),
+            expected_current_id: None, challenge: None, signature: None,
+            retired: false, terminal: false,
+        };
+        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecycleUnsigned);
+        pending.signature = Some("saved-signature".into());
+        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecyclePending);
+        pending.terminal = true;
+        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecycleTerminal);
+        pending.operation = super::super::Operation::Retire;
+        pending.signature = None;
+        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecyclePending);
     }
 
     // COREF828-9: a settled result (here a recorded acceptance) answers

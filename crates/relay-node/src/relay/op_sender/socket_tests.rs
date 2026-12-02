@@ -634,7 +634,7 @@ fn gate_token_of(h: &Harness) -> String {
 async fn a_protected_reply_uses_authenticated_self_in_the_conversation_id_domain() {
     use support::op_sender_tls as tls;
     let (h, model, _, seen, local_id, _fake) = gate_over_https().await;
-    let upstream_id = "300000000000000001";
+    let upstream_id = format!("agent:é{}", "x".repeat(129));
     assert_ne!(local_id, upstream_id, "distinct Gate and Engine identities");
     {
         let mut g = model.state.lock().unwrap();
@@ -735,8 +735,6 @@ async fn a_protected_reply_never_guesses_self_after_a_failed_or_malformed_lookup
         tls::ok(json!({"id": null})),
         tls::ok(json!({"id": 123})),
         tls::ok(json!({"id": ""})),
-        tls::ok(json!({"id": "bad id"})),
-        tls::ok(json!({"id": "a".repeat(129)})),
     ];
     let accepted = model.state.lock().unwrap().accepted.len();
     let lists = requests(&seen, "/v1/dm/conversations", None).len();
@@ -2986,21 +2984,19 @@ async fn a_journaled_dm_retry_never_claims_a_newer_answer() {
     // A newer automatic answer to alice becomes eligible.
     seed_unclaimed(&h, &agent_id, "4243");
     known.store(true, std::sync::atomic::Ordering::SeqCst);
+    let retry_start = seen.lock().unwrap().len();
     let recovered = socket_send(&h, body, "jd").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000077");
     assert_eq!(claim_of(&h, "4243"), None, "the newer answer is untouched");
     // An unchanged same-bound Pending retry may POST the same frozen bytes
     // before its canonical outcome lookup. That is legitimate; changing the
     // body/key/proof/epoch or claiming the newer answer is not.
-    let retried = requests(&seen, "/v1/dm", Some("jd"));
-    assert!(retried.len() >= initial_posts.len());
+    let retried: Vec<_> = seen.lock().unwrap()[retry_start..].iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+        .cloned().collect();
     for post in retried {
         assert_eq!(post.body, original.body);
-        for header in [
-            "Idempotency-Key",
-            "Relay-Sender-Proof",
-            "Relay-Sender-Incarnation",
-        ] {
+        for header in ["Idempotency-Key", "Relay-Sender-Proof", "Relay-Sender-Incarnation"] {
             assert_eq!(post.header(header), original.header(header), "{header}");
         }
     }
@@ -7055,7 +7051,9 @@ async fn a_definite_automatic_401_retries_only_its_live_cleanup_and_settles_befo
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     use support::op_sender_tls as tls;
     for phase in ["write", "settle", "foreign", "restart"] {
-        let mut h = Harness::start_gate().await;
+        let mut h = Harness::start_inner_using(
+            true, false, true, true, true, daemon::run_with_manual_replies,
+        ).await;
         h.register(IN_CODEX, json!({"name":"codex-api"})).await;
         let agent = h.core.store.read(|s| {
             s.registrations
@@ -7439,3 +7437,121 @@ mod cr15_regressions;
 
 #[path = "b609_four_tests.rs"]
 mod b609_four_regressions;
+
+
+#[tokio::test]
+async fn fixture_restart_refuses_failed_old_daemon_before_editing() {
+    for panic in [false, true] {
+        let mut h = Harness::start_gate().await;
+        h.core.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(15), h.task.take().unwrap()).await.unwrap().unwrap().unwrap();
+        h.task = Some(tokio::spawn(async move {
+            if panic { panic!("fixture-injected old daemon panic"); }
+            anyhow::bail!("fixture-injected unsettled daemon");
+        }));
+        let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let witness = edited.clone();
+        let result = tokio::spawn(async move {
+            h.restart_after(move |_| { witness.store(true, std::sync::atomic::Ordering::SeqCst); }).await;
+            h.stop().await;
+        }).await;
+        assert!(result.unwrap_err().is_panic(), "failed runner cannot authorize state reuse");
+        assert!(!edited.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn fixture_restart_refuses_timeout_before_editing_and_releases_injected_task() {
+    let mut h = Harness::start_gate().await;
+    h.core.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(15), h.task.take().unwrap()).await.unwrap().unwrap().unwrap();
+    // Only the synthetic old-runner boundary remains; no real daemon is held.
+    let (release, held) = tokio::sync::oneshot::channel();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    h.task = Some(tokio::spawn(async move {
+        let _ = held.await;
+        let _ = finished.send(());
+        Ok(())
+    }));
+    let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let witness = edited.clone();
+    tokio::time::pause();
+    let attempt = tokio::spawn(async move {
+        h.restart_after(move |_| { witness.store(true, std::sync::atomic::Ordering::SeqCst); }).await;
+        h.stop().await;
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let result = attempt.await;
+    // The old handle may be detached by the rejected harness timeout. Complete
+    // it explicitly before assertions so this control cannot leak its task.
+    let _ = release.send(());
+    done.await.unwrap();
+    tokio::time::resume();
+    assert!(result.unwrap_err().is_panic());
+    assert!(!edited.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn fixture_restart_waits_for_success_before_editing_and_keeps_selected_runner() {
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recorded = runs.clone();
+    let mut h = Harness::start_inner_using(true, false, true, true, true,
+        move |core, bound, signals| {
+            recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            daemon::run_with_manual_replies(core, bound, signals)
+        }).await;
+    let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let witness = edited.clone();
+    h.restart_after(move |_| { witness.store(true, std::sync::atomic::Ordering::SeqCst); }).await;
+    assert!(edited.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2, "restart uses the selected manual runner");
+    assert!(h.manual_replies);
+    h.stop().await;
+}
+
+// 1915 compatibility control: explicit unconditional release must not gain a
+// disk-read dependency while owing=Some gains an atomic fresh decision.
+#[tokio::test]
+async fn new18_unconditional_launch_cleanup_uses_held_token_even_when_store_is_unreadable() {
+    use crate::relay::store::{GateEnrolment, LaunchGate};
+    use support::op_sender_tls as tls;
+    let (h, agent, _private, seen, _fake) = opted_in_with_reply_driver(false,
+        Box::new(|r| {
+            if r.method == "DELETE" && r.path == "/v1/agent" { tls::ok(json!({})) }
+            else { tls::enrollment(r) }
+        }), None, true).await;
+    let (origin, raw_token) = h.core.store.read(|s| {
+        let (r, t) = s.credential_named("codex-api").unwrap(); (r.base_url, t)
+    });
+    let held_token = crate::relay::workspace::Secret::new("rg_new18_cleanup_only");
+    assert!(held_token != raw_token, "wire control distinguishes held from raw credential");
+    h.core.store.launch_gates(|g| { g.0.insert("codex-api".into(), LaunchGate {
+        invocation_id: "new18-cleanup-invocation".into(), gate_url: origin.clone(),
+        agent_id: agent, token: held_token.clone(),
+        gate: GateEnrolment { recovery: None, expires_at: "2099-01-01T00:00:00Z".into(), renew_at: "2098-01-01T00:00:00Z".into() },
+    }); });
+    let path = h.core.store.path(); let valid = std::fs::read(&path).unwrap();
+    let corrupt = b"unreadable persistent Store is unrelated to explicit volatile cleanup";
+    std::fs::write(&path, corrupt).unwrap();
+    h.core.release_launch_gate("codex-api", "new18-cleanup-invocation").await;
+    assert!(!h.core.store.launch_gates(|g| g.0.contains_key("codex-api")));
+    let deletions: Vec<_> = seen.lock().unwrap().iter()
+        .filter(|r| r.method == "DELETE" && r.path == "/v1/agent").cloned().collect();
+    assert_eq!(deletions.len(), 1);
+    let expected = format!("Bearer {}", held_token.expose());
+    assert!(deletions[0].header("Authorization") == Some(expected.as_str()), "held credential performs cleanup");
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt,
+        "cleanup does not overwrite unknown persistent authority");
+    h.core.release_launch_gate("codex-api", "new18-cleanup-invocation").await;
+    assert_eq!(seen.lock().unwrap().iter().filter(|r| r.method == "DELETE" && r.path == "/v1/agent").count(), 1);
+    // Explicit fixture repair avoids leaving a deliberately bad Store for stop.
+    std::fs::write(&path, valid).unwrap();
+    h.stop().await;
+}
+
+#[path = "new18_runtime_tests.rs"]
+mod new18_runtime_regressions;
+
+#[path = "new18_daemon_settlement_tests.rs"]
+mod new18_daemon_settlement_regressions;

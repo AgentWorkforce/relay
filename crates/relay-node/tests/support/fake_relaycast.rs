@@ -615,6 +615,15 @@ impl FakeRelaycast {
             .cloned()
     }
 
+    /// A passive snapshot reader that can be owned by a restart edit
+    /// callback without borrowing the fixture that owns its server task.
+    pub fn delivery_state_observer(&self, id: &str) -> impl Fn() -> Option<QueuedDelivery> + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        let id = id.to_string();
+        move || shared.lock().unwrap().world.deliveries.values().flatten()
+            .find(|d| d.item["id"] == id).cloned()
+    }
+
     /// Removes a delivery as Relaycast does after its queue lifetime ends.
     pub fn expire_delivery(&self, id: &str) -> bool {
         let mut shared = self.shared.lock().unwrap();

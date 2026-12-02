@@ -671,4 +671,66 @@ mod tests {
         );
         assert!(!store.read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent));
     }
+
+// Actual reserve and actual Core admission, no HTTP/provider claim.
+#[cfg(unix)]
+#[test]
+fn new18_integration_retarget_rejects_both_stale_capture_and_reserved_admission() {
+    use crate::relay::store::{Destination, StoreHandle};
+    for phase in ["before-reserve", "before-admit", "other-channel", "dm-control"] {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
+            home: home.path().into(), app_data_dir: home.path().join("app-data"),
+            env: Default::default(), version: "0.0.0-test".into(), host_name: "Test Desk.local".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let (core, _signals) = Core::new(config);
+        let owner: Registration = serde_json::from_value(serde_json::json!({
+            "name":"new18-integration", "agentID":"new18-integration-owner",
+            "baseURL":"https://fixture.invalid",
+            "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+            "registeredAt":"2026-12-02T00:00:00Z", "replyWithFinalAnswer":true
+        })).unwrap();
+        let reply = Reply {
+            agent_id: owner.agent_id.clone(), message_id: "parent-id-is-not-channel-id".into(),
+            destination: Destination::thread("parent-id-is-not-channel-id"), claimed: None,
+            sender_name: Some("alice".into()), sender_address: None,
+            channel_id: (phase != "dm-control").then(|| "channel-C".to_string()), routing_version: Some(1),
+        };
+        core.store.update_current(|s| {
+            s.add(owner.clone(), Secret::new("at_fixture")); s.replies = Some(vec![reply.clone()]);
+        }).unwrap();
+        let (captured_registration, captured_sender) = core.store.read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+        let other = StoreHandle::open(core.store.path(), "test");
+        let retarget = || other.update_current(|s| {
+            s.registrations[0].integration_channel_id = Some(if phase == "other-channel" { "different-channel" } else { "channel-C" }.into());
+            assert!(s.replies.iter().flatten().any(|r| r.message_id == reply.message_id),
+                "integration metadata update does not remove the queued row");
+        }).unwrap();
+        if phase == "before-reserve" || phase == "other-channel" || phase == "dm-control" { retarget(); }
+        let reserved = reserve(&core.store, &reply, &captured_registration, "captured body", &captured_sender).unwrap();
+        if phase == "before-reserve" {
+            assert!(reserved.is_none());
+            assert!(core.store.read(|s| s.automatic_reply_attempts.is_none()));
+            assert!(core.store.read(|s| s.replies.as_ref().unwrap()[0].claimed != Some(true)));
+            continue;
+        }
+        let attempt = reserved.expect("ordinary other-channel/DM and pre-retarget reservation remain valid");
+        if phase == "before-admit" { retarget(); }
+        let admitted = core.admit_automatic_reply(&attempt, &captured_registration);
+        assert_eq!(admitted, phase != "before-admit");
+        core.store.read(|s| {
+            let saved = s.automatic_reply_attempts.as_ref().unwrap().iter().find(|a| a.nonce == attempt.nonce).unwrap();
+            assert_eq!(saved.may_have_sent, admitted,
+                "integration rejection never promotes the exact reservation to possible HTTP");
+            if phase == "before-admit" {
+                assert_eq!(s.automatic_attempt_scope(saved), crate::relay::store::AutomaticAttemptScope::Replaced);
+            }
+        });
+    }
+}
+
 }

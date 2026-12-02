@@ -6,8 +6,13 @@ pub(super) async fn run(core: Arc<Core>) {
     // A slow verification delays the next refresh rather than queueing
     // missed ticks to fire back to back.
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticks.tick().await;
+    let mut stopping = core.shutdown_requested();
+    while !*stopping.borrow() {
+        tokio::select! {
+            _ = ticks.tick() => {},
+            _ = stopping.changed() => break,
+        }
+        if *stopping.borrow() { break; }
         core.refresh_workspace().await;
         if let Some(account) = &core.plugins.account {
             account.maintain().await;

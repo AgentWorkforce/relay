@@ -83,6 +83,33 @@ impl Entry {
             && self.intent.path == self.path
             && body.is_some_and(|b| sha256_hex(&b) == self.intent.body_sha256)
     }
+
+    fn matches_frozen(&self, expected: &Entry) -> bool {
+        self.consistent()
+            && self.agent == expected.agent
+            && self.origin == expected.origin
+            && self.intent == expected.intent
+            && self.path == expected.path
+            && self.body == expected.body
+            && self.incarnation_header == expected.incarnation_header
+            && self.proof_header == expected.proof_header
+            && self.answer == expected.answer
+            && self.approved_enrollment_ref == expected.approved_enrollment_ref
+            && self.incarnation_id == expected.incarnation_id
+    }
+
+    fn terminal_result(&self) -> Option<Result<Receipt, SendError>> {
+        match &self.status {
+            Status::Accepted { receipt } => Some(Ok(receipt.clone())),
+            Status::Refused { refusal } if refusal == ANSWERED => Some(Err(SendError::AnswerTaken)),
+            Status::Refused { refusal } => Some(Err(match refusal_from(refusal) {
+                Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
+                other => SendError::Refused(other),
+            })),
+            Status::Pending => None,
+        }
+    }
+
 }
 
 fn refusal_name(refusal: Refusal) -> &'static str {
@@ -568,18 +595,7 @@ impl Outbox {
         // overwrite a dispatch recorded after this snapshot was prepared.
         self.settle().map_err(|_| SendError::Storage)?;
         let current = self.load(&file)?.ok_or(SendError::Storage)?;
-        if !current.consistent()
-            || current.agent != entry.agent
-            || current.origin != entry.origin
-            || current.intent != entry.intent
-            || current.path != entry.path
-            || current.body != entry.body
-            || current.incarnation_header != entry.incarnation_header
-            || current.proof_header != entry.proof_header
-            || current.answer != entry.answer
-            || current.approved_enrollment_ref != entry.approved_enrollment_ref
-            || current.incarnation_id != entry.incarnation_id
-        {
+        if !current.matches_frozen(&entry) {
             return Err(SendError::Storage);
         }
         entry = current;
@@ -587,19 +603,6 @@ impl Outbox {
         // a prepared request to another origin between preparation and HTTP.
         if entry.origin != client.origin() {
             return Err(SendError::Unconfigured);
-        }
-        match &entry.status {
-            Status::Accepted { receipt } => return Ok(receipt.clone()),
-            Status::Refused { refusal } if refusal == ANSWERED => {
-                return Err(SendError::AnswerTaken)
-            }
-            Status::Refused { refusal } => {
-                return Err(match refusal_from(refusal) {
-                    Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
-                    other => SendError::Refused(other),
-                })
-            }
-            Status::Pending => {}
         }
         // The caller may reuse its guard for lifecycle work between prepare
         // and dispatch. A prior denial stays denied; fresh authority may only
@@ -611,7 +614,12 @@ impl Outbox {
         }) {
             return Err(SendError::Unconfigured);
         }
-        let still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
+        // A cached terminal result is still scoped to the current known
+        // workspace/actor, but does not require a runtime key or callback.
+        if let Some(result) = entry.terminal_result() {
+            return result;
+        }
+        let mut still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
         if !still_bound {
             if let Some(observe) = on_outcome_only.as_mut() { observe(); }
         }
@@ -629,6 +637,35 @@ impl Outbox {
                 Some(claim) => (*claim)(),
                 None => Ok(()),
             };
+            // Public split callers may dispatch another snapshot or perform
+            // lifecycle work inside this callback under the same actor guard.
+            // A terminal result and a possible-dispatch witness always win
+            // over the pre-callback snapshot, for every callback outcome.
+            self.settle().map_err(|_| SendError::Storage)?;
+            let current = self.load(&file)?.ok_or(SendError::Storage)?;
+            if !current.matches_frozen(&entry) {
+                return Err(SendError::Storage);
+            }
+            entry = current;
+            states.settle().map_err(|_| SendError::Storage)?;
+            let current_state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
+            if current_state.incarnation.as_ref().is_some_and(|i| {
+                i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
+            }) {
+                return Err(SendError::Unconfigured);
+            }
+            if let Some(result) = entry.terminal_result() {
+                return result;
+            }
+            still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
+            if !still_bound {
+                if let Some(observe) = on_outcome_only.as_mut() { observe(); }
+                match frozen.outcome(client) {
+                    Ok(receipt) => Ok(receipt),
+                    Err(SendError::NotAccepted) => Err(SendError::Unconfigured),
+                    Err(other) => Err(other),
+                }
+            } else {
             match claimed {
                 Ok(()) => {
                     // Persist possible dispatch BEFORE HTTP. A crash or lost
@@ -667,7 +704,14 @@ impl Outbox {
                     Err(SendError::NotAccepted) => Err(SendError::InDoubt),
                     Err(other) => Err(other),
                 },
+                Err(SendError::ClaimNotSaved) if entry.may_have_sent != Some(false) => {
+                    match frozen.outcome(client) {
+                        Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                        other => other,
+                    }
+                }
                 Err(other) => return Err(other),
+            }
             }
         } else {
             match frozen.outcome(client) {

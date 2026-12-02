@@ -622,6 +622,7 @@ fn op_send_error(
     }
     if dispatched {
         let (status, code, message) = match error {
+            SendError::LifecycleUnsigned => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator may explicitly abandon the unsigned enroll or renew before retrying; reuse the same Idempotency-Key to recover the original outcome."),
             SendError::LifecycleTerminal => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator must explicitly clear the definitively failed enroll or renew before resending; retry with the same Idempotency-Key to recover the original outcome."),
             SendError::AnswerTaken => ANSWERED,
             SendError::Refused(refusal)
@@ -648,6 +649,7 @@ fn op_send_error(
     let (status, code, message) = match error {
         SendError::Configuration(_) => unreachable!("handled above"),
         SendError::Unconfigured => (409, "sender_proof_unconfigured", "This agent is opted in to protected sending but has no usable enrollment, so nothing was sent."),
+        SendError::LifecycleUnsigned => (409, "sender_proof_pending", "An unsigned enroll or renew is pending; an operator may explicitly abandon it before retrying. Nothing was sent."),
         SendError::LifecyclePending => (409, "sender_proof_pending", "An enrollment operation for this agent is pending, so nothing was sent."),
         SendError::LifecycleTerminal => (409, "sender_proof_pending", "An enrollment operation failed definitively; an operator must explicitly abandon that failed enroll or renew before retrying. Nothing was sent."),
         SendError::Busy => (409, "sender_proof_busy", "Another protected send or enrollment change for this agent is running, so nothing was sent; try again."),
@@ -774,12 +776,13 @@ impl Outbound {
             let mode = match (mode, &answer_parent) {
                 (Admit::New, Some(_)) if non_direct_reply && admission.journaled => Admit::Recover,
                 (Admit::New, Some(parent)) => {
-                    let current = core.reply_route_current(&route_registration, parent)
-                        .map_err(|_| plain(op_send_error(SendError::Storage, admission.journaled)))?;
-                    if current.is_some() && current == verified_route {
-                        Admit::New
-                    } else {
-                        Admit::Recover
+                    match core.reply_route_current(&route_registration, parent) {
+                        Ok(current) if current.is_some() && current == verified_route => Admit::New,
+                        Ok(_) => Admit::Recover,
+                        // An unreadable current route cannot authorize a new
+                        // dispatch, but must not hide an existing original.
+                        Err(_) if admission.journaled => Admit::Recover,
+                        Err(_) => return Err(plain(op_send_error(SendError::Storage, false))),
                     }
                 }
                 (mode, _) => mode,

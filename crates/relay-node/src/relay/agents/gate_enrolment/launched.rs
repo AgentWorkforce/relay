@@ -91,26 +91,28 @@ impl Core {
     ) {
         let lock = self.gate_locks.get(name);
         let _renewals = lock.lock().await;
-        if let Some(agent_id) = owing {
-            let owes_answer = self.store.update_current(|store| {
-                store.registrations.iter().any(|r| {
+        let launched = match owing {
+            Some(agent_id) => self.store.update_current(|store| {
+                let owes_answer = store.registrations.iter().any(|r| {
                     r.agent_id == agent_id
-                        && r.spawn
-                            .as_ref()
-                            .is_some_and(|s| s.invocation_id == invocation_id)
-                }) && store.owes_automatic_reply(agent_id)
-            }).unwrap_or(true); // Unknown persisted work retains the credential.
-
-            if owes_answer {
-                return;
-            }
-        }
-        let Some(launched) = self.store.launch_gates(|gates| match gates.0.get(name) {
-            Some(held) if held.invocation_id == invocation_id => gates.0.remove(name),
-            _ => None,
-        }) else {
-            return;
+                        && r.spawn.as_ref().is_some_and(|s| s.invocation_id == invocation_id)
+                }) && store.owes_automatic_reply(agent_id);
+                if owes_answer { return None; }
+                match store.launch_gates.0.get(name) {
+                    Some(held) if held.invocation_id == invocation_id => store.launch_gates.0.remove(name),
+                    _ => None,
+                }
+            }).ok().flatten(),
+            // Explicit unconditional cleanup keeps its existing volatile-only
+            // behavior; no new persisted-work decision is required here.
+            None => self.store.launch_gates(|gates| match gates.0.get(name) {
+                Some(held) if held.invocation_id == invocation_id => gates.0.remove(name),
+                _ => None,
+            }),
         };
+        // Failed deciding saves retain both persisted work and this handle's
+        // held registration. The local owed decision/removal is atomic.
+        let Some(launched) = launched else { return; };
         self.forget_gate_renewal(name);
         if let Err(error) = gate_delete_self(&launched.gate_url, &launched.token).await {
             self.hub.activity(

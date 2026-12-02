@@ -2397,6 +2397,12 @@ impl Store {
         {
             return Replaced;
         }
+        if self.replies.iter().flatten().any(|r| {
+            r.agent_id == attempt.agent_id && r.message_id == attempt.message_id
+                && r.targets_integration(owner)
+        }) {
+            return Replaced;
+        }
         let Some((effective, _)) = self.credential_named(&owner.name) else {
             return Unknown;
         };
@@ -2522,30 +2528,17 @@ impl Store {
             }
             self.replies = (!list.is_empty()).then_some(list);
         }
-        self.prune_reply_claims();
-        self.prune_reply_routes();
-        if let Some(mut attempts) = self.automatic_reply_attempts.take() {
-            attempts.retain(|a| {
-                self.replies
-                    .iter()
-                    .flatten()
-                    .any(|r| r.agent_id == a.agent_id && r.message_id == a.message_id)
-            });
-            self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
-        }
-    }
-
-    /// Claim owners are kept only for answers still remembered.
-    fn prune_reply_claims(&mut self) {
+        let retained: HashSet<_> = self.replies.iter().flatten()
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str())).collect();
         if let Some(mut claims) = self.reply_claims.take() {
-            let replies = self.replies.as_deref().unwrap_or_default();
-            claims.retain(|c| {
-                replies
-                    .iter()
-                    .any(|r| r.agent_id == c.agent_id && r.message_id == c.message_id)
-            });
+            claims.retain(|c| retained.contains(&(c.agent_id.as_str(), c.message_id.as_str())));
             self.reply_claims = (!claims.is_empty()).then_some(claims);
         }
+        if let Some(mut attempts) = self.automatic_reply_attempts.take() {
+            attempts.retain(|a| retained.contains(&(a.agent_id.as_str(), a.message_id.as_str())));
+            self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
+        }
+        self.prune_reply_routes();
     }
 
     fn prune_reply_routes(&mut self) {
@@ -2952,35 +2945,27 @@ pub struct StoreFile {
     blocked: Option<StoreError>,
 }
 
-// Test-only observation of actual whole-file reads, scoped to one fixture path.
+// Test-only observation of synchronous whole-file reads made by a scoped
+// future. Independent tasks are excluded; spawned child work must explicitly
+// propagate this scope if it begins doing Store I/O in a measured journey.
 #[cfg(test)]
-static STORE_READ_PROBES: std::sync::Mutex<
-    Vec<(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
-> = std::sync::Mutex::new(Vec::new());
+tokio::task_local! {
+    static STORE_READ_PROBE: (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+}
 
 #[cfg(test)]
 pub(crate) struct StoreReadProbe(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
 #[cfg(test)]
 impl StoreReadProbe {
     pub(crate) fn new(path: &Path) -> Self {
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        STORE_READ_PROBES
-            .lock()
-            .unwrap()
-            .push((path.to_path_buf(), count.clone()));
-        Self(path.to_path_buf(), count)
+        Self(path.to_path_buf(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+    }
+    // Tokio restores the outer task-local scope after a nested observation.
+    pub(crate) async fn observe<F: std::future::Future>(&self, future: F) -> F::Output {
+        STORE_READ_PROBE.scope((self.0.clone(), self.1.clone()), future).await
     }
     pub(crate) fn count(&self) -> usize {
         self.1.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-#[cfg(test)]
-impl Drop for StoreReadProbe {
-    fn drop(&mut self) {
-        STORE_READ_PROBES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(path, count)| path != &self.0 || !std::sync::Arc::ptr_eq(count, &self.1));
     }
 }
 
@@ -3125,14 +3110,11 @@ impl StoreFile {
 
     fn read(&self) -> Contents {
         #[cfg(test)]
-        for (_, count) in STORE_READ_PROBES
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(path, _)| path == &self.path)
-        {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        let _ = STORE_READ_PROBE.try_with(|(path, count)| {
+            if path == &self.path {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -3424,7 +3406,13 @@ impl StoreHandle {
             let error_before = state.error();
             let ours = state.store.clone();
             let outcome = match state.file.save_deciding(&ours, change) {
-                Ok((saved, result)) => {
+                Ok((mut saved, result)) => {
+                    // The deciding callback ran against this handle's own
+                    // volatile authority. Adopt its changes only on success;
+                    // ordinary merged saves still preserve their local copy.
+                    state.store.launch_gates = std::mem::take(&mut saved.launch_gates);
+                    state.store.automatic_reply_releases =
+                        std::mem::take(&mut saved.automatic_reply_releases);
                     state.saved(saved);
                     Ok(result)
                 }

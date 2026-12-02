@@ -223,6 +223,11 @@ impl ConnectJoinClient for FakeJoin {
     }
 }
 
+type FixtureRunner = Arc<dyn Fn(
+    Arc<Core>, BoundSocket,
+    tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
+
 struct Harness {
     fake: FakeRelaycast,
     connect_fake: FakeRelaycast,
@@ -242,6 +247,7 @@ struct Harness {
     serve: bool,
     agent_led_defaults_at_start: bool,
     manual_replies: bool,
+    runner: FixtureRunner,
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
     /// A gate-only install's Cloud: its device token can be changed.
     #[allow(dead_code)]
@@ -299,11 +305,11 @@ impl Harness {
         run: F,
     ) -> Harness
     where
-        F: FnOnce(
+        F: Fn(
             Arc<Core>,
             BoundSocket,
             tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
-        ) -> Fut,
+        ) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
@@ -450,7 +456,8 @@ impl Harness {
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(config.clone(), plugins);
-        let task = tokio::spawn(run(core.clone(), bound, signals));
+        let runner: FixtureRunner = Arc::new(move |core, bound, signals| Box::pin(run(core, bound, signals)));
+        let task = tokio::spawn(runner(core.clone(), bound, signals));
         let clock = Clock::new();
         let ticking = clock.clone();
         let outbound = Outbound::with_clock(
@@ -477,6 +484,7 @@ impl Harness {
             serve,
             agent_led_defaults_at_start,
             manual_replies,
+            runner,
             task: Some(task),
             gate_cloud,
         };
@@ -601,13 +609,12 @@ impl Harness {
     }
 
     async fn restart_after(&mut self, edit_stopped_state: impl FnOnce(&Path)) {
-        assert!(
-            !self.manual_replies,
-            "manual-reply fixtures must not restart with the background runner"
-        );
         self.core.request_shutdown();
         if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            tokio::time::timeout(Duration::from_secs(15), task).await
+                .expect("old daemon must finish before editing its state")
+                .expect("old daemon task must not panic")
+                .expect("old daemon must settle its work before restart");
         }
         edit_stopped_state(&self.config.app_data_dir);
         paths::socket_directory(self.config.paths.directory()).unwrap();
@@ -634,7 +641,7 @@ impl Harness {
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(self.config.clone(), plugins);
-        self.task = Some(tokio::spawn(daemon::run(core.clone(), bound, signals)));
+        self.task = Some(tokio::spawn((self.runner)(core.clone(), bound, signals)));
         self.core = core.clone();
         let ticking = self.clock.clone();
         self.outbound = Outbound::with_clock(
@@ -653,7 +660,10 @@ impl Harness {
     async fn stop(mut self) {
         self.core.request_shutdown();
         if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            tokio::time::timeout(Duration::from_secs(15), task).await
+                .expect("daemon must finish before fixture cleanup")
+                .expect("daemon task must not panic")
+                .expect("daemon work must settle before fixture cleanup");
         }
     }
 }

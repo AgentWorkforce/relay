@@ -598,7 +598,9 @@ impl Core {
     }
 
     pub fn request_shutdown(&self) {
-        let _ = self.shutdown.send(true);
+        // A runner may not have subscribed yet. Keep the request for future
+        // receivers too; watch::Sender::send discards it when none exist.
+        self.shutdown.send_replace(true);
     }
 
     pub fn shutdown_requested(&self) -> watch::Receiver<bool> {
@@ -919,10 +921,10 @@ async fn run_with_replies(
         core.clone()
             .pump_push_signals(signals, move |agent, frame| waker.wake(agent, frame)),
     );
-    let refresher = tokio::spawn(refresh::run(core.clone()));
+    let mut refresher = Some(tokio::spawn(refresh::run(core.clone())));
     core.sync_agents().await;
-    let delivery = tokio::spawn(core.clone().delivery_loop());
-    let replies = background_replies.then(|| tokio::spawn(core.clone().reply_loop()));
+    let mut delivery = Some(tokio::spawn(core.clone().delivery_loop()));
+    let mut replies = background_replies.then(|| tokio::spawn(core.clone().reply_loop()));
     let signal_watch = tokio::spawn(stop_on_signals(core.clone(), stop_signals));
     let account = core
         .plugins
@@ -935,7 +937,7 @@ async fn run_with_replies(
     let listener = socket
         .take_listener()
         .context("the socket is already being served")?;
-    let server = tokio::spawn(server::accept_loop(
+    let mut server = tokio::spawn(server::accept_loop(
         listener,
         core.clone(),
         core.shutdown_requested(),
@@ -943,7 +945,7 @@ async fn run_with_replies(
     let relay_send = serve_relay_send(&core);
     let watchers = watchers::start(&core);
 
-    tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
+    let members = tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
     let _ = stopping.wait_for(|stop| *stop).await;
 
     if let Some(relay_send) = relay_send {
@@ -960,28 +962,61 @@ async fn run_with_replies(
     // recorded and acknowledged (or a restart would inject it again), a
     // registration is saved or removed, and an answer claimed is sent.
     let settled = async {
-        let _ = delivery.await;
-        core.deliveries_stopped().await;
-        if let Some(replies) = replies {
-            let _ = replies.await;
+        if let Some(task) = delivery.as_mut() {
+            let result = task.await;
+            delivery = None;
+            result?;
         }
+        core.deliveries_stopped().await;
+        if let Some(task) = replies.as_mut() {
+            let result = task.await;
+            replies = None;
+            result?;
+        }
+        // Refresh may be awaiting a blocking Store operation. Let that
+        // operation finish instead of detaching it on normal shutdown.
+        if let Some(task) = refresher.as_mut() {
+            let result = task.await;
+            refresher = None;
+            result?;
+        }
+        Ok::<(), tokio::task::JoinError>(())
     };
-    if tokio::time::timeout(Duration::from_secs(10), settled)
-        .await
-        .is_err()
-    {
+    let settlement = tokio::time::timeout(Duration::from_secs(10), settled).await;
+    let fully_settled = matches!(settlement, Ok(Ok(())));
+    if !fully_settled {
         core.hub.activity(
             Level::Warning,
-            "Stopped before a delivery or automatic answer settled.",
+            "Stopped before background work settled; state must not be reused yet.",
         );
+        // Handles survive timeout because the bounded future only borrows
+        // them. Stop and join wrappers; already-running blocking work or
+        // delivery pumps may remain, so this path returns an error below.
+        for task in [&mut delivery, &mut replies, &mut refresher] {
+            if let Some(task) = task.take() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
     core.stop().await;
-    refresher.abort();
     signal_watch.abort();
+    let _ = signal_watch.await;
     // Connections flush the shutdown event and close; give them a moment.
-    let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+    let server_result = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
+    let server_stopped = matches!(&server_result, Ok(Ok(())));
+    if server_result.is_err() {
+        server.abort();
+        let _ = server.await;
+    }
+    members.abort();
+    let _ = members.await;
     pump.abort();
+    let _ = pump.await;
     drop(socket);
+    if !fully_settled || !server_stopped {
+        anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
+    }
     Ok(())
 }
 
@@ -1191,6 +1226,28 @@ mod key_migration_tests {
             delivery_timing: DeliveryTiming::default(),
         };
         Core::new(config).0
+    }
+
+    #[test]
+    fn new18_shutdown_requested_before_a_runner_subscribes_remains_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let core = test_core(home.path());
+        assert_eq!(core.shutdown.receiver_count(), 0, "no daemon task has subscribed");
+        assert!(!core.stopping());
+        core.request_shutdown();
+        assert!(core.stopping(), "pre-start shutdown is retained without a receiver");
+        let later = core.shutdown_requested();
+        assert!(*later.borrow(), "a later runner starts in the stopping state");
+        drop(later);
+        core.request_shutdown();
+        assert!(*core.shutdown_requested().borrow(), "repeated requests remain retained");
+        let active_home = tempfile::tempdir().unwrap();
+        let active = test_core(active_home.path());
+        let mut receiver = active.shutdown_requested();
+        assert!(!*receiver.borrow());
+        active.request_shutdown();
+        assert!(receiver.has_changed().unwrap(), "a running subscriber is notified too");
+        assert!(*receiver.borrow_and_update());
     }
 
     fn workspace(key: &str) -> Workspace {

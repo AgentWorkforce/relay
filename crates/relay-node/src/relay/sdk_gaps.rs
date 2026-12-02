@@ -551,13 +551,7 @@ pub async fn conversation_self_id(agent: &HttpClient) -> relaycast::Result<Strin
     let data: Value = agent.get("/v1/agent", None, None).await?;
     data["id"]
         .as_str()
-        .filter(|id| {
-            !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        })
+        .filter(|id| !id.is_empty())
         .map(str::to_string)
         .ok_or_else(|| RelayError::InvalidResponse("authenticated agent without a valid id".into()))
 }

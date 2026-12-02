@@ -386,16 +386,20 @@ pub enum SendError {
     LifecyclePending,
     /// A definitively failed enroll or renew needs explicit operator recovery.
     LifecycleTerminal,
+    /// An unsigned enroll or renew may be explicitly abandoned by its operator.
+    LifecycleUnsigned,
     /// Another call is working on this actor; nothing was built.
     Busy,
     /// The actor's state could not be made durable before signing.
     Storage,
 }
 
-/// An uncertain operation and a retirement are never abandonable.
+/// A signed uncertain operation and every retirement are never abandonable.
 pub(super) fn lifecycle_error(pending: &super::enrollment::Pending) -> SendError {
     if pending.terminal && pending.operation != super::Operation::Retire {
         SendError::LifecycleTerminal
+    } else if pending.operation != super::Operation::Retire && pending.signature.is_none() {
+        SendError::LifecycleUnsigned
     } else {
         SendError::LifecyclePending
     }
@@ -1121,7 +1125,7 @@ pub(crate) mod tests {
             run(&states, &keys, "local-1", Operation::Renew, &unreachable),
             Err(EnrollError::Transport(_))
         ));
-        assert_eq!(build(), Err(SendError::LifecyclePending));
+        assert_eq!(build(), Err(SendError::LifecycleUnsigned));
         // No incarnation at all: unconfigured; channel posts are not proof operations.
         assert_eq!(
             ProtectedSend::build(&states, &keys, "local-2", "/v1/dm", &dm(), "k").map(|_| ()),

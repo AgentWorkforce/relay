@@ -639,7 +639,7 @@ async fn ordinary_unanswered_rows_do_not_each_reload_the_whole_store() {
         seed_unclaimed(&h, &agent, &format!("unanswered-{n}"));
     }
     let probe = crate::relay::store::StoreReadProbe::new(&h.core.store.path());
-    h.core.check_replies().await;
+    probe.observe(h.core.check_replies()).await;
     assert_eq!(
         h.injector.answer_reads.lock().unwrap().len(),
         50,

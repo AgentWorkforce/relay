@@ -464,6 +464,7 @@ impl GateModel {
         let key = r.header("Idempotency-Key").unwrap_or_default().to_string();
         match r.path.as_str() {
             "/v1/register" => {
+                if r.method != "POST" { return fail(405, "method_not_allowed"); }
                 // relaygate registers with the device credential only.
                 if !bearer.starts_with("sh_at_") {
                     return fail(401, "relaygate_unauthenticated");
@@ -614,6 +615,9 @@ impl GateModel {
                     drop(g);
                     hold.arrive_and_wait();
                     g = self.state.lock().unwrap();
+                }
+                if !g.valid.contains(&bearer) {
+                    return fail(401, "relaygate_unauthenticated");
                 }
                 let incarnation = r.header("Relay-Sender-Incarnation").unwrap_or_default();
                 if g.bindings.get(&bearer).map(String::as_str) != Some(incarnation) {
@@ -1089,5 +1093,93 @@ mod contract_tests {
             enroll(serde_json::json!({"operation":"renew", "expected_current_id":"si_tls_1"})),
             409
         );
+    }
+
+
+    #[test]
+    fn register_rejects_wrong_methods_without_issuing_or_consuming_hooks() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        for unavailable in [false, true] {
+            let model = GateModel::default();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listing = serde_json::json!([{"id":"pending-listing"}]);
+            {
+                let mut g = model.state.lock().unwrap();
+                g.register_down = unavailable;
+                g.valid.insert("rg_existing".into());
+                g.bindings.insert("rg_existing".into(), "si_existing".into());
+                g.conversations_after_register = Some(listing.clone());
+                g.control_down_on_register = true;
+                let hits = hits.clone();
+                g.on_register = Some(Box::new(move || { hits.fetch_add(1, Ordering::SeqCst); }));
+            }
+            let registration = |method: &str, bearer: &str| {
+                let mut r = request(method, "/v1/register", serde_json::json!({"name":"fixture"}));
+                r.headers[0].1 = format!("Bearer {bearer}");
+                r
+            };
+            for method in ["GET", "HEAD", "PUT", "DELETE"] {
+                let (status, body) = model.answer(&registration(method, "sh_at_fixture")).unwrap();
+                assert_eq!(status, 405, "{method}/unavailable={unavailable}");
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["code"], "method_not_allowed");
+                let g = model.state.lock().unwrap();
+                assert_eq!(g.registers, 0);
+                assert_eq!(g.valid.len(), 1);
+                assert!(g.valid.contains("rg_existing"));
+                assert_eq!(g.bindings.len(), 1);
+                assert_eq!(g.bindings["rg_existing"], "si_existing");
+                assert_eq!(g.conversations_after_register.as_ref(), Some(&listing));
+                assert!(g.conversations.is_none() && !g.control_down);
+                assert_eq!(g.register_down, unavailable);
+                assert_eq!(hits.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(model.answer(&registration("POST", "rg_existing")).unwrap().0, 401);
+            if unavailable {
+                assert_eq!(model.answer(&registration("POST", "sh_at_fixture")).unwrap().0, 503);
+                assert_eq!(hits.load(Ordering::SeqCst), 0);
+                model.state.lock().unwrap().register_down = false;
+            }
+            assert_eq!(model.answer(&registration("POST", "sh_at_fixture")).unwrap().0, 200);
+            let g = model.state.lock().unwrap();
+            assert_eq!(g.registers, 1);
+            assert_eq!(g.valid.len(), 2);
+            assert!(g.valid.contains("rg_codex-api_renewed_1"));
+            assert_eq!(g.conversations.as_ref(), Some(&listing));
+            assert!(g.conversations_after_register.is_none() && g.control_down);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn held_signed_send_rechecks_revoked_bearer_before_acceptance() {
+        use std::sync::{Arc, mpsc};
+        for revoke in [false, true] {
+            let (model, pair) = gate_with_signing_key();
+            let model = Arc::new(model);
+            let (post, _) = signed_gate_request(&pair, "held-original", "si_fixture", "frozen");
+            let hold = Arc::new(SendHold::default());
+            let release = hold.release_on_drop();
+            model.state.lock().unwrap().send_hold = Some(hold.clone());
+            let (sent, received) = mpsc::channel();
+            let sender = model.clone();
+            let worker = std::thread::spawn(move || { let _ = sent.send(sender.answer(&post)); });
+            // Release and join even when arrival/completion assertions fail.
+            let arrived = hold.arrived(Duration::from_secs(5));
+            if arrived && revoke {
+                let mut g = model.state.lock().unwrap();
+                assert!(g.valid.remove("rg_fixture"));
+                assert_eq!(g.bindings["rg_fixture"], "si_fixture", "binding alone cannot authorize");
+            }
+            drop(release);
+            let answer = received.recv_timeout(Duration::from_secs(5));
+            worker.join().unwrap();
+            assert!(arrived, "actual signed send reached unlocked hold");
+            let (status, _) = answer.unwrap().unwrap();
+            assert_eq!(status, if revoke { 401 } else { 201 });
+            let g = model.state.lock().unwrap();
+            assert_eq!(g.accepted.len(), usize::from(!revoke));
+            assert_eq!(g.accepted_operations.len(), usize::from(!revoke));
+            if !revoke { assert!(g.accepted.contains_key("held-original")); }
+        }
     }
 }

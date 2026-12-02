@@ -258,7 +258,12 @@ async fn sessions_list_deadline_and_other_rpcs_survive_blocked_filesystem() {
 
 #[tokio::test]
 async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
-    let names = names(|_, _| Some("repository".into()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let names = names(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some("repository".into())
+    });
     let permits = names
         .workers
         .clone()
@@ -275,6 +280,16 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
     drop(permits);
     // The abandoned lookup timed out on its own, so every slot is free again
     // without anyone polling "/abandoned".
-    assert_eq!(names.workers.available_permits(), WORKERS);
-    assert_eq!(names.get("/other").await.as_deref(), Some("repository"));
+    let free = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match names.workers.clone().try_acquire_many_owned(WORKERS as u32) {
+                Ok(permits) => break permits,
+                Err(tokio::sync::TryAcquireError::NoPermits) => tokio::task::yield_now().await,
+                Err(error) => panic!("worker semaphore unexpectedly closed: {error}"),
+            }
+        }
+    }).await.expect("abandoned lookup must release every worker slot");
+    assert_eq!(free.num_permits(), WORKERS);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "expired abandoned work never starts a resolver");
+    drop(free);
 }

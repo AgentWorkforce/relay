@@ -84,7 +84,7 @@ impl Core {
     fn settled_leavers(&self, due: Vec<String>) -> Vec<String> {
         let ended = self.spawned_seen_ended();
         let now = chrono::Utc::now();
-        let held: HashSet<String> = self.store.read(|store| {
+        let held: Result<HashSet<String>, _> = self.store.update_current(|store| {
             store
                 .registrations
                 .iter()
@@ -95,6 +95,10 @@ impl Core {
                 .map(|r| r.name.clone())
                 .collect()
         });
+        let Ok(held) = held else {
+            // Unknown current owed work cannot justify dropping a queue.
+            return Vec::new();
+        };
         due.into_iter()
             .filter(|name| !held.contains(name))
             .collect()

@@ -4751,3 +4751,270 @@ fn b609_known_conflict_survives_selective_legacy_omission_until_row_retirement()
         }
     }
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_read_probe_excludes_sibling_io_but_counts_explicit_scoped_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let ours = StoreHandle::open(path.clone(), PREFIX);
+    let other = StoreHandle::open(path.clone(), PREFIX);
+    let probe = StoreReadProbe::new(&path);
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let sibling = tokio::spawn(async move {
+        started.await.unwrap();
+        other.update_current(|s| s.registrations.push(fresh("sibling"))).unwrap();
+        done.send(()).unwrap();
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe.observe(async {
+        start.send(()).unwrap();
+        finished.await.unwrap();
+        assert_eq!(probe.count(), 0, "same-path sibling I/O is outside the measured future");
+        ours.update_current(|s| assert!(s.registrations.iter().any(|r| r.name == "sibling"))).unwrap();
+        assert_eq!(probe.count(), 1, "the scoped update reads and adopts actual sibling state");
+        ours.update_current(|_| ()).unwrap();
+        assert_eq!(probe.count(), 2, "an accidental second synchronous reload stays visible");
+    })).await.unwrap();
+    sibling.await.unwrap();
+    ours.update_current(|_| ()).unwrap();
+    assert_eq!(probe.count(), 2, "scope ends after observe returns");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_read_probe_nested_scope_restores_outer_and_filters_other_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let other_path = dir.path().join("other.json");
+    let store = StoreHandle::open(path.clone(), PREFIX);
+    let other = StoreHandle::open(other_path, PREFIX);
+    let outer = StoreReadProbe::new(&path);
+    let inner = StoreReadProbe::new(&path);
+    outer.observe(async {
+        store.update_current(|_| ()).unwrap();
+        inner.observe(async {
+            tokio::task::yield_now().await;
+            store.update_current(|_| ()).unwrap();
+            other.update_current(|_| ()).unwrap();
+        }).await;
+        assert_eq!((outer.count(), inner.count()), (1, 1), "inner is an exclusive scoped observation");
+        tokio::task::yield_now().await;
+        store.update_current(|_| ()).unwrap();
+    }).await;
+    assert_eq!((outer.count(), inner.count()), (2, 1), "outer scope is restored after inner exit");
+}
+
+// 2065: volatile-only success, ordinary-save preservation and a REAL failed write.
+#[test]
+fn new18_deciding_success_adopts_volatile_changes_but_failed_save_rolls_them_back() {
+    let dir = Dir::new();
+    let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+    let owner = fresh("new18-volatile");
+    handle.update(|s| s.add(owner.clone(), token("at_fixture"))).unwrap();
+    let gate = LaunchGate {
+        invocation_id: "new18-invocation".into(),
+        gate_url: "https://gate.fixture.invalid".into(),
+        agent_id: "new18-only-memory-actor".into(),
+        token: token("rg_new18_only_memory"),
+        gate: GateEnrolment {
+            recovery: None,
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            renew_at: "2098-01-01T00:00:00Z".into(),
+        },
+    };
+    let attempt = frozen_automatic(&owner, "new18-volatile-parent", true);
+    let seed = || {
+        handle.launch_gates(|g| { g.0.insert(owner.name.clone(), gate.clone()); });
+        handle.automatic_reply_releases(|r| r.0.push(AutomaticReplyRelease {
+            attempt: attempt.clone(), visible: true,
+            recovery: AutomaticReplyRecovery::FinishTerminal,
+        }));
+    };
+    seed();
+    // Settle ordinary first-read migration before measuring a volatile-only
+    // decision; migration itself is a real persistent change.
+    handle.update_current(|_| ()).unwrap();
+    let disk_before = fs::read(&dir.path).unwrap();
+    let called = std::sync::atomic::AtomicBool::new(false);
+    handle.update_current(|s| {
+        called.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(s.launch_gates.0.contains_key(&owner.name));
+        assert_eq!(s.automatic_reply_releases.0.len(), 1);
+        s.launch_gates.0.clear();
+        s.automatic_reply_releases.0.clear();
+    }).unwrap();
+    assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+    handle.read(|s| {
+        assert!(s.launch_gates.0.is_empty());
+        assert!(s.automatic_reply_releases.0.is_empty());
+    });
+    assert_eq!(fs::read(&dir.path).unwrap(), disk_before,
+        "volatile-only success does not rewrite persistent authority");
+
+    seed();
+    handle.update(|s| s.registrations[0].title = "ordinary persistent save".into()).unwrap();
+    handle.read(|s| {
+        assert!(s.launch_gates.0.get(&owner.name) == Some(&gate));
+        assert_eq!(s.automatic_reply_releases.0[0].attempt, attempt);
+    });
+    let before_failed_write = fs::read(&dir.path).unwrap();
+    handle.fail_writes(true);
+    let hit = std::sync::atomic::AtomicBool::new(false);
+    let failed = handle.update_current(|s| {
+        hit.store(true, std::sync::atomic::Ordering::SeqCst);
+        s.launch_gates.0.clear();
+        s.automatic_reply_releases.0.clear();
+        // Force actual persistence; a volatile-only closure may skip write.
+        s.registrations[0].title = "this must fail to persist".into();
+    });
+    handle.fail_writes(false);
+    assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(failed.is_err());
+    handle.read(|s| {
+        assert_eq!(s.registrations[0].title, "ordinary persistent save");
+        assert!(s.launch_gates.0.get(&owner.name) == Some(&gate));
+        assert_eq!(s.automatic_reply_releases.0.len(), 1);
+        assert_eq!(s.automatic_reply_releases.0[0].attempt, attempt);
+    });
+    assert_eq!(fs::read(&dir.path).unwrap(), before_failed_write);
+    handle.update_current(|s| {
+        s.launch_gates.0.clear();
+        s.automatic_reply_releases.0.clear();
+        s.registrations[0].title = "successful deciding write".into();
+    }).unwrap();
+    handle.read(|s| {
+        assert!(s.launch_gates.0.is_empty());
+        assert!(s.automatic_reply_releases.0.is_empty());
+    });
+    let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+    reopened.read(|s| {
+        assert_eq!(s.registrations[0].title, "successful deciding write");
+        assert!(s.launch_gates.0.is_empty());
+        assert!(s.automatic_reply_releases.0.is_empty());
+    });
+    let bytes = fs::read_to_string(&dir.path).unwrap();
+    assert!(!bytes.contains("rg_new18_only_memory"));
+    assert!(!bytes.contains("new18-only-memory-actor"));
+    assert!(!bytes.contains("launchGates"));
+    assert!(!bytes.contains("automaticReplyReleases"));
+}
+
+// 2057: exact owner+parent membership, phase retention and unchanged history cap.
+#[test]
+fn new18_prune_index_preserves_each_live_identity_without_deduplicating_claims() {
+    let mut a = fresh("new18-a"); a.reply_with_final_answer = Some(true);
+    let mut b = fresh("new18-b"); b.reply_with_final_answer = Some(true);
+    let mut s = Store::default();
+    s.add(a.clone(), token("at_a_fixture")); s.add(b.clone(), token("at_b_fixture"));
+    let n = REMEMBERED_REPLIES + 3;
+    let mut rows = Vec::new(); let mut attempts = Vec::new();
+    for i in 0..n {
+        let parent = format!("new18-pending-{i}");
+        rows.push(automatic_row(&a, &parent, true));
+        attempts.push(frozen_automatic(&a, &parent, i % 2 == 0));
+        rows.push(automatic_row(&a, &format!("new18-completed-{i}"), true));
+    }
+    rows.push(automatic_row(&a, "shared", true));
+    attempts.push(frozen_automatic(&a, "shared", false));
+    rows.push(automatic_row(&b, "b-live", true));
+    attempts.push(frozen_automatic(&b, "b-live", true));
+    // Same parent, different owner: A's row never keeps B's orphan evidence.
+    attempts.push(frozen_automatic(&b, "shared", false));
+    attempts.push(frozen_automatic(&a, "absent", true));
+    s.replies = Some(rows); s.automatic_reply_attempts = Some(attempts);
+    let claim = |owner: &Registration, parent: &str, key: &str, actor: Option<&str>| ReplyClaim {
+        agent_id: owner.agent_id.clone(), message_id: parent.into(), owner: key.into(),
+        journal_actor_id: actor.map(str::to_string),
+    };
+    s.reply_claims = Some(vec![
+        claim(&a, "shared", "one", Some("actor-one")),
+        claim(&a, "shared", "two", Some("actor-two")),
+        claim(&a, "shared", "legacy", None),
+        claim(&b, "b-live", "b-valid", Some("actor-b")),
+        claim(&b, "shared", "b-orphan", Some("actor-b")),
+        claim(&a, "absent", "absent", Some("actor-a")),
+    ]);
+    s.prune_replies();
+    let kept = s.automatic_reply_attempts.as_ref().unwrap();
+    assert_eq!(kept.len(), n + 2);
+    assert!(kept.iter().any(|x| x.may_have_sent));
+    assert!(kept.iter().any(|x| !x.may_have_sent));
+    assert!(!kept.iter().any(|x| x.agent_id == b.agent_id && x.message_id == "shared"));
+    assert!(!kept.iter().any(|x| x.message_id == "absent"));
+    let keys: std::collections::BTreeSet<_> = s.reply_claims.as_ref().unwrap()
+        .iter().map(|x| x.owner.as_str()).collect();
+    assert_eq!(keys, std::collections::BTreeSet::from(["one", "two", "legacy", "b-valid"]));
+    let rows = s.replies.as_ref().unwrap();
+    assert_eq!(rows.iter().filter(|x| x.message_id.starts_with("new18-completed-")).count(), REMEMBERED_REPLIES);
+    assert!(!rows.iter().any(|x| x.message_id == "new18-completed-0"));
+    assert!(!rows.iter().any(|x| x.message_id == "new18-completed-1"));
+    assert!(!rows.iter().any(|x| x.message_id == "new18-completed-2"));
+}
+
+// 2083: inputs deliberately contain duplicate rows with opposing claim bits.
+#[test]
+fn new18_reply_reconciliation_indexes_keep_first_match_and_owner_scope() {
+    let mut a = fresh("new18-index-a"); a.reply_with_final_answer = Some(true);
+    let mut b = fresh("new18-index-b"); b.reply_with_final_answer = Some(true);
+    // Explicit expected three-way semantics, rather than timing/comparison counts.
+    for (base_first, ours_first, theirs_first, expected) in [
+        (false, false, true, true),
+        (true, false, true, false),
+        (false, true, false, true),
+    ] {
+        let mut base = Store::default(); base.add(a.clone(), token("at_a")); base.add(b.clone(), token("at_b"));
+        base.replies = Some(vec![automatic_row(&a, "same", base_first), automatic_row(&a, "same", !base_first), automatic_row(&b, "same", true)]);
+        let mut ours = base.clone(); let mut theirs = base.clone();
+        for (side, first, address) in [(&mut ours, ours_first, "alice@ours"), (&mut theirs, theirs_first, "alice@theirs")] {
+            let rows = side.replies.as_mut().unwrap(); rows[0].claimed = first.then_some(true);
+            rows[1].claimed = (!first).then_some(true); rows[0].sender_address = Some(address.into());
+        }
+        assert_ne!(ours, base); assert_ne!(theirs, base);
+        let merged = Store::merged(&base, &ours, &theirs);
+        let a_row = merged.replies.as_ref().unwrap().iter().find(|x| x.agent_id == a.agent_id && x.message_id == "same").unwrap();
+        assert_eq!(a_row.claimed == Some(true), expected);
+        let b_row = merged.replies.as_ref().unwrap().iter().find(|x| x.agent_id == b.agent_id && x.message_id == "same").unwrap();
+        assert_eq!(b_row.claimed, Some(true), "same message id under B is independent");
+    }
+}
+
+// 2098: no merge path may turn invalid duplicate evidence into synthesis authority.
+#[test]
+fn new18_duplicate_intents_stay_non_authorizing_through_legacy_dedup_and_known_rekey() {
+    let mut owner = fresh("new18-intents"); owner.agent_id = "old-owner".into();
+    owner.reply_with_final_answer = Some(true);
+    let endpoint = Endpoint::Name("alice".into());
+    let mut base = Store::default(); base.add(owner.clone(), token("at_fixture"));
+    for parent in ["bad-parent", "independent-parent"] { base.record_reply_route("old-owner", parent); }
+    let bad = ReplyClaim { agent_id: "old-owner".into(), message_id: "bad-parent".into(), owner: "bad-key".into(), journal_actor_id: Some("immutable-actor".into()) };
+    let other = ReplyClaim { agent_id: "old-owner".into(), message_id: "independent-parent".into(), owner: "independent-key".into(), journal_actor_id: Some("immutable-actor".into()) };
+    base.pre_queue_intents = Some(vec![bad.clone(), bad, other]);
+    let claim = |s: &mut Store, agent: &str, parent: &str, key: &str| s.claim_socket_reply_target(agent, &endpoint, Some(parent), Some(parent), key, true, "immutable-actor");
+    assert_eq!(claim(&mut base.clone(), "old-owner", "bad-parent", "bad-key"), TargetClaim::Gone);
+    for moved in [false, true] { for full in [false, true] { for reverse in [false, true] {
+        let mut ours = base.clone();
+        let agent = if moved { "new-owner" } else { "old-owner" };
+        if moved { ours.rekey_replies("old-owner", agent); ours.registrations[0].agent_id = agent.into(); }
+        // Model the legacy writer that deduplicates only this invalid tuple.
+        let mut seen_bad = false;
+        ours.pre_queue_intents.as_mut().unwrap().retain(|x| {
+            if x.message_id != "bad-parent" { return true; }
+            if seen_bad { false } else { seen_bad = true; true }
+        });
+        let mut theirs = base.clone();
+        if full { ours.registrations[0].title = "ours unrelated edit".into(); theirs.auto_activate = Some(true); }
+        let merged = if reverse { Store::merged(&base, &theirs, &ours) } else { Store::merged(&base, &ours, &theirs) };
+        let mut reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+        assert_eq!(claim(&mut reopened, agent, "bad-parent", "bad-key"), TargetClaim::Gone,
+            "moved={moved},full={full},reverse={reverse}: duplicate-invalid operation cannot authorize");
+        assert!(!reopened.replies.iter().flatten().any(|x| x.message_id == "bad-parent"));
+        assert_eq!(claim(&mut reopened, agent, "independent-parent", "independent-key"), TargetClaim::Claimed,
+            "an unrelated valid operation is not retired with the duplicate");
+        assert_eq!(claim(&mut reopened, agent, "independent-parent", "independent-key"), TargetClaim::Owned);
+    } } }
+    // Genuine single intent remains a positive across a known owner move.
+    let mut single = base.clone(); single.pre_queue_intents.as_mut().unwrap().retain(|x| x.message_id != "bad-parent");
+    let mut moved = single.clone(); moved.rekey_replies("old-owner", "new-owner"); moved.registrations[0].agent_id = "new-owner".into();
+    let mut positive = Store::merged(&single, &moved, &single);
+    assert_eq!(claim(&mut positive, "new-owner", "independent-parent", "independent-key"), TargetClaim::Claimed);
+}
