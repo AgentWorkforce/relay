@@ -432,7 +432,7 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
 /// Tests only: keys whose pre-lock journal hint says "journaled" whatever the
 /// journal holds.
 #[cfg(test)]
-static FORCED_JOURNAL_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FORCED_JOURNAL_HINTS: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
 
 /// Tests only: the stores whose /send reached the Gate renewal-lock wait.
 #[cfg(test)]
@@ -473,8 +473,16 @@ pub(crate) struct ForcedJournalHint(String);
 #[cfg(test)]
 impl ForcedJournalHint {
     pub(crate) fn new(key: &str) -> ForcedJournalHint {
-        FORCED_JOURNAL_HINTS.lock().unwrap().push(key.to_string());
+        FORCED_JOURNAL_HINTS
+            .lock()
+            .unwrap()
+            .push((key.to_string(), 0, 0));
         ForcedJournalHint(key.to_string())
+    }
+    pub(crate) fn observations(&self) -> (usize, usize) {
+        let entries = FORCED_JOURNAL_HINTS.lock().unwrap();
+        let (_, hits, absent_peeks) = entries.iter().find(|(key, _, _)| key == &self.0).unwrap();
+        (*hits, *absent_peeks)
     }
 }
 
@@ -484,7 +492,48 @@ impl Drop for ForcedJournalHint {
         FORCED_JOURNAL_HINTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|k| k != &self.0);
+            .retain(|(key, _, _)| key != &self.0);
+    }
+}
+
+#[cfg(test)]
+static LOOKUP_PROBES: Mutex<Vec<(std::path::PathBuf, Arc<std::sync::atomic::AtomicUsize>)>> =
+    Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) struct LookupProbe(std::path::PathBuf, Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl LookupProbe {
+    pub(crate) fn new(path: &Path) -> Self {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        LOOKUP_PROBES
+            .lock()
+            .unwrap()
+            .push((path.into(), count.clone()));
+        Self(path.into(), count)
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+#[cfg(test)]
+impl Drop for LookupProbe {
+    fn drop(&mut self) {
+        LOOKUP_PROBES
+            .lock()
+            .unwrap()
+            .retain(|(path, count)| path != &self.0 || !Arc::ptr_eq(count, &self.1));
+    }
+}
+#[cfg(test)]
+fn observe_lookup(path: &Path) {
+    for (_, count) in LOOKUP_PROBES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+    {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -561,11 +610,13 @@ fn op_send_error(
     let (status, code, message) = match error {
         SendError::Unconfigured => (409, "sender_proof_unconfigured", "This agent is opted in to protected sending but has no usable enrollment, so nothing was sent."),
         SendError::LifecyclePending => (409, "sender_proof_pending", "An enrollment operation for this agent is pending, so nothing was sent."),
+        SendError::LifecycleTerminal => (409, "sender_proof_pending", "An enrollment operation failed definitively; an operator must explicitly abandon that failed enroll or renew before retrying. Nothing was sent."),
         SendError::Busy => (409, "sender_proof_busy", "Another protected send or enrollment change for this agent is running, so nothing was sent; try again."),
         SendError::Proof(_) => (400, "sender_proof_unsupported", "This message cannot be sent as a protected request, so nothing was sent."),
         SendError::Refused(_) => (409, "sender_proof_refused", "Relaycast refused the protected send."),
         SendError::OriginalUnavailable => (410, "sender_original_unavailable", "The original message is no longer available."),
-        SendError::Storage | SendError::ClaimNotSaved => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
+        SendError::Storage => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
+        SendError::ClaimNotSaved => (503, "save_failed", "The answer claim could not be saved, so nothing was sent; retry with the same Idempotency-Key."),
         SendError::AnswerTaken => ANSWERED,
         SendError::NotAccepted
         | SendError::InDoubt
@@ -652,6 +703,8 @@ impl Outbound {
             // Until the lock-held lookup says otherwise, a keyed request may
             // be the retry of an operation already sent: no promise that
             // nothing was sent.
+            #[cfg(test)]
+            observe_lookup(&core.store.path());
             let admission = hook::admit(&dir, &agent, key.as_deref())
                 .map_err(|error| plain(op_send_error(error, key.is_some())))?;
             if admission.mode == hook::Mode::Ordinary {
@@ -684,6 +737,12 @@ impl Outbound {
             // A recovery or peek never prepares a fresh operation: without a
             // lock-held journal entry, nothing may be journaled from a hint.
             if mode != Admit::New && !admission.journaled {
+                #[cfg(test)]
+                if mode == Admit::Peek {
+                    if let Some((_, _, absent_peeks)) = FORCED_JOURNAL_HINTS.lock().unwrap().iter_mut().find(|(k, _, _)| Some(k.as_str()) == key.as_deref()) {
+                        *absent_peeks += 1;
+                    }
+                }
                 return match mode {
                     Admit::Peek => Ok((None, None, false)),
                     _ => Err(plain(not_delivered())),
@@ -954,12 +1013,13 @@ impl Outbound {
         };
         // Tests only: a hint that is wrong (as after a transient lookup error).
         #[cfg(test)]
-        if FORCED_JOURNAL_HINTS
+        if let Some((_, hits, _)) = FORCED_JOURNAL_HINTS
             .lock()
             .unwrap()
-            .iter()
-            .any(|k| k == key)
+            .iter_mut()
+            .find(|(k, _, _)| k == key)
         {
+            *hits += 1;
             return true;
         }
         #[cfg(test)]
@@ -1786,6 +1846,8 @@ impl Outbound {
                     })?;
                 // One read authorizes the parent and yields its route, so a
                 // parent pruned meanwhile cannot pass unchecked (relay#2331).
+                #[cfg(test)]
+                observe_lookup(&self.core.store.path());
                 match self.core.reply_route(&registration.name, parent) {
                     Some(route) => Some((parent.to_string(), route)),
                     // The route may have been pruned while a protected reply
@@ -1890,12 +1952,11 @@ impl Outbound {
         // been accepted, so a destination refusal of this attempt must not
         // promise that nothing was sent.
         let mut retry_of_journaled = false;
-        if !recovery_only {
-            if let (Some((parent, _)), true) = (
-                &reply_to,
-                self.journaled_key(&registration, idempotency_key.as_deref())
-                    .await,
-            ) {
+        if let Some((parent, _)) = reply_to.as_ref().filter(|_| !recovery_only) {
+            if self
+                .journaled_key(&registration, idempotency_key.as_deref())
+                .await
+            {
                 let (op, _, journaled) = self
                     .admit_op_sender_renewable(
                         &registration,
@@ -2409,7 +2470,7 @@ impl Outbound {
                     // The first attempt's own claim could not be saved: it
                     // sent nothing.
                     Err(SendError::ClaimNotSaved) if !journaled && !redispatched => {
-                        return Err(op_send_error(SendError::Storage, false))
+                        return Err(op_send_error(SendError::ClaimNotSaved, false))
                     }
                     Err(error) => return Err(op_send_error(error, true)),
                 }

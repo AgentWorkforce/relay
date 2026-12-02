@@ -197,6 +197,12 @@ pub struct ActorLock {
     _file: std::fs::File,
 }
 
+/// Shared admission for ordinary sends. It cannot authorize enrollment,
+/// key changes or protected dispatch, which require `ActorLock`.
+pub struct SharedActorLock {
+    _file: std::fs::File,
+}
+
 impl SenderStates {
     pub fn new(private_dir: &Path) -> SenderStates {
         SenderStates::with_sync(private_dir, sync_dir)
@@ -212,17 +218,19 @@ impl SenderStates {
     /// Takes the actor's lock without waiting: `Busy` while another call owns it.
     pub fn lock(&self, agent: &str) -> Result<ActorLock, EnrollError> {
         self.lock_mode(agent, true)
+            .map(|file| ActorLock { _file: file })
     }
 
     /// The actor's lock, shared: ordinary (unprotected) sends hold it so an
     /// operator's opt-in or a protected operation cannot interleave with
     /// them, while ordinary sends still run side by side. `Busy` while an
     /// exclusive owner holds it.
-    pub fn lock_shared(&self, agent: &str) -> Result<ActorLock, EnrollError> {
+    pub fn lock_shared(&self, agent: &str) -> Result<SharedActorLock, EnrollError> {
         self.lock_mode(agent, false)
+            .map(|file| SharedActorLock { _file: file })
     }
 
-    fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<ActorLock, EnrollError> {
+    fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<std::fs::File, EnrollError> {
         use fs2::FileExt as _;
         let path = self.dir.join(format!("{}.lock", local_id(agent)?));
         // A lock file needs no durability, only its directory: create it
@@ -245,7 +253,7 @@ impl SenderStates {
         } else {
             file.try_lock_shared().map_err(|_| EnrollError::Busy)?;
         }
-        Ok(ActorLock { _file: file })
+        Ok(file)
     }
 
     fn path(&self, agent: &str) -> Result<PathBuf, EnrollError> {

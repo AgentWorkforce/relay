@@ -640,7 +640,7 @@ pub struct ReplyClaim {
 /// What a protected operation's claim of its fixed answer found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetClaim {
-    /// No answer to claim (none fixed, or it is gone).
+    /// No answer was fixed for this operation.
     Nothing,
     /// Claimed now, for this operation.
     Claimed,
@@ -2079,7 +2079,10 @@ impl Store {
             .find(|r| r.agent_id == agent_id && r.message_id == target)
             .map(|r| r.claimed == Some(true));
         let claimed = match (row, reply_to) {
-            (Some(true), _) => return TargetClaim::Taken,
+            // A legacy writer may retain the claimed bit while omitting its
+            // owner. That bit cannot prove this operation never sent: only
+            // its original outcome can settle the uncertainty.
+            (Some(true), _) => return TargetClaim::Gone,
             (Some(false), None) => {
                 for reply in self.replies.iter_mut().flatten() {
                     if reply.agent_id == agent_id && reply.message_id == target {
@@ -2160,11 +2163,24 @@ impl Store {
                 route.agent_id = to.into();
             }
         }
+        for intent in self.pre_queue_intents.iter_mut().flatten() {
+            if intent.agent_id == from {
+                intent.agent_id = to.into();
+            }
+        }
     }
 
     // Missing or conflicting evidence cannot distinguish an unwritten
     // answer from a forgotten winner. This also covers older journals.
     fn has_pre_queue_intent(&self, agent: &str, parent: &str, owner: &str) -> bool {
+        if !self
+            .reply_routes
+            .iter()
+            .flatten()
+            .any(|route| route.agent_id == agent && route.message_id == parent)
+        {
+            return false;
+        }
         let mut intents = self
             .pre_queue_intents
             .iter()
@@ -2179,10 +2195,9 @@ impl Store {
             intents.retain(|intent| {
                 self.reply_routes.iter().flatten().any(|route| {
                     route.agent_id == intent.agent_id && route.message_id == intent.message_id
+                }) && !self.replies.iter().flatten().any(|row| {
+                    row.agent_id == intent.agent_id && row.message_id == intent.message_id
                 })
-                    && !self.replies.iter().flatten().any(|row| {
-                        row.agent_id == intent.agent_id && row.message_id == intent.message_id
-                    })
             });
             self.pre_queue_intents = (!intents.is_empty()).then_some(intents);
         }

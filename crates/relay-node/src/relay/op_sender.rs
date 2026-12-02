@@ -371,7 +371,10 @@ pub(crate) mod test_sync {
 
     impl Drop for Unsupported {
         fn drop(&mut self) {
-            UNSUPPORTED.lock().unwrap().retain(|d| d != &self.0);
+            let mut paths = UNSUPPORTED.lock().unwrap();
+            if let Some(at) = paths.iter().position(|d| d == &self.0) {
+                paths.remove(at);
+            }
         }
     }
 
@@ -386,6 +389,18 @@ pub(crate) mod test_sync {
             .unwrap()
             .iter()
             .any(|d| dir.starts_with(d))
+    }
+
+    #[test]
+    fn overlapping_guards_with_the_same_directory_each_keep_their_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = unsupported_under(dir.path());
+        let second = unsupported_under(dir.path());
+        assert!(unsupported(dir.path()));
+        drop(first);
+        assert!(unsupported(dir.path()), "second guard still owns an entry");
+        drop(second);
+        assert!(!unsupported(dir.path()));
     }
 }
 

@@ -19,7 +19,7 @@
 //! and owner approvals are refused, and nothing ever falls back to an
 //! unsigned send.
 
-use super::enrollment::{ActorLock, EnrollError, SenderStates};
+use super::enrollment::{ActorLock, EnrollError, SenderStates, SharedActorLock};
 use super::http::{Client, Receipt, SendError};
 use super::journal::{Outbox, Prepared};
 use super::KeyStore;
@@ -59,6 +59,11 @@ pub enum Mode {
     Protected,
 }
 
+enum AdmissionLock {
+    Shared { _guard: SharedActorLock },
+    Exclusive(ActorLock),
+}
+
 /// One `/send`'s admission: its mode and the actor lock held for as long as
 /// this value lives (shared for ordinary sends, exclusive for protected).
 pub struct Admission {
@@ -72,7 +77,8 @@ pub struct Admission {
     pub answer: Option<super::journal::AnswerPlan>,
     private_dir: PathBuf,
     agent: String,
-    lock: ActorLock,
+    request_key: Option<String>,
+    lock: AdmissionLock,
 }
 
 fn lock_error(error: EnrollError) -> SendError {
@@ -103,7 +109,7 @@ pub fn admit_with_sync(
     let states = SenderStates::with_sync(private_dir, sync);
     let keys = KeyStore::with_sync(private_dir, sync);
     let outbox = Outbox::with_sync(private_dir, sync);
-    let decide = |lock: ActorLock| -> Result<Admission, SendError> {
+    let decide = |lock: AdmissionLock| -> Result<Admission, SendError> {
         // Settle everything the mode decision reads (state, journal). A
         // platform without directory sync (Unsupported) can still send
         // ordinarily, but never in protected mode, whose guarantees need it;
@@ -148,17 +154,22 @@ pub fn admit_with_sync(
             answer: None,
             private_dir: private_dir.to_path_buf(),
             agent: agent.to_string(),
+            request_key: request_key.map(str::to_string),
             lock,
         })
     };
-    let shared = decide(states.lock_shared(agent).map_err(lock_error)?)?;
+    let shared = decide(AdmissionLock::Shared {
+        _guard: states.lock_shared(agent).map_err(lock_error)?,
+    })?;
     if shared.mode == Mode::Ordinary {
         return Ok(shared);
     }
     // Protected: re-decide under the exclusive lock (nothing else can be
     // mid-operation for this actor then).
     drop(shared);
-    decide(states.lock(agent).map_err(lock_error)?)
+    decide(AdmissionLock::Exclusive(
+        states.lock(agent).map_err(lock_error)?,
+    ))
 }
 
 /// A protected operation prepared under its admission's exclusive lock:
@@ -216,6 +227,17 @@ pub fn prepare_with(
     request_key: &str,
     gate: bool,
 ) -> Result<ProtectedOp, SendError> {
+    if admission.request_key.as_deref() != Some(request_key) {
+        return Err(SendError::Proof(super::ProofError::InvalidField(
+            "request_key",
+        )));
+    }
+    let AdmissionLock::Exclusive(lock) = admission.lock else {
+        return Err(SendError::Unconfigured);
+    };
+    if admission.mode != Mode::Protected {
+        return Err(SendError::Unconfigured);
+    }
     let (path, body) = request(target, text);
     let dir = &admission.private_dir;
     let outbox = Outbox::new(dir);
@@ -226,7 +248,7 @@ pub fn prepare_with(
     if gate && !admission.journaled {
         super::check_path(&path).map_err(SendError::Proof)?;
         super::bounded(request_key, "request_key").map_err(SendError::Proof)?;
-        bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
+        bind_locked(&states, &keys, &admission.agent, &client, &lock)?;
     }
     #[cfg(test)]
     test_hold::wait_if_armed(dir);
@@ -240,7 +262,7 @@ pub fn prepare_with(
         &body,
         request_key,
         &client,
-        &admission.lock,
+        &lock,
         admission.answer.clone(),
     )?;
     // ... and only a resend by the still-current incarnation needs its
@@ -256,7 +278,7 @@ pub fn prepare_with(
             }
         )
     {
-        bind_locked(&states, &keys, &admission.agent, &client, &admission.lock)?;
+        bind_locked(&states, &keys, &admission.agent, &client, &lock)?;
     }
     let awaits_renewal = admission.journaled
         && prepared.awaits_same_family_renewal(
@@ -280,7 +302,7 @@ pub fn prepare_with(
         journaled: admission.journaled,
         awaits_renewal,
         outcome_only: false,
-        lock: admission.lock,
+        lock,
     })
 }
 
@@ -308,6 +330,7 @@ fn bind_locked(
         None if state.bound_bearer_sha256 == client.bearer_sha256() => return Ok(()),
         None => {}
         // An unfinished renewal is resumed with this bearer.
+        Some(pending) if pending.terminal => return Err(super::http::lifecycle_error(pending)),
         Some(pending) if pending.operation == Operation::Renew => {}
         Some(_) => return Err(SendError::LifecyclePending),
     }
@@ -323,14 +346,23 @@ fn bind_locked(
         // Only a durable pending operation is lifecycle work to wait for:
         // the visible state is settled first, so a pending record whose save
         // was never made durable is no such work.
-        Err(error) => Err(bind_failure(
-            &error,
-            states
+        Err(error) => {
+            let state = states
                 .settle_io()
                 .ok()
-                .and_then(|()| states.load(agent).ok())
-                .map(|state| state.pending.is_some()),
-        )),
+                .and_then(|()| states.load(agent).ok());
+            if let Some(pending) = state
+                .as_ref()
+                .and_then(|state| state.pending.as_ref())
+                .filter(|pending| pending.terminal)
+            {
+                return Err(super::http::lifecycle_error(pending));
+            }
+            Err(bind_failure(
+                &error,
+                state.map(|state| state.pending.is_some()),
+            ))
+        }
     }
 }
 
@@ -508,6 +540,13 @@ impl ProtectedOp {
     /// approval, still under this lock) and the frozen request sent, after
     /// it has been prepared and checked again.
     pub fn dispatch(self) -> Result<Receipt, SendError> {
+        if self
+            .answer_plan()
+            .is_some_and(|answer| answer.target.is_some())
+            && !self.answers_without_sending()
+        {
+            return Err(SendError::AnswerUnknown);
+        }
         self.dispatch_with(&mut || Ok(()))
     }
 
@@ -628,6 +667,88 @@ mod tests {
         let protected = admit(dir, "local-1", None).unwrap();
         assert_eq!(protected.mode, Mode::Protected);
         assert!(matches!(admit(dir, "local-1", None), Err(SendError::Busy)));
+    }
+
+    #[test]
+    fn changing_an_ordinary_admissions_mode_does_not_grant_an_exclusive_lock() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, client) = enrolled(&url);
+        states.set_approved_ref("local-1", None).unwrap();
+        let mut admission = admit(folder.path(), "local-1", Some("forged")).unwrap();
+        admission.mode = Mode::Protected;
+        let before = seen.lock().unwrap().len();
+        assert!(matches!(
+            prepare_with(admission, client, &Target::Name("w"), "hi", "forged", false),
+            Err(SendError::Unconfigured)
+        ));
+        assert_eq!(seen.lock().unwrap().len(), before);
+        assert!(!Outbox::new(folder.path())
+            .has_entry("local-1", "forged")
+            .unwrap());
+    }
+
+    #[test]
+    fn a_terminal_renewal_requires_explicit_operator_recovery() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            Arc,
+        };
+        let refuse = Arc::new(AtomicBool::new(false));
+        let armed = refuse.clone();
+        let (url, seen) = fake_engine(Box::new(move |r| {
+            if armed.load(SeqCst) && r.path == "/v1/agent/sender-incarnation/challenge" {
+                super::super::http::tests::fail(409, "sender_incarnation_stale")
+            } else {
+                enrollment_answer(r)
+            }
+        }));
+        let (folder, states, _keys, _) = enrolled(&url);
+        refuse.store(true, SeqCst);
+        let attempt = || {
+            prepare_with(
+                admit(folder.path(), "local-1", Some("terminal")).unwrap(),
+                Client::loopback_for_tests(&url, "at_changed"),
+                &Target::Name("w"),
+                "hi",
+                "terminal",
+                true,
+            )
+        };
+        assert!(matches!(attempt(), Err(SendError::LifecycleTerminal)));
+        assert!(states.load("local-1").unwrap().pending.unwrap().terminal);
+        let before = seen.lock().unwrap().len();
+        assert!(matches!(attempt(), Err(SendError::LifecycleTerminal)));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "no automatic abandon or replacement"
+        );
+        assert_eq!(
+            states.abandon_pending("local-1").unwrap(),
+            Some(super::super::Operation::Renew)
+        );
+    }
+
+    #[test]
+    fn an_admission_cannot_prepare_a_different_key() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, _, _, client) = enrolled(&url);
+        let before = seen.lock().unwrap().len();
+        assert!(matches!(
+            prepare_with(
+                admit(folder.path(), "local-1", Some("one")).unwrap(),
+                client,
+                &Target::Name("w"),
+                "hi",
+                "two",
+                false
+            ),
+            Err(SendError::Proof(_))
+        ));
+        assert_eq!(seen.lock().unwrap().len(), before);
+        assert!(!Outbox::new(folder.path())
+            .has_entry("local-1", "two")
+            .unwrap());
     }
 
     // CORE2DD-9: a bearer to bind but no runtime key (and nothing pending):
@@ -813,7 +934,7 @@ mod tests {
         // Non-numeric parent: not a proof operation.
         assert!(matches!(
             prepare_with(
-                admit(dir, "local-1", None).unwrap(),
+                admit(dir, "local-1", Some("k4")).unwrap(),
                 client,
                 &Target::Reply("abc"),
                 "x",

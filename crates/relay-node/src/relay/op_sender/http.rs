@@ -361,10 +361,21 @@ pub enum SendError {
     /// An enroll, renew or retire is pending for this actor: no protected
     /// send until it finishes.
     LifecyclePending,
+    /// A definitively failed enroll or renew needs explicit operator recovery.
+    LifecycleTerminal,
     /// Another call is working on this actor; nothing was built.
     Busy,
     /// The actor's state could not be made durable before signing.
     Storage,
+}
+
+/// An uncertain operation and a retirement are never abandonable.
+pub(super) fn lifecycle_error(pending: &super::enrollment::Pending) -> SendError {
+    if pending.terminal && pending.operation != super::Operation::Retire {
+        SendError::LifecycleTerminal
+    } else {
+        SendError::LifecyclePending
+    }
 }
 
 impl ProtectedSend {
@@ -399,8 +410,8 @@ impl ProtectedSend {
         states.settle().map_err(|_| SendError::Storage)?;
         keys.settle().map_err(|_| SendError::Storage)?;
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
-        if state.pending.is_some() {
-            return Err(SendError::LifecyclePending);
+        if let Some(pending) = &state.pending {
+            return Err(lifecycle_error(pending));
         }
         let incarnation = state.incarnation.ok_or(SendError::Unconfigured)?;
         // The operator's current approval must still name this incarnation's

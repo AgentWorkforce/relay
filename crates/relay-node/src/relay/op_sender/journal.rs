@@ -153,6 +153,9 @@ impl Prepared {
 
 /// A protected operation prepared under the actor's lock: either already
 /// answered from the journal, or durable as Pending and ready to send.
+/// Split-API callers must retain the exclusive actor guard from preparation
+/// through dispatch: this value does not own it. `Outbox::send` and
+/// `ProtectedOp` retain that guard for their whole operation.
 pub enum Prepared {
     Done(Result<Receipt, SendError>),
     Ready {
@@ -412,6 +415,14 @@ impl Outbox {
     /// Once the request may have reached the Engine, a failure to record an
     /// acceptance is reported as in doubt, never as "nothing was sent".
     pub fn dispatch(&self, prepared: Prepared, client: &Client) -> Result<Receipt, SendError> {
+        // A fixed answer requires the caller's live claim callback. This
+        // convenience API must not silently turn that requirement into a
+        // successful no-op. Cached and outcome-only recovery need no claim.
+        if matches!(&prepared, Prepared::Ready { entry, still_bound: true, .. }
+            if entry.answer.as_ref().is_some_and(|answer| answer.target.is_some()))
+        {
+            return Err(SendError::AnswerUnknown);
+        }
         self.dispatch_with(prepared, client, &mut || Ok(()))
     }
 
@@ -433,6 +444,11 @@ impl Outbox {
                 still_bound,
             } => (file, entry, frozen, still_bound),
         };
+        // Recheck the transport at dispatch too: split callers cannot move
+        // a prepared request to another origin between preparation and HTTP.
+        if entry.origin != client.origin() {
+            return Err(SendError::Unconfigured);
+        }
         let result = if still_bound {
             match before_send() {
                 Ok(()) => frozen.send(client),
@@ -565,6 +581,91 @@ mod tests {
             .filter(|r| r.path == "/v1/dm")
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn a_fixed_answer_requires_a_claim_callback_and_unknown_ownership_only_queries_outcome() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let outcome = Arc::new(AtomicUsize::new(0));
+        let mode = outcome.clone();
+        let (url, seen) = fake_engine(Box::new(move |r| {
+            match r.path.as_str() {
+            "/v1/dm" => panic!("unknown ownership must never POST"),
+            "/v1/agent/sender-incarnation/outcome" => match mode.load(SeqCst) {
+                0 => Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into())),
+                1 => None,
+                2 => Some((200, r#"{"ok":true,"data":{"status":"accepted","message_id":"77","outcome":{"id":"77"}}}"#.into())),
+                _ => fail(410, "sender_original_unavailable"),
+            },
+            _ => enrollment_answer(r),
+        }
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let prepare = |key: &str| {
+            outbox
+                .prepare_locked_with(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    key,
+                    &client,
+                    &owner,
+                    Some(AnswerPlan {
+                        target: Some("parent".into()),
+                        pre_queue: false,
+                    }),
+                )
+                .unwrap()
+        };
+        let before = seen.lock().unwrap().len();
+        assert_eq!(
+            outbox.dispatch(prepare("fixed"), &client),
+            Err(SendError::AnswerUnknown)
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "no callback means no HTTP"
+        );
+        for mode in [0, 1] {
+            outcome.store(mode, SeqCst);
+            assert_eq!(
+                outbox.dispatch_with(prepare("fixed"), &client, &mut || Err(
+                    SendError::AnswerUnknown
+                )),
+                Err(SendError::InDoubt)
+            );
+            assert!(
+                matches!(prepare("fixed"), Prepared::Ready { .. }),
+                "uncertainty stays pending"
+            );
+        }
+        outcome.store(2, SeqCst);
+        assert_eq!(
+            outbox
+                .dispatch_with(prepare("fixed"), &client, &mut || Err(
+                    SendError::AnswerUnknown
+                ))
+                .unwrap()
+                .message_id,
+            "77"
+        );
+        assert!(matches!(prepare("fixed"), Prepared::Done(Ok(_))));
+        outcome.store(3, SeqCst);
+        assert_eq!(
+            outbox.dispatch_with(prepare("deleted"), &client, &mut || Err(
+                SendError::AnswerUnknown
+            )),
+            Err(SendError::OriginalUnavailable)
+        );
+        assert!(matches!(
+            prepare("deleted"),
+            Prepared::Done(Err(SendError::OriginalUnavailable))
+        ));
     }
 
     #[test]
@@ -743,6 +844,26 @@ mod tests {
         let (other_url, other_seen, _c) = engine(Arc::default(), true);
         let other = Client::loopback_for_tests(&other_url, "at_test");
         assert_ne!(other.origin(), client.origin());
+        let owner = states.lock("local-1").unwrap();
+        let prepared = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "op-7",
+                &client,
+                &owner,
+            )
+            .unwrap();
+        assert_eq!(
+            outbox.dispatch_with(prepared, &other, &mut || panic!(
+                "origin checked before claim"
+            )),
+            Err(SendError::Unconfigured)
+        );
+        std::mem::drop(owner);
         assert_eq!(
             outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-7", &other),
             Err(SendError::Unconfigured)

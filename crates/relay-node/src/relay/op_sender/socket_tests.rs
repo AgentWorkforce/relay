@@ -591,14 +591,24 @@ async fn a_protected_reply_uses_authenticated_self_in_the_conversation_id_domain
         seen.lock()
             .unwrap()
             .iter()
-            .filter(|r| !(r.method == "GET" && r.path.split('?').next() == Some("/v1/deliveries")))
+            .filter(|r| {
+                let path = r.path.split('?').next().unwrap_or("");
+                !(r.method == "GET" && path == "/v1/deliveries"
+                    || r.method == "POST" && path == "/v1/agents/heartbeat")
+            })
             .cloned()
             .collect::<Vec<_>>()
     };
     let count = non_poll_requests().len();
     assert_eq!(
-        socket_send(&h, body, "authenticated-self").await.unwrap()["message_id"],
-        sent["message_id"]
+        sent["reply"]["recipient_checked"], true,
+        "fresh reply validation"
+    );
+    let cached = socket_send(&h, body, "authenticated-self").await.unwrap();
+    assert_eq!(cached["message_id"], sent["message_id"]);
+    assert!(
+        cached.get("reply").is_none(),
+        "documented recovery variant does not invent a current validation"
     );
     let after = non_poll_requests();
     assert_eq!(
@@ -2083,6 +2093,9 @@ async fn a_journaled_reply_whose_parent_was_pruned_recovers_its_original() {
             for reply in s.replies.iter_mut().flatten() {
                 reply.claimed = None;
             }
+            if let Some(claims) = s.reply_claims.as_mut() {
+                claims.retain(|c| !(c.agent_id == agent && c.message_id == "888"));
+            }
         })
         .unwrap();
     let claimed = || {
@@ -2319,7 +2332,7 @@ async fn check_changed_destination(thread: bool) {
             .update(|s| record_route(s, &agent_id, "889", "mention", "ch_general"))
             .unwrap();
     }
-    shared.store(true, SeqCst);
+    shared.store(!thread, SeqCst);
     outcome.store(true, SeqCst);
     seed_unclaimed(&h, &agent_id, "889");
     let (sends, claimed) = (
@@ -2530,21 +2543,45 @@ async fn a_reply_awaiting_its_own_renewal_resumes_after_control_recovers() {
 // refused as before.
 #[tokio::test]
 async fn a_wrong_journal_hint_never_journals_a_fresh_operation() {
-    let (h, _, private, seen, _fake) =
-        opted_in_over_https(false, Box::new(support::op_sender_tls::enrollment)).await;
-    let _hint = crate::relay::outbound::ForcedJournalHint::new("phantom");
-    let refused = socket_send(
-        &h,
-        json!({"to": "alice", "text": "x", "reply_to": "999"}),
-        "phantom",
+    let (h, agent, private, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| {
+            if r.path == "/v1/messages/999/replies" {
+                support::op_sender_tls::ok(
+                    json!({"id":"500000000000000090","message":{"id":"500000000000000090"}}),
+                )
+            } else {
+                support::op_sender_tls::enrollment(r)
+            }
+        }),
     )
     .await;
-    assert_eq!(code(refused), (403, "reply_target_not_allowed".into()));
-    let journaled = std::fs::read_dir(private.join("op-sender-outbox"))
-        .map(|dir| dir.count())
-        .unwrap_or(0);
-    assert_eq!(journaled, 0, "nothing journaled");
-    assert!(requests(&seen, "/v1/messages/999/replies", None).is_empty());
+    h.core
+        .store
+        .update(|s| record_private_dm_route(s, &agent, "999"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "999");
+    let hint = crate::relay::outbound::ForcedJournalHint::new("phantom");
+    let sent = socket_send(
+        &h,
+        json!({"to":"alice","text":"x","reply_to":"999"}),
+        "phantom",
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000090");
+    assert_eq!(hint.observations(), (1, 1), "the retained route reached the stale hint and a lock-held absent Peek before normal fresh admission");
+    assert_eq!(
+        std::fs::read_dir(private.join("op-sender-outbox"))
+            .unwrap()
+            .count(),
+        1,
+        "only the normal fresh admission journaled"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/999/replies", Some("phantom")).len(),
+        1
+    );
     h.stop().await;
 }
 
@@ -2850,7 +2887,8 @@ fn op_events(events: &[Value]) -> Vec<Value> {
 
 /// Independent queue polling and settlement may continue while a cached
 /// operation answers. Identity, participant, enrollment and send requests
-/// remain observed; only the queue's read and exact delivery ACK are excluded.
+/// remain observed; only independent queue reads, exact delivery ACKs and
+/// agent heartbeats are excluded.
 fn foreground_events(events: &[Value]) -> usize {
     events
         .iter()
@@ -2862,7 +2900,8 @@ fn foreground_events(events: &[Value]) -> usize {
                     .strip_prefix("/v1/deliveries/")
                     .and_then(|p| p.strip_suffix("/ack"))
                     .is_some_and(|id| !id.is_empty() && !id.contains('/'));
-            !queue_read && !delivery_ack
+            let heartbeat = e["method"] == "POST" && path == "/v1/agents/heartbeat";
+            !queue_read && !delivery_ack && !heartbeat
         })
         .count()
 }
@@ -2883,13 +2922,13 @@ fn validate_committed_sends(state: &Value) -> Result<(), &'static str> {
         observed_keys.insert(key);
         let status = event["status"].as_u64().ok_or("send without status")?;
         if (200..300).contains(&status) {
-            let id = event["message_id"]
-                .as_str()
+            let id = id_of(&event["message_id"])
                 .filter(|id| !id.is_empty())
                 .ok_or("success without message id")?;
-            if successful.insert(key, id).is_some() {
-                return Err("duplicate successful operation key");
+            if successful.get(key).is_some_and(|previous| previous != &id) {
+                return Err("one operation returned different message ids");
             }
+            successful.insert(key, id);
         }
     }
     let claims = state["committed"]["claims"]
@@ -2910,8 +2949,7 @@ fn validate_committed_sends(state: &Value) -> Result<(), &'static str> {
             return Err("multiple messages for one claim");
         }
         if let Some(id) = ids.first() {
-            let id = id
-                .as_str()
+            let id = id_of(id)
                 .filter(|id| !id.is_empty())
                 .ok_or("invalid committed message id")?;
             committed.insert(key, id);
@@ -2923,7 +2961,7 @@ fn validate_committed_sends(state: &Value) -> Result<(), &'static str> {
     if committed != successful {
         return Err("committed claims do not match successful key and message id map");
     }
-    let expected: BTreeSet<_> = successful.values().copied().collect();
+    let expected: BTreeSet<_> = successful.values().cloned().collect();
     if expected.len() != successful.len() {
         return Err("one message belongs to multiple operations");
     }
@@ -2932,7 +2970,9 @@ fn validate_committed_sends(state: &Value) -> Result<(), &'static str> {
         .ok_or("missing committed sender rows")?;
     let mut actual = BTreeSet::new();
     for row in rows {
-        let id = row.as_str().ok_or("invalid sender message id")?;
+        let id = id_of(row)
+            .filter(|id| !id.is_empty())
+            .ok_or("invalid sender message id")?;
         if !actual.insert(id) {
             return Err("duplicate sender row");
         }
@@ -3033,7 +3073,34 @@ fn accepted(events: &[&Value]) -> usize {
                 .as_u64()
                 .is_some_and(|s| (200..300).contains(&s))
         })
-        .count()
+        .map(|e| {
+            id_of(&e["message_id"])
+                .filter(|id| !id.is_empty())
+                .expect("successful sends have message ids")
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+#[test]
+fn committed_send_audit_normalizes_ids_and_deduplicates_exact_successful_retries() {
+    let mut state = committed_audit_fixture();
+    state["events"][0]["message_id"] = json!(42);
+    state["committed"]["claims"][0]["message_ids"][0] = json!("42");
+    state["committed"]["sender_message_ids"][0] = json!(42);
+    let mut retry = state["events"][0].clone();
+    retry["message_id"] = json!("42");
+    state["events"].as_array_mut().unwrap().push(retry);
+    assert_eq!(validate_committed_sends(&state), Ok(()));
+    assert_eq!(
+        accepted(&sends_for(state["events"].as_array().unwrap(), "dm")),
+        1
+    );
+    state["events"][3]["message_id"] = json!(43);
+    assert_eq!(
+        validate_committed_sends(&state),
+        Err("one operation returned different message ids")
+    );
 }
 
 /// Core (this successor) through the actual session socket against the
@@ -3235,6 +3302,9 @@ async fn actual_gate_engine_external_bridge() {
                         .map(|c| format!("dmch_{}", c.strip_prefix("dm_").unwrap_or(c))),
                     ..Default::default()
                 });
+                if let Some(claims) = st.reply_claims.as_mut() {
+                    claims.retain(|c| !(c.agent_id == agent && c.message_id == parent));
+                }
                 let replies = st.replies.get_or_insert_with(Vec::new);
                 replies.retain(|x| x.message_id != parent);
                 replies.push(Reply {
@@ -3273,6 +3343,11 @@ async fn actual_gate_engine_external_bridge() {
         assert_eq!(replies[0]["qualified"], true);
         // Receipt identity: one present id from the accepted event, the
         // receipt and its replay.
+        assert_eq!(
+            claim(),
+            Some(true),
+            "the fresh reply claimed its automatic answer"
+        );
         let event_id = id_of(&replies[0]["message_id"]).expect("the accepted event's id");
         let receipt_id = id_of(&replied["message_id"]).expect("the receipt's id");
         assert_eq!(receipt_id, event_id);
@@ -3462,9 +3537,24 @@ async fn actual_gate_engine_external_bridge() {
         "no request at the original origin"
     );
     assert_eq!(
-        replacement.seen.lock().unwrap().len(),
+        replacement
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                let path = r.path.split('?').next().unwrap_or("");
+                !(r.method == "GET" && path == "/v1/deliveries"
+                    || r.method == "POST" && path == "/v1/agents/heartbeat"
+                    || r.method == "POST"
+                        && path
+                            .strip_prefix("/v1/deliveries/")
+                            .and_then(|p| p.strip_suffix("/ack"))
+                            .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+            })
+            .count(),
         0,
-        "no request at all at the replacement origin"
+        "no identity, enrollment, lookup or operation request at the replacement origin"
     );
     set_origin(m.origin.clone());
     control
@@ -3991,12 +4081,27 @@ async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
     // Still unknown: the 404 is no refusal of the original.
     let outcomes = || requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
     let asked = outcomes();
+    let retry_start = seen.lock().unwrap().len();
     assert_eq!(
         code(socket_send(&h, body.clone(), "proxied").await),
         (504, "send_in_doubt".into())
     );
     assert_eq!(posts.load(SeqCst), 2, "the retry reached the proxy's 404");
     assert!(outcomes() > asked, "and then asked the outcome");
+    {
+        let seen = seen.lock().unwrap();
+        let retry = &seen[retry_start..];
+        let posted = retry
+            .iter()
+            .position(|r| r.path == "/v1/dm")
+            .expect("retry POST");
+        assert!(
+            retry[posted + 1..]
+                .iter()
+                .any(|r| r.path == "/v1/agent/sender-incarnation/outcome"),
+            "outcome after this retry's proxy response"
+        );
+    }
     outcome.store(true, SeqCst);
     let recovered = socket_send(&h, body, "proxied").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000071");
@@ -4122,10 +4227,12 @@ async fn a_claim_that_cannot_be_made_durable_sends_nothing() {
     let body = json!({"to": "alice", "text": "durable"});
     let dms = || requests(&seen, "/v1/dm", Some("durable")).len();
     claim_save_failures::arm_settle(&store, true);
+    let unsaved = socket_send(&h, body.clone(), "durable").await.unwrap_err();
     assert_eq!(
-        code(socket_send(&h, body.clone(), "durable").await),
-        (503, "save_failed".into())
+        (unsaved.status, unsaved.code.as_str()),
+        (503, "save_failed")
     );
+    assert!(unsaved.message.contains("same Idempotency-Key"));
     assert_eq!(dms(), 0, "nothing sent on an unsettled claim");
     assert_eq!(
         code(socket_send(&h, body.clone(), "durable").await),
@@ -4142,7 +4249,8 @@ async fn a_claim_that_cannot_be_made_durable_sends_nothing() {
 
 // COREB212-3: the answer an operation fixed is claimed by the automatic
 // reply before the operation's send: that answer was given, so the
-// operation sends nothing (409). The operation's own earlier claim, by
+// operation sends nothing; its ownerless claimed bit stays uncertain (504).
+// The operation's own earlier claim, by
 // contrast, lets its retry send.
 #[tokio::test]
 async fn an_answer_the_automatic_reply_took_is_never_answered_twice() {
@@ -4200,7 +4308,7 @@ async fn an_answer_the_automatic_reply_took_is_never_answered_twice() {
         .unwrap();
     assert_eq!(
         code(socket_send(&h, body, "taken").await),
-        (409, "reply_already_answered".into())
+        (504, "send_in_doubt".into())
     );
     assert!(requests(&seen, "/v1/messages/897/replies", None).is_empty());
     // Its own claim: a DM claims 4202, its answer is lost (in doubt), and
@@ -4214,6 +4322,55 @@ async fn an_answer_the_automatic_reply_took_is_never_answered_twice() {
     assert_eq!(claim_of(&h, "4202"), Some(true));
     let sent = socket_send(&h, dm, "own").await.unwrap();
     assert_eq!(sent["message_id"], "500000000000000074");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_lost_reply_with_legacy_owner_omission_recovers_without_a_second_send() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    h.core
+        .store
+        .update(|s| record_private_dm_route(s, &agent, "899"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "899");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("legacy-owner".into());
+        g.outcome_down = true;
+    }
+    let body = json!({"to":"alice","text":"legacy recovery","reply_to":"899"});
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "legacy-owner").await),
+        (504, "send_in_doubt".into())
+    );
+    assert_eq!(claim_of(&h, "899"), Some(true));
+    let original = model
+        .state
+        .lock()
+        .unwrap()
+        .accepted
+        .get("legacy-owner")
+        .cloned()
+        .unwrap();
+    // Simulate a legacy/mixed writer retaining the claimed row but omitting
+    // the optional ownership field, then read the saved current store.
+    h.core
+        .store
+        .update(|s| {
+            s.reply_claims = None;
+        })
+        .unwrap();
+    let reopened = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+    assert!(reopened.read(|s| s.reply_claims.is_none()));
+    model.state.lock().unwrap().outcome_down = false;
+    let before = requests(&seen, "/v1/messages/899/replies", Some("legacy-owner")).len();
+    let sent = socket_send(&h, body, "legacy-owner").await.unwrap();
+    assert_eq!(sent["message_id"], original.as_str());
+    assert_eq!(
+        requests(&seen, "/v1/messages/899/replies", Some("legacy-owner")).len(),
+        before,
+        "outcome only, no second POST"
+    );
     h.stop().await;
 }
 
@@ -4271,10 +4428,17 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
         (503, "save_failed".into())
     );
     claim_save_failures::arm(&store, false);
-    // The automatic reply gives 4301.
+    // Another protected operation owns 4301.
     h.core
         .store
         .update(|s| {
+            s.reply_claims
+                .get_or_insert_with(Vec::new)
+                .push(crate::relay::store::ReplyClaim {
+                    agent_id: agent_id.clone(),
+                    message_id: "4301".into(),
+                    owner: "other-producer".into(),
+                });
             for r in s.replies.iter_mut().flatten() {
                 if r.message_id == "4301" {
                     r.claimed = Some(true);
@@ -4369,6 +4533,13 @@ async fn a_claim_is_decided_against_the_store_on_disk_not_a_stale_copy() {
     let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
     other
         .update(|s| {
+            s.reply_claims
+                .get_or_insert_with(Vec::new)
+                .push(crate::relay::store::ReplyClaim {
+                    agent_id: agent_id.clone(),
+                    message_id: "4401".into(),
+                    owner: "other-producer".into(),
+                });
             for r in s.replies.iter_mut().flatten() {
                 if r.message_id == "4401" {
                     r.claimed = Some(true);
@@ -4968,18 +5139,27 @@ async fn a_missing_parent_request_is_charged_before_any_lookup() {
         opted_in_over_https(false, Box::new(support::op_sender_tls::enrollment)).await;
     let missing = json!({"to": "alice", "text": "x", "reply_to": "999"});
     // The fixture's own warm-up spent nothing on this socket session.
-    let mut refused = 0;
+    let lookups = crate::relay::outbound::LookupProbe::new(&h.core.store.path());
     for n in 0..crate::relay::outbound::RATE_LIMIT {
-        match code(socket_send(&h, missing.clone(), &format!("missing-{n}")).await) {
-            (403, c) if c == "reply_target_not_allowed" => refused += 1,
-            (429, _) => break,
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            code(socket_send(&h, missing.clone(), &format!("missing-{n}")).await),
+            (403, "reply_target_not_allowed".into()),
+            "budget slot {n}"
+        );
     }
-    assert!(refused > 0 && refused <= crate::relay::outbound::RATE_LIMIT);
+    let before = lookups.count();
+    assert!(
+        before > 0,
+        "the permitted requests actually reached lookups"
+    );
     assert_eq!(
         code(socket_send(&h, missing, "missing-last").await),
         (429, "rate_limited".into())
+    );
+    assert_eq!(
+        lookups.count(),
+        before,
+        "429 precedes route and journal admission lookups"
     );
     h.stop().await;
 }

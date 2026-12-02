@@ -886,8 +886,77 @@ fn pre_queue_synthesis_requires_one_live_intent_for_the_exact_operation() {
     store.pre_queue_intents = Some(vec![intent("key"), intent("different")]);
     assert_eq!(claim(&mut store), TargetClaim::Gone);
     store.pre_queue_intents = Some(vec![intent("key")]);
+    assert_eq!(
+        claim(&mut store),
+        TargetClaim::Gone,
+        "an orphan intent is not eligibility"
+    );
+    store.reply_routes = Some(vec![ReplyRoute {
+        agent_id: id.clone(),
+        message_id: "parent".into(),
+        ..ReplyRoute::default()
+    }]);
     assert_eq!(claim(&mut store), TargetClaim::Claimed);
     assert_eq!(claim(&mut store), TargetClaim::Owned);
+}
+
+#[test]
+fn legacy_owner_omission_is_unknown_after_merge_and_reopen_and_never_restores_a_stale_owner() {
+    let mut base = Store::default();
+    base.replies = Some(vec![Reply {
+        agent_id: "a".into(),
+        message_id: "m".into(),
+        destination: Destination::thread("m"),
+        claimed: Some(true),
+        sender_name: Some("alice".into()),
+        sender_address: None,
+        channel_id: None,
+        routing_version: Some(1),
+    }]);
+    base.reply_claims = Some(vec![ReplyClaim {
+        agent_id: "a".into(),
+        message_id: "m".into(),
+        owner: "original".into(),
+    }]);
+    let endpoint = Endpoint::Name("alice".into());
+    assert_eq!(
+        base.clone()
+            .claim_socket_reply_target("a", &endpoint, None, Some("m"), "original", false),
+        TargetClaim::Owned
+    );
+    assert_eq!(
+        base.clone()
+            .claim_socket_reply_target("a", &endpoint, None, Some("m"), "foreign", false),
+        TargetClaim::Taken
+    );
+    let mut legacy = base.clone();
+    legacy.reply_claims = None;
+    for merged in [
+        Store::merged(&base, &base, &legacy),
+        Store::merged(&base, &legacy, &base),
+    ] {
+        let mut reopened = Store::decode(&merged.encode(), PREFIX).unwrap().store;
+        assert_eq!(
+            reopened.claim_socket_reply_target("a", &endpoint, None, Some("m"), "original", false),
+            TargetClaim::Gone
+        );
+        assert!(
+            reopened.reply_claims.is_none(),
+            "no historical owner resurrection"
+        );
+    }
+    // Prune and reinsert the same parent: absence is also an intentional
+    // deletion, so a stale unchanged writer cannot restore its old owner.
+    let mut reinserted = base.clone();
+    reinserted.replies = None;
+    reinserted.prune_replies();
+    reinserted.replies = base.replies.clone();
+    let mut merged = Store::merged(&base, &base, &reinserted);
+    assert!(merged.reply_claims.is_none());
+    assert_eq!(
+        merged.claim_socket_reply_target("a", &endpoint, None, Some("m"), "original", false),
+        TargetClaim::Gone
+    );
 }
 
 // testRepliesArePrunedToLiveAgentsAndABoundedHistory.
@@ -1047,6 +1116,12 @@ fn the_old_name_claims_answers_the_rename_moved() {
     let mut store = Store::default();
     store.add(old.clone(), token("at_live_old"));
     store.record_reply_opportunity(&delivery("m1", "dm"), &old, true, PREFIX);
+    store.record_reply_opportunity(&delivery("m2", "dm"), &old, true, PREFIX);
+    store.pre_queue_intents = Some(vec![ReplyClaim {
+        agent_id: "a-old".into(),
+        message_id: "m2".into(),
+        owner: "rename-key".into(),
+    }]);
     let renamed = old.renamed("new", "a-new");
     store.remove("old");
     store.add(renamed, token("at_live_new"));
@@ -1056,6 +1131,29 @@ fn the_old_name_claims_answers_the_rename_moved() {
     assert_eq!(owner, "a-new");
     assert!(store.reply_routes_for(&owner).contains("m1"));
     assert!(store.claim_socket_reply(&owner, &Endpoint::Name("alice".into()), Some("m1")));
+    let mut reopened = Store::decode(&store.encode(), PREFIX).unwrap().store;
+    assert_eq!(
+        reopened.claim_socket_reply_target(
+            &owner,
+            &Endpoint::Name("alice".into()),
+            Some("m2"),
+            Some("m2"),
+            "rename-key",
+            true,
+        ),
+        TargetClaim::Claimed
+    );
+    assert_eq!(
+        reopened.claim_socket_reply_target(
+            "a-old",
+            &Endpoint::Name("alice".into()),
+            Some("m2"),
+            Some("m2"),
+            "rename-key",
+            true,
+        ),
+        TargetClaim::Gone
+    );
 }
 
 // testRepeatedPlainSendsDoNotClaimOlderTurns.

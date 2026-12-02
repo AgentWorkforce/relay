@@ -1097,7 +1097,7 @@ upstream request and is deleted once the SDK has it.
 | `GET /v1/agents?status=`                                            | `rk_` | `RelayCast::list_agents` — **gap**: `Agent` has no `address` (`sdk_gaps::list_agents`)                                                                                                                                                                                             |
 | `GET /v1/agents/{name}`                                             | `rk_` | `RelayCast::get_agent` — **gap**: `Agent` has no `address` (`sdk_gaps::get_agent`)                                                                                                                                                                                                 |
 | `POST /v1/agents/heartbeat`                                         | `at_` | `AgentClient::heartbeat`                                                                                                                                                                                                                                                           |
-| `GET /v1/agent`                                                     | `at_` | `AgentClient::me`                                                                                                                                                                                                                                                                  |
+| `GET /v1/agent`                                                     | `at_` | `AgentClient::me`; authenticated conversation-domain id (`at_` / `rg_`) via `sdk_gaps::conversation_self_id` stays separate from a Gate registration's local id                                                                                                                                                                                                                                                                  |
 | `GET /v1/workspace`                                                 | `rk_` | `RelayCast::workspace_info` — **gap**: `Workspace` requires `api_key_hash`, which the server no longer sends (`sdk_gaps::workspace_identity`)                                                                                                                                      |
 | `POST /v1/agent/node-token`                                         | `at_` | **gap**: no public method (`sdk_gaps::mint_node_token`, over the SDK's `HttpClient`)                                                                                                                                                                                               |
 | `WS /v1/node/ws`                                                    | `nt_` | **gap**: `WsClient` acks every `deliver` on the socket (terminal, before injection), omits `machine_id` from `node.register`, heartbeats every 30 s instead of 15 s, signals `Open` before the registration reply, and cannot send `origin_surface` (`sdk_gaps::open_node_socket`) |
@@ -1113,7 +1113,6 @@ upstream request and is deleted once the SDK has it.
 | `POST /v1/integrations/relayfile/inbound-target`                    | `rk_` | **gap**: no method (`sdk_gaps::relayfile_inbound_target`)                                                                                                                                                                                                                          |
 | `POST /v1/dm`                                                       | `at_` | `AgentClient::dm` for a name — **gap**: `SendDmRequest` has no `address` (exact `agent@machine` endpoint) (`sdk_gaps::dm_address`)                                                                                                                                                 |
 | `POST /v1/messages/{id}/replies`                                    | `at_` | `AgentClient::reply`                                                                                                                                                                                                                                                               |
-| `GET /v1/agent`                                                    | `at_` / `rg_` | SDK `HttpClient`, reading only the authenticated conversation-domain id (`sdk_gaps::conversation_self_id`); a Gate registration's local id stays separate |
 | `GET /v1/dm/conversations`                                          | `at_` | `AgentClient::dm_conversations` — **gap**: participants are flattened to names, losing the immutable `agent_id` exact-address proof needs (`sdk_gaps::dm_conversations`)                                                                                                           |
 | `GET /v1/dm/{id}/messages`                                          | `at_` | `AgentClient::dm_messages` — **gap**: `MessageWithMeta` has no `agent_address` or `thread_id` (`sdk_gaps::dm_messages`)                                                                                                                                                            |
 | `GET /v1/messages/{id}`                                             | `at_` | `AgentClient::message` — same gap (`sdk_gaps::message`); also the kept-message re-check (see **Kept messages**)
@@ -1758,6 +1757,17 @@ message. An unconfirmed webhook is journaled and deleted immediately; events
 received during setup stay queued until its result is committed. Pending, failed or
 rejected filtered subscriptions cannot authorize delivery on the shared event
 channel.
+
+### Protected reply recovery responses
+
+A newly sent reply includes `reply` metadata describing the parent and the
+recipient check performed for that send. Recovery of a protected operation
+from its durable receipt or canonical outcome returns the original message
+ID and available Engine receipt fields. It omits `reply`: recovery performs
+no current parent or recipient check, and older journal entries do not retain
+the original validation metadata. Clients must accept this recovery variant
+and must not interpret the omitted field as a new recipient validation.
+The same `Idempotency-Key` identifies the original operation throughout.
 
 ### Sender delivery snapshots
 
