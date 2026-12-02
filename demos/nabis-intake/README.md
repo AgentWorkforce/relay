@@ -67,11 +67,11 @@ The Node 22.14 replay on 2026-12-02 UTC produced the following local Relay recor
 
 | Handoff                  | Message ID           | Recipient delivery ID    | State |
 | ------------------------ | -------------------- | ------------------------ | ----- |
-| Router → researcher      | `253776979602014208` | `del_253776979602014209` | read  |
-| Researcher → CRM drafter | `253776979996278784` | `del_253776979996278785` | read  |
-| CRM drafter → reviewer   | `253776980411514880` | `del_253776980411514881` | read  |
-| Reviewer → router        | `253776980625424384` | `del_253776980625424385` | read  |
+| Router → researcher      | `253778037417697280` | `del_253778037417697281` | read  |
+| Researcher → CRM drafter | `253778037715492864` | `del_253778037715492865` | read  |
+| CRM drafter → reviewer   | `253778037887459328` | `del_253778037887459329` | read  |
+| Reviewer → router        | `253778038092980224` | `del_253778038092980225` | read  |
 
-Both viewers read post `253776980809973760`. Relay returned thread replies `253776981032271872` from `uc2-presenter` and `253776980973551616` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
+Both viewers read post `253778038332055552`. Relay returned thread replies `253778038558547968` from `uc2-presenter` and `253778038449496064` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
 
-All four fixture tests passed. A separate test fed a synthetic Relayfile Slack record to `--slack-record` and got four acknowledged handoffs and shared post `253776938694250496`. Live Slack delivery awaits an approved test channel and provider receipt.
+All four fixture tests passed. A separate test fed a synthetic Relayfile Slack record to `--slack-record` and got four acknowledged handoffs and shared post `253778039472390144`. Live Slack delivery awaits an approved test channel and provider receipt.

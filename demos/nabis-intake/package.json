@@ -6,7 +6,13 @@
     "node": ">=22.14.0"
   },
   "dependencies": {
-    "@hono/node-server": "1.19.19",
+    "@hono/node-server": "2.1.11",
     "@relaycast/engine": "12.16.0"
+  },
+  "overrides": {
+    "@relaycast/engine": {
+      "@hono/node-server": "$@hono/node-server",
+      "undici": "7.30.2"
+    }
   }
 }
