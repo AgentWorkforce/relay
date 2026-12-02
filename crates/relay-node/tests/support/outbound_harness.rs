@@ -241,6 +241,7 @@ struct Harness {
     config: Config,
     serve: bool,
     agent_led_defaults_at_start: bool,
+    manual_replies: bool,
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
     /// A gate-only install's Cloud: its device token can be changed.
     #[allow(dead_code)]
@@ -278,6 +279,33 @@ impl Harness {
         opt_out: bool,
         gate: bool,
     ) -> Harness {
+        Self::start_inner_using(
+            serve,
+            agent_led_defaults_at_start,
+            opt_out,
+            gate,
+            false,
+            daemon::run,
+        )
+        .await
+    }
+
+    async fn start_inner_using<F, Fut>(
+        serve: bool,
+        agent_led_defaults_at_start: bool,
+        opt_out: bool,
+        gate: bool,
+        manual_replies: bool,
+        run: F,
+    ) -> Harness
+    where
+        F: FnOnce(
+            Arc<Core>,
+            BoundSocket,
+            tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let connect_fake = FakeRelaycast::start(Behaviour::default()).await;
         let connect_guest = connect_fake.seed_agent("connect-guest", "agent", json!({}));
@@ -422,7 +450,7 @@ impl Harness {
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(config.clone(), plugins);
-        let task = tokio::spawn(daemon::run(core.clone(), bound, signals));
+        let task = tokio::spawn(run(core.clone(), bound, signals));
         let clock = Clock::new();
         let ticking = clock.clone();
         let outbound = Outbound::with_clock(
@@ -448,6 +476,7 @@ impl Harness {
             config,
             serve,
             agent_led_defaults_at_start,
+            manual_replies,
             task: Some(task),
             gate_cloud,
         };
@@ -572,6 +601,10 @@ impl Harness {
     }
 
     async fn restart_after(&mut self, edit_stopped_state: impl FnOnce(&Path)) {
+        assert!(
+            !self.manual_replies,
+            "manual-reply fixtures must not restart with the background runner"
+        );
         self.core.request_shutdown();
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;

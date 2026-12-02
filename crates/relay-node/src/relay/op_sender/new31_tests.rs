@@ -363,7 +363,8 @@ async fn a_final_callback_route_refusal_stays_outcome_only_through_401_and_resto
 async fn only_explicit_policy_off_retires_a_known_unsent_attempt_without_credentials() {
     use crate::relay::store::AutomaticReplyAttempt;
     for (policy_off, may_have_sent) in [(false, false), (true, false), (true, true)] {
-        let (h, _model, _private, seen, agent, _fake) = gate_over_https().await;
+        let (h, _model, _private, seen, agent, _fake) =
+            gate_over_https_with_reply_driver(true).await;
         seed_unclaimed(&h, &agent, "4822");
         h.core
             .store
@@ -434,13 +435,13 @@ async fn a_reply_pass_adopts_another_handles_unsent_witness_before_selecting_row
     use support::op_sender_tls as tls;
     let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = posts.clone();
-    let (h, agent, _, _, _fake) = opted_in_with_automatic(false, Box::new(move |r| {
+    let (h, agent, _, _, _fake) = opted_in_with_reply_driver(false, Box::new(move |r| {
         if r.path == "/v1/messages/4823/replies" {
             count.fetch_add(1, Ordering::SeqCst);
             return tls::ok(json!({"id":"500000000000000123", "agent_id":"fixture", "agent_name":"codex-api", "text":"frozen resumed answer", "blocks":null, "created_at":"2026-12-02T00:00:00Z"}));
         }
         tls::enrollment(r)
-    }), Some(("4823", "frozen resumed answer"))).await;
+    }), Some(("4823", "frozen resumed answer")), true).await;
     seed_unclaimed(&h, &agent, "4823");
     h.core
         .store
@@ -516,7 +517,7 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
         let fault = holder.clone();
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = posts.clone();
-        let (h, agent, _, _, _fake) = opted_in_with_automatic(false, Box::new(move |r| {
+        let (h, agent, _, _, _fake) = opted_in_with_reply_driver(false, Box::new(move |r| {
             if r.path == "/v1/messages/4824/replies" {
                 count.fetch_add(1, Ordering::SeqCst);
                 let core = fault.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
@@ -527,7 +528,7 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
                 } else { tls::fail(503, "unavailable") };
             }
             tls::enrollment(r)
-        }), Some(("4824", "terminal answer"))).await;
+        }), Some(("4824", "terminal answer")), true).await;
         *holder.lock().unwrap() = Some(Arc::downgrade(&h.core));
         h.core
             .store
@@ -622,7 +623,7 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
 
 #[tokio::test]
 async fn ordinary_unanswered_rows_do_not_each_reload_the_whole_store() {
-    let (h, _, _, _, agent, _fake) = gate_over_https().await;
+    let (h, _, _, _, agent, _fake) = gate_over_https_with_reply_driver(true).await;
     h.core.sync_push(Vec::new()).await;
     h.core
         .store
@@ -646,8 +647,8 @@ async fn ordinary_unanswered_rows_do_not_each_reload_the_whole_store() {
     );
     assert_eq!(
         probe.count(),
-        2,
-        "one merged adoption and one final prune read, no per-row obsolete-attempt reload"
+        1,
+        "one merged adoption; unchanged prune is a no-op, with no per-row obsolete-attempt reload"
     );
     h.stop().await;
 }

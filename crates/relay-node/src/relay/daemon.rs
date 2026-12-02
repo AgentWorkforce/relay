@@ -888,9 +888,31 @@ pub async fn run(
 
 async fn run_with(
     core: Arc<Core>,
+    socket: BoundSocket,
+    signals: mpsc::UnboundedReceiver<PushSignal>,
+    stop_signals: Option<StopSignals>,
+) -> Result<()> {
+    run_with_replies(core, socket, signals, stop_signals, true).await
+}
+
+/// Deterministic unit fixtures drive `check_replies` themselves. They omit the
+/// background reply/inbox loop while retaining the socket, delivery, push and
+/// shutdown paths. No installed switch.
+#[cfg(test)]
+pub(crate) async fn run_with_manual_replies(
+    core: Arc<Core>,
+    socket: BoundSocket,
+    signals: mpsc::UnboundedReceiver<PushSignal>,
+) -> Result<()> {
+    run_with_replies(core, socket, signals, StopSignals::register(), false).await
+}
+
+async fn run_with_replies(
+    core: Arc<Core>,
     mut socket: BoundSocket,
     signals: mpsc::UnboundedReceiver<PushSignal>,
     stop_signals: Option<StopSignals>,
+    background_replies: bool,
 ) -> Result<()> {
     let waker = core.clone();
     let pump = tokio::spawn(
@@ -900,7 +922,7 @@ async fn run_with(
     let refresher = tokio::spawn(refresh::run(core.clone()));
     core.sync_agents().await;
     let delivery = tokio::spawn(core.clone().delivery_loop());
-    let replies = tokio::spawn(core.clone().reply_loop());
+    let replies = background_replies.then(|| tokio::spawn(core.clone().reply_loop()));
     let signal_watch = tokio::spawn(stop_on_signals(core.clone(), stop_signals));
     let account = core
         .plugins
@@ -940,7 +962,9 @@ async fn run_with(
     let settled = async {
         let _ = delivery.await;
         core.deliveries_stopped().await;
-        let _ = replies.await;
+        if let Some(replies) = replies {
+            let _ = replies.await;
+        }
     };
     if tokio::time::timeout(Duration::from_secs(10), settled)
         .await

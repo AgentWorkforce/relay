@@ -182,6 +182,21 @@ async fn opted_in_with_automatic(
     Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
     support::op_sender_tls::Fake,
 ) {
+    opted_in_with_reply_driver(gate, responder, automatic, false).await
+}
+
+async fn opted_in_with_reply_driver(
+    gate: bool,
+    responder: support::op_sender_tls::Responder,
+    automatic: Option<(&str, &str)>,
+    manual_replies: bool,
+) -> (
+    Harness,
+    String,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    support::op_sender_tls::Fake,
+) {
     use agent_relay_node::relay::op_sender::{self, http, KeyStore, Operation, SenderStates};
     use support::op_sender_tls as tls;
     // Like Relaycast, the fake lists this agent's private 1:1 conversation
@@ -242,7 +257,17 @@ async fn opted_in_with_automatic(
     // The fake's CA is trusted for its own origin only, while it runs.
     let fake = tls::start(responder);
     let (engine, seen) = (fake.url.clone(), fake.seen.clone());
-    let h = if gate {
+    let h = if manual_replies {
+        Harness::start_inner_using(
+            true,
+            false,
+            true,
+            gate,
+            true,
+            daemon::run_with_manual_replies,
+        )
+        .await
+    } else if gate {
         Harness::start_gate().await
     } else {
         Harness::start().await
@@ -560,11 +585,29 @@ async fn gate_over_https() -> (
     String,
     support::op_sender_tls::Fake,
 ) {
+    gate_over_https_with_reply_driver(false).await
+}
+
+async fn gate_over_https_with_reply_driver(
+    manual_replies: bool,
+) -> (
+    Harness,
+    Arc<support::op_sender_tls::GateModel>,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    String,
+    support::op_sender_tls::Fake,
+) {
     let model = Arc::new(support::op_sender_tls::GateModel::default());
     model.state.lock().unwrap().valid.insert("at_enroll".into());
     let answer = model.clone();
-    let (h, agent_id, private, seen, fake) =
-        opted_in_over_https(true, Box::new(move |r| answer.answer(r))).await;
+    let (h, agent_id, private, seen, fake) = opted_in_with_reply_driver(
+        true,
+        Box::new(move |r| answer.answer(r)),
+        None,
+        manual_replies,
+    )
+    .await;
     let token = gate_token_of(&h);
     {
         let mut g = model.state.lock().unwrap();
