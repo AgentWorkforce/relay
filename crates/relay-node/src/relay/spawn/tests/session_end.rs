@@ -103,11 +103,12 @@ fn registered(core: &Core, name: &str) -> bool {
 }
 
 #[tokio::test]
-async fn an_idle_grok_removal_rechecks_late_owed_work_and_drains_its_local_producer() {
+async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
     use crate::relay::store::{
         AutomaticReplyAttempt, AutomaticReplyRecovery, AutomaticReplyRelease, Destination, Reply,
     };
-    for late_memo in [false, true] {
+    for scenario in ["active-producer", "late-refusal", "takeover"] {
+        let late_memo = scenario == "late-refusal";
         let home = tempfile::tempdir().unwrap();
         let holder: Arc<Mutex<Option<std::sync::Weak<Core>>>> = Arc::default();
         let callback_core = holder.clone();
@@ -135,6 +136,28 @@ async fn an_idle_grok_removal_rechecks_late_owed_work_and_drains_its_local_produ
                     .is_err();
                 if removing {
                     final_count.fetch_add(1, Ordering::SeqCst);
+                }
+                if removing && scenario == "takeover" {
+                    // A persisted ownership transition from another handle or
+                    // custom spawner. Shipped Grok has no handover facet today.
+                    let other = crate::relay::store::StoreHandle::open(core.store.path(), "test");
+                    other
+                        .update_current(|s| {
+                            let current = s
+                                .registrations
+                                .iter_mut()
+                                .find(|r| r.agent_id == owner.agent_id)
+                                .unwrap();
+                            assert_eq!(current.target, owner.target);
+                            assert_eq!(
+                                current.spawn.as_ref().unwrap().invocation_id,
+                                owner.spawn.as_ref().unwrap().invocation_id
+                            );
+                            let spawn = current.spawn.as_mut().unwrap();
+                            spawn.taken_over_at = Some("2026-12-02T16:00:00Z".into());
+                            spawn.process = None;
+                        })
+                        .unwrap();
                 }
                 if removing && late_memo {
                     // Model publication of the local observation while the final
@@ -209,10 +232,10 @@ async fn an_idle_grok_removal_rechecks_late_owed_work_and_drains_its_local_produ
             "without the local observation true remains uncertain"
         );
         drop_spawn_receipts(home.path());
-        let producer = if late_memo {
-            None
-        } else {
+        let producer = if scenario == "active-producer" {
             Some(core.automatic_owner_lock(&owner.agent_id).unwrap())
+        } else {
+            None
         };
         *holder.lock().unwrap() = Some(Arc::downgrade(&core));
         core.observe_spawned().await;
@@ -232,6 +255,25 @@ async fn an_idle_grok_removal_rechecks_late_owed_work_and_drains_its_local_produ
             assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
         }
         *holder.lock().unwrap() = None;
+        if scenario == "takeover" {
+            let current = named(&core, "leader");
+            assert_eq!(current.target, owner.target);
+            assert_eq!(
+                current.spawn.as_ref().unwrap().invocation_id,
+                owner.spawn.as_ref().unwrap().invocation_id
+            );
+            assert!(current.spawn.as_ref().unwrap().taken_over_at.is_some());
+            assert!(current.spawn.as_ref().unwrap().process.is_none());
+            assert!(
+                !core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+                "the ownership guard, not owed work, prevented removal"
+            );
+            core.observe_spawned().await;
+            assert!(registered(&core, "leader"));
+            assert!(spawner.stopped.lock().unwrap().is_empty());
+            assert!(deleted.lock().unwrap().is_empty());
+            continue;
+        }
         drop(producer);
         core.store.automatic_reply_releases(|r| r.0.clear());
         core.store

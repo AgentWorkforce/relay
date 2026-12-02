@@ -455,6 +455,10 @@ impl Core {
                     current.target != registration.target
                         || current.spawn.as_ref().map(|s| &s.invocation_id)
                             != registration.spawn.as_ref().map(|s| &s.invocation_id)
+                        || current
+                            .spawn
+                            .as_ref()
+                            .is_some_and(|spawn| spawn.taken_over_at.is_some())
                         || store.owes_automatic_reply(&registration.agent_id)
                 })
                 .unwrap_or(true);

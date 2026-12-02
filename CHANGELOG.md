@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: pending automatic answers survive pre-send storage failures and completed-history pruning. A definitely expired Gate token can recover its answer after cleanup; an uncertain answer is not replayed, and a renamed session extracts a fresh answer instead of reusing the old body. Ordinary and protected manual sends wait while an unfinished automatic attempt still owns that answer; a failed pre-HTTP rollback can recover its frozen body within the original process.
 - `agent-relay-node`: protected replies recheck their recorded destination after a binding wait, and unreadable journal entries or unsettled opt-outs never authorize unsigned fallback. Operators can explicitly abandon an enrollment that has not reached its signed enrollment step.
+- `agent-relay-node`: idle cleanup keeps an agent when fresh state shows that its session was taken over.
 - `agent-relay-node`: private conversation checks through relaygate use the authenticated upstream agent ID, allowing replies when Gate's local registration ID differs.
 - `agent-relay-node`: macOS Codex tools can register, send and read over the session socket from child processes when Codex keeps the complete tool command visible. This requires a compatible Codex launcher.
 - `agent-relay-node`: Antigravity 2.36 sessions now confirm delivery of injected Agent Relay messages, so they show as delivered instead of `in_doubt` after 30 seconds.
