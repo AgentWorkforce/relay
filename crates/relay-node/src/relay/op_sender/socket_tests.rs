@@ -5655,19 +5655,37 @@ async fn a_pending_key_for_another_parent_does_not_keep_an_orphan_reservation() 
 async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
     for pending in [false, true] {
         use crate::relay::delivery::claim_save_failures;
-        let (h, _, private, _, actor, _fake) = gate_over_https().await;
+        let (h, _, private, _, actor_a, _fake) = gate_over_https().await;
+        let token_a = gate_token_of(&h);
+        let canonical = "canonical-reply-owner";
+        // The original fixture's enrolled actor is now alias A, underneath
+        // a DIFFERENT canonical reply owner R. R has no journal or lock.
         h.core
             .store
             .update(|s| {
-                record_private_dm_route(s, &actor, "4706");
-                s.registrations
+                let registration = s
+                    .registrations
                     .iter_mut()
-                    .find(|r| r.agent_id == actor)
-                    .unwrap()
-                    .reply_with_final_answer = Some(true);
+                    .find(|r| r.agent_id == actor_a)
+                    .unwrap();
+                let gate = registration.gate.clone();
+                registration.agent_id = canonical.into();
+                registration.reply_with_final_answer = Some(true);
+                registration.alias = Some(crate::relay::store::AgentAlias {
+                    name: "alias-a".into(),
+                    agent_id: actor_a.clone(),
+                    token: crate::relay::workspace::Secret::new(token_a.clone()),
+                    registered_at: "2026-12-02T10:00:00Z".into(),
+                    gate,
+                });
+                record_private_dm_route(s, canonical, "4706");
             })
             .unwrap();
         let states = crate::relay::op_sender::SenderStates::new(&private);
+        assert_ne!(actor_a, canonical);
+        assert!(!crate::relay::op_sender::journal::Outbox::new(&private)
+            .has_entry(canonical, "same-key")
+            .unwrap());
         let endpoint = crate::relay::links::Endpoint::Name("alice".into());
         let mut original_guard = None;
         if pending {
@@ -5686,10 +5704,10 @@ async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
             );
             claim_save_failures::arm(&path, false);
         } else {
-            let guard = states.lock(&actor).unwrap();
+            let guard = states.lock(&actor_a).unwrap();
             let plan = h
                 .core
-                .socket_reply_target("codex-api", &endpoint, Some("4706"), "same-key", &guard)
+                .socket_reply_target("alias-a", &endpoint, Some("4706"), "same-key", &guard)
                 .unwrap();
             assert!(plan.pre_queue);
             original_guard = Some(guard);
@@ -5699,56 +5717,45 @@ async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
             .update(|s| {
                 s.registrations
                     .iter_mut()
-                    .find(|r| r.agent_id == actor)
+                    .find(|r| r.agent_id == canonical)
                     .unwrap()
                     .alias = Some(crate::relay::store::AgentAlias {
-                    name: "new-alias".into(),
-                    agent_id: "alias-actor".into(),
-                    token: crate::relay::workspace::Secret::new("at_alias"),
+                    name: "alias-b".into(),
+                    agent_id: "actor-b".into(),
+                    token: crate::relay::workspace::Secret::new("at_alias_b"),
                     registered_at: "2026-12-02T10:00:00Z".into(),
                     gate: None,
                 });
             })
             .unwrap();
-        let alias_guard = states.lock("alias-actor").unwrap();
+        let guard_b = states.lock("actor-b").unwrap();
         let plan = h
             .core
-            .socket_reply_target(
-                "new-alias",
-                &endpoint,
-                Some("4706"),
-                "same-key",
-                &alias_guard,
-            )
+            .socket_reply_target("alias-b", &endpoint, Some("4706"), "same-key", &guard_b)
             .unwrap();
         assert_eq!(
             plan.target, None,
-            "same raw key in another actor namespace cannot own A"
+            "same raw key in B cannot own A; probing R would incorrectly reclaim"
         );
         assert!(h.core.store.read(|s| s
             .pre_queue_intents
             .iter()
             .flatten()
-            .any(|c| c.journal_actor_id.as_deref() == Some(actor.as_str()))));
+            .any(|c| c.agent_id == canonical
+                && c.journal_actor_id.as_deref() == Some(actor_a.as_str()))));
         drop(original_guard);
         if !pending {
             let replacement = h
                 .core
-                .socket_reply_target(
-                    "new-alias",
-                    &endpoint,
-                    Some("4706"),
-                    "same-key",
-                    &alias_guard,
-                )
+                .socket_reply_target("alias-b", &endpoint, Some("4706"), "same-key", &guard_b)
                 .unwrap();
             assert_eq!(
                 replacement.target.as_deref(),
                 Some("4706"),
-                "only an unlocked, absent original journal permits reclaim"
+                "only an unlocked, absent A journal permits reclaim"
             );
         }
-        drop(alias_guard);
+        drop(guard_b);
         h.stop().await;
     }
 }

@@ -142,7 +142,8 @@ impl Prepared {
         let (Some(pending), Some(incarnation)) = (&state.pending, &state.incarnation) else {
             return false;
         };
-        pending.operation == super::Operation::Renew
+        !pending.terminal
+            && pending.operation == super::Operation::Renew
             && pending.expected_current_id.as_deref() == Some(entry.incarnation_id.as_str())
             && pending.approved_enrollment_ref == entry.approved_enrollment_ref
             && pending.runtime_public_key == incarnation.runtime_public_key
@@ -1446,6 +1447,13 @@ mod tests {
         };
         let current = states.load("local-1").unwrap();
         assert!(prepared(&states).awaits_same_family_renewal(&current));
+        let mut terminal = current.clone();
+        terminal.pending.as_mut().unwrap().terminal = true;
+        write(&terminal);
+        assert!(
+            !prepared(&states).awaits_same_family_renewal(&terminal),
+            "a definitive renewal failure is never resumable"
+        );
         // The stored incarnation issued under another approval: another
         // authority, so outcome-only, never resumed.
         let mut changed = state.clone();
