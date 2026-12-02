@@ -871,7 +871,29 @@ describe('runWorkflow code sync', () => {
     );
     mockPrepareAndRun([]);
     await expect(runWorkflow(workflowPath)).rejects.toThrow('inside AGENT_RELAY_HOME');
+    expect(authorizedApiFetchMock).not.toHaveBeenCalled();
     expect(s3SendMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['filtered index', 'gitlink'])('keeps untracked files out of a %s snapshot', async (kind) => {
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(
+      workflowPath,
+      'version: "1.0"\nname: archive\nswarm:\n  pattern: dag\nagents: []\nworkflows: []'
+    );
+    execFileSync('git', ['init', '-q'], { cwd: tmpRoot });
+    if (kind === 'gitlink') {
+      await mkdir('vendor');
+      await writeFile('vendor/notes.txt', 'untracked');
+      execFileSync('git', ['update-index', '--add', '--cacheinfo', '160000', '1'.repeat(40), 'vendor']);
+    } else {
+      await writeFile('cloud-auth.json', '{}');
+      execFileSync('git', ['add', '-f', 'cloud-auth.json']);
+    }
+    mockPrepareAndRun([]);
+    await runWorkflow(workflowPath);
+    const { files } = await extractTarballContents(s3SendMock.mock.calls[0][0].input.Body as Buffer);
+    expect(files).toEqual(kind === 'gitlink' ? ['vendor/'] : []);
   });
 
   it('strips accidentally git-tracked Relay credentials from workflow archives', async () => {

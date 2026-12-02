@@ -307,6 +307,8 @@ export async function runWorkflow(
   }
 
   if (syncCode) {
+    const declaredPaths = parseWorkflowPaths(input.workflow, input.fileType);
+    await validateSnapshotRoots(declaredPaths);
     const t0 = Date.now();
     console.error('Preparing run...');
     const prepResponse = await api.fetch('/api/v1/workflows/prepare', {
@@ -353,7 +355,6 @@ export async function runWorkflow(
     };
     requestBody.runId = prepared.runId;
 
-    const declaredPaths = parseWorkflowPaths(input.workflow, input.fileType);
     if (declaredPaths.length > 0) {
       const seenNames = new Set<string>();
       const pathSubmissions: PathSubmission[] = [];
@@ -534,6 +535,7 @@ export async function scheduleWorkflow(
   // synced `cloud run` would upload, then let Cloud copy it into each fire's
   // fresh run scope. The prepared-run id is only a storage source reference;
   // it is never launched and no credential is stored in the schedule.
+  await validateSnapshotRoots(declaredPaths);
   console.error('Preparing scheduled code snapshot...');
   const prepResponse = await api.fetch('/api/v1/workflows/prepare', {
     method: 'POST',
@@ -1035,6 +1037,11 @@ function createScopedS3Client(s3Credentials: S3Credentials): S3Client {
   });
 }
 
+async function validateSnapshotRoots(paths: readonly { path: string }[]): Promise<void> {
+  const roots = paths.length ? paths.map((entry) => path.resolve(entry.path)) : [process.cwd()];
+  for (const root of roots) await resolveRelativeRelayHome(root);
+}
+
 async function resolveRelativeRelayHome(
   rootDir: string,
   env: NodeJS.ProcessEnv = process.env
@@ -1096,37 +1103,30 @@ async function buildCredentialExcluder(
 async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.env): Promise<Buffer> {
   const absoluteRoot = path.resolve(rootDir);
 
+  let gitFiles: string | undefined;
   try {
     const { execSync } = await import('node:child_process');
-    const gitFiles = execSync('git ls-files -z', {
+    gitFiles = execSync('git ls-files -z', {
       cwd: absoluteRoot,
       encoding: 'utf-8',
       maxBuffer: 50 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const rawFiles = gitFiles.split('\0').filter(Boolean);
-    if (rawFiles.length > 0) {
-      const isRelayCredentialExcluded = await buildCredentialExcluder(
-        absoluteRoot,
-        RELAY_CREDENTIAL_SYNC_EXCLUDES,
-        env
-      );
-      const files = rawFiles.filter((file) => !isRelayCredentialExcluded(file));
-      if (files.length > 0) {
-        // A relative prefix keeps tar from interpreting a leading POSIX backslash as a Windows root.
-        const tarStream = tar.create(
-          { gzip: true, cwd: absoluteRoot, portable: true },
-          files.map((file) => `./${file}`)
-        );
-        const chunks: Buffer[] = [];
-        for await (const chunk of tarStream) {
-          chunks.push(Buffer.from(chunk as Uint8Array));
-        }
-        return Buffer.concat(chunks);
-      }
-    }
   } catch {
-    // Not a git repo or git not available — fall back to ignore-based filter
+    // Git is unavailable here. Apply repository ignore rules during the directory walk.
+  }
+
+  if (gitFiles !== undefined) {
+    const excluded = await buildCredentialExcluder(absoluteRoot, RELAY_CREDENTIAL_SYNC_EXCLUDES, env);
+    const files = gitFiles.split('\0').filter((file) => file && !excluded(file));
+    // Only archive explicit Git entries. A tracked directory may be a submodule.
+    const tarStream = tar.create(
+      { gzip: true, cwd: absoluteRoot, portable: true, noDirRecurse: true },
+      files.length ? files.map((file) => `./${file}`) : ['.']
+    );
+    const chunks: Buffer[] = [];
+    for await (const chunk of tarStream) chunks.push(Buffer.from(chunk as Uint8Array));
+    return Buffer.concat(chunks);
   }
 
   const isMandatoryCredentialExcluded = await buildCredentialExcluder(
