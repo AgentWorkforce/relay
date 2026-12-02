@@ -2848,12 +2848,22 @@ fn op_events(events: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Independent queue polling may continue while a cached operation answers.
-/// Every other request (including self/participant reads) is still observed.
-fn non_poll_events(events: &[Value]) -> usize {
+/// Independent queue polling and settlement may continue while a cached
+/// operation answers. Identity, participant, enrollment and send requests
+/// remain observed; only the queue's read and exact delivery ACK are excluded.
+fn foreground_events(events: &[Value]) -> usize {
     events
         .iter()
-        .filter(|e| !(e["method"] == "GET" && e["path"] == "/v1/deliveries"))
+        .filter(|e| {
+            let path = e["path"].as_str().unwrap_or("");
+            let queue_read = e["method"] == "GET" && path == "/v1/deliveries";
+            let delivery_ack = e["method"] == "POST"
+                && path
+                    .strip_prefix("/v1/deliveries/")
+                    .and_then(|p| p.strip_suffix("/ack"))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+            !queue_read && !delivery_ack
+        })
         .count()
 }
 
@@ -3015,13 +3025,13 @@ async fn actual_gate_engine_external_bridge() {
     assert_eq!(dms[0]["incarnation"], epoch.as_str());
     assert_eq!(id_of(&dms[0]["message_id"]), Some(dm_id.clone()));
     // Replay: the journal's answer, no request.
-    let before = non_poll_events(&control.events().await);
+    let before = foreground_events(&control.events().await);
     let again = socket_send(&h, dm, "bridge-dm").await.unwrap();
     assert_eq!(again["message_id"], dm_id.as_str());
     assert_eq!(
-        non_poll_events(&control.events().await),
+        foreground_events(&control.events().await),
         before,
-        "no request"
+        "cached replay makes no identity or operation request"
     );
 
     // 2. An exact-parent reply beneath an actual Gate DM to this actor, with
@@ -3116,16 +3126,16 @@ async fn actual_gate_engine_external_bridge() {
         let receipt_id = id_of(&replied["message_id"]).expect("the receipt's id");
         assert_eq!(receipt_id, event_id);
         seed(None);
-        let before = non_poll_events(&events);
+        let before = foreground_events(&events);
         let cached = socket_send(&h, reply, "bridge-reply").await.unwrap();
         assert_eq!(
             id_of(&cached["message_id"]).expect("the replay's id"),
             event_id
         );
         assert_eq!(
-            non_poll_events(&control.events().await),
+            foreground_events(&control.events().await),
             before,
-            "no request"
+            "cached replay makes no identity or operation request"
         );
         assert_eq!(claim(), None, "a completed replay claims nothing");
     }
