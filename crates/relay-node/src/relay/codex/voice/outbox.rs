@@ -63,6 +63,7 @@ impl Outbox {
         let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA synchronous=FULL;
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS voice_stream (
                 proof TEXT PRIMARY KEY NOT NULL, stopped INTEGER NOT NULL DEFAULT 0
             );
@@ -70,12 +71,17 @@ impl Outbox {
                 json_extract(proof,'$.workspace'),json_extract(proof,'$.request'));
             CREATE UNIQUE INDEX IF NOT EXISTS voice_dm ON voice_stream (
                 json_extract(proof,'$.workspace'),json_extract(proof,'$.message'));
-            CREATE UNIQUE INDEX IF NOT EXISTS voice_turn ON voice_stream (
-                json_extract(proof,'$.thread'),json_extract(proof,'$.turn'));
+            -- AnswerTap keys UUIDs by ASCII lowercase. Build the replacement
+            -- before retiring the raw index. Ambiguous old rows fail open()
+            -- and closing this connection rolls back the schema transaction.
+            CREATE UNIQUE INDEX IF NOT EXISTS voice_turn_canonical ON voice_stream (
+                lower(json_extract(proof,'$.thread')),lower(json_extract(proof,'$.turn')));
+            DROP INDEX IF EXISTS voice_turn;
             CREATE TABLE IF NOT EXISTS voice_frame (
                 proof TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY (proof, seq)
-            );",
+            );
+            COMMIT;",
         )?;
         Ok(Self(db))
     }
@@ -410,6 +416,119 @@ mod tests {
                 .unwrap(),
             Replay::Fallback
         );
+    }
+
+    #[test]
+    fn distinct_deliveries_cannot_arm_case_aliases_of_an_existing_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let now = Utc::now();
+        let turn = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let (binding, response) = issuance(now);
+        let mut journal = Outbox::open(&path).unwrap();
+        assert!(WatchCapture::start(
+            &mut journal,
+            &response,
+            &binding,
+            "person",
+            THREAD,
+            TurnReceipt::new(THREAD, turn, "dm").unwrap(),
+            now
+        )
+        .unwrap()
+        .is_some());
+        drop(journal);
+
+        let mut journal = Outbox::open(&path).unwrap();
+        for (thread, turn) in [
+            (THREAD.to_uppercase(), turn.to_string()),
+            (THREAD.to_string(), turn.to_uppercase()),
+        ] {
+            let (mut binding, mut response) = issuance(now);
+            binding.recipient_session_id = &thread;
+            binding.message_id = "another-dm";
+            binding.request_id = "another-request";
+            response["recipientSessionId"] = thread.as_str().into();
+            response["messageId"] = binding.message_id.into();
+            response["requestId"] = binding.request_id.into();
+            let receipt = TurnReceipt::new(&thread, &turn, binding.message_id).unwrap();
+            let result = WatchCapture::start(
+                &mut journal,
+                &response,
+                &binding,
+                "person",
+                &thread,
+                receipt,
+                now,
+            );
+            assert!(matches!(result, Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE));
+        }
+    }
+
+    #[test]
+    fn legacy_claims_upgrade_without_rewriting_proofs_or_choosing_a_collision_winner() {
+        let turn = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        for collision in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal");
+            let mut journal = Outbox::open(&path).unwrap();
+            journal
+                .0
+                .execute_batch(
+                    "DROP INDEX voice_turn_canonical;
+                CREATE UNIQUE INDEX voice_turn ON voice_stream (
+                    json_extract(proof,'$.thread'),json_extract(proof,'$.turn'));",
+                )
+                .unwrap();
+            let bound = proof(&turn.to_uppercase());
+            assert!(journal.bind(&bound).unwrap());
+            assert_eq!(
+                journal.append(&bound, 1, "legacy").unwrap(),
+                Capture::Stored
+            );
+            if collision {
+                let mut alias: Value = serde_json::from_str(&bound.0).unwrap();
+                alias["turn"] = turn.into();
+                alias["message"] = "another-dm".into();
+                alias["request"] = "another-request".into();
+                assert!(journal.bind(&Proof(alias.to_string())).unwrap());
+            }
+            drop(journal);
+            if collision {
+                assert!(
+                    matches!(Outbox::open(&path), Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+                );
+                let db = Connection::open(&path).unwrap();
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM voice_stream INDEXED BY voice_turn",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    2
+                );
+                assert_eq!(
+                    db.query_row(
+                        "SELECT body FROM voice_frame WHERE proof=?",
+                        [&bound.0],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                    "legacy"
+                );
+            } else {
+                let mut journal = Outbox::open(&path).unwrap();
+                assert_eq!(
+                    journal
+                        .replay(&bound, 0, || Some(proof(&turn.to_uppercase())))
+                        .unwrap(),
+                    Replay::Frames(vec![(1, "legacy".into())])
+                );
+            }
+        }
     }
 
     #[test]
