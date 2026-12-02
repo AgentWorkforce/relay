@@ -1,7 +1,12 @@
 //! The opt-in hook from the session socket's `/send` into protected sends.
 //!
 //! Every `/send` first takes an admission under the actor's lock, after
-//! settling its OP state, keys and journal. An actor is in protected mode
+//! settling its OP state. The journal is settled too for a keyed request
+//! or an actor with an approved ref (an unkeyed send by an actor with none
+//! can be no retry of a journaled operation), and the runtime keys only for
+//! a protected operation. A fault in any storage a send depends on fails it
+//! closed; an ordinary unkeyed send depends on the OP state alone. An actor
+//! is in protected mode
 //! when an operator has set its approved enrollment ref, or when the
 //! caller's Idempotency-Key already names a journaled protected operation
 //! (which stays protected even after an opt-out; opting out only affects

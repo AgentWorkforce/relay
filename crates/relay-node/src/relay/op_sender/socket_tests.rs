@@ -2839,10 +2839,18 @@ async fn actual_gate_engine_external_bridge() {
             assert_eq!(replies.len(), 1);
             assert_eq!(replies[0]["path"], format!("/v1/messages/{parent}/replies"));
             assert_eq!(replies[0]["qualified"], true);
+            // Receipt identity: one present id from the accepted event, the
+            // receipt and its replay.
+            let event_id = id_of(&replies[0]["message_id"]).expect("the accepted event's id");
+            let receipt_id = id_of(&replied["message_id"]).expect("the receipt's id");
+            assert_eq!(receipt_id, event_id);
             seed(None);
             let before = op_events(&events).len();
             let cached = socket_send(&h, reply, "bridge-reply").await.unwrap();
-            assert_eq!(cached["message_id"], replied["message_id"]);
+            assert_eq!(
+                id_of(&cached["message_id"]).expect("the replay's id"),
+                event_id
+            );
             assert_eq!(
                 op_events(&control.events().await).len(),
                 before,
@@ -2904,8 +2912,13 @@ async fn actual_gate_engine_external_bridge() {
     );
     assert_eq!(accepted(&attempts), 1);
     for e in &attempts {
-        assert_eq!(e["body_sha256"], attempts[0]["body_sha256"]);
-        assert_eq!(e["proof_sha256"], attempts[0]["proof_sha256"]);
+        for field in ["body_sha256", "proof_sha256"] {
+            assert!(
+                e[field].as_str().is_some_and(|h| !h.is_empty()),
+                "{field} present"
+            );
+            assert_eq!(e[field], attempts[0][field]);
+        }
         assert_eq!(e["incarnation"], epoch.as_str());
         assert_eq!(e["qualified"], true);
     }
@@ -3043,10 +3056,15 @@ async fn actual_gate_engine_external_bridge() {
         .collect::<Vec<_>>();
     let attempts: Vec<&Value> = attempts.iter().collect();
     assert_eq!(accepted(&attempts), 1);
-    assert!(attempts
-        .iter()
-        .all(|e| e["proof_sha256"] == attempts[0]["proof_sha256"]
-            && e["body_sha256"] == attempts[0]["body_sha256"]));
+    for e in &attempts {
+        for field in ["body_sha256", "proof_sha256"] {
+            assert!(
+                e[field].as_str().is_some_and(|h| !h.is_empty()),
+                "{field} present"
+            );
+            assert_eq!(e[field], attempts[0][field]);
+        }
+    }
 
     // One more operation left pending (Control refusing) for step 7.
     control
@@ -3499,10 +3517,12 @@ async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
             "/v1/agent/sender-incarnation/outcome" if !oc.load(SeqCst) => {
                 tls::fail(503, "sender_incarnation_unavailable")
             }
-            "/v1/agent/sender-incarnation/outcome" => tls::ok(json!({
+            // Accepted only if the original POST arrived.
+            "/v1/agent/sender-incarnation/outcome" if ps.load(SeqCst) > 0 => tls::ok(json!({
                 "status": "accepted", "message_id": "500000000000000071",
                 "outcome": {"id": "500000000000000071"},
             })),
+            "/v1/agent/sender-incarnation/outcome" => tls::ok(json!({"status": "missing"})),
             _ => tls::enrollment(r),
         }),
     )
@@ -3512,6 +3532,7 @@ async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
         code(socket_send(&h, body.clone(), "proxied").await),
         (504, "send_in_doubt".into())
     );
+    assert_eq!(posts.load(SeqCst), 1, "the original POST arrived");
     // Still unknown: the 404 is no refusal of the original.
     let outcomes = || requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
     let asked = outcomes();

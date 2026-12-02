@@ -532,7 +532,7 @@ fn op_send_error(
     const ANSWERED: (u16, &str, &str) = (
         409,
         "reply_already_answered",
-        "The automatic answer to that message was already sent, so this message was not sent.",
+        "The automatic answer to that message was already claimed by another sender, so this message was not sent.",
     );
     if dispatched {
         let (status, code, message) = match error {
