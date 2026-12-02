@@ -55,7 +55,7 @@ vi.mock('@agent-relay/cloud', async (importOriginal) => ({
   syncWorkflowPatch: (...args: unknown[]) => cloudMocks.syncWorkflowPatch(...args),
   upsertCloudWorkerRecord: vi.fn(),
   identityFilePath: (await importOriginal<typeof import('@agent-relay/cloud')>()).identityFilePath,
-  toCloudIdentity: () => null,
+  toCloudIdentity: (await importOriginal<typeof import('@agent-relay/cloud')>()).toCloudIdentity,
   writeStoredIdentity: vi.fn(),
   cloudWorkerStateDir: (env?: NodeJS.ProcessEnv) =>
     env?.AGENT_RELAY_HOME ? path.join(env.AGENT_RELAY_HOME, 'cloud-workers') : '/tmp/cloud-workers',
