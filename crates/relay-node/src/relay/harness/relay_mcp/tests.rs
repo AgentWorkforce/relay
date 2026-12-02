@@ -225,7 +225,7 @@ fn the_tool_retries_a_504_with_the_same_fixed_key_and_body() {
         );
     });
     for request in &captured {
-        assert!(request.starts_with("POST /send?to=alice%40laptop&reply_to=42 HTTP/1.1\r\n"));
+        assert!(request.starts_with("POST /send?to=alice@laptop&reply_to=42 HTTP/1.1\r\n"));
         assert_eq!(
             request
                 .matches("\r\nIdempotency-Key: manual-retry-42\r\n")

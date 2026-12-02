@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(captured.len(), 2);
         for request in &captured {
             assert!(
-                request.starts_with("POST /send?address=alice%40laptop&reply_to=42 HTTP/1.1\r\n")
+                request.starts_with("POST /send?address=alice@laptop&reply_to=42 HTTP/1.1\r\n")
             );
             assert_eq!(
                 request
