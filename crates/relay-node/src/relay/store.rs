@@ -2841,6 +2841,10 @@ impl StoreFile {
                     })
                 }
             };
+            // Disk merges intentionally omit process-local launch authority.
+            // The decision still runs under this handle's lock and must see
+            // its current volatile bindings, never another handle's or disk's.
+            merged.launch_gates = ours.launch_gates.clone();
             let result = change(&mut merged);
             merged.retire_pre_queue_intents();
             // Store equality excludes its memory-only launch gates. Real
