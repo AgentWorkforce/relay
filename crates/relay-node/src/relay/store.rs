@@ -2059,19 +2059,12 @@ impl Store {
         true
     }
 
-    /// Marks an automatic answer that is already queued. False when there
-    /// is nothing queued for this send.
-    /// The automatic answer a socket send by `agent_id` to `endpoint` (or
-    /// beneath `reply_to`) would claim now: for a reply, its parent, only
-    /// while that parent's answer is unclaimed (queued, or still to be
-    /// written under an automatic policy); for a direct message, the latest
-    /// queued answer to that endpoint, if still unclaimed. A protected
-    /// operation records it at its first attempt so every later attempt
-    /// claims exactly this one (or none), never a newer opportunity.
-    /// Latest matching answer opportunity for a plain DM. Known channel
-    /// work does not reserve an unrelated private DM to the same sender.
-    /// Unknown routes remain conservative; a dmch prefix is only a candidate,
-    /// never proof of a private conversation (the network check still decides).
+    /// Parent selected for answer arbitration: an explicit reply selects
+    /// itself, even after its answer was claimed; a plain DM selects the
+    /// latest matching answer opportunity. Known channel work does not
+    /// reserve an unrelated private DM to the same sender. Unknown routes
+    /// remain conservative; a dmch prefix is only a candidate, never proof
+    /// of a private conversation (the network check still decides).
     pub(crate) fn socket_reply_parent(
         &self,
         agent_id: &str,
@@ -2150,6 +2143,11 @@ impl Store {
             })
     }
 
+    /// The automatic answer this socket send would claim now: for a reply,
+    /// its parent while unclaimed or still to be queued under an automatic
+    /// policy; for a plain DM, the latest matching answer if still unclaimed.
+    /// A protected operation freezes this target (or None) at its first
+    /// attempt, so a retry never claims a newer opportunity.
     pub fn socket_reply_target(
         &self,
         agent_id: &str,
@@ -2268,6 +2266,8 @@ impl Store {
         TargetClaim::Claimed
     }
 
+    /// Marks an eligible automatic answer that is already queued.
+    /// False when there is no queued answer to claim for this send.
     fn claim_queued_socket_reply(
         &mut self,
         agent_id: &str,

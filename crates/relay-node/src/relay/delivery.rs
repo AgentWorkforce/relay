@@ -2833,7 +2833,6 @@ impl Core {
     }
 }
 
-/// Tests only: make one core's (by store path) reply-claim saves fail.
 /// Why a protected operation's answer claim stops its send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetClaimError {
@@ -2847,6 +2846,7 @@ pub enum TargetClaimError {
     Gone,
 }
 
+/// Tests only: make one core's (by store path) reply-claim saves fail.
 #[cfg(test)]
 pub(crate) mod claim_save_failures {
     use std::path::{Path, PathBuf};
