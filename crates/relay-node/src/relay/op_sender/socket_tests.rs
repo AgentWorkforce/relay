@@ -2983,6 +2983,31 @@ fn validate_committed_sends(state: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Remove one accepted operation's claim and sender row without changing
+/// independent HTTP evidence. IDs may be numeric or string encoded.
+fn omit_committed_operation(state: &Value, key: &str) -> Value {
+    let events = state["events"].as_array().expect("events");
+    let id = sends_for(events, key)
+        .into_iter()
+        .find(|event| {
+            event["status"]
+                .as_u64()
+                .is_some_and(|s| (200..300).contains(&s))
+        })
+        .and_then(|event| id_of(&event["message_id"]))
+        .expect("accepted operation message id");
+    let mut omitted = state.clone();
+    omitted["committed"]["claims"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|claim| claim["request_key"] != key);
+    omitted["committed"]["sender_message_ids"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| id_of(row).as_ref() != Some(&id));
+    omitted
+}
+
 fn committed_audit_fixture() -> Value {
     json!({
         "events": [
@@ -3092,6 +3117,20 @@ fn committed_send_audit_normalizes_ids_and_deduplicates_exact_successful_retries
     retry["message_id"] = json!("42");
     state["events"].as_array_mut().unwrap().push(retry);
     assert_eq!(validate_committed_sends(&state), Ok(()));
+    let omitted = omit_committed_operation(&state, "dm");
+    assert_eq!(omitted["events"], state["events"]);
+    assert_eq!(
+        omitted["committed"]["sender_message_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "numeric sender row removed"
+    );
+    assert_eq!(
+        validate_committed_sends(&omitted),
+        Err("committed operation keys do not match observed sends")
+    );
     assert_eq!(
         accepted(&sends_for(state["events"].as_array().unwrap(), "dm")),
         1
@@ -3693,24 +3732,7 @@ async fn actual_gate_engine_external_bridge() {
     // Exact equality in both directions: a successful reply cannot disappear
     // from the claim and sender-row projections together and still pass.
     validate_committed_sends(&final_state).expect("exact successful/committed operation map");
-    let reply_id = sends_for(&all, "bridge-reply")
-        .into_iter()
-        .find(|event| {
-            event["status"]
-                .as_u64()
-                .is_some_and(|s| (200..300).contains(&s))
-        })
-        .and_then(|event| event["message_id"].as_str())
-        .expect("the actual accepted reply");
-    let mut omitted_reply = final_state.clone();
-    omitted_reply["committed"]["claims"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|claim| claim["request_key"] != "bridge-reply");
-    omitted_reply["committed"]["sender_message_ids"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|id| id.as_str() != Some(reply_id));
+    let omitted_reply = omit_committed_operation(&final_state, "bridge-reply");
     assert!(
         omitted_reply["events"] == final_state["events"],
         "receipts preserved"

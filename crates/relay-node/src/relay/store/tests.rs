@@ -880,22 +880,24 @@ fn pre_queue_synthesis_requires_one_live_intent_for_the_exact_operation() {
         message_id: "parent".into(),
         owner: owner.into(),
     };
+    store.reply_routes = Some(vec![ReplyRoute {
+        agent_id: id.clone(),
+        message_id: "parent".into(),
+        ..ReplyRoute::default()
+    }]);
     assert_eq!(claim(&mut store), TargetClaim::Gone);
     store.pre_queue_intents = Some(vec![intent("different")]);
     assert_eq!(claim(&mut store), TargetClaim::Gone);
     store.pre_queue_intents = Some(vec![intent("key"), intent("different")]);
     assert_eq!(claim(&mut store), TargetClaim::Gone);
     store.pre_queue_intents = Some(vec![intent("key")]);
+    let route = store.reply_routes.take();
     assert_eq!(
         claim(&mut store),
         TargetClaim::Gone,
         "an orphan intent is not eligibility"
     );
-    store.reply_routes = Some(vec![ReplyRoute {
-        agent_id: id.clone(),
-        message_id: "parent".into(),
-        ..ReplyRoute::default()
-    }]);
+    store.reply_routes = route;
     assert_eq!(claim(&mut store), TargetClaim::Claimed);
     assert_eq!(claim(&mut store), TargetClaim::Owned);
 }
