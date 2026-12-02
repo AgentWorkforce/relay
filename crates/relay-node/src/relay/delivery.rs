@@ -1336,9 +1336,10 @@ impl Core {
         if claim_save_failures::armed(&self.store.path()) {
             return Err(TargetClaimError::NotSaved);
         }
+        // Decided against the store as it is on disk now, under its lock.
         let claim = self
             .store
-            .update(|store| {
+            .update_current(|store| {
                 let agent = store.reply_owner(&registration).agent_id.clone();
                 store.claim_socket_reply_target(&agent, endpoint, reply_to, target, owner)
             })
@@ -2550,8 +2551,9 @@ impl Core {
         };
         // Claimed on disk before anything is sent: a socket send racing this
         // read, or an uncertain network result, must never produce a second
-        // answer.
-        let claimed = self.store.update(|store| {
+        // answer. Decided against the store as it is on disk now (another
+        // handle's or process's claim included), under its lock.
+        let claimed = self.store.update_current(|store| {
             let replying = store
                 .registrations
                 .iter()

@@ -274,6 +274,12 @@ pub struct GateState {
     /// Bearers relaygate refuses (401) when binding (enroll/renew), though
     /// it accepts them elsewhere.
     pub refuse_binding: std::collections::HashSet<String>,
+    /// Once a registration is issued, a conversation lookup waits this long
+    /// and is refused (401).
+    pub conversations_refused_after_register: Option<Duration>,
+    /// Runs on the first conversation lookup after a registration is issued
+    /// (fault injection during a post-renewal destination check).
+    pub on_conversations_after_register: Option<Box<dyn FnMut() + Send>>,
     /// Holds each protected send, once it has arrived, until released.
     pub send_hold: Option<std::sync::Arc<SendHold>>,
 }
@@ -370,6 +376,23 @@ impl GateModel {
                     "token": token, "expires_at": "2099-01-01T00:00:00Z", "gid": 4201,
                     "agent_id": g.agent_id, "user_id": "user_fake",
                 }))
+            }
+            "/v1/dm/conversations"
+                if g.registers > 0 && g.conversations_refused_after_register.is_some() =>
+            {
+                let wait = g.conversations_refused_after_register.unwrap_or_default();
+                drop(g);
+                std::thread::sleep(wait);
+                fail(401, "relaygate_unauthenticated")
+            }
+            "/v1/dm/conversations"
+                if g.registers > 0 && g.on_conversations_after_register.is_some() =>
+            {
+                if let Some(mut hook) = g.on_conversations_after_register.take() {
+                    hook();
+                }
+                // The listing itself is the fake's (still private).
+                None
             }
             // relaygate's own authentication answer for a bearer it does
             // not accept.

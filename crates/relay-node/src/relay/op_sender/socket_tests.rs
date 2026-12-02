@@ -419,6 +419,10 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
                 let replies = s.replies.get_or_insert_with(Vec::new);
                 replies.retain(|x| x.message_id != "888");
                 replies.push(r);
+                // A fresh opportunity: no earlier operation owns it.
+                if let Some(claims) = s.reply_claims.as_mut() {
+                    claims.retain(|c| c.message_id != "888");
+                }
             })
             .unwrap();
     };
@@ -1511,12 +1515,24 @@ async fn a_pending_retry_that_times_out_before_writing_stays_in_doubt() {
         "accepted once"
     );
     // Another holder keeps the Gate lock past this retry's deadline.
-    crate::relay::outbound::send_trace::set_test_deadline("slow", Duration::from_millis(300));
+    crate::relay::outbound::send_trace::set_test_deadline("slow", Duration::from_secs(2));
     let held = h.core.gate_locks.get("codex-api").lock_owned().await;
     let before = requests(&seen, "/v1/dm", Some("slow")).len();
+    let store = h.core.store.path();
+    crate::relay::outbound::GATE_LOCK_WAITS
+        .lock()
+        .unwrap()
+        .retain(|p| p != &store);
     let doubt = socket_send(&h, body.clone(), "slow")
         .await
         .expect_err("in doubt");
+    assert!(
+        crate::relay::outbound::GATE_LOCK_WAITS
+            .lock()
+            .unwrap()
+            .contains(&store),
+        "the deadline passed while waiting for the Gate lock"
+    );
     drop(held);
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
     assert!(
@@ -1898,6 +1914,10 @@ fn seed_unclaimed(h: &Harness, agent: &str, parent: &str) {
                 channel_id: None,
                 routing_version: Some(1),
             });
+            // A fresh opportunity: no earlier operation owns it.
+            if let Some(claims) = s.reply_claims.as_mut() {
+                claims.retain(|c| c.message_id != parent);
+            }
         })
         .unwrap();
 }
@@ -3006,9 +3026,9 @@ async fn actual_gate_engine_external_bridge() {
         "no request at the original origin"
     );
     assert_eq!(
-        op_requests(&replacement.seen),
+        replacement.seen.lock().unwrap().len(),
         0,
-        "no request at the replacement origin"
+        "no request at all at the replacement origin"
     );
     set_origin(m.origin.clone());
     control
@@ -3468,7 +3488,7 @@ async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
         Arc::new(AtomicBool::new(false)),
     );
     let (ps, oc) = (posts.clone(), outcome.clone());
-    let (h, _, _, _, _fake) = opted_in_over_https(
+    let (h, _, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(move |r| match r.path.as_str() {
             // Accepted, its answer lost; later attempts meet a proxy's 404.
@@ -3493,10 +3513,14 @@ async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
         (504, "send_in_doubt".into())
     );
     // Still unknown: the 404 is no refusal of the original.
+    let outcomes = || requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+    let asked = outcomes();
     assert_eq!(
         code(socket_send(&h, body.clone(), "proxied").await),
         (504, "send_in_doubt".into())
     );
+    assert_eq!(posts.load(SeqCst), 2, "the retry reached the proxy's 404");
+    assert!(outcomes() > asked, "and then asked the outcome");
     outcome.store(true, SeqCst);
     let recovered = socket_send(&h, body, "proxied").await.unwrap();
     assert_eq!(recovered["message_id"], "500000000000000071");
@@ -3714,5 +3738,324 @@ async fn an_answer_the_automatic_reply_took_is_never_answered_twice() {
     assert_eq!(claim_of(&h, "4202"), Some(true));
     let sent = socket_send(&h, dm, "own").await.unwrap();
     assert_eq!(sent["message_id"], "500000000000000074");
+    h.stop().await;
+}
+
+// MARK: Independent review 6142834858 (CORED3 at d3a17f6)
+
+// CORED3-1: an operation whose fixed answer the automatic reply gave is
+// recorded as answered: retried after that answer's record is pruned by
+// normal retention, it still sends nothing. An operation that claimed its
+// own answer (and may have sent) is recovered, never told it is unsent.
+#[tokio::test]
+async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
+    use crate::relay::delivery::claim_save_failures;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let own_posts = Arc::new(AtomicUsize::new(0));
+    let op = own_posts.clone();
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" if r.header("Idempotency-Key") == Some("own-4302") => {
+                (op.fetch_add(1, SeqCst) > 0).then(|| {
+                    (
+                        201,
+                        json!({"ok": true, "data": {"id": "500000000000000075", "message": {"id": "500000000000000075"}}})
+                            .to_string(),
+                    )
+                })
+            }
+            "/v1/dm" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000076", "message": {"id": "500000000000000076"}}})
+                    .to_string(),
+            )),
+            "/v1/agent/sender-incarnation/outcome" => {
+                support::op_sender_tls::fail(503, "sender_incarnation_unavailable")
+            }
+            _ => support::op_sender_tls::enrollment(r),
+        }),
+    )
+    .await;
+    seed_unclaimed(&h, &agent_id, "4301");
+    let store = h.core.store.path().to_path_buf();
+    let body = json!({"to": "alice", "text": "given"});
+    claim_save_failures::arm(&store, true);
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "given").await),
+        (503, "save_failed".into())
+    );
+    claim_save_failures::arm(&store, false);
+    // The automatic reply gives 4301.
+    h.core
+        .store
+        .update(|s| {
+            for r in s.replies.iter_mut().flatten() {
+                if r.message_id == "4301" {
+                    r.claimed = Some(true);
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        code(socket_send(&h, body.clone(), "given").await),
+        (409, "reply_already_answered".into())
+    );
+    // Its own claim: 4302 claimed by "own-4302", the answer lost.
+    seed_unclaimed(&h, &agent_id, "4302");
+    let own = json!({"to": "alice", "text": "own"});
+    assert_eq!(
+        code(socket_send(&h, own.clone(), "own-4302").await),
+        (504, "send_in_doubt".into())
+    );
+    // Normal retention forgets both answers (and their claim owners).
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| {
+            let replies = s.replies.get_or_insert_with(Vec::new);
+            for n in 0..crate::relay::store::REMEMBERED_REPLIES {
+                replies.push(crate::relay::store::Reply {
+                    agent_id: agent.clone(),
+                    message_id: format!("9{n:05}"),
+                    destination: crate::relay::store::Destination::thread("x"),
+                    claimed: Some(true),
+                    sender_name: Some("bob".into()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                });
+            }
+            s.prune_replies();
+        })
+        .unwrap();
+    assert!(h.core.store.read(|s| s
+        .replies
+        .iter()
+        .flatten()
+        .all(|r| r.message_id != "4301" && r.message_id != "4302")));
+    let dms = requests(&seen, "/v1/dm", Some("given")).len();
+    assert_eq!(
+        code(socket_send(&h, body, "given").await),
+        (409, "reply_already_answered".into())
+    );
+    assert_eq!(
+        requests(&seen, "/v1/dm", Some("given")).len(),
+        dms,
+        "still nothing sent"
+    );
+    assert_eq!(dms, 0);
+    // The operation that may have sent is recovered by its identical resend.
+    let sent = socket_send(&h, own, "own-4302").await.unwrap();
+    assert_eq!(sent["message_id"], "500000000000000075");
+    h.stop().await;
+}
+
+// CORED3-3: another store handle (another process) gives the answer; this
+// handle's copy is stale. The claim is decided against the store as it is
+// on disk, under its lock: taken, nothing sent.
+#[tokio::test]
+async fn a_claim_is_decided_against_the_store_on_disk_not_a_stale_copy() {
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000077", "message": {"id": "500000000000000077"}}})
+                    .to_string(),
+            )),
+            _ => support::op_sender_tls::enrollment(r),
+        }),
+    )
+    .await;
+    seed_unclaimed(&h, &agent_id, "4401");
+    let other = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+    other
+        .update(|s| {
+            for r in s.replies.iter_mut().flatten() {
+                if r.message_id == "4401" {
+                    r.claimed = Some(true);
+                }
+            }
+        })
+        .unwrap();
+    // This handle still sees it unclaimed.
+    assert_eq!(claim_of(&h, "4401"), None);
+    assert_eq!(
+        code(socket_send(&h, json!({"to": "alice", "text": "stale"}), "stale").await),
+        (409, "reply_already_answered".into())
+    );
+    assert!(requests(&seen, "/v1/dm", Some("stale")).is_empty());
+    h.stop().await;
+}
+
+// CORED3-3: one owner per answer. A second protected owner is refused, and
+// a merge of two copies that each recorded a different owner keeps one.
+#[test]
+fn an_answer_has_one_claim_owner() {
+    use crate::relay::links::Endpoint;
+    use crate::relay::store::{Destination, Reply, ReplyClaim, Store, TargetClaim};
+    let mut store = Store::default();
+    store.replies = Some(vec![Reply {
+        agent_id: "a".into(),
+        message_id: "m".into(),
+        destination: Destination::thread("m"),
+        claimed: None,
+        sender_name: Some("alice".into()),
+        sender_address: None,
+        channel_id: None,
+        routing_version: Some(1),
+    }]);
+    let alice = Endpoint::Name("alice".into());
+    let base = store.clone();
+    assert_eq!(
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x"),
+        TargetClaim::Claimed
+    );
+    assert_eq!(
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "x"),
+        TargetClaim::Owned
+    );
+    assert_eq!(
+        store.claim_socket_reply_target("a", &alice, None, Some("m"), "y"),
+        TargetClaim::Taken
+    );
+    let mut theirs = base.clone();
+    assert_eq!(
+        theirs.claim_socket_reply_target("a", &alice, None, Some("m"), "y"),
+        TargetClaim::Claimed
+    );
+    let merged = Store::merged(&base, &store, &theirs);
+    let owners: Vec<&ReplyClaim> = merged.reply_claims.iter().flatten().collect();
+    assert_eq!(owners.len(), 1, "{owners:?}");
+}
+
+// CORED3-2: a post-send Gate renewal spends this /send's one renewal: a
+// renewed token refused again during the post-renewal destination check
+// (after the renewal spacing) renews nothing more. Only the original
+// outcome may answer (none: in doubt).
+#[tokio::test]
+async fn a_post_send_renewal_spends_the_one_renewal() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "901"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "901");
+    swap_in_unbound_token(&h, &model, "rg_codex-api_d32");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.expire_after_binding = true;
+        g.conversations_refused_after_register = Some(Duration::from_millis(1_300));
+    }
+    let body = json!({"to": "alice", "text": "d32", "reply_to": "901"});
+    let doubt = socket_send(&h, body, "d32").await.expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal only");
+    assert_eq!(
+        requests(&seen, "/v1/messages/901/replies", Some("d32")).len(),
+        1,
+        "no resend"
+    );
+    h.stop().await;
+}
+
+// CORED3-5: the parent is pruned while the post-renewal destination check
+// is awaited (after the route was read, before the answer). The admission
+// decides against the route as it is now: only the original outcome, never
+// a resend.
+#[tokio::test]
+async fn a_parent_pruned_during_the_awaited_check_is_never_resent() {
+    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let route_agent = agent.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &route_agent, "902"))
+        .unwrap();
+    seed_unclaimed(&h, &agent, "902");
+    swap_in_unbound_token(&h, &model, "rg_codex-api_d35");
+    {
+        let core = h.core.clone();
+        let pruned = agent.clone();
+        let mut g = model.state.lock().unwrap();
+        g.expire_after_binding = true;
+        g.on_conversations_after_register = Some(Box::new(move || {
+            let agent = pruned.clone();
+            core.store
+                .update(move |s| {
+                    if let Some(routes) = s.reply_routes.as_mut() {
+                        routes.retain(|r| !(r.agent_id == agent && r.message_id == "902"));
+                    }
+                })
+                .unwrap();
+        }));
+    }
+    let body = json!({"to": "alice", "text": "d35", "reply_to": "902"});
+    let doubt = socket_send(&h, body, "d35").await.expect_err("in doubt");
+    assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        model
+            .state
+            .lock()
+            .unwrap()
+            .on_conversations_after_register
+            .is_none(),
+        "the prune ran during the awaited check"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/messages/902/replies", Some("d35")).len(),
+        1,
+        "the refused send only"
+    );
+    h.stop().await;
+}
+
+// Control for the explicit-parent semantics (withdrawn CORED3-6): an answer
+// already given before the reply was prepared is no opportunity for it; a
+// fresh manual follow-up beneath that parent is sent and claims nothing.
+#[tokio::test]
+async fn a_follow_up_beneath_an_already_answered_parent_is_sent() {
+    let (h, agent_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| match r.path.as_str() {
+            "/v1/messages/903/replies" => Some((
+                201,
+                json!({"ok": true, "data": {"id": "500000000000000078", "message": {"id": "500000000000000078"}}})
+                    .to_string(),
+            )),
+            _ => support::op_sender_tls::enrollment(r),
+        }),
+    )
+    .await;
+    let agent = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| record_private_dm_route(s, &agent, "903"))
+        .unwrap();
+    seed_unclaimed(&h, &agent_id, "903");
+    h.core
+        .store
+        .update(|s| {
+            for r in s.replies.iter_mut().flatten() {
+                if r.message_id == "903" {
+                    r.claimed = Some(true);
+                }
+            }
+        })
+        .unwrap();
+    let sent = socket_send(
+        &h,
+        json!({"to": "alice", "text": "follow-up", "reply_to": "903"}),
+        "follow-up",
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["message_id"], "500000000000000078");
+    assert_eq!(requests(&seen, "/v1/messages/903/replies", None).len(), 1);
+    assert!(
+        h.core.store.read(|s| s.reply_claims.is_none()),
+        "nothing claimed"
+    );
     h.stop().await;
 }

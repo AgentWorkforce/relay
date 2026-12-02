@@ -309,20 +309,34 @@ fn bind_locked(
         ))) => Err(SendError::Refused(super::Refusal::Unauthorized)),
         Err(EnrollError::Busy) => Err(SendError::Busy),
         Err(EnrollError::Unconfigured | EnrollError::NotApplicable) => Err(SendError::Unconfigured),
-        // Only a durable pending operation is lifecycle work to wait for. A
-        // failure before one was created is no such work: a missing or
-        // unreadable runtime key is an unusable enrollment (never replaced),
-        // anything else a storage failure.
-        Err(error) => match (
-            states.load(agent).map(|state| state.pending.is_some()),
-            error,
-        ) {
-            (Ok(true), _) => Err(SendError::LifecyclePending),
-            (Ok(false), EnrollError::Proof(_) | EnrollError::State("runtime key is missing")) => {
-                Err(SendError::Unconfigured)
-            }
-            _ => Err(SendError::Storage),
-        },
+        // Only a durable pending operation is lifecycle work to wait for:
+        // the visible state is settled first, so a pending record whose save
+        // was never made durable is no such work.
+        Err(error) => Err(bind_failure(
+            &error,
+            states
+                .settle_io()
+                .ok()
+                .and_then(|()| states.load(agent).ok())
+                .map(|state| state.pending.is_some()),
+        )),
+    }
+}
+
+/// A binding renewal's failure, given whether a durable pending operation
+/// exists (None: the state could not be settled or read). Pending: lifecycle
+/// work to wait for. None pending: a missing or corrupt runtime key is an
+/// unusable enrollment (never replaced); any other failure, a key or state
+/// that could not be read or made durable included, is storage.
+fn bind_failure(error: &EnrollError, pending: Option<bool>) -> SendError {
+    match (pending, error) {
+        (Some(true), _) => SendError::LifecyclePending,
+        (
+            Some(false),
+            EnrollError::State("runtime key is missing")
+            | EnrollError::Proof(super::ProofError::Key("unreadable runtime key")),
+        ) => SendError::Unconfigured,
+        _ => SendError::Storage,
     }
 }
 
@@ -479,7 +493,11 @@ impl ProtectedOp {
     }
 }
 
-#[cfg(test)]
+// Protected-mode tests need real directory sync, which protected mode
+// requires and which is Unsupported off Unix (where protected mode is
+// refused instead: see `op_sender::tests` and the injected `test_sync`
+// cases). They are compiled and run on Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::http::tests::{enrolled, enrollment_answer, fake_engine};
     use super::*;
@@ -614,6 +632,28 @@ mod tests {
                 "key untouched"
             );
         }
+    }
+
+    // CORED3-4: only missing or corrupt key material is an unusable
+    // enrollment; a key or state that could not be read or made durable is
+    // storage; lifecycle work only when a pending operation is durable.
+    #[test]
+    fn binding_failures_are_classified_by_their_cause_and_durable_pending_state() {
+        use super::super::ProofError;
+        let durable = EnrollError::Proof(ProofError::Key("runtime key could not be made durable"));
+        let unread = EnrollError::Proof(ProofError::Key("runtime key could not be read"));
+        let corrupt = EnrollError::Proof(ProofError::Key("unreadable runtime key"));
+        let missing = EnrollError::State("runtime key is missing");
+        assert_eq!(bind_failure(&durable, Some(false)), SendError::Storage);
+        assert_eq!(bind_failure(&unread, Some(false)), SendError::Storage);
+        assert_eq!(bind_failure(&corrupt, Some(false)), SendError::Unconfigured);
+        assert_eq!(bind_failure(&missing, Some(false)), SendError::Unconfigured);
+        // Pending state that could not be settled is no lifecycle work.
+        assert_eq!(bind_failure(&missing, None), SendError::Storage);
+        assert_eq!(
+            bind_failure(&durable, Some(true)),
+            SendError::LifecyclePending
+        );
     }
 
     #[test]

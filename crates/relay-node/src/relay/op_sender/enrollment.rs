@@ -579,7 +579,11 @@ fn finish_retirement(
     Ok(None)
 }
 
-#[cfg(test)]
+// Protected-mode tests need real directory sync, which protected mode
+// requires and which is Unsupported off Unix (where protected mode is
+// refused instead: see `op_sender::tests` and the injected `test_sync`
+// cases). They are compiled and run on Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::cell::RefCell;

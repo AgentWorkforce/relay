@@ -147,8 +147,9 @@ impl Trace {
     /// sent nothing, but a keyed operation may still have been sent by an
     /// earlier attempt under its key (`earlier_attempt`): then it is in
     /// doubt, and only a key with no earlier attempt is told nothing was
-    /// sent. Otherwise it may have been, and sending it again with the same
-    /// `Idempotency-Key` sends it once.
+    /// sent (an unkeyed request, with no earlier attempt possible, is told
+    /// nothing was sent too). Otherwise it may have been, and sending it
+    /// again with the same `Idempotency-Key` sends it once.
     fn timed_out(&self, deadline: Duration) -> OutboundError {
         if let Some(refused) = self.marks().refused.clone() {
             return refused;

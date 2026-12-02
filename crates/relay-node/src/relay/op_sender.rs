@@ -22,7 +22,9 @@ pub use enrollment::*;
 pub mod hook;
 pub mod http;
 pub mod journal;
-#[cfg(test)]
+// Protected sends through the socket need real directory sync: Unix only
+// (see the note on the protected test modules).
+#[cfg(all(test, unix))]
 mod socket_tests;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -566,6 +568,23 @@ pub(crate) fn write_private(
         return Err(ProofError::Key("runtime key could not be saved"));
     }
     sync(dir).map_err(|_| ProofError::Key("runtime key could not be made durable"))
+}
+
+/// Where directory sync is Unsupported (off Unix), protected mode is
+/// refused natively and ordinary sends are unaffected.
+#[cfg(all(test, not(unix)))]
+mod unsupported_platform_tests {
+    use super::*;
+
+    #[test]
+    fn protected_mode_is_refused_where_directory_sync_is_unsupported() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(SenderStates::new(folder.path())
+            .set_approved_ref("local-1", Some("ref"))
+            .is_err());
+        let admission = hook::admit(folder.path(), "local-1", None).unwrap();
+        assert_eq!(admission.mode, hook::Mode::Ordinary);
+    }
 }
 
 #[cfg(test)]

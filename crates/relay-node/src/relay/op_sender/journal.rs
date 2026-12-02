@@ -91,6 +91,10 @@ fn refusal_name(refusal: Refusal) -> &'static str {
     }
 }
 
+/// Recorded (not an Engine refusal) when another producer gave the answer
+/// the operation fixed before any attempt of it was sent: it never sends.
+const ANSWERED: &str = "answered";
+
 fn refusal_from(name: &str) -> Refusal {
     match name {
         "stale" => Refusal::Stale,
@@ -327,8 +331,11 @@ impl Outbox {
                 }
                 match &entry.status {
                     Status::Accepted { receipt } => return Ok(Prepared::Done(Ok(receipt.clone()))),
+                    // The same error as when it was first learned.
+                    Status::Refused { refusal } if refusal == ANSWERED => {
+                        return Ok(Prepared::Done(Err(SendError::AnswerTaken)));
+                    }
                     Status::Refused { refusal } => {
-                        // The same error as when it was first learned.
                         return Ok(Prepared::Done(Err(match refusal_from(refusal) {
                             Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
                             other => SendError::Refused(other),
@@ -423,8 +430,15 @@ impl Outbox {
             } => (file, entry, frozen, still_bound),
         };
         let result = if still_bound {
-            before_send()?;
-            frozen.send(client)
+            match before_send() {
+                Ok(()) => frozen.send(client),
+                // Another producer gave the answer this operation fixed.
+                // Every attempt claims before it sends, so none of this
+                // operation was sent: recorded below, so it never sends
+                // later, even once that answer's record is pruned.
+                Err(SendError::AnswerTaken) => Err(SendError::AnswerTaken),
+                Err(other) => return Err(other),
+            }
         } else {
             match frozen.outcome(client) {
                 Ok(receipt) => Ok(receipt),
@@ -466,13 +480,27 @@ impl Outbox {
                 self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                 Err(SendError::OriginalUnavailable)
             }
+            Err(SendError::AnswerTaken) => {
+                entry.status = Status::Refused {
+                    refusal: ANSWERED.into(),
+                };
+                // Unrecorded, the operation could send later: this attempt
+                // sent nothing, but the caller is not told it is settled.
+                self.save(&file, &entry)
+                    .map_err(|_| SendError::ClaimNotSaved)?;
+                Err(SendError::AnswerTaken)
+            }
             // No definite answer: the entry stays pending for an exact retry.
             Err(other) => Err(other),
         }
     }
 }
 
-#[cfg(test)]
+// Protected-mode tests need real directory sync, which protected mode
+// requires and which is Unsupported off Unix (where protected mode is
+// refused instead: see `op_sender::tests` and the injected `test_sync`
+// cases). They are compiled and run on Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::enrollment::SenderStates;
     use super::super::http::tests::{dm, enrolled, enrollment_answer, fail, fake_engine, Seen};

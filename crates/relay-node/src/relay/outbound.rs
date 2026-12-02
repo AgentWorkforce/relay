@@ -434,6 +434,10 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
 #[cfg(test)]
 static FORCED_JOURNAL_HINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Tests only: the stores whose /send reached the Gate renewal-lock wait.
+#[cfg(test)]
+pub(crate) static GATE_LOCK_WAITS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
 /// Tests only: hides journal entries from the pre-lock hint (as a same-key
 /// operation journaled after the hint was read would be).
 #[cfg(test)]
@@ -652,6 +656,23 @@ impl Outbound {
                     Admit::New => Ok((None, Some(admission), false)),
                 };
             }
+            // A protected reply that may be sent is decided against its
+            // parent's route as it is now, under this lock: a route pruned
+            // (or no longer naming a direct conversation or thread) while
+            // its destination was being verified permits only the original
+            // operation's recovery, never a send.
+            let mode = match (mode, &answer_parent, &answer_endpoint) {
+                (Admit::New, Some(parent), Some(endpoint)) => {
+                    use crate::relay::store::ReplyBinding;
+                    match core.reply_route(&name, parent).map(|route| route.binding(endpoint)) {
+                        Some(ReplyBinding::DirectCandidate { .. } | ReplyBinding::Thread) => {
+                            Admit::New
+                        }
+                        _ => Admit::Recover,
+                    }
+                }
+                (mode, _, _) => mode,
+            };
             // A recovery or peek never prepares a fresh operation: without a
             // lock-held journal entry, nothing may be journaled from a hint.
             if mode != Admit::New && !admission.journaled {
@@ -783,8 +804,8 @@ impl Outbound {
         token: &mut Secret,
         registration_renewed: &mut bool,
         gate_token: &(dyn Fn() -> Result<Secret, OutboundError> + Sync),
-        peer_id: &String,
-        channel: &String,
+        peer_id: &str,
+        channel: &str,
     ) -> Result<crate::relay::spawn::drive::PairConversation, OutboundError> {
         use crate::relay::spawn::drive::PairConversation;
         // A DM parent may be in a group, or a 1:1 a third
@@ -1807,13 +1828,17 @@ impl Outbound {
         // a cancelled or timed-out request cannot release the lock while that
         // work, which may still use the token, runs on.
         let renewals: RenewalGuard = Arc::new(match &registration.gate {
-            Some(_) => Some(
-                self.core
-                    .gate_locks
-                    .get(&registration.name)
-                    .lock_owned()
-                    .await,
-            ),
+            Some(_) => {
+                #[cfg(test)]
+                GATE_LOCK_WAITS.lock().unwrap().push(self.core.store.path());
+                Some(
+                    self.core
+                        .gate_locks
+                        .get(&registration.name)
+                        .lock_owned()
+                        .await,
+                )
+            }
             None => None,
         });
         // The sender may be an alias, with a token of its own. Read after
@@ -2276,6 +2301,9 @@ impl Outbound {
                         return Err(in_doubt());
                     }
                     token = gate_token().map_err(|_| in_doubt())?;
+                    // This /send's one renewal is spent: no check below may
+                    // renew this sender again.
+                    registration_renewed = true;
                     // The first dispatch may have reached Relaycast: no
                     // later failure of this request may report it unsent.
                     redispatched = true;

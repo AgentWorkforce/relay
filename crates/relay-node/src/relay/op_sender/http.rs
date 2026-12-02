@@ -479,7 +479,11 @@ impl ProtectedSend {
     }
 }
 
-#[cfg(test)]
+// Protected-mode tests need real directory sync, which protected mode
+// requires and which is Unsupported off Unix (where protected mode is
+// refused instead: see `op_sender::tests` and the injected `test_sync`
+// cases). They are compiled and run on Unix only.
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::super::enrollment::{run, EnrollError, Operation, SenderStates};
     use super::*;

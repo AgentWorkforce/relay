@@ -2045,12 +2045,19 @@ impl Store {
         if reply_to.is_some_and(|parent| parent != target) {
             return TargetClaim::Nothing;
         }
-        if self
+        // One owner per answer: this operation's own claim lets its retry
+        // send; any other owner (or more than one) means it was given.
+        let owners: Vec<&str> = self
             .reply_claims
             .iter()
             .flatten()
-            .any(|c| c.agent_id == agent_id && c.message_id == target && c.owner == owner)
-        {
+            .filter(|c| c.agent_id == agent_id && c.message_id == target)
+            .map(|c| c.owner.as_str())
+            .collect();
+        if owners.iter().any(|o| *o != owner) {
+            return TargetClaim::Taken;
+        }
+        if !owners.is_empty() {
             return TargetClaim::Owned;
         }
         let row = self
@@ -2667,6 +2674,41 @@ impl StoreFile {
         })
     }
 
+    /// [`StoreFile::save`], but `change` decides against the current file
+    /// contents (what any other handle or process wrote, merged in) under
+    /// the file lock, and its result is saved before the lock is released:
+    /// for a decision another writer may contend.
+    pub fn save_deciding<T>(
+        &mut self,
+        ours: &Store,
+        change: impl FnOnce(&mut Store) -> T,
+    ) -> Result<(Store, T), StoreError> {
+        if let Some(blocked) = &self.blocked {
+            return Err(blocked.clone());
+        }
+        self.with_lock(|file| {
+            let mut merged = match file.read() {
+                Contents::Missing => ours.clone(),
+                Contents::Store(theirs) => Store::merged(&file.baseline, ours, &theirs.store),
+                Contents::Undecodable => {
+                    return Err(StoreError::ChangedUnreadable {
+                        path: file.path.clone(),
+                    })
+                }
+                Contents::Unreadable(reason) => {
+                    return Err(StoreError::Unreadable {
+                        path: file.path.clone(),
+                        reason,
+                    })
+                }
+            };
+            let result = change(&mut merged);
+            file.write(&merged)?;
+            file.baseline = merged.clone();
+            Ok((merged, result))
+        })
+    }
+
     fn read(&self) -> Contents {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -2914,6 +2956,33 @@ impl StoreHandle {
         drop(state);
         self.report(error_before, error_after);
         outcome
+    }
+
+    /// Applies `change` to the store as it is on disk now (what other
+    /// handles and processes wrote, merged in), deciding and saving under
+    /// the file lock: a claim two producers may contend is decided once,
+    /// against the latest state, never against a stale copy. When the save
+    /// fails, nothing changes in memory.
+    pub fn update_current<T>(&self, change: impl FnOnce(&mut Store) -> T) -> Result<T, StoreError> {
+        blocking(|| {
+            let mut state = self.inner.lock().unwrap();
+            let error_before = state.error();
+            let ours = state.store.clone();
+            let outcome = match state.file.save_deciding(&ours, change) {
+                Ok((saved, result)) => {
+                    state.saved(saved);
+                    Ok(result)
+                }
+                Err(error) => {
+                    state.save_error = Some(error.clone());
+                    Err(error)
+                }
+            };
+            let error_after = state.error();
+            drop(state);
+            self.report(error_before, error_after);
+            outcome
+        })
     }
 
     /// Applies `change` and saves, keeping the change in memory even when

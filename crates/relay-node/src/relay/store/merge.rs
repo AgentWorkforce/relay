@@ -252,7 +252,8 @@ impl Store {
                 base.reply_claims.as_deref().unwrap_or_default(),
                 ours.reply_claims.as_deref().unwrap_or_default(),
                 theirs.reply_claims.as_deref().unwrap_or_default(),
-                |c| (c.agent_id.clone(), c.message_id.clone(), c.owner.clone()),
+                // One owner per answer.
+                |c| (c.agent_id.clone(), c.message_id.clone()),
             )),
             injected_delivery_ids: merge_keyed(
                 &base.injected_delivery_ids,
