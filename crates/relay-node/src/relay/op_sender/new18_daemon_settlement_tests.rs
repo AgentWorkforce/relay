@@ -200,8 +200,10 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
         .send_dm("alice", "codex-api", "settle actual injection");
     h.core.request_drain("codex-api");
     let entered = wait_actual_injection(&h.injector).await;
+    let drain_probe =
+        crate::relay::delivery::drain_probe::DeliveryDrainProbe::new(&old_core.store.path());
+    let stage_injector = h.injector.clone();
     h.core.request_shutdown();
-    drop(release); // Before the deadline; actual runner must wait for bookkeeping.
     let edit_saw_completed = Arc::new(AtomicBool::new(false));
     let edit_witness = edit_saw_completed.clone();
     let edit_saw_ack = Arc::new(AtomicBool::new(false));
@@ -209,20 +211,47 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
     let observe_ack = h.fake.delivery_state_observer(&delivery);
     let edit_core = old_core.clone();
     let expected_delivery = delivery.clone();
-    let restarted = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
-        edit_witness.store(
-            edit_core
-                .store
-                .read(|s| s.injected_delivery_ids.contains(&expected_delivery)),
-            Ordering::SeqCst,
-        );
-        ack_witness.store(
-            observe_ack().is_some_and(|d| d.state == "acked"),
-            Ordering::SeqCst,
-        );
-    }))
-    .catch_unwind()
-    .await;
+    let (restarted, saw_pending_drain, held_at_drain, unedited_at_drain, runner_waiting_at_drain) = {
+        let attempted = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
+            edit_witness.store(
+                edit_core
+                    .store
+                    .read(|s| s.injected_delivery_ids.contains(&expected_delivery)),
+                Ordering::SeqCst,
+            );
+            ack_witness.store(
+                observe_ack().is_some_and(|d| d.state == "acked"),
+                Ordering::SeqCst,
+            );
+        }))
+        .catch_unwind();
+        tokio::pin!(attempted);
+        let mut early = None;
+        let saw_pending = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut attempted => { early = Some(result); break false; }
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if drain_probe.observed_pending() { break true; }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        let held = stage_injector.holding.load(Ordering::SeqCst);
+        let unedited =
+            !edit_saw_completed.load(Ordering::SeqCst) && !edit_saw_ack.load(Ordering::SeqCst);
+        let waiting = exits.lock().unwrap().is_empty();
+        // Only now release the actual blocking injection. No assertion is
+        // permitted before release/drain cleanup, even for a missing witness.
+        drop(release);
+        let result = match early {
+            Some(result) => result,
+            None => attempted.await,
+        };
+        (result, saw_pending, held, unedited, waiting)
+    };
     let drained = drain_actual_pump(&old_core).await;
     let old_exit = exits.lock().unwrap().first().cloned();
     let acked = h.fake.delivery_state(&delivery).map(|d| d.state);
@@ -243,6 +272,14 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
         );
     }
     assert!(entered);
+    assert!(
+        saw_pending_drain,
+        "actual deliveries_stopped observed a live line before release"
+    );
+    assert!(
+        held_at_drain && unedited_at_drain && runner_waiting_at_drain,
+        "daemon settlement was waiting on real held work, with no edit or completed runner"
+    );
     assert!(restarted.is_ok(), "healthy actual daemon permits restart");
     assert!(
         matches!(old_exit, Some(Ok(()))),

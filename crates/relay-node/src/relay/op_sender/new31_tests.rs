@@ -657,7 +657,7 @@ async fn ordinary_unanswered_rows_do_not_each_reload_the_whole_store() {
 async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservation() {
     use crate::relay::delivery::claim_save_failures;
     use crate::relay::store::AutomaticReplyAttempt;
-    let (h, _model, private, seen, agent, _fake) = gate_over_https().await;
+    let (h, _model, private, seen, agent, _fake) = gate_over_https_with_reply_driver(true).await;
     seed_unclaimed(&h, &agent, "4825");
     let body = json!({"to":"alice", "text":"the answer frozen for A"});
     claim_save_failures::arm(&h.core.store.path(), true);
@@ -671,8 +671,8 @@ async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservatio
     assert_eq!(pending.3.target.as_deref(), Some("4825"));
     assert_eq!(pending.4, Some(false));
     assert!(requests(&seen, "/v1/dm", Some("frozen-A")).is_empty());
-    // The real harness runs a background reply loop. Retain the actual
-    // producer guard so B cannot finish while the two manual sends arbitrate.
+    // Retain the actual producer guard while the explicitly driven fixture
+    // makes the two manual sends arbitrate against B's durable reservation.
     let _automatic_owner = h.core.automatic_owner_lock(&agent).unwrap();
     seed_unclaimed(&h, &agent, "4826");
     h.core

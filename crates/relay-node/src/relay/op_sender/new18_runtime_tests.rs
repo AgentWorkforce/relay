@@ -230,6 +230,12 @@ async fn new18_stale_ready_terminal_replay_checks_known_identity_but_not_private
                 outbox.dispatch(first, &client).unwrap().message_id,
                 "500000000000000196"
             );
+            // Unlike the existing stale Ready controls, these are prepared
+            // AFTER acceptance: formerly context-free Prepared::Done values.
+            let cached_retired_replay = prepare();
+            let cached_other_identity_replay = prepare();
+            assert!(cached_retired_replay.completed());
+            assert!(cached_retired_replay.answer_plan().is_none());
             super::super::run_locked(&states, &keys, actor, Operation::Retire, &client, &owner)
                 .unwrap();
             assert!(states.load(actor).unwrap().incarnation.is_none());
@@ -247,6 +253,15 @@ async fn new18_stale_ready_terminal_replay_checks_known_identity_but_not_private
                 "retired identity still owns old receipt"
             );
             assert_eq!(callbacks, 0);
+            assert_eq!(
+                outbox
+                    .dispatch_with(cached_retired_replay, &client, &mut || panic!(
+                        "retired cached replay must not claim"
+                    ))
+                    .unwrap()
+                    .message_id,
+                "500000000000000196"
+            );
             new_identity.store(true, Ordering::SeqCst);
             super::super::run_locked(&states, &keys, actor, Operation::Enroll, &client, &owner)
                 .unwrap();
@@ -278,6 +293,12 @@ async fn new18_stale_ready_terminal_replay_checks_known_identity_but_not_private
                 Err(SendError::Unconfigured)
             ));
             assert_eq!(callbacks, 0);
+            assert!(matches!(
+                outbox.dispatch_with(cached_other_identity_replay, &client, &mut || panic!(
+                    "wrong-identity cached replay must not claim"
+                )),
+                Err(SendError::Unconfigured)
+            ));
             assert!(matches!(
                 outbox.prepare_locked(
                     &states,
@@ -500,7 +521,8 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
                 witness.store(true, Ordering::SeqCst);
             }));
         }
-        let before = requests(&seen, &format!("/v1/messages/{parent}/replies"), Some(&key)).len();
+        let reply_path = format!("/v1/messages/{parent}/replies");
+        let retry_log_start = seen.lock().unwrap().len();
         let lookups = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
         let binds = [
             "/v1/register",
@@ -520,9 +542,11 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
         } else {
             assert_eq!(code(result), (504, "send_in_doubt".into()));
         }
-        assert_eq!(
-            requests(&seen, &format!("/v1/messages/{parent}/replies"), Some(&key)).len(),
-            before
+        assert!(
+            !seen.lock().unwrap()[retry_log_start..]
+                .iter()
+                .any(|r| { r.method == "POST" && r.path == reply_path }),
+            "route-failed recovery sends no reply under ANY key"
         );
         assert_eq!(
             requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
@@ -549,17 +573,338 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
                 witness.store(true, Ordering::SeqCst);
             }));
         }
+        let fresh_log_start = seen.lock().unwrap().len();
         let fresh = socket_send(&h, body, &fresh_key).await.unwrap_err();
         assert!(fresh_damage.load(Ordering::SeqCst));
         assert_eq!((fresh.status, fresh.code.as_str()), (503, "save_failed"));
         assert!(!Outbox::new(&private).has_entry(&actor, &fresh_key).unwrap());
-        assert!(requests(
-            &seen,
-            &format!("/v1/messages/{parent}/replies"),
-            Some(&fresh_key)
-        )
-        .is_empty());
+        assert!(
+            !seen.lock().unwrap()[fresh_log_start..]
+                .iter()
+                .any(|r| { r.method == "POST" && r.path == reply_path }),
+            "fresh route failure sends no reply under ANY key"
+        );
         std::fs::write(&path, &valid).unwrap();
+        h.stop().await;
+    }
+}
+
+// Covers fresh(false)->true, true->true, and legacy(None)->true, followed by
+// callback Ok. The seeded prior POST is definitively forbidden (no original),
+// so the later nested POST is the only possible accepted original.
+#[tokio::test]
+async fn new18_callback_dispatch_revision_resolves_original_without_second_post() {
+    use super::super::{
+        enrollment::Refusal,
+        http::{Client, SendError},
+        journal::Outbox,
+        KeyStore, SenderStates,
+    };
+    for initial in ["fresh", "true", "legacy"] {
+        for lookup in [
+            "accepted",
+            "unavailable",
+            "missing",
+            "deleted",
+            "unauthorized",
+        ] {
+            let (h, model, private, seen, actor, _fake) =
+                gate_over_https_with_reply_driver(true).await;
+            let key = format!("new18-revision-{initial}-{lookup}");
+            let states = SenderStates::new(&private);
+            let keys = KeyStore::new(&private);
+            let (url, bearer) = h.core.store.read(|s| {
+                let (r, t) = s.credential_named("codex-api").unwrap();
+                (r.base_url, t)
+            });
+            let client = Client::new(&url, bearer.expose()).unwrap();
+            let owner = states.lock(&actor).unwrap();
+            let outbox = Outbox::new(&private);
+            let body = json!({"to":"alice","text":"exact callback revision operation"});
+            let prepare = || {
+                outbox
+                    .prepare_locked(
+                        &states, &keys, &actor, "/v1/dm", &body, &key, &client, &owner,
+                    )
+                    .unwrap()
+            };
+            let first = prepare();
+            let file = match &first {
+                super::super::journal::Prepared::Ready { file, .. } => file.clone(),
+                _ => panic!("fresh operation must be Pending Ready"),
+            };
+            if initial != "fresh" {
+                model.state.lock().unwrap().forbid.insert(key.clone());
+                assert!(matches!(
+                    outbox.dispatch(first, &client),
+                    Err(SendError::Refused(Refusal::Forbidden))
+                ));
+                let old: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                assert_eq!(old["may_have_sent"], true);
+                assert_eq!(old["dispatch_revision"].as_u64(), Some(1));
+                assert!(!model.state.lock().unwrap().accepted.contains_key(&key));
+                if initial == "legacy" {
+                    // Explicit old-format fixture, not a production metadata reset.
+                    let mut legacy = old;
+                    let object = legacy.as_object_mut().unwrap();
+                    object.remove("may_have_sent");
+                    object.remove("dispatch_revision");
+                    std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+                }
+                model.state.lock().unwrap().forbid.remove(&key);
+            } else {
+                drop(first);
+            }
+            let outer = prepare();
+            let mut inner = Some(prepare());
+            {
+                let mut g = model.state.lock().unwrap();
+                if lookup == "missing" {
+                    // Truthful no-original case: HTTP attempted but forbidden.
+                    g.forbid.insert(key.clone());
+                } else {
+                    g.drop_answer.insert(key.clone());
+                    g.outcome_down = true;
+                }
+            }
+            let before = requests(&seen, "/v1/dm", Some(&key)).len();
+            let outcomes_before =
+                requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+            let mut callbacks = 0;
+            let observed = AtomicBool::new(false);
+            let result = outbox.dispatch_observed(
+                outer,
+                &client,
+                Some(&mut || {
+                    callbacks += 1;
+                    let nested =
+                        outbox.dispatch(inner.take().expect("only one nested send"), &client);
+                    if lookup == "missing" {
+                        if initial == "fresh" {
+                            assert!(matches!(
+                                nested,
+                                Err(SendError::Refused(Refusal::Forbidden))
+                            ));
+                        } else {
+                            // An earlier attempted POST makes Forbidden uncertain;
+                            // its exact missing outcome preserves that uncertainty.
+                            assert!(matches!(nested, Err(SendError::InDoubt)));
+                        }
+                        assert!(!model.state.lock().unwrap().accepted.contains_key(&key));
+                    } else {
+                        assert!(matches!(nested, Err(SendError::InDoubt)));
+                        assert!(model.state.lock().unwrap().accepted.contains_key(&key));
+                    }
+                    let mut g = model.state.lock().unwrap();
+                    g.outcome_down = lookup == "unavailable";
+                    if lookup == "deleted" {
+                        g.deleted_originals.insert(key.clone());
+                    }
+                    if lookup == "unauthorized" {
+                        g.valid.remove(bearer.expose());
+                    }
+                    Ok(())
+                }),
+                Some(&mut || {
+                    observed.store(true, Ordering::SeqCst);
+                }),
+            );
+            assert!(
+                observed.load(Ordering::SeqCst),
+                "nested pending dispatch selects observed outcome-only handling"
+            );
+            assert_eq!(callbacks, 1);
+            assert_eq!(
+                requests(&seen, "/v1/dm", Some(&key)).len(),
+                before + 1,
+                "only nested POST, never outer second POST: {initial}/{lookup}"
+            );
+            let outcomes = requests(&seen, "/v1/agent/sender-incarnation/outcome", None);
+            assert!(
+                outcomes.len() > outcomes_before,
+                "must consult the exact original after callback activity"
+            );
+            let requested: Value = serde_json::from_slice(&outcomes.last().unwrap().body).unwrap();
+            assert_eq!(requested["request_key"], key);
+            let persisted: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(persisted["may_have_sent"], true);
+            assert_eq!(
+                persisted["dispatch_revision"].as_u64(),
+                Some(if initial == "true" { 2 } else { 1 })
+            );
+            match lookup {
+                "accepted" => {
+                    let original = model.state.lock().unwrap().accepted[&key].clone();
+                    assert_eq!(result.unwrap().message_id, original);
+                    assert_eq!(persisted["status"], "accepted");
+                    let cached = prepare();
+                    assert_eq!(
+                        outbox
+                            .dispatch_with(cached, &client, &mut || panic!(
+                                "cached accepted never claims"
+                            ))
+                            .unwrap()
+                            .message_id,
+                        original
+                    );
+                }
+                "deleted" => {
+                    assert!(matches!(result, Err(SendError::OriginalUnavailable)));
+                    assert_eq!(persisted["status"], "refused");
+                    assert!(matches!(
+                        outbox.dispatch_with(prepare(), &client, &mut || panic!(
+                            "cached deleted never claims"
+                        )),
+                        Err(SendError::OriginalUnavailable)
+                    ));
+                }
+                "missing" | "unavailable" | "unauthorized" => {
+                    if lookup == "unauthorized" {
+                        assert!(matches!(
+                            result,
+                            Err(SendError::OutcomeRefused(Refusal::Unauthorized))
+                        ));
+                        model
+                            .state
+                            .lock()
+                            .unwrap()
+                            .valid
+                            .insert(bearer.expose().to_string());
+                    } else {
+                        assert!(matches!(result, Err(SendError::InDoubt)));
+                    }
+                    assert_eq!(persisted["status"], "pending");
+                    // A distinct later invocation still has the documented exact
+                    // retry capability. Keep outcome DOWN in unavailable phase:
+                    // a global Pending(true) no-resend policy would fail this.
+                    model.state.lock().unwrap().forbid.remove(&key);
+                    let again = prepare();
+                    let later = outbox
+                        .dispatch_with(again, &client, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(later.message_id, model.state.lock().unwrap().accepted[&key]);
+                    assert_eq!(requests(&seen, "/v1/dm", Some(&key)).len(), before + 2);
+                    let settled: Value =
+                        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    assert_eq!(settled["status"], "accepted");
+                    assert_eq!(
+                        settled["dispatch_revision"].as_u64(),
+                        Some(if initial == "true" { 3 } else { 2 })
+                    );
+                }
+                _ => unreachable!(),
+            }
+            drop(inner);
+            drop(owner);
+            h.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn new18_dispatch_revision_failure_never_reposts_an_uncertain_operation() {
+    use super::super::{
+        enrollment::Refusal,
+        http::{Client, SendError},
+        journal::{test_save_failure, Outbox, Prepared},
+        KeyStore, SenderStates,
+    };
+    for fault in ["save", "overflow", "invalid"] {
+        let (h, model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
+        let key = format!("new18-revision-fault-{fault}");
+        let states = SenderStates::new(&private);
+        let keys = KeyStore::new(&private);
+        let (url, token) = h.core.store.read(|s| {
+            let (r, t) = s.credential_named("codex-api").unwrap();
+            (r.base_url, t)
+        });
+        let client = Client::new(&url, token.expose()).unwrap();
+        let owner = states.lock(&actor).unwrap();
+        let outbox = Outbox::new(&private);
+        let body = json!({"to":"alice","text":"revision write boundary"});
+        let prepare = || {
+            outbox.prepare_locked(
+                &states, &keys, &actor, "/v1/dm", &body, &key, &client, &owner,
+            )
+        };
+        let first = prepare().unwrap();
+        let file = match &first {
+            Prepared::Ready { file, .. } => file.clone(),
+            _ => panic!("fresh ready"),
+        };
+        model.state.lock().unwrap().forbid.insert(key.clone());
+        assert!(matches!(
+            outbox.dispatch(first, &client),
+            Err(SendError::Refused(Refusal::Forbidden))
+        ));
+        assert!(!model.state.lock().unwrap().accepted.contains_key(&key));
+        let mut persisted: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(persisted["may_have_sent"], true);
+        assert_eq!(persisted["dispatch_revision"].as_u64(), Some(1));
+        if fault == "overflow" {
+            persisted["dispatch_revision"] = json!(u64::MAX);
+        }
+        if fault == "invalid" {
+            persisted["dispatch_revision"] = json!(-1);
+        }
+        std::fs::write(&file, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        let disk_before = std::fs::read(&file).unwrap();
+        model.state.lock().unwrap().forbid.remove(&key);
+        let posts_before = requests(&seen, "/v1/dm", Some(&key)).len();
+        let all_http_before = seen.lock().unwrap().len();
+        let mut callbacks = 0;
+        let mut injected = None;
+        if fault == "invalid" {
+            assert!(matches!(prepare(), Err(SendError::Storage)));
+        } else {
+            let ready = prepare().unwrap();
+            let result = outbox.dispatch_with(ready, &client, &mut || {
+                callbacks += 1;
+                if fault == "save" {
+                    injected = Some(test_save_failure::arm(&private, &key));
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(SendError::InDoubt)));
+            assert_eq!(callbacks, 1);
+        }
+        if let Some(injected) = &injected {
+            assert!(
+                injected.hits() > 0,
+                "actual retry revision save hit injected failure"
+            );
+        }
+        drop(injected);
+        assert_eq!(
+            requests(&seen, "/v1/dm", Some(&key)).len(),
+            posts_before,
+            "revision failure makes no new POST"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            all_http_before,
+            "no outcome, binding, signing HTTP on this pre-POST failure"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            disk_before,
+            "failed revision leaves durable prior witness intact"
+        );
+        if fault == "save" {
+            let receipt = outbox.dispatch(prepare().unwrap(), &client).unwrap();
+            assert_eq!(
+                receipt.message_id,
+                model.state.lock().unwrap().accepted[&key]
+            );
+            assert_eq!(
+                requests(&seen, "/v1/dm", Some(&key)).len(),
+                posts_before + 1
+            );
+            let final_entry: Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(final_entry["dispatch_revision"].as_u64(), Some(2));
+        }
+        drop(owner);
         h.stop().await;
     }
 }

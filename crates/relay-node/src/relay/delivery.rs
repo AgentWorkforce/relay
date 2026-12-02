@@ -53,6 +53,9 @@ mod stuck;
 mod timing;
 pub use timing::DeliveryTiming;
 
+#[cfg(test)]
+pub(crate) mod drain_probe;
+
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::claude_delivery_policy::{Decision as ClaudeConsent, PriorOutcome};
 use crate::relay::client;
@@ -2255,6 +2258,8 @@ impl Core {
     /// Waits until every agent's line of work has stopped.
     pub(crate) async fn deliveries_stopped(&self) {
         while !self.delivery.lock().unwrap().lines.is_empty() {
+            #[cfg(test)]
+            drain_probe::observed_pending(&self.store.path());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

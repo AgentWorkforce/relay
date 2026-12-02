@@ -615,6 +615,10 @@ impl Core {
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
         self.hub.shutting_down();
+        self.stop_runtime().await;
+    }
+
+    async fn stop_runtime(&self) {
         self.push.lock().await.stop().await;
         self.stop_spawn_node().await;
     }
@@ -916,6 +920,13 @@ async fn run_with_replies(
     stop_signals: Option<StopSignals>,
     background_replies: bool,
 ) -> Result<()> {
+    // A watcher may request shutdown before the runner is first polled.
+    // Do not start discovery, registration, networking or background tasks
+    // once that request is already retained.
+    if core.stopping() {
+        core.stop().await;
+        return Ok(());
+    }
     let waker = core.clone();
     let pump = tokio::spawn(
         core.clone()
@@ -948,9 +959,11 @@ async fn run_with_replies(
     let members = tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
     let _ = stopping.wait_for(|stop| *stop).await;
 
-    if let Some(relay_send) = relay_send {
-        relay_send.stop().await;
-    }
+    let outbound_settled = if let Some(relay_send) = relay_send {
+        relay_send.stop().await
+    } else {
+        true
+    };
     drop(watchers);
     if let Some(account) = account {
         account.abort();
@@ -961,63 +974,93 @@ async fn run_with_replies(
     // Work in progress settles before the core stops: an injection is
     // recorded and acknowledged (or a restart would inject it again), a
     // registration is saved or removed, and an answer claimed is sent.
-    let settled = async {
-        if let Some(task) = delivery.as_mut() {
-            let result = task.await;
-            delivery = None;
-            result?;
-        }
-        core.deliveries_stopped().await;
-        if let Some(task) = replies.as_mut() {
-            let result = task.await;
-            replies = None;
-            result?;
-        }
-        // Refresh may be awaiting a blocking Store operation. Let that
-        // operation finish instead of detaching it on normal shutdown.
-        if let Some(task) = refresher.as_mut() {
-            let result = task.await;
-            refresher = None;
-            result?;
-        }
-        Ok::<(), tokio::task::JoinError>(())
-    };
-    let settlement = tokio::time::timeout(Duration::from_secs(10), settled).await;
-    let fully_settled = matches!(settlement, Ok(Ok(())));
-    if !fully_settled {
+    let settlement = tokio::time::timeout(
+        Duration::from_secs(10),
+        settle_background(
+            &mut delivery,
+            &mut replies,
+            &mut refresher,
+            core.deliveries_stopped(),
+        ),
+    )
+    .await;
+    let fully_settled = matches!(settlement, Ok(true));
+    if settlement.is_err() {
         core.hub.activity(
             Level::Warning,
             "Stopped before background work settled; state must not be reused yet.",
         );
-        // Handles survive timeout because the bounded future only borrows
-        // them. Stop and join wrappers; already-running blocking work or
-        // delivery pumps may remain, so this path returns an error below.
-        for task in [&mut delivery, &mut replies, &mut refresher] {
+        // The deadline is a failed grace period, not cancellation proof.
+        // Delivery pumps have their own completion fence. Stop/join their
+        // supervisor wrappers, retaining the failed-shutdown result below.
+        for task in [&mut delivery, &mut replies] {
             if let Some(task) = task.take() {
                 task.abort();
                 let _ = task.await;
             }
         }
+        // In particular, aborting refresh would detach its spawn_blocking
+        // Store/settings writer. Keep the real runner (and serve's instance
+        // lock) alive until that closure and its wrapper have actually exited.
+        if let Some(task) = refresher.take() {
+            let _ = task.await;
+        }
     }
-    core.stop().await;
+    // Publish the shutdown frame now, but keep runtime dependencies until
+    // admitted socket calls have completed their durable bookkeeping.
+    core.hub.shutting_down();
     signal_watch.abort();
     let _ = signal_watch.await;
     // Connections flush the shutdown event and close; give them a moment.
-    let server_result = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
-    let server_stopped = matches!(&server_result, Ok(Ok(())));
-    if server_result.is_err() {
-        server.abort();
-        let _ = server.await;
-    }
+    let server_result = match tokio::time::timeout(Duration::from_secs(1), &mut server).await {
+        Ok(result) => result,
+        Err(_) => {
+            // The accept loop owns admitted calls. Dropping/aborting it
+            // cancels their async bookkeeping while blocking effects can
+            // continue (for example a takeover stopping its process).
+            // Socket writer flushing remains bounded inside each connection.
+            core.hub.activity(
+                Level::Warning,
+                "Waiting for admitted calls to finish before stopping.",
+            );
+            server.await
+        }
+    };
+    let server_stopped = server_result.is_ok();
+    core.stop_runtime().await;
     members.abort();
     let _ = members.await;
     pump.abort();
     let _ = pump.await;
     drop(socket);
-    if !fully_settled || !server_stopped {
+    if !fully_settled || !outbound_settled || !server_stopped {
         anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
     }
     Ok(())
+}
+
+/// A failed worker must not take the remaining workers' grace period away.
+/// Borrowed handles survive an observation timeout so callers can still join
+/// the actual work instead of mistaking a dropped future for cancellation.
+async fn settle_background(
+    delivery: &mut Option<tokio::task::JoinHandle<()>>,
+    replies: &mut Option<tokio::task::JoinHandle<()>>,
+    refresher: &mut Option<tokio::task::JoinHandle<()>>,
+    pumps: impl std::future::Future<Output = ()>,
+) -> bool {
+    let mut joined = true;
+    if let Some(task) = delivery.as_mut() {
+        joined &= task.await.is_ok();
+        *delivery = None;
+    }
+    pumps.await;
+    for task in [replies, refresher] {
+        if let Some(handle) = task.as_mut() {
+            joined &= handle.await.is_ok();
+            *task = None;
+        }
+    }
+    joined
 }
 
 /// Serves the relay-send socket when the core is built with one; a socket
@@ -1232,21 +1275,37 @@ mod key_migration_tests {
     fn new18_shutdown_requested_before_a_runner_subscribes_remains_stopped() {
         let home = tempfile::tempdir().unwrap();
         let core = test_core(home.path());
-        assert_eq!(core.shutdown.receiver_count(), 0, "no daemon task has subscribed");
+        assert_eq!(
+            core.shutdown.receiver_count(),
+            0,
+            "no daemon task has subscribed"
+        );
         assert!(!core.stopping());
         core.request_shutdown();
-        assert!(core.stopping(), "pre-start shutdown is retained without a receiver");
+        assert!(
+            core.stopping(),
+            "pre-start shutdown is retained without a receiver"
+        );
         let later = core.shutdown_requested();
-        assert!(*later.borrow(), "a later runner starts in the stopping state");
+        assert!(
+            *later.borrow(),
+            "a later runner starts in the stopping state"
+        );
         drop(later);
         core.request_shutdown();
-        assert!(*core.shutdown_requested().borrow(), "repeated requests remain retained");
+        assert!(
+            *core.shutdown_requested().borrow(),
+            "repeated requests remain retained"
+        );
         let active_home = tempfile::tempdir().unwrap();
         let active = test_core(active_home.path());
         let mut receiver = active.shutdown_requested();
         assert!(!*receiver.borrow());
         active.request_shutdown();
-        assert!(receiver.has_changed().unwrap(), "a running subscriber is notified too");
+        assert!(
+            receiver.has_changed().unwrap(),
+            "a running subscriber is notified too"
+        );
         assert!(*receiver.borrow_and_update());
     }
 
@@ -1572,3 +1631,290 @@ mod key_migration_tests {
 }
 
 mod refresh;
+
+#[cfg(all(test, unix))]
+mod retained_prerun_stop_runner_tests {
+    use super::*;
+    use crate::relay::protocol::Topic;
+    use crate::relay::push::PushState;
+    use crate::relay::settings_watch::SettingsExtension;
+    use serde_json::{Map, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSettings(Arc<AtomicUsize>);
+    impl SettingsExtension for CountingSettings {
+        fn get(&self) -> Map<String, Value> {
+            Map::new()
+        }
+        fn set(&self, _key: &str, _value: &Value) -> Option<Result<(), String>> {
+            None
+        }
+        fn reclaim(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Requests shutdown if an assertion before the normal stop path panics.
+    struct StopOnDrop(Arc<Core>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.request_shutdown();
+        }
+    }
+
+    fn core_at(home: &Path, reclaims: Arc<AtomicUsize>) -> Arc<Core> {
+        let config = Config {
+            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+            home: home.into(),
+            app_data_dir: home.join("app-data"),
+            env: BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: DeliveryTiming::default(),
+        };
+        // Existing default NoSessions/NoInjector/SignedOut fakes; no workspace
+        // or registrations mean no real remote client or provider is selected.
+        let mut plugins = Plugins::default();
+        plugins.settings.push(Arc::new(CountingSettings(reclaims)));
+        Core::with_plugins(config, plugins).0
+    }
+
+    #[tokio::test]
+    async fn a_retained_prerun_stop_skips_real_runner_startup_and_cleans_its_socket() {
+        let home = tempfile::tempdir().unwrap();
+        let reclaims = Arc::new(AtomicUsize::new(0));
+        let core = core_at(home.path(), reclaims.clone());
+        let _stop_on_panic = StopOnDrop(core.clone());
+        let socket_path = core.config.paths.socket.clone();
+        let socket = BoundSocket::bind(&core.config.paths).unwrap();
+        assert!(
+            socket_path.exists(),
+            "the actual bound socket must need cleanup"
+        );
+        let store_path = core.config.app_data_dir.join(app_store::STORE_FILE);
+        let disk_before = fs::read(&store_path).unwrap();
+        core.hub.update(|s| {
+            s.push
+                .insert("stale-startup-sentinel".into(), PushState::Live);
+        });
+        let mut events = core.hub.subscribe();
+        let (tx, signals) = mpsc::unbounded_channel();
+        tx.send(PushSignal::State {
+            agent: "queued-pump-sentinel".into(),
+            state: PushState::Live,
+        })
+        .unwrap();
+        core.request_shutdown();
+        assert!(
+            core.stopping(),
+            "retained stop is set before entering real run_with"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(core.clone(), socket, signals, None),
+        )
+        .await
+        .expect("already-stopped runner must terminate")
+        .unwrap();
+
+        let snapshot = core.hub.snapshot();
+        assert_eq!(
+            snapshot.push.get("stale-startup-sentinel"),
+            Some(&PushState::Live),
+            "real startup sync_agents would remove an unregistered stale push entry"
+        );
+        assert!(
+            !snapshot.push.contains_key("queued-pump-sentinel"),
+            "prequeued input must not be processed by a newly spawned pump"
+        );
+        assert_eq!(
+            reclaims.load(Ordering::SeqCst),
+            0,
+            "the refresher must not reclaim even a fake settings hook"
+        );
+        assert_eq!(
+            fs::read(&store_path).unwrap(),
+            disk_before,
+            "this pre-stopped no-provider fixture adds no persistent startup work"
+        );
+        assert!(
+            tx.send(PushSignal::State {
+                agent: "after-return".into(),
+                state: PushState::Live,
+            })
+            .is_err(),
+            "signal receiver is dropped, not left in a detached pump"
+        );
+        assert!(
+            !socket_path.exists(),
+            "BoundSocket return drops only its own socket inode"
+        );
+        let mut shutdowns = 0;
+        while let Ok(event) = events.try_recv() {
+            shutdowns += usize::from(event.topic == Topic::Shutdown);
+            assert!(
+                !(event.topic == Topic::Activity
+                    && event.data["message"] == "Agent Relay core started."),
+                "pre-stopped runner must never announce successful startup"
+            );
+        }
+        assert_eq!(shutdowns, 1, "Core::stop cleanup still runs exactly once");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_real_runner_still_syncs_refreshes_and_pumps_before_clean_stop() {
+        let home = tempfile::tempdir().unwrap();
+        let reclaims = Arc::new(AtomicUsize::new(0));
+        let core = core_at(home.path(), reclaims.clone());
+        let _stop_on_panic = StopOnDrop(core.clone());
+        let socket_path = core.config.paths.socket.clone();
+        let socket = BoundSocket::bind(&core.config.paths).unwrap();
+        core.hub.update(|s| {
+            s.push
+                .insert("stale-startup-sentinel".into(), PushState::Live);
+        });
+        let mut events = core.hub.subscribe();
+        let (tx, signals) = mpsc::unbounded_channel();
+        let running = core.clone();
+        let mut task = tokio::spawn(async move { run_with(running, socket, signals, None).await });
+        // Record phase results without panicking while the real runner is
+        // alive; request shutdown and join before asserting those results.
+        let startup_seen = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Ok(event) = events.recv().await else {
+                    return false;
+                };
+                if event.topic == Topic::Activity
+                    && event.data["message"] == "Agent Relay core started."
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        let startup_synced = !core
+            .hub
+            .snapshot()
+            .push
+            .contains_key("stale-startup-sentinel");
+        let signal_sent = tx
+            .send(PushSignal::State {
+                agent: "live-pump-positive".into(),
+                state: PushState::Live,
+            })
+            .is_ok();
+        let pump_and_refresh = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if core.hub.snapshot().push.get("live-pump-positive") == Some(&PushState::Live)
+                    && reclaims.load(Ordering::SeqCst) > 0
+                {
+                    break;
+                }
+                // Reclaim happens in spawn_blocking and may publish no event.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        core.request_shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+        if result.is_err() {
+            task.abort();
+            let _ = task.await;
+            panic!("ordinary runner did not finish its bounded shutdown");
+        }
+        result
+            .unwrap()
+            .expect("runner task")
+            .expect("clean ordinary shutdown");
+        assert!(startup_seen, "ordinary real runner must reach startup");
+        assert!(
+            startup_synced,
+            "ordinary startup must still run real sync_agents"
+        );
+        assert!(
+            signal_sent && pump_and_refresh,
+            "ordinary pump and fake refresh side effects must occur"
+        );
+        assert!(!socket_path.exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod refresh_lock_tests;
+
+#[cfg(test)]
+mod background_grace_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn a_join_error_preserves_other_workers_grace_and_reports_failure_after_their_completion()
+    {
+        let pumped = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let mut delivery = Some(tokio::spawn(async {
+            panic!("owned synthetic delivery failure")
+        }));
+        while !delivery.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let wrote = finished.clone();
+        let mut replies = Some(tokio::spawn(async move {
+            held.await.unwrap();
+            wrote.store(true, Ordering::SeqCst);
+        }));
+        let mut refresher = Some(tokio::spawn(async {}));
+        let drain_witness = pumped.clone();
+        let result = {
+            let settling =
+                settle_background(&mut delivery, &mut replies, &mut refresher, async move {
+                    drain_witness.store(true, Ordering::SeqCst);
+                });
+            tokio::pin!(settling);
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut settling).await;
+            let completed_early = early.is_ok();
+            let pumps_observed = pumped.load(Ordering::SeqCst);
+            let unfinished_while_held = !finished.load(Ordering::SeqCst);
+            let _ = release.send(());
+            let final_result = match early {
+                Ok(value) => value,
+                Err(_) => tokio::time::timeout(Duration::from_secs(5), &mut settling)
+                    .await
+                    .expect("remaining worker drains within grace"),
+            };
+            (
+                completed_early,
+                pumps_observed,
+                unfinished_while_held,
+                final_result,
+            )
+        };
+        assert!(
+            !result.0,
+            "delivery panic must not skip another admitted worker"
+        );
+        assert!(
+            result.1 && result.2,
+            "pumps drain before waiting for the held reply"
+        );
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "held worker completes before error returns"
+        );
+        assert!(!result.3, "panic remains failed settlement");
+        assert!(delivery.is_none() && replies.is_none() && refresher.is_none());
+
+        let mut delivery = Some(tokio::spawn(async {}));
+        let mut replies = Some(tokio::spawn(async {}));
+        let mut refresher = Some(tokio::spawn(async {}));
+        assert!(
+            settle_background(&mut delivery, &mut replies, &mut refresher, async {}).await,
+            "healthy completed workers retain success"
+        );
+    }
+}

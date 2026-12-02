@@ -34,6 +34,62 @@ impl RemovalMode {
     }
 }
 
+// Credential rotation may change keys/tokens while removing this identity.
+// Those changes cannot justify deleting a different owner, route or launch.
+pub(super) fn same_archived_removal_owner_scope(
+    current: &Registration,
+    expected: &Registration,
+) -> bool {
+    current.name == expected.name
+        && current.agent_id == expected.agent_id
+        && current.target == expected.target
+        && current.base_url == expected.base_url
+        && current.control_url == expected.control_url
+        && current.gate.is_some() == expected.gate.is_some()
+        && current
+            .spawn
+            .as_ref()
+            .map(|s| (&s.invocation_id, s.gate_launch))
+            == expected
+                .spawn
+                .as_ref()
+                .map(|s| (&s.invocation_id, s.gate_launch))
+}
+
+// PRE-EFFECT fence stays exact: do not DELETE an old alias that another
+// writer already retired/reassigned before this decision.
+fn same_archived_removal_identity(current: &Registration, expected: &Registration) -> bool {
+    same_archived_removal_owner_scope(current, expected)
+        && current
+            .alias
+            .iter()
+            .chain(current.retired())
+            .map(|a| (&a.name, &a.agent_id))
+            .eq(expected
+                .alias
+                .iter()
+                .chain(expected.retired())
+                .map(|a| (&a.name, &a.agent_id)))
+}
+
+// FINAL LOCAL CAS ONLY: our successful remote alias removals deliberately
+// erased their exact local metadata. Accept deletion-only progress, never a
+// newly added or remapped (name, ID) pair. This does not undo remote effects
+// or provide atomic fencing against writes after the pre-effect decision.
+fn same_archived_removal_after_alias_cleanup(
+    current: &Registration,
+    expected: &Registration,
+) -> bool {
+    same_archived_removal_owner_scope(current, expected)
+        && current.alias.iter().chain(current.retired()).all(|alias| {
+            expected
+                .alias
+                .iter()
+                .chain(expected.retired())
+                .any(|before| alias.name == before.name && alias.agent_id == before.agent_id)
+        })
+}
+
 impl Core {
     /// Takes the agent off the relay: after any delivery in flight finishes,
     /// its webhook, integration channel and Relaycast identity are removed,
@@ -128,14 +184,31 @@ impl Core {
         // A launched agent of a gate-only install has no workspace key: its
         // relaygate registration is ended with its own token once the
         // registration is dropped (`release_launch_gate`, below).
-        self.store
-            .update(|store| store.remove(name))
-            .map_err(|error| {
-                RpcError::new(
-                    ErrorKind::StoreFailed,
-                    format!("@{name} was removed from Agent Relay, but this computer could not save that. {error}"),
-                )
-            })?;
+        let removed = if mode == RemovalMode::Archived {
+            // Remote work awaited since the first decision. Never delete a
+            // replacement/local revived registration by an old due name.
+            // This cannot undo a remote effect already performed meanwhile.
+            let ended = self.spawned_seen_ended();
+            let now = chrono::Utc::now();
+            self.store.update_current(|store| {
+                let allowed = store.registrations.iter().find(|r| r.name == name)
+                    .is_some_and(|current| same_archived_removal_after_alias_cleanup(current, &registration)
+                        && !store.has_pending_refusal_for(current)
+                        && super::roster_publication::current_removal_due(store, current, &ended, now));
+                if allowed { store.remove(name); }
+                allowed
+            })
+        } else {
+            self.store.update(|store| { store.remove(name); true })
+        }.map_err(|error| {
+            RpcError::new(
+                ErrorKind::StoreFailed,
+                format!("@{name} was removed from Agent Relay, but this computer could not save that. {error}"),
+            )
+        })?;
+        if !removed {
+            return Ok(());
+        }
         self.stop_spawned(&registration);
         self.forget_agent_and_alias(&registration);
         self.forget_gate_renewal(name);
@@ -277,9 +350,11 @@ impl Core {
             // Every name is released together. Aliases go first, each
             // forgotten as soon as it is gone, so a failure removing the
             // registered name never leaves a stale alias.
-            for alias in registration.names().into_iter().skip(1) {
-                client::delete_agent(base, key, &alias).await?;
-                self.forget_removed_alias(name, &alias);
+            for alias in registration.alias.iter().chain(registration.retired()) {
+                client::delete_agent(base, key, &alias.name).await?;
+                // A same-name new ID written while DELETE awaited remains
+                // current evidence for the final local replacement fence.
+                self.forget_removed_alias(registration, &alias.name, &alias.agent_id);
             }
             client::delete_agent(base, key, name).await
         }
@@ -393,10 +468,23 @@ impl Core {
         name: &str,
         mode: RemovalMode,
     ) -> Result<bool, RpcError> {
-        if mode == RemovalMode::Archived
-            && self.store.read(|s| s.has_pending_refusal_for(registration))
-        {
-            return Ok(false);
+        if mode == RemovalMode::Archived {
+            let ended = self.spawned_seen_ended();
+            let now = chrono::Utc::now();
+            let allowed = self
+                .store
+                .update_current(|s| {
+                    let Some(current) = s.registrations.iter().find(|r| r.name == name) else {
+                        return false;
+                    };
+                    same_archived_removal_identity(current, registration)
+                        && !s.has_pending_refusal_for(current)
+                        && super::roster_publication::current_removal_due(s, current, &ended, now)
+                })
+                .unwrap_or(false);
+            if !allowed {
+                return Ok(false);
+            }
         }
         if registration.has_integrations() && !mode.removes_integrations() {
             return Err(RpcError::new(
@@ -524,4 +612,96 @@ pub(super) fn cleanup_kept(mut error: RpcError, name: &str, provider: &str) -> R
         error.message
     );
     error
+}
+
+#[cfg(test)]
+mod cr19_removal_identity_tests {
+    use super::*;
+    #[test]
+    fn archived_cleanup_preserves_identity_but_allows_credential_rotation() {
+        let expected: Registration = serde_json::from_value(serde_json::json!({
+            "name":"worker","agentID":"owner","baseURL":"https://origin.invalid",
+            "target":{"kind":"codex","id":"old-target"},"registeredAt":"2026-12-02T00:00:00Z",
+            "workspaceKey":"rk_old","spawn":{"nodeID":"node","nodeName":"desk",
+                "invocationID":"inv-1","harness":"codex"}
+        }))
+        .unwrap();
+        let mut rotated = expected.clone();
+        rotated.workspace_key = Some(Secret::new("rk_current"));
+        rotated.title = "new harmless title".into();
+        assert!(same_archived_removal_identity(&rotated, &expected));
+        for change in ["id", "name", "target", "origin", "control", "invocation"] {
+            let mut changed = expected.clone();
+            match change {
+                "id" => changed.agent_id = "replacement".into(),
+                "name" => changed.name = "replacement".into(),
+                "target" => changed.target.id = "replacement-target".into(),
+                "origin" => changed.base_url = "https://other.invalid".into(),
+                "control" => changed.control_url = Some("https://other.invalid".into()),
+                "invocation" => changed.spawn.as_mut().unwrap().invocation_id = "inv-2".into(),
+                _ => unreachable!(),
+            }
+            assert!(
+                !same_archived_removal_identity(&changed, &expected),
+                "{change}"
+            );
+        }
+    }
+    // EXTERNAL UNEXECUTED AUTHOR DRAFT. Append INSIDE cr19_removal_identity_tests.
+    #[test]
+    fn alias_deletion_progress_is_final_only_and_checks_exact_name_id_pairs() {
+        use crate::relay::store::{AgentAlias, RetiredAlias};
+        fn alias(name: &str, id: &str) -> AgentAlias {
+            AgentAlias {
+                name: name.into(),
+                agent_id: id.into(),
+                token: Secret::new("at_public_test"),
+                registered_at: "2026-12-02T00:00:00Z".into(),
+                gate: None,
+            }
+        }
+        let mut expected: Registration = serde_json::from_value(serde_json::json!({
+            "name":"worker","agentID":"owner","baseURL":"https://origin.invalid",
+            "target":{"kind":"codex","id":"old-target"},"registeredAt":"2026-12-02T00:00:00Z"
+        }))
+        .unwrap();
+        expected.alias = Some(alias("current", "id-current"));
+        expected.retired_aliases = Some(vec![RetiredAlias {
+            alias: alias("retired", "id-retired"),
+            retired_at: "2026-12-02T00:00:00Z".into(),
+        }]);
+        let mut progress = expected.clone();
+        progress.alias = None;
+        assert!(
+            !same_archived_removal_identity(&progress, &expected),
+            "pre-effect may not treat an externally removed old alias as still owned"
+        );
+        assert!(same_archived_removal_after_alias_cleanup(
+            &progress, &expected
+        ));
+        progress.retired_aliases = None;
+        assert!(same_archived_removal_after_alias_cleanup(
+            &progress, &expected
+        ));
+        let mut swapped = expected.clone();
+        swapped.alias.as_mut().unwrap().agent_id = "id-retired".into();
+        swapped.retired_aliases.as_mut().unwrap()[0].alias.agent_id = "id-current".into();
+        assert!(
+            !same_archived_removal_after_alias_cleanup(&swapped, &expected),
+            "independent sets of names and IDs are insufficient"
+        );
+        let mut replaced = progress;
+        replaced.agent_id = "new-owner".into();
+        assert!(!same_archived_removal_after_alias_cleanup(
+            &replaced, &expected
+        ));
+        let mut rotated = expected.clone();
+        rotated.workspace_key = Some(Secret::new("rk_rotated_public_test"));
+        rotated.title = "new harmless title".into();
+        rotated.alias.as_mut().unwrap().token = Secret::new("at_rotated_public_test");
+        assert!(same_archived_removal_identity(&rotated, &expected));
+        assert!(same_archived_removal_after_alias_cleanup(
+            &rotated, &expected
+        ));
+    }
 }

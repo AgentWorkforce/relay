@@ -364,7 +364,14 @@ pub fn prepare_with(
         request_key: request_key.to_string(),
     };
     let resumable = gate && awaits_renewal;
-    let outcome_only = !resumable && !matches!(prepared, Prepared::Ready { still_bound: true, .. });
+    let outcome_only = !resumable
+        && !matches!(
+            prepared,
+            Prepared::Ready {
+                still_bound: true,
+                ..
+            }
+        );
     Ok(ProtectedOp {
         outbox,
         client,
@@ -405,6 +412,19 @@ fn bind_locked(
         Some(pending) if pending.terminal => return Err(super::http::lifecycle_error(pending)),
         Some(pending) if pending.operation == Operation::Renew => {}
         Some(_) => return Err(SendError::LifecyclePending),
+    }
+    // Automatic binding is continuity of the enrolled runtime key, never an
+    // implicit replacement after a restore. Recovery was selected before here.
+    keys.settle_io().map_err(|_| SendError::Storage)?;
+    let key = keys
+        .load(agent)
+        .map_err(|error| bind_failure(&EnrollError::Proof(error), Some(None)))?
+        .ok_or(SendError::Unconfigured)?;
+    let Some(incarnation) = state.incarnation.as_ref() else {
+        return Err(SendError::Unconfigured);
+    };
+    if key.public_key() != incarnation.runtime_public_key {
+        return Err(SendError::Unconfigured);
     }
     match run_locked(states, keys, agent, Operation::Renew, client, owner) {
         Ok(_) => Ok(()),
@@ -481,7 +501,10 @@ pub(crate) mod test_hold {
 /// work to wait for. None pending: a missing or corrupt runtime key is an
 /// unusable enrollment (never replaced); any other failure, a key or state
 /// that could not be read or made durable included, is storage.
-fn bind_failure(error: &EnrollError, pending: Option<Option<&super::enrollment::Pending>>) -> SendError {
+fn bind_failure(
+    error: &EnrollError,
+    pending: Option<Option<&super::enrollment::Pending>>,
+) -> SendError {
     match (pending, error) {
         (Some(Some(pending)), _) => super::http::lifecycle_error(pending),
         (
@@ -568,7 +591,7 @@ impl ProtectedOp {
                 ) {
                     // Settled meanwhile (a recorded acceptance or refusal):
                     // answered from the journal, awaiting nothing.
-                    Ok(again @ Prepared::Done(_)) => {
+                    Ok(again) if again.completed() => {
                         self.prepared = again;
                         self.awaits_renewal = false;
                     }
@@ -590,7 +613,7 @@ impl ProtectedOp {
     /// current destination checks), so it is no recovery.
     pub fn answers_without_sending(&self) -> bool {
         // A settled result (recorded acceptance or refusal) always answers.
-        matches!(self.prepared, Prepared::Done(_))
+        self.prepared.completed()
             || !self.awaits_renewal
                 && !matches!(
                     self.prepared,
@@ -605,7 +628,7 @@ impl ProtectedOp {
     /// refusal): the caller must take no side effect (such as an
     /// automatic-answer claim) before returning it.
     pub fn completed(&self) -> bool {
-        matches!(self.prepared, Prepared::Done(_))
+        self.prepared.completed()
     }
 
     /// The network part; the actor lock is released when this returns.
@@ -650,11 +673,16 @@ impl ProtectedOp {
             self.outcome_only = true;
         }
         if self.outcome_only {
-            if let Some(observe) = on_outcome_only.as_mut() { observe(); }
+            if let Some(observe) = on_outcome_only.as_mut() {
+                observe();
+            }
         }
         if !self.resumable {
             let result = self.outbox.dispatch_observed(
-                self.prepared, &self.client, before_send, on_outcome_only,
+                self.prepared,
+                &self.client,
+                before_send,
+                on_outcome_only,
             );
             // Preserve original-outcome priority: a known accepted/deleted
             // original wins without lifecycle intervention. If recovery
@@ -701,7 +729,8 @@ impl ProtectedOp {
                 ) {
                     return Err(SendError::Unconfigured);
                 }
-                self.outbox.dispatch_observed(again, &self.client, before_send, on_outcome_only)
+                self.outbox
+                    .dispatch_observed(again, &self.client, before_send, on_outcome_only)
             }
             other => other,
         }
@@ -971,18 +1000,34 @@ mod tests {
         let mut pending = super::super::enrollment::Pending {
             operation: super::super::Operation::Renew,
             enrollment_request_id: "classification".into(),
-            approved_enrollment_ref: "approved".into(), runtime_public_key: "public".into(),
-            expected_current_id: None, challenge: None, signature: None,
-            retired: false, terminal: false,
+            approved_enrollment_ref: "approved".into(),
+            runtime_public_key: "public".into(),
+            expected_current_id: None,
+            challenge: None,
+            signature: None,
+            retired: false,
+            terminal: false,
         };
-        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecycleUnsigned);
+        assert_eq!(
+            bind_failure(&durable, Some(Some(&pending))),
+            SendError::LifecycleUnsigned
+        );
         pending.signature = Some("saved-signature".into());
-        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecyclePending);
+        assert_eq!(
+            bind_failure(&durable, Some(Some(&pending))),
+            SendError::LifecyclePending
+        );
         pending.terminal = true;
-        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecycleTerminal);
+        assert_eq!(
+            bind_failure(&durable, Some(Some(&pending))),
+            SendError::LifecycleTerminal
+        );
         pending.operation = super::super::Operation::Retire;
         pending.signature = None;
-        assert_eq!(bind_failure(&durable, Some(Some(&pending))), SendError::LifecyclePending);
+        assert_eq!(
+            bind_failure(&durable, Some(Some(&pending))),
+            SendError::LifecyclePending
+        );
     }
 
     // COREF828-9: a settled result (here a recorded acceptance) answers

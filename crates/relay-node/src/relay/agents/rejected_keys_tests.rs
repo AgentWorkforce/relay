@@ -96,6 +96,8 @@ fn registration(name: &str, id: &str, base: &str) -> Registration {
         "registeredAt": "2026-10-14T00:00:00Z",
         "workspaceKey": OLD,
         "missingSince": "2026-10-20T00:00:00Z",
+        // These fixtures model automatic cleanup candidates, not live manual rows.
+        "autoActivated": true,
     }))
     .unwrap()
 }
@@ -602,4 +604,397 @@ fn a_kept_cleanup_error_keeps_its_kind_and_retry_after() {
     assert!(kept
         .message
         .starts_with("Could not remove @gone's github subscription: relayfile returned HTTP 429."));
+}
+
+// UNEXECUTED addition for agents/rejected_keys_tests.rs. Uses existing fake.
+#[tokio::test]
+async fn cr19_a_late_store_replacement_is_not_deleted_locally_after_remote_cleanup() {
+    type Hook = Box<dyn FnOnce() + Send>;
+    let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+    let effect = hook.clone();
+    let (base, seen) = relaycast(move |method, _path, _key| {
+        if method == "DELETE" {
+            if let Some(effect) = effect.lock().unwrap().take() {
+                effect();
+            }
+            (204, String::new())
+        } else {
+            not_found()
+        }
+    });
+    let (core, _home) = core(&base);
+    core.store
+        .update(|s| {
+            let mut r = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+            r.auto_activated = Some(true);
+            s.registrations.push(r);
+            s.tokens.insert("gone".into(), Secret::new("at_old"));
+        })
+        .unwrap();
+    let other = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        other
+            .update_current(|s| {
+                let r = &mut s.registrations[0];
+                r.agent_id = "new-identity".into();
+                r.target.id = "new-target".into();
+                r.missing_since = None;
+            })
+            .unwrap();
+    }));
+    core.unregister_archived("gone").await.unwrap();
+    assert!(
+        hook.lock().unwrap().is_none(),
+        "actual remote request hit the independent-writer barrier"
+    );
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .count(),
+        1,
+        "decision-point fencing is not a guarantee against a later remote effect"
+    );
+    core.store.read(|s| {
+        let kept = s.registrations.iter().find(|r| r.name == "gone").unwrap();
+        assert_eq!(kept.agent_id, "new-identity");
+        assert_eq!(kept.target.id, "new-target");
+        assert!(kept.missing_since.is_none());
+    });
+}
+
+// Uses its existing
+// core(), registration(), relaycast(), names() helpers and DELETE capture.
+#[tokio::test]
+async fn cr19_roster_cleanup_rechecks_current_due_before_any_remote_delete() {
+    for live_again in [true, false] {
+        let (base, seen) = relaycast(|method, _path, _key| {
+            if method == "DELETE" {
+                (204, String::new())
+            } else {
+                not_found()
+            }
+        });
+        let (core, _home) = core(&base);
+        core.store
+            .update(|s| {
+                let mut r = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+                r.auto_activated = Some(true);
+                s.registrations.push(r);
+                s.tokens.insert("gone".into(), Secret::new("at_gone"));
+            })
+            .unwrap();
+        // Old due name was sampled before this independent current write.
+        let path = core
+            .config
+            .app_data_dir
+            .join(crate::relay::app_store::STORE_FILE);
+        let other = crate::relay::store::StoreHandle::open(path, &core.machine_prefix);
+        if live_again {
+            other
+                .update_current(|s| s.registrations[0].missing_since = None)
+                .unwrap();
+        }
+        core.unregister_archived("gone").await.unwrap();
+        let deletes = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .count();
+        if live_again {
+            assert_eq!(
+                deletes, 0,
+                "fresh no-longer-due state must win before network"
+            );
+            assert_eq!(names(&core), ["gone"]);
+            assert!(core
+                .store
+                .read(|s| s.registrations[0].missing_since.is_none()));
+        } else {
+            assert_eq!(
+                deletes, 1,
+                "an unchanged actually due automatic identity still leaves"
+            );
+            assert!(names(&core).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cr19_current_due_removal_still_waits_for_actual_pending_refusal() {
+    for pending in [true, false] {
+        let (base, seen) = relaycast(|method, _, _| {
+            if method == "DELETE" {
+                (204, String::new())
+            } else {
+                not_found()
+            }
+        });
+        let (core, _home) = core(&base);
+        core.store
+            .update_current(|s| {
+                let r = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+                s.add(r, Secret::new("at_fixture"));
+                if pending {
+                    s.queue_refusal("refused-but-unsettled", "agent-gone");
+                }
+            })
+            .unwrap();
+        assert!(
+            core.store.read(
+                |s| crate::relay::agents::roster_publication::current_removal_due(
+                    s,
+                    &s.registrations[0],
+                    &std::collections::HashSet::new(),
+                    chrono::Utc::now()
+                )
+            ),
+            "both branches genuinely satisfy current due criteria"
+        );
+        assert_eq!(
+            core.store
+                .read(|s| s.has_pending_refusal_for(&s.registrations[0])),
+            pending
+        );
+        core.unregister_archived("gone").await.unwrap();
+        let deletes = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .count();
+        if pending {
+            assert_eq!(deletes, 0, "due status must not bypass the refusal fence");
+            assert_eq!(names(&core), ["gone"]);
+            assert!(core.store.read(|s| s.has_pending_refusal("agent-gone")));
+        } else {
+            assert_eq!(
+                deletes, 1,
+                "matched due positive actually reaches remote cleanup"
+            );
+            assert!(names(&core).is_empty());
+        }
+        core.stop().await;
+    }
+}
+
+// EXTERNAL UNEXECUTED AUTHOR DRAFT. Append inside agents/rejected_keys_tests.
+// Reuses existing owned ephemeral loopback fake; no real provider/credential.
+#[tokio::test]
+async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress_safe() {
+    use crate::relay::store::{AgentAlias, RetiredAlias, StoreHandle};
+    type Hook = Box<dyn FnOnce() + Send>;
+    fn alias(name: &str, id: &str) -> AgentAlias {
+        AgentAlias {
+            name: name.into(),
+            agent_id: id.into(),
+            token: Secret::new("at_public_test_alias"),
+            registered_at: "2026-12-02T00:00:00Z".into(),
+            gate: None,
+        }
+    }
+    for phase in [
+        "ordinary",
+        "added",
+        "remapped",
+        "swapped-pairs",
+        "replacement",
+        "partial-failure",
+    ] {
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let (base, seen) = relaycast(move |method, path, _key| {
+            if method != "DELETE" {
+                return not_found();
+            }
+            if path == "/v1/agents/alias-now" {
+                if let Some(effect) = effect.lock().unwrap().take() {
+                    effect();
+                }
+            }
+            if phase == "partial-failure" && path == "/v1/agents/alias-old" {
+                return (
+                    503,
+                    r#"{"ok":false,"error":{"code":"unavailable","message":"test"}}"#.into(),
+                );
+            }
+            (204, String::new())
+        });
+        let (core, _home) = core(&base);
+        core.store
+            .update_current(|s| {
+                let mut r = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+                r.auto_activated = Some(true);
+                r.alias = Some(alias("alias-now", "id-now"));
+                r.retired_aliases = Some(vec![RetiredAlias {
+                    alias: alias("alias-old", "id-old"),
+                    retired_at: "2026-12-02T00:00:00Z".into(),
+                }]);
+                s.add(r, Secret::new("at_public_test_canonical"));
+            })
+            .unwrap();
+        assert!(core.store.read(
+            |s| crate::relay::agents::roster_publication::current_removal_due(
+                s,
+                &s.registrations[0],
+                &std::collections::HashSet::new(),
+                chrono::Utc::now()
+            )
+        ));
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        if matches!(
+            phase,
+            "added" | "remapped" | "swapped-pairs" | "replacement"
+        ) {
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                other
+                    .update_current(|s| {
+                        let r = &mut s.registrations[0];
+                        match phase {
+                            "added" => r.retired_aliases.as_mut().unwrap().push(RetiredAlias {
+                                alias: alias("alias-extra", "id-extra"),
+                                retired_at: "2026-12-02T00:00:00Z".into(),
+                            }),
+                            "remapped" => {
+                                r.alias.as_mut().unwrap().agent_id = "new-owner-id".into()
+                            }
+                            "replacement" => {
+                                r.agent_id = "replacement-owner".into();
+                                r.target.id = "replacement-target".into();
+                            }
+                            "swapped-pairs" => {
+                                // Names and the SET of IDs remain the same. Only
+                                // exact pairs expose this replacement.
+                                r.alias.as_mut().unwrap().agent_id = "id-old".into();
+                                r.retired_aliases.as_mut().unwrap()[0].alias.agent_id =
+                                    "id-now".into();
+                            }
+                            _ => unreachable!(),
+                        }
+                    })
+                    .unwrap();
+            }));
+        }
+        let result = core.unregister_archived("gone").await;
+        let deletes: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        if phase == "partial-failure" {
+            assert!(result.is_err());
+            assert!(deletes.len() >= 2);
+            assert_eq!(
+                deletes.first().map(String::as_str),
+                Some("/v1/agents/alias-now")
+            );
+            assert_eq!(
+                deletes
+                    .iter()
+                    .filter(|p| p.as_str() == "/v1/agents/alias-now")
+                    .count(),
+                1,
+                "successful alias deletion is not repeated"
+            );
+            assert!(deletes.iter().skip(1).all(|p| p == "/v1/agents/alias-old"),
+                "SDK retries may repeat only the unavailable alias, never canonical or other cleanup");
+            core.store.read(|s| {
+                let r = s.registration_named("gone").unwrap();
+                assert!(
+                    r.alias.is_none(),
+                    "own successfully removed alias not resurrected"
+                );
+                assert_eq!(
+                    r.retired_aliases.as_ref().unwrap()[0].alias.name,
+                    "alias-old"
+                );
+                assert_eq!(
+                    r.retired_aliases.as_ref().unwrap()[0].alias.agent_id,
+                    "id-old"
+                );
+            });
+        } else {
+            result.unwrap();
+            assert_eq!(
+                deletes,
+                [
+                    "/v1/agents/alias-now",
+                    "/v1/agents/alias-old",
+                    "/v1/agents/gone"
+                ]
+            );
+            if phase == "ordinary" {
+                assert!(
+                    names(&core).is_empty(),
+                    "own alias+retired cleanup must not strand canonical local registration"
+                );
+                assert!(core.store.read(|s| !s.tokens.contains_key("gone")));
+            } else {
+                assert!(
+                    hook.lock().unwrap().is_none(),
+                    "independent writer ran INSIDE first alias DELETE, before local forget"
+                );
+                assert_eq!(names(&core), ["gone"]);
+                core.store.read(|s| {
+                    let r = s.registration_named("gone").unwrap();
+                    assert_eq!(
+                        r.agent_id,
+                        if phase == "replacement" {
+                            "replacement-owner"
+                        } else {
+                            "agent-gone"
+                        }
+                    );
+                    match phase {
+                        "added" => {
+                            assert!(r.alias.is_none());
+                            let aliases = r.retired_aliases.as_ref().unwrap();
+                            assert_eq!(aliases.len(), 1);
+                            assert_eq!(
+                                (&*aliases[0].alias.name, &*aliases[0].alias.agent_id),
+                                ("alias-extra", "id-extra")
+                            );
+                        }
+                        "remapped" => {
+                            let current = r.alias.as_ref().expect("new same-name ID preserved");
+                            assert_eq!(
+                                (&*current.name, &*current.agent_id),
+                                ("alias-now", "new-owner-id")
+                            );
+                            assert!(
+                                r.retired_aliases.is_none(),
+                                "only own old retired pair forgotten"
+                            );
+                        }
+                        "replacement" => {
+                            assert_eq!(r.target.id, "replacement-target");
+                            assert_eq!(r.alias.as_ref().unwrap().agent_id, "id-now");
+                            assert_eq!(
+                                r.retired_aliases.as_ref().unwrap()[0].alias.agent_id,
+                                "id-old"
+                            );
+                        }
+                        "swapped-pairs" => {
+                            let current = r.alias.as_ref().unwrap();
+                            let retired = &r.retired_aliases.as_ref().unwrap()[0].alias;
+                            assert_eq!(
+                                (&*current.name, &*current.agent_id),
+                                ("alias-now", "id-old")
+                            );
+                            assert_eq!(
+                                (&*retired.name, &*retired.agent_id),
+                                ("alias-old", "id-now")
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+            }
+        }
+        core.stop().await;
+    }
 }

@@ -259,11 +259,19 @@ describe('the bridge with refreshRepositories', () => {
     h.relay.deliverAssignment(made.assignment, made.digest);
     h.git.holdNextFetch = true;
     const first = h.bridge.tick();
-    // Let the first pass reach its fetch.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await h.bridge.tick();
-    h.git.release();
-    await first;
+    try {
+      // Observe the actual held fetch; a timer can expire while the first
+      // pass still awaits filesystem work and let the second pass own it.
+      await expect.poll(() => h.git.commands().filter((c) => c.startsWith('fetch')).length).toBe(1);
+      expect(h.relay.spawns).toHaveLength(0);
+      await h.bridge.tick();
+      expect(h.relay.spawns).toHaveLength(0);
+    } finally {
+      // Also prevent a late fetch from acquiring a hold after failed setup.
+      h.git.holdNextFetch = false;
+      h.git.release();
+      await first;
+    }
     expect(h.git.commands().filter((c) => c.startsWith('fetch'))).toHaveLength(1);
     expect(h.relay.spawns).toHaveLength(1);
   });

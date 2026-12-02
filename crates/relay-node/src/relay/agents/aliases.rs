@@ -245,16 +245,30 @@ impl Core {
 
     /// Drops an alias Relaycast has removed from the agent `name`, so a later
     /// failure removing the agent itself never leaves a stale alias.
-    pub(super) fn forget_removed_alias(&self, name: &str, alias: &str) {
-        let _ = self.store.update(|store| {
-            let Some(mut current) = store.registration_named(name).cloned() else {
+    pub(super) fn forget_removed_alias(
+        &self,
+        expected: &Registration,
+        alias: &str,
+        agent_id: &str,
+    ) {
+        // A remote await can admit another handle's new owner or same-name
+        // alias ID. Decide against the current file, not a stale merge side.
+        let _ = self.store.update_current(|store| {
+            let Some(mut current) = store.registration_named(&expected.name).cloned() else {
                 return;
             };
-            if current.alias_name() == Some(alias) {
+            if !super::removal::same_archived_removal_owner_scope(&current, expected) {
+                return;
+            }
+            if current
+                .alias
+                .as_ref()
+                .is_some_and(|a| a.name == alias && a.agent_id == agent_id)
+            {
                 current.alias = None;
             }
             if let Some(retired) = current.retired_aliases.as_mut() {
-                retired.retain(|r| r.alias.name != alias);
+                retired.retain(|r| r.alias.name != alias || r.alias.agent_id != agent_id);
             }
             if current.retired_aliases.as_ref().is_some_and(Vec::is_empty) {
                 current.retired_aliases = None;

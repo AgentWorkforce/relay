@@ -58,6 +58,29 @@ fn awaits_reply(
         .is_none_or(|gone| now.signed_duration_since(gone).num_seconds() < REPLY_WAIT_SECONDS)
 }
 
+/// Whether this exact current registration is eligible for automatic removal.
+/// This is a decision-point check, not a lock against later independent writers.
+pub(super) fn current_removal_due(
+    store: &Store,
+    registration: &Registration,
+    seen_ended: &HashSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if registration.archived_at.is_some() {
+        return true;
+    }
+    leaves_after_grace(registration)
+        && registration
+            .missing_since
+            .as_deref()
+            .and_then(parse_time)
+            .is_some_and(|gone| {
+                now.signed_duration_since(gone).num_seconds() >= AUTO_ACTIVATE_GRACE_SECONDS
+            })
+        && (registration.spawn.is_none() || seen_ended.contains(&registration.name))
+        && !awaits_reply(store, registration, now)
+}
+
 impl Core {
     /// Drops the push state of every agent with no channel wanted and no
     /// registration left: one unregistered, or released while its node
@@ -82,6 +105,9 @@ impl Core {
     /// is taken off before its first look. One whose final answer is still
     /// owed to its sender waits for it, for up to `REPLY_WAIT_SECONDS`.
     fn settled_leavers(&self, due: Vec<String>) -> Vec<String> {
+        if due.is_empty() {
+            return Vec::new();
+        }
         let ended = self.spawned_seen_ended();
         let now = chrono::Utc::now();
         let held: Result<HashSet<String>, _> = self.store.update_current(|store| {

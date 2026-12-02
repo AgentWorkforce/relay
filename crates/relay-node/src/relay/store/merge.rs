@@ -35,6 +35,7 @@ impl Store {
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
+            result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
@@ -48,6 +49,7 @@ impl Store {
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
+            result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
@@ -265,12 +267,22 @@ impl Store {
                 theirs.reply_claims.as_deref().unwrap_or_default(),
                 // Preserve distinct conflicting ownership evidence. A merge
                 // cannot elect a winner merely by collapsing the answer key.
-                |c| (c.agent_id.clone(), c.message_id.clone(), c.owner.clone(), c.journal_actor_id.clone()),
+                |c| {
+                    (
+                        c.agent_id.clone(),
+                        c.message_id.clone(),
+                        c.owner.clone(),
+                        c.journal_actor_id.clone(),
+                    )
+                },
             )),
             automatic_reply_attempts: non_empty(merge_keyed(
                 base.automatic_reply_attempts.as_deref().unwrap_or_default(),
                 ours.automatic_reply_attempts.as_deref().unwrap_or_default(),
-                theirs.automatic_reply_attempts.as_deref().unwrap_or_default(),
+                theirs
+                    .automatic_reply_attempts
+                    .as_deref()
+                    .unwrap_or_default(),
                 |a| (a.agent_id.clone(), a.message_id.clone()),
             )),
             injected_delivery_ids: merge_keyed(
@@ -322,20 +334,25 @@ impl Store {
                 None
             } else {
                 Some(merge_keyed(
-                    base.pending_native_settlements.as_deref().unwrap_or_default(),
+                    base.pending_native_settlements
+                        .as_deref()
+                        .unwrap_or_default(),
                     ours.pending_native_settlements
                         .as_deref()
                         .or(base.pending_native_settlements.as_deref())
                         .unwrap_or_default(),
-                    theirs.pending_native_settlements
+                    theirs
+                        .pending_native_settlements
                         .as_deref()
                         .or(base.pending_native_settlements.as_deref())
                         .unwrap_or_default(),
-                    |pending| (
-                        pending.base_url.clone(),
-                        pending.recipient_id.clone(),
-                        pending.delivery_id.clone(),
-                    ),
+                    |pending| {
+                        (
+                            pending.base_url.clone(),
+                            pending.recipient_id.clone(),
+                            pending.delivery_id.clone(),
+                        )
+                    },
                 ))
             },
             in_doubt_delivery_ids: merge_keyed(
@@ -386,6 +403,14 @@ impl Store {
         result
     }
 
+    // Match merge_keyed's first row per owner+parent on both fast paths too.
+    fn collapse_duplicate_reply_rows(&mut self) {
+        let mut seen = HashSet::new();
+        if let Some(rows) = self.replies.as_mut() {
+            rows.retain(|row| seen.insert((row.agent_id.clone(), row.message_id.clone())));
+        }
+    }
+
     fn merge_reply_claimed(&mut self, base: &Store, ours: &Store, theirs: &Store) {
         // Deletion of a baseline answer dominates stale edits to its metadata
         // or claimed bit. Independent new rows still use the keyed merge, and
@@ -393,7 +418,8 @@ impl Store {
         fn index(store: &Store) -> HashMap<(&str, &str), &Reply> {
             let mut rows = HashMap::new();
             for row in store.replies.iter().flatten() {
-                rows.entry((row.agent_id.as_str(), row.message_id.as_str())).or_insert(row);
+                rows.entry((row.agent_id.as_str(), row.message_id.as_str()))
+                    .or_insert(row);
             }
             rows
         }
@@ -404,16 +430,23 @@ impl Store {
         if let Some(rows) = self.replies.as_mut() {
             rows.retain(|r| {
                 let key = (r.agent_id.as_str(), r.message_id.as_str());
-                !before.contains_key(&key) || (ours_live.contains_key(&key) && theirs_live.contains_key(&key))
+                !before.contains_key(&key)
+                    || (ours_live.contains_key(&key) && theirs_live.contains_key(&key))
             });
-            if rows.is_empty() { self.replies = None; }
+            if rows.is_empty() {
+                self.replies = None;
+            }
         }
         // A retained stale routing edit cannot undo a completed automatic
         // claim. A baseline-claimed -> unclaimed release remains a real change.
         for row in self.replies.iter_mut().flatten() {
             let key = (row.agent_id.as_str(), row.message_id.as_str());
-            let Some(our_row) = ours_live.get(&key) else { continue; };
-            let Some(their_row) = theirs_live.get(&key) else { continue; };
+            let Some(our_row) = ours_live.get(&key) else {
+                continue;
+            };
+            let Some(their_row) = theirs_live.get(&key) else {
+                continue;
+            };
             let before = before.get(&key);
             let ours_claimed = our_row.claimed == Some(true);
             let theirs_claimed = their_row.claimed == Some(true);
@@ -435,7 +468,9 @@ impl Store {
             let mut seen = HashSet::new();
             for intent in input.pre_queue_intents.iter().flatten() {
                 let key = identity(intent);
-                if !seen.insert(key) { duplicate.insert(key); }
+                if !seen.insert(key) {
+                    duplicate.insert(key);
+                }
             }
         }
         // Duplicate persisted intents are invalid, not two equivalent
@@ -454,19 +489,30 @@ impl Store {
         // Uncontested omissions retain their normal unknown/deletion meaning.
         let mut grouped: HashMap<_, Vec<&ReplyClaim>> = HashMap::new();
         for claim in base.reply_claims.iter().flatten() {
-            grouped.entry((claim.agent_id.as_str(), claim.message_id.as_str()))
-                .or_default().push(claim);
+            grouped
+                .entry((claim.agent_id.as_str(), claim.message_id.as_str()))
+                .or_default()
+                .push(claim);
         }
         for ((agent, message), conflict) in grouped {
-            let distinct: HashSet<_> = conflict.iter()
-                .map(|c| (c.owner.as_str(), c.journal_actor_id.as_deref())).collect();
-            if distinct.len() < 2 || !self.replies.iter().flatten()
-                .any(|r| r.agent_id == agent && r.message_id == message) {
+            let distinct: HashSet<_> = conflict
+                .iter()
+                .map(|c| (c.owner.as_str(), c.journal_actor_id.as_deref()))
+                .collect();
+            if distinct.len() < 2
+                || !self
+                    .replies
+                    .iter()
+                    .flatten()
+                    .any(|r| r.agent_id == agent && r.message_id == message)
+            {
                 continue;
             }
             let claims = self.reply_claims.get_or_insert_with(Vec::new);
             for claim in conflict {
-                if !claims.contains(claim) { claims.push(claim.clone()); }
+                if !claims.contains(claim) {
+                    claims.push(claim.clone());
+                }
             }
         }
     }

@@ -41,7 +41,7 @@ use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, UnreadableSessionFile};
 use crate::relay::setup::{DirectDelivery, Setup};
-use crate::relay::state::now_ms;
+use crate::relay::state::{now_ms, Level};
 use crate::relay::store::{Registration, SessionKind};
 use crate::relay::transport::{self, CoreListener, CoreStream};
 use crate::relay::workspace::Secret;
@@ -2304,13 +2304,15 @@ impl Outbound {
         {
             recovery_only = true;
         }
-        // Admission decided: a journaled protected operation keeps the
-        // uncertainty a keyed request started with (Trace::start); an
-        // ordinary or fresh protected one sent nothing yet.
+        // A keyed ordinary request has no protected journal proving it was
+        // never dispatched. Preserve uncertainty about an earlier ordinary
+        // attempt; only a fresh protected or unkeyed request is known unsent.
         let journaled = protected_op
             .as_ref()
             .is_some_and(crate::relay::op_sender::hook::ProtectedOp::journaled);
-        send_trace::earlier_attempt(journaled);
+        send_trace::earlier_attempt(
+            journaled || (protected_op.is_none() && idempotency_key.is_some()),
+        );
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
@@ -2439,26 +2441,27 @@ impl Outbound {
                                 // route after all binding/outcome waits. A frozen
                                 // None plan still requires that fresh decision.
                                 let outcome_observer = dispatch_recovery_only.clone();
-                                op.dispatch_with_recovery_observer(&mut || {
-                                    if reply_to.is_some() && verified_route.is_none() {
-                                        dispatch_recovery_only
-                                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                                        return Err(SendError::AnswerUnknown);
-                                    }
-                                    let claim = match &endpoint {
-                                        Some(endpoint) => core
-                                            .claim_socket_reply_target_on_route(
-                                                &name,
-                                                endpoint,
-                                                reply_to.as_deref(),
-                                                plan.as_ref().and_then(|p| p.target.as_deref()),
-                                                &owner,
-                                                plan.as_ref().is_some_and(|p| p.pre_queue),
-                                                &journal_actor,
-                                                verified_route.as_ref(),
-                                            )
-                                            .map_err(|error| {
-                                                match error {
+                                op.dispatch_with_recovery_observer(
+                                    &mut || {
+                                        if reply_to.is_some() && verified_route.is_none() {
+                                            dispatch_recovery_only
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                            return Err(SendError::AnswerUnknown);
+                                        }
+                                        let claim = match &endpoint {
+                                            Some(endpoint) => core
+                                                .claim_socket_reply_target_on_route(
+                                                    &name,
+                                                    endpoint,
+                                                    reply_to.as_deref(),
+                                                    plan.as_ref().and_then(|p| p.target.as_deref()),
+                                                    &owner,
+                                                    plan.as_ref().is_some_and(|p| p.pre_queue),
+                                                    &journal_actor,
+                                                    verified_route.as_ref(),
+                                                )
+                                                .map_err(|error| {
+                                                    match error {
                                             crate::relay::delivery::TargetClaimError::Reserved => {
                                                 SendError::AnswerReserved
                                             }
@@ -2472,24 +2475,28 @@ impl Outbound {
                                                 SendError::ClaimNotSaved
                                             }
                                         }
-                                            }),
-                                        _ => Ok(()),
-                                    };
-                                    if matches!(
-                                        claim,
-                                        Err(SendError::AnswerUnknown
-                                            | SendError::AnswerTaken
-                                            | SendError::AnswerReserved)
-                                    ) {
-                                        dispatch_recovery_only
+                                                }),
+                                            _ => Ok(()),
+                                        };
+                                        if matches!(
+                                            claim,
+                                            Err(SendError::AnswerUnknown
+                                                | SendError::AnswerTaken
+                                                | SendError::AnswerReserved)
+                                        ) {
+                                            dispatch_recovery_only
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                        claim?;
+                                        attempted_send
                                             .store(true, std::sync::atomic::Ordering::SeqCst);
-                                    }
-                                    claim?;
-                                    attempted_send.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    Ok(())
-                                }, &mut || {
-                                    outcome_observer.store(true, std::sync::atomic::Ordering::SeqCst);
-                                })
+                                        Ok(())
+                                    },
+                                    &mut || {
+                                        outcome_observer
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    },
+                                )
                             })
                             .await
                             .map_err(|_| in_doubt())
@@ -2609,6 +2616,9 @@ impl Outbound {
                     // sent nothing.
                     Err(SendError::ClaimNotSaved) if !journaled && !redispatched => {
                         return Err(op_send_error(SendError::ClaimNotSaved, false))
+                    }
+                    Err(SendError::AnswerReserved) if !journaled && !redispatched => {
+                        return Err(op_send_error(SendError::AnswerReserved, false))
                     }
                     Err(error) => return Err(op_send_error(error, true)),
                 }
@@ -3481,7 +3491,7 @@ pub struct RelaySocket {
     /// pointer.
     serving: ServingPath,
     stopping: tokio::sync::watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<bool>>,
 }
 
 impl RelaySocket {
@@ -3574,12 +3584,14 @@ impl RelaySocket {
         &self.path
     }
 
-    /// Stops accepting, gives requests in flight a moment to finish, then
-    /// removes the socket and pointer.
-    pub async fn stop(mut self) {
-        let _ = self.stopping.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+    /// Stops accepting and drains admitted requests before removing the socket
+    /// and pointer. False means an owned task failed; a grace timeout alone
+    /// never cancels a request's durable bookkeeping.
+    pub async fn stop(mut self) -> bool {
+        self.stopping.send_replace(true);
+        match self.task.take() {
+            Some(task) => task.await.unwrap_or(false),
+            None => false,
         }
     }
 }
@@ -3605,8 +3617,9 @@ async fn accept_loop(
     mut listener: CoreListener,
     outbound: Arc<Outbound>,
     mut stop: tokio::sync::watch::Receiver<bool>,
-) {
+) -> bool {
     let mut connections = tokio::task::JoinSet::new();
+    let mut calls_finished = true;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -3616,15 +3629,28 @@ async fn accept_loop(
                 // Out of descriptors, typically: pause rather than spin.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             },
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                calls_finished &= result.is_ok();
+            }
             _ = stop.changed() => break,
         }
     }
     drop(listener);
-    let _ = tokio::time::timeout(DRAIN, async {
-        while connections.join_next().await.is_some() {}
-    })
-    .await;
+    {
+        let mut drain = std::pin::pin!(async {
+            while let Some(result) = connections.join_next().await {
+                calls_finished &= result.is_ok();
+            }
+        });
+        if tokio::time::timeout(DRAIN, &mut drain).await.is_err() {
+            outbound.core.hub().activity(
+                Level::Warning,
+                "Waiting for admitted session requests to finish before stopping.",
+            );
+            drain.await;
+        }
+    }
+    calls_finished
 }
 
 #[cfg(test)]

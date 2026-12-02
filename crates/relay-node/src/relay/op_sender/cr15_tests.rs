@@ -486,6 +486,13 @@ async fn an_orphan_terminal_memo_settles_after_external_history_pruning_without_
         "real accepted automatic POST"
     );
     assert_eq!(requests(&seen, "/v1/messages/4934/replies", None).len(), 1);
+    assert!(
+        h.core.activity_list(None).iter().any(|a| {
+            a.outcome == crate::relay::delivery::DeliveryOutcome::Answered
+                && a.preview == "terminal CR15"
+        }),
+        "actual automatic reply completed before history pruning"
+    );
     let memo = h.core.store.read(|s| {
         assert!(s.automatic_reply_attempts.is_none());
         assert_eq!(s.automatic_reply_releases.0.len(), 1);

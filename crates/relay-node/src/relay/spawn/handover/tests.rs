@@ -23,6 +23,8 @@ struct FakeClaude {
     stubborn: bool,
     stops: AtomicU32,
     resumed: Mutex<Option<RunningSession>>,
+    /// Test-owned stop barrier; default None preserves all existing fixtures.
+    stop_hold: Mutex<Option<Arc<NativeStopGate>>>,
 }
 
 impl FakeClaude {
@@ -32,6 +34,7 @@ impl FakeClaude {
             stubborn,
             stops: AtomicU32::new(0),
             resumed: Mutex::new(None),
+            stop_hold: Mutex::new(None),
         })
     }
 
@@ -62,8 +65,15 @@ impl Spawner for FakeClaude {
 
     fn stop(&self, _: &Target, process: Option<&SpawnedProcess>) {
         self.stops.fetch_add(1, Ordering::SeqCst);
+        let gate = self.stop_hold.lock().unwrap().clone();
+        if let Some(gate) = &gate {
+            gate.enter_and_wait();
+        }
         if process == Some(&HEADLESS) && !self.stubborn {
             self.headless.store(false, Ordering::SeqCst);
+        }
+        if let Some(gate) = gate {
+            gate.finished.store(true, Ordering::SeqCst);
         }
     }
 
@@ -587,4 +597,252 @@ async fn a_take_over_still_stopping_its_agent_offers_no_resume_yet() {
     assert!(taking.await.unwrap().is_err());
     let after = core.session_spawn(&named(&core, "c1")).unwrap();
     assert!(!after.taken_over && after.can_take_over);
+}
+
+fn native_core_with_signals(
+    home: &std::path::Path,
+    spawner: Arc<FakeClaude>,
+) -> (
+    Arc<Core>,
+    Arc<Turns>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::relay::push::PushSignal>,
+) {
+    let config = crate::relay::daemon::Config {
+        paths: crate::relay::paths::CorePaths::for_socket(home.join("core.sock")).unwrap(),
+        home: home.into(),
+        app_data_dir: home.join("app-data"),
+        env: [(
+            "RELAYCAST_URL".to_string(),
+            "http://localhost:9".to_string(),
+        )]
+        .into(),
+        version: "0.0.0-test".into(),
+        host_name: "Test Desk.local".into(),
+        rediscover_every: Duration::from_secs(3600),
+        push_timing: crate::relay::push::PushTiming::default(),
+        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+    };
+    let plugins = crate::relay::daemon::Plugins {
+        spawner,
+        ..crate::relay::daemon::Plugins::default()
+    };
+    let (core, signals) = Core::with_plugins(config, plugins);
+    LEDGERS.lock().unwrap().remove(&core.config.app_data_dir);
+    let turns = Arc::new(Turns::default());
+    core.ledger().set_observer(turns.clone());
+    (core, turns, signals)
+}
+
+/// The blocking fake stop, before stop_headless starts its alive deadline.
+/// This has no real process effect and never changes default fixture behavior.
+#[derive(Default)]
+struct NativeStopGate {
+    state: Mutex<(bool, bool)>, // entered, released
+    changed: std::sync::Condvar,
+    finished: AtomicBool,
+}
+impl NativeStopGate {
+    fn enter_and_wait(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.changed.notify_all();
+        // Backstop only; normal completion uses explicit release below.
+        let _ = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(20), |s| !s.1);
+    }
+    fn entered(&self) -> bool {
+        self.state.lock().unwrap().0
+    }
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+struct NativeDaemonStop(Arc<Core>);
+impl Drop for NativeDaemonStop {
+    fn drop(&mut self) {
+        self.0.request_shutdown();
+    }
+}
+
+struct NativeStopRelease(Arc<NativeStopGate>);
+impl Drop for NativeStopRelease {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Never delete backing state during a failed assertion with admitted work
+/// outstanding. Successful, joined teardown explicitly takes/drops this dir.
+struct NativeDrainHome(Option<tempfile::TempDir>);
+impl Drop for NativeDrainHome {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            eprintln!(
+                "retained undrained native-takeover fixture: {}",
+                dir.keep().display()
+            );
+        }
+    }
+}
+
+async fn native_rpc_response(
+    reader: &mut tokio::io::BufReader<crate::relay::transport::CoreReadHalf>,
+    id: u64,
+) -> Option<serde_json::Value> {
+    use tokio::io::AsyncBufReadExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.ok()? == 0 {
+                return None;
+            }
+            let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+            if value.get("id") == Some(&serde_json::json!(id)) {
+                return Some(value);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
+    use crate::relay::daemon::{self, BoundSocket};
+    use crate::relay::store::StoreHandle;
+    use crate::relay::transport::CoreStream;
+    use tokio::io::AsyncWriteExt;
+    // The delayed case crosses the actual server grace; quick is the positive
+    // with identical RPC/admission/bookkeeping and no stop hold at shutdown.
+    for delayed in [true, false] {
+        let mut retained = NativeDrainHome(Some(tempfile::tempdir().unwrap()));
+        let home = retained.0.as_ref().unwrap().path().to_path_buf();
+        let claude = FakeClaude::new(false);
+        let gate = Arc::new(NativeStopGate::default());
+        *claude.stop_hold.lock().unwrap() = Some(gate.clone());
+        let release = NativeStopRelease(gate.clone());
+        let (core, _turns, signals) = native_core_with_signals(&home, claude.clone());
+        let _stop_on_early_panic = NativeDaemonStop(core.clone());
+        spawned(&core, "c1", SessionKind::ClaudeTerminal, claude::ID);
+        // No provider traffic: any optional background queue/socket attempts
+        // stay at the existing fixture's deliberately refused loopback origin.
+        core.store
+            .update_current(|s| {
+                s.registrations[0].base_url = "http://127.0.0.1:9".into();
+            })
+            .unwrap();
+        let bound = BoundSocket::bind(&core.config.paths).unwrap();
+        let mut daemon = tokio::spawn(daemon::run_with_manual_replies(
+            core.clone(),
+            bound,
+            signals,
+        ));
+        let stream = CoreStream::connect(&core.config.paths.socket)
+            .await
+            .unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(read);
+        let hello = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{
+            "bridge_version":crate::relay::protocol::BRIDGE_VERSION}});
+        write
+            .write_all(format!("{hello}\n").as_bytes())
+            .await
+            .unwrap();
+        let greeted = native_rpc_response(&mut reader, 1).await.unwrap();
+        assert!(
+            greeted.get("result").is_some(),
+            "actual native hello: {greeted}"
+        );
+        let request = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"agents.take_over",
+            "params":{"name":"c1","interrupt":false}});
+        write
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let entered = tokio::time::timeout(Duration::from_secs(5), async {
+            while !gate.entered() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let unmarked_while_running = named(&core, "c1")
+            .spawn
+            .is_some_and(|s| s.taken_over_at.is_none() && s.process == Some(HEADLESS));
+        let mut events = core.hub.subscribe();
+        core.request_shutdown();
+        let mut early_exit = None;
+        let warned = if delayed && entered {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    tokio::select! {
+                        result = &mut daemon => { early_exit = Some(result); break false; }
+                        event = events.recv() => match event {
+                            Ok(event) if event.data["message"] == "Waiting for admitted calls to finish before stopping." => break true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
+                            _ => {},
+                        }
+                    }
+                }
+            }).await.unwrap_or(false)
+        } else {
+            false
+        };
+        let pending_before_release = !daemon.is_finished();
+        let running_before_release = claude.headless.load(Ordering::SeqCst);
+        let not_finished_before_release = !gate.finished.load(Ordering::SeqCst);
+        // Release BEFORE any assertions, then join the actual daemon/server
+        // drain; do not equate dropped futures with cancelled blocking work.
+        drop(release);
+        let exit = match early_exit {
+            Some(result) => Some(result),
+            None => tokio::time::timeout(Duration::from_secs(15), &mut daemon)
+                .await
+                .ok(),
+        };
+        let worker_finished = tokio::time::timeout(Duration::from_secs(5), async {
+            while !gate.finished.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        drop(write);
+        drop(reader);
+        let saved = StoreHandle::open(core.store.path(), "test-desk")
+            .read(|s| s.registrations.iter().find(|r| r.name == "c1").cloned());
+        // On failure leave original directory retained; the guard is outside
+        // both admitted-call task and blocking fake. No held state is deleted.
+        assert!(entered, "actual native RPC reached fake Spawner.stop");
+        assert!(unmarked_while_running);
+        if delayed {
+            assert!(
+                warned,
+                "crossed actual one-second admitted-call grace, not a guessed sleep"
+            );
+            assert!(
+                pending_before_release && running_before_release && not_finished_before_release
+            );
+        }
+        assert!(worker_finished);
+        assert!(
+            matches!(exit, Some(Ok(Ok(())))),
+            "daemon must finish only after admitted bookkeeping: {exit:?}"
+        );
+        let saved = saved.unwrap();
+        let spawn = saved.spawn.as_ref().unwrap();
+        assert!(spawn.taken_over_at.is_some());
+        assert_eq!(spawn.process, None);
+        assert_eq!(claude.stops.load(Ordering::SeqCst), 1);
+        let (reopened, _) = self::core(&home, claude.clone());
+        assert!(reopened.session_spawn(&saved).unwrap().taken_over);
+        // A resumed client's ability is keyed by durable completion, not a late
+        // socket response; shutdown may intentionally drop that response.
+        drop(reopened);
+        drop(core);
+        drop(retained.0.take().unwrap());
+    }
 }

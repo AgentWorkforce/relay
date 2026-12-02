@@ -428,16 +428,19 @@ impl Core {
         let Some(agent_id) = requester_check(registration, &name.value) else {
             return true;
         };
+        // Freeze ownership before the lookup; a new nonce/current scope
+        // appearing while it awaits is not this cancellation's authority.
+        let observed = self.store.read(|s| {
+            s.automatic_reply_attempts
+                .iter()
+                .flatten()
+                .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
+                .cloned()
+        });
         match still_named(registration, &name.value, agent_id).await {
             Some(true) => true,
             Some(false) => {
-                let _ = self.store.update(|store| {
-                    if let Some(list) = store.replies.as_mut() {
-                        list.retain(|r| {
-                            !(r.agent_id == reply.agent_id && r.message_id == reply.message_id)
-                        });
-                    }
-                });
+                self.cancel_requester_reply(reply, registration, observed.as_ref());
                 self.hub.activity(
                     Level::Warning,
                     format!(

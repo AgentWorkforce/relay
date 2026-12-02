@@ -1,0 +1,350 @@
+//! Runtime key continuity, cached identity, retry outcomes and caller guidance.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[tokio::test]
+async fn runtime5_restored_mismatched_key_cannot_start_binding_but_originals_recover() {
+    use super::super::{KeyStore, SenderStates};
+    let (h, model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
+    let accepted = json!({"to":"alice","text":"cached key independent original"});
+    let first = socket_send(&h, accepted.clone(), "runtime5-key-cached")
+        .await
+        .unwrap();
+    let pending = json!({"to":"alice","text":"pending original key independent"});
+    {
+        let mut g = model.state.lock().unwrap();
+        g.drop_answer.insert("runtime5-key-pending".into());
+        g.outcome_down = true;
+    }
+    assert_eq!(
+        code(socket_send(&h, pending.clone(), "runtime5-key-pending").await),
+        (504, "send_in_doubt".into())
+    );
+    let pending_id = model.state.lock().unwrap().accepted["runtime5-key-pending"].clone();
+    let states = SenderStates::new(&private);
+    let keys = KeyStore::new(&private);
+    let before_state = states.load(&actor).unwrap();
+    assert!(before_state.pending.is_none());
+    let owner = states.lock(&actor).unwrap();
+    keys.remove(&actor).unwrap();
+    let replacement = keys.create(&actor).unwrap().public_key();
+    assert_ne!(
+        replacement,
+        before_state
+            .incarnation
+            .as_ref()
+            .unwrap()
+            .runtime_public_key
+    );
+    drop(owner);
+    swap_in_unbound_token(&h, &model, "rg_runtime5_restored_key");
+    let challenges = requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len();
+    let enrolls = requests(&seen, ENROLL, None).len();
+    let refused = socket_send(
+        &h,
+        json!({"to":"alice","text":"fresh mismatch"}),
+        "runtime5-key-fresh",
+    )
+    .await;
+    assert_eq!(code(refused), (409, "sender_proof_unconfigured".into()));
+    assert_eq!(
+        states.load(&actor).unwrap(),
+        before_state,
+        "no automatic pending renewal or implicit key adoption"
+    );
+    assert_eq!(
+        keys.load(&actor).unwrap().unwrap().public_key(),
+        replacement
+    );
+    assert!(requests(&seen, "/v1/dm", Some("runtime5-key-fresh")).is_empty());
+    assert_eq!(
+        requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len(),
+        challenges
+    );
+    assert_eq!(requests(&seen, ENROLL, None).len(), enrolls);
+    assert!(!super::super::journal::Outbox::new(&private)
+        .has_entry(&actor, "runtime5-key-fresh")
+        .unwrap());
+    model.state.lock().unwrap().outcome_down = false;
+    assert_eq!(
+        socket_send(&h, accepted, "runtime5-key-cached")
+            .await
+            .unwrap()["message_id"],
+        first["message_id"]
+    );
+    assert_eq!(
+        socket_send(&h, pending, "runtime5-key-pending")
+            .await
+            .unwrap()["message_id"],
+        pending_id
+    );
+    assert_eq!(
+        requests(&seen, "/v1/dm", Some("runtime5-key-cached")).len(),
+        1
+    );
+    assert_eq!(
+        requests(&seen, "/v1/dm", Some("runtime5-key-pending")).len(),
+        1
+    );
+    assert_eq!(
+        requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len(),
+        challenges
+    );
+    assert_eq!(requests(&seen, ENROLL, None).len(), enrolls);
+    h.stop().await;
+}
+
+async fn runtime5_rate_gate(
+    rate: Arc<AtomicBool>,
+) -> (
+    Harness,
+    Arc<support::op_sender_tls::GateModel>,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    String,
+    support::op_sender_tls::Fake,
+) {
+    use support::op_sender_tls as tls;
+    let model = Arc::new(tls::GateModel::default());
+    model.state.lock().unwrap().valid.insert("at_enroll".into());
+    let answer = model.clone();
+    let (h, actor, private, seen, fake) = opted_in_with_reply_driver(
+        true,
+        Box::new(move |r| {
+            // Scoped HTTP-refusal injection; successful original sends still
+            // pass GateModel's actual proof/immutable operation verification.
+            if r.method == "POST" && r.path == "/v1/dm" && rate.load(Ordering::SeqCst) {
+                return tls::fail(429, "rate_limited");
+            }
+            answer.answer(r)
+        }),
+        None,
+        true,
+    )
+    .await;
+    {
+        let mut g = model.state.lock().unwrap();
+        g.agent_id = actor.clone();
+        g.valid.insert(gate_token_of(&h));
+    }
+    socket_send(
+        &h,
+        json!({"to":"alice","text":"warm"}),
+        "runtime5-rate-warm",
+    )
+    .await
+    .unwrap();
+    (h, model, private, seen, actor, fake)
+}
+
+#[tokio::test]
+async fn runtime5_prior_429_recovers_original_but_fresh_429_stays_refused() {
+    use super::super::{
+        http::{Client, SendError},
+        journal::Outbox,
+        KeyStore, Refusal, SenderStates,
+    };
+    for outcome in ["accepted", "deleted", "missing", "unavailable"] {
+        let rate = Arc::new(AtomicBool::new(false));
+        let (h, model, private, seen, actor, _fake) = runtime5_rate_gate(rate.clone()).await;
+        let (url, bearer) = h.core.store.read(|s| {
+            let (r, t) = s.credential_named("codex-api").unwrap();
+            (r.base_url, t)
+        });
+        let client = Client::new(&url, bearer.expose()).unwrap();
+        let states = SenderStates::new(&private);
+        let keys = KeyStore::new(&private);
+        let owner = states.lock(&actor).unwrap();
+        let outbox = Outbox::new(&private);
+        let key = format!("runtime5-rate-{outcome}");
+        let body = json!({"to":"alice","text":"exact retry body"});
+        let prepare = |key: &str| {
+            outbox
+                .prepare_locked(
+                    &states, &keys, &actor, "/v1/dm", &body, key, &client, &owner,
+                )
+                .unwrap()
+        };
+        {
+            let mut g = model.state.lock().unwrap();
+            if outcome == "missing" {
+                g.forbid.insert(key.clone());
+            } else {
+                g.drop_answer.insert(key.clone());
+                g.outcome_down = true;
+            }
+        }
+        let original = outbox.dispatch(prepare(&key), &client);
+        if outcome == "missing" {
+            assert!(matches!(
+                original,
+                Err(SendError::Refused(Refusal::Forbidden))
+            ));
+            assert!(!model.state.lock().unwrap().accepted.contains_key(&key));
+        } else {
+            assert!(matches!(original, Err(SendError::InDoubt)));
+        }
+        {
+            let mut g = model.state.lock().unwrap();
+            g.forbid.remove(&key);
+            g.outcome_down = outcome == "unavailable";
+            if outcome == "deleted" {
+                g.deleted_originals.insert(key.clone());
+            }
+        }
+        rate.store(true, Ordering::SeqCst);
+        let lookups_before = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+        let result = outbox.dispatch(prepare(&key), &client);
+        let lookups = requests(&seen, "/v1/agent/sender-incarnation/outcome", None);
+        assert_eq!(
+            lookups.len(),
+            lookups_before + 1,
+            "retry429 must ask exact original: {outcome}"
+        );
+        let requested: Value = serde_json::from_slice(&lookups.last().unwrap().body).unwrap();
+        assert_eq!(requested["request_key"], key);
+        assert_eq!(requests(&seen, "/v1/dm", Some(&key)).len(), 2);
+        match outcome {
+            "accepted" => assert_eq!(
+                result.unwrap().message_id,
+                model.state.lock().unwrap().accepted[&key]
+            ),
+            "deleted" => assert!(matches!(result, Err(SendError::OriginalUnavailable))),
+            _ => assert!(matches!(result, Err(SendError::InDoubt))),
+        }
+        let fresh = "runtime5-fresh-429";
+        let before_fresh = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+        assert!(matches!(
+            outbox.dispatch(prepare(fresh), &client),
+            Err(SendError::Refused(Refusal::RateLimited))
+        ));
+        assert_eq!(
+            requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
+            before_fresh
+        );
+        if matches!(outcome, "missing" | "unavailable") {
+            rate.store(false, Ordering::SeqCst);
+            model.state.lock().unwrap().outcome_down = false;
+            let recovered = outbox.dispatch(prepare(&key), &client).unwrap();
+            assert_eq!(
+                recovered.message_id,
+                model.state.lock().unwrap().accepted[&key]
+            );
+        }
+        drop(owner);
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
+    use crate::relay::store::AutomaticReplyAttempt;
+    let (h, _model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
+    let parent = "4935";
+    let _automatic_owner = h.core.automatic_owner_lock(&actor).unwrap();
+    h.core
+        .store
+        .update_current(|s| {
+            record_private_dm_route(s, &actor, parent);
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == actor)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    seed_unclaimed(&h, &actor, parent);
+    let body = json!({"to":"alice","reply_to":parent,"text":"reserved after preparation"});
+    let (entered, release) = super::super::hook::test_hold::arm(&private);
+    let sending = socket_send(&h, body.clone(), "runtime5-reserved");
+    let competing = async {
+        let reached = tokio::task::spawn_blocking(move || {
+            entered.recv_timeout(Duration::from_secs(10)).is_ok()
+        })
+        .await
+        .unwrap();
+        // Release on either branch before asserting so failed witness can't
+        // strand the held blocking prepare.
+        if !reached {
+            let _ = release.send(());
+            return false;
+        }
+        let written = h
+            .core
+            .store
+            .update_current(|s| {
+                let owner = s
+                    .registrations
+                    .iter()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .clone();
+                let row = s
+                    .replies
+                    .as_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor && r.message_id == parent)
+                    .unwrap();
+                row.claimed = Some(true);
+                s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                    agent_id: actor.clone(),
+                    sender_agent_id: actor.clone(),
+                    message_id: parent.into(),
+                    nonce: "runtime5-competing-auto".into(),
+                    invocation_id: None,
+                    base_url: owner.base_url.clone(),
+                    target: owner.target.clone(),
+                    destination: row.destination.clone(),
+                    text: "other automatic answer".into(),
+                    request_key: format!("desktop-reply-{actor}-{parent}"),
+                    may_have_sent: false,
+                }]);
+            })
+            .is_ok();
+        let _ = release.send(());
+        written
+    };
+    let (result, seeded) = tokio::join!(sending, competing);
+    assert!(
+        seeded,
+        "actual prepare barrier and competing persistent reservation reached"
+    );
+    let error = result.expect_err("reservation conflict");
+    assert_eq!(
+        (error.status, error.code.as_str()),
+        (409, "reply_answer_pending")
+    );
+    assert!(error.message.contains("same Idempotency-Key"));
+    let path = format!("/v1/messages/{parent}/replies");
+    assert!(requests(&seen, &path, Some("runtime5-reserved")).is_empty());
+    let pending = super::super::journal::Outbox::new(&private)
+        .pending_plan(&actor, "runtime5-reserved")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.3.target.as_deref(), Some(parent));
+    assert_eq!(
+        pending.4,
+        Some(false),
+        "reservation conflict is not terminal or sent"
+    );
+    // Explicit fixture control: the competing unsent attempt safely released.
+    h.core
+        .store
+        .update_current(|s| {
+            s.automatic_reply_attempts = None;
+            s.replies
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.message_id == parent)
+                .unwrap()
+                .claimed = None;
+        })
+        .unwrap();
+    let sent = socket_send(&h, body, "runtime5-reserved").await.unwrap();
+    assert!(sent["message_id"].is_string());
+    assert_eq!(requests(&seen, &path, Some("runtime5-reserved")).len(), 1);
+    drop(_automatic_owner);
+    h.stop().await;
+}

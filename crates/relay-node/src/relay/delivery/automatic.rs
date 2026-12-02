@@ -409,6 +409,88 @@ impl Core {
         }
     }
 
+    /// A requester lookup permanently rejected this captured reply. The caller
+    /// owns the automatic owner OS guard and froze `observed` before that await.
+    /// Cancel only exact current known-unsent work; this grants no replay right.
+    pub(crate) fn cancel_requester_reply(
+        &self,
+        reply: &Reply,
+        registration: &Registration,
+        observed: Option<&AutomaticReplyAttempt>,
+    ) {
+        if observed.is_some_and(|a| {
+            a.may_have_sent
+                || a.agent_id != reply.agent_id
+                || a.message_id != reply.message_id
+                || a.destination != reply.destination
+        }) {
+            return;
+        }
+        let mut decided = false;
+        let changed = self.store.update_current(|s| {
+            let Some((effective, _)) = sender_scope(s, &reply.agent_id, &registration.target)
+            else {
+                return false;
+            };
+            // Includes the captured requester/launcher, route, alias and launch
+            // invocation, not a fresh relabel of the old lookup's meaning.
+            if &effective != registration
+                || s.reply_claims
+                    .iter()
+                    .flatten()
+                    .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
+            {
+                return false;
+            }
+            let current = s
+                .automatic_reply_attempts
+                .iter()
+                .flatten()
+                .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id);
+            if current != observed
+                || current.is_some_and(|a| a.may_have_sent)
+                || (observed.is_none() && reply.claimed == Some(true))
+                || !s.replies.iter().flatten().any(|r| r == reply)
+            {
+                return false;
+            }
+            decided = true;
+            if let Some(rows) = s.replies.as_mut() {
+                rows.retain(|r| r != reply);
+                if rows.is_empty() {
+                    s.replies = None;
+                }
+            }
+            if let Some(observed) = observed {
+                if let Some(attempts) = s.automatic_reply_attempts.as_mut() {
+                    attempts.retain(|a| a != observed);
+                    if attempts.is_empty() {
+                        s.automatic_reply_attempts = None;
+                    }
+                }
+            }
+            true
+        });
+        if decided {
+            if let Some(attempt) = observed {
+                // Keep the ACTUAL false witness. The post-HTTP finish helper
+                // deliberately forces true and is not appropriate here.
+                self.store.automatic_reply_releases(|r| {
+                    if !r.0.iter().any(|m| m.attempt.nonce == attempt.nonce) {
+                        r.0.push(crate::relay::store::AutomaticReplyRelease {
+                            attempt: attempt.clone(),
+                            visible: matches!(changed, Ok(true)),
+                            recovery: crate::relay::store::AutomaticReplyRecovery::FinishTerminal,
+                        });
+                    }
+                });
+                // Also covers a decided write that failed: retry the exact
+                // cleanup, never unclaim/re-extract or touch a newer nonce.
+                self.cleanup_automatic_release(reply);
+            }
+        }
+    }
+
     /// Called only after actual HTTP, under the owner/Gate guards. A definite
     ///401 grants this process an exact nonce cleanup intention, never a disk
     /// replay right. Every other result stays terminal, even if cleanup fails.
@@ -672,65 +754,316 @@ mod tests {
         assert!(!store.read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent));
     }
 
-// Actual reserve and actual Core admission, no HTTP/provider claim.
-#[cfg(unix)]
-#[test]
-fn new18_integration_retarget_rejects_both_stale_capture_and_reserved_admission() {
-    use crate::relay::store::{Destination, StoreHandle};
-    for phase in ["before-reserve", "before-admit", "other-channel", "dm-control"] {
-        let home = tempfile::tempdir().unwrap();
-        let config = crate::relay::daemon::Config {
-            paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
-            home: home.path().into(), app_data_dir: home.path().join("app-data"),
-            env: Default::default(), version: "0.0.0-test".into(), host_name: "Test Desk.local".into(),
-            rediscover_every: std::time::Duration::from_secs(3600),
-            push_timing: crate::relay::push::PushTiming::default(),
-            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
-        };
-        let (core, _signals) = Core::new(config);
-        let owner: Registration = serde_json::from_value(serde_json::json!({
-            "name":"new18-integration", "agentID":"new18-integration-owner",
-            "baseURL":"https://fixture.invalid",
-            "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
-            "registeredAt":"2026-12-02T00:00:00Z", "replyWithFinalAnswer":true
-        })).unwrap();
-        let reply = Reply {
-            agent_id: owner.agent_id.clone(), message_id: "parent-id-is-not-channel-id".into(),
-            destination: Destination::thread("parent-id-is-not-channel-id"), claimed: None,
-            sender_name: Some("alice".into()), sender_address: None,
-            channel_id: (phase != "dm-control").then(|| "channel-C".to_string()), routing_version: Some(1),
-        };
-        core.store.update_current(|s| {
-            s.add(owner.clone(), Secret::new("at_fixture")); s.replies = Some(vec![reply.clone()]);
-        }).unwrap();
-        let (captured_registration, captured_sender) = core.store.read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
-        let other = StoreHandle::open(core.store.path(), "test");
-        let retarget = || other.update_current(|s| {
-            s.registrations[0].integration_channel_id = Some(if phase == "other-channel" { "different-channel" } else { "channel-C" }.into());
-            assert!(s.replies.iter().flatten().any(|r| r.message_id == reply.message_id),
-                "integration metadata update does not remove the queued row");
-        }).unwrap();
-        if phase == "before-reserve" || phase == "other-channel" || phase == "dm-control" { retarget(); }
-        let reserved = reserve(&core.store, &reply, &captured_registration, "captured body", &captured_sender).unwrap();
-        if phase == "before-reserve" {
-            assert!(reserved.is_none());
-            assert!(core.store.read(|s| s.automatic_reply_attempts.is_none()));
-            assert!(core.store.read(|s| s.replies.as_ref().unwrap()[0].claimed != Some(true)));
-            continue;
-        }
-        let attempt = reserved.expect("ordinary other-channel/DM and pre-retarget reservation remain valid");
-        if phase == "before-admit" { retarget(); }
-        let admitted = core.admit_automatic_reply(&attempt, &captured_registration);
-        assert_eq!(admitted, phase != "before-admit");
-        core.store.read(|s| {
-            let saved = s.automatic_reply_attempts.as_ref().unwrap().iter().find(|a| a.nonce == attempt.nonce).unwrap();
-            assert_eq!(saved.may_have_sent, admitted,
-                "integration rejection never promotes the exact reservation to possible HTTP");
-            if phase == "before-admit" {
-                assert_eq!(s.automatic_attempt_scope(saved), crate::relay::store::AutomaticAttemptScope::Replaced);
+    // Actual reserve and actual Core admission, no HTTP/provider claim.
+    #[cfg(unix)]
+    #[test]
+    fn new18_integration_retarget_rejects_both_stale_capture_and_reserved_admission() {
+        use crate::relay::store::{Destination, StoreHandle};
+        for phase in [
+            "before-reserve",
+            "before-admit",
+            "other-channel",
+            "dm-control",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let config = crate::relay::daemon::Config {
+                paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                    .unwrap(),
+                home: home.path().into(),
+                app_data_dir: home.path().join("app-data"),
+                env: Default::default(),
+                version: "0.0.0-test".into(),
+                host_name: "Test Desk.local".into(),
+                rediscover_every: std::time::Duration::from_secs(3600),
+                push_timing: crate::relay::push::PushTiming::default(),
+                delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+            };
+            let (core, _signals) = Core::new(config);
+            let owner: Registration = serde_json::from_value(serde_json::json!({
+                "name":"new18-integration", "agentID":"new18-integration-owner",
+                "baseURL":"https://fixture.invalid",
+                "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-02T00:00:00Z", "replyWithFinalAnswer":true
+            }))
+            .unwrap();
+            let reply = Reply {
+                agent_id: owner.agent_id.clone(),
+                message_id: "parent-id-is-not-channel-id".into(),
+                destination: Destination::thread("parent-id-is-not-channel-id"),
+                claimed: None,
+                sender_name: Some("alice".into()),
+                sender_address: None,
+                channel_id: (phase != "dm-control").then(|| "channel-C".to_string()),
+                routing_version: Some(1),
+            };
+            core.store
+                .update_current(|s| {
+                    s.add(owner.clone(), Secret::new("at_fixture"));
+                    s.replies = Some(vec![reply.clone()]);
+                })
+                .unwrap();
+            let (captured_registration, captured_sender) = core
+                .store
+                .read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            let other = StoreHandle::open(core.store.path(), "test");
+            let retarget = || {
+                other
+                    .update_current(|s| {
+                        s.registrations[0].integration_channel_id = Some(
+                            if phase == "other-channel" {
+                                "different-channel"
+                            } else {
+                                "channel-C"
+                            }
+                            .into(),
+                        );
+                        assert!(
+                            s.replies
+                                .iter()
+                                .flatten()
+                                .any(|r| r.message_id == reply.message_id),
+                            "integration metadata update does not remove the queued row"
+                        );
+                    })
+                    .unwrap()
+            };
+            if phase == "before-reserve" || phase == "other-channel" || phase == "dm-control" {
+                retarget();
             }
-        });
+            let reserved = reserve(
+                &core.store,
+                &reply,
+                &captured_registration,
+                "captured body",
+                &captured_sender,
+            )
+            .unwrap();
+            if phase == "before-reserve" {
+                assert!(reserved.is_none());
+                assert!(core.store.read(|s| s.automatic_reply_attempts.is_none()));
+                assert!(core
+                    .store
+                    .read(|s| s.replies.as_ref().unwrap()[0].claimed != Some(true)));
+                continue;
+            }
+            let attempt = reserved
+                .expect("ordinary other-channel/DM and pre-retarget reservation remain valid");
+            if phase == "before-admit" {
+                retarget();
+            }
+            let admitted = core.admit_automatic_reply(&attempt, &captured_registration);
+            assert_eq!(admitted, phase != "before-admit");
+            core.store.read(|s| {
+                let saved = s
+                    .automatic_reply_attempts
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a.nonce == attempt.nonce)
+                    .unwrap();
+                assert_eq!(
+                    saved.may_have_sent, admitted,
+                    "integration rejection never promotes the exact reservation to possible HTTP"
+                );
+                if phase == "before-admit" {
+                    assert_eq!(
+                        s.automatic_attempt_scope(saved),
+                        crate::relay::store::AutomaticAttemptScope::Replaced
+                    );
+                }
+            });
+        }
     }
-}
 
+    // UNEXECUTED Reviewer-B-authored tests to append INSIDE automatic.rs::tests.
+    // Uses actual reserve, Core cancellation and strict cleanup, but no requester
+    // HTTP in this layer; the separate socket-module draft covers that client path.
+    #[cfg(unix)]
+    #[test]
+    fn cr19_requester_cancellation_keeps_exact_unsent_scope_and_settlement_barriers() {
+        use crate::relay::store::{ReplyClaim, StoreHandle};
+        for phase in [
+            "cancel",
+            "true-observed",
+            "true-after-capture",
+            "newer-nonce",
+            "protected",
+            "scope-change",
+            "row-change",
+            "same-nonce-tuple",
+            "save-failure",
+            "settle-failure",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let config = crate::relay::daemon::Config {
+                paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                    .unwrap(),
+                home: home.path().into(),
+                app_data_dir: home.path().join("app-data"),
+                env: Default::default(),
+                version: "0.0.0-test".into(),
+                host_name: "Test Desk.local".into(),
+                rediscover_every: std::time::Duration::from_secs(3600),
+                push_timing: crate::relay::push::PushTiming::default(),
+                delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+            };
+            let (core, _signals) = Core::new(config);
+            let owner: Registration = serde_json::from_value(serde_json::json!({
+                "name":"worker","agentID":"owner","baseURL":"https://fixture.invalid",
+                "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-02T00:00:00Z","replyWithFinalAnswer":true,
+                "spawn":{"nodeID":"node","nodeName":"desk","invocationID":"inv-1","harness":"codex"}
+            }))
+            .unwrap();
+            let mut reply = crate::relay::spawn::report_back::owed(&owner.agent_id, "42", "alice");
+            core.store
+                .update_current(|s| {
+                    s.add(owner.clone(), Secret::new("at_fixture"));
+                    s.replies = Some(vec![reply.clone()]);
+                })
+                .unwrap();
+            // Match check_replies' pre-pass adoption before capturing scope:
+            // decoding fills legacy machine_prefix before the captured snapshot.
+            core.store.update_current(|_| ()).unwrap();
+            let (registration, captured) = core
+                .store
+                .read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            assert!(
+                registration.machine_prefix.is_some(),
+                "capture current decoded metadata"
+            );
+            let _guard = core
+                .automatic_reply_lock(&reply)
+                .expect("real automatic owner guard");
+            let attempt = reserve(
+                &core.store,
+                &reply,
+                &registration,
+                "frozen original",
+                &captured,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!attempt.may_have_sent);
+            assert!(
+                core.store
+                    .read(|s| sender_scope(s, &owner.agent_id, &owner.target)
+                        .is_some_and(|(effective, _)| effective == registration)),
+                "reserve alone must not change captured effective scope before negative controls"
+            );
+            reply = core.store.read(|s| s.replies.as_ref().unwrap()[0].clone());
+            assert_eq!(reply.claimed, Some(true));
+            let other = StoreHandle::open(core.store.path(), "test");
+            let mut observed = attempt.clone();
+            other
+                .update_current(|s| match phase {
+                    "true-observed" | "true-after-capture" => {
+                        s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true
+                    }
+                    "newer-nonce" => {
+                        let a = &mut s.automatic_reply_attempts.as_mut().unwrap()[0];
+                        a.nonce = "newer-nonce".into();
+                        a.text = "newer body".into();
+                        a.request_key = "newer-key".into();
+                    }
+                    "same-nonce-tuple" => {
+                        let a = &mut s.automatic_reply_attempts.as_mut().unwrap()[0];
+                        a.text = "same nonce different body".into();
+                        a.request_key = "same-nonce-different-key".into();
+                    }
+                    "protected" => {
+                        s.reply_claims = Some(vec![ReplyClaim {
+                            agent_id: owner.agent_id.clone(),
+                            message_id: "42".into(),
+                            owner: "protected-key".into(),
+                            journal_actor_id: Some("other-journal".into()),
+                        }])
+                    }
+                    "scope-change" => {
+                        s.registrations[0].spawn.as_mut().unwrap().invocation_id = "inv-2".into()
+                    }
+                    "row-change" => {
+                        s.replies.as_mut().unwrap()[0].sender_address = Some("changed@desk".into())
+                    }
+                    _ => {}
+                })
+                .unwrap();
+            if phase == "true-observed" {
+                observed.may_have_sent = true;
+            }
+            // Adopt the independent control before snapshot comparisons, not to
+            // supply the stale cancellation with new authority.
+            core.store.update_current(|_| ()).unwrap();
+            let before = core.store.snapshot();
+            let path = core.store.path();
+            if phase == "save-failure" {
+                core.store.fail_writes(true);
+            }
+            if phase == "settle-failure" {
+                super::super::claim_save_failures::arm_settle(&path, true);
+            }
+            core.cancel_requester_reply(&reply, &registration, Some(&observed));
+            if phase == "save-failure" {
+                core.store.fail_writes(false);
+            }
+            if phase == "settle-failure" {
+                super::super::claim_save_failures::arm_settle(&path, false);
+            }
+            if phase == "cancel" {
+                core.store.read(|s| {
+                    assert!(s.replies.is_none());
+                    assert!(s.automatic_reply_attempts.is_none());
+                    assert!(s.automatic_reply_releases.0.is_empty());
+                });
+                let reopened = StoreHandle::open(path, "test");
+                reopened
+                    .read(|s| assert!(s.replies.is_none() && s.automatic_reply_attempts.is_none()));
+            } else if phase == "save-failure" || phase == "settle-failure" {
+                core.store.read(|s| {
+                    assert_eq!(s.automatic_reply_releases.0.len(), 1);
+                    let m = &s.automatic_reply_releases.0[0];
+                    assert_eq!(
+                        m.attempt, attempt,
+                        "memo must retain false; never relabel post-HTTP"
+                    );
+                    assert_eq!(m.visible, phase == "settle-failure");
+                    assert_eq!(
+                        m.recovery,
+                        crate::relay::store::AutomaticReplyRecovery::FinishTerminal
+                    );
+                    if phase == "save-failure" {
+                        assert_eq!(s.replies, before.replies);
+                        assert_eq!(s.automatic_reply_attempts, before.automatic_reply_attempts);
+                    } else {
+                        assert!(s.replies.is_none() && s.automatic_reply_attempts.is_none());
+                    }
+                });
+                assert!(core.cleanup_automatic_release(&reply));
+                core.store.read(|s| {
+                    assert!(s.automatic_reply_attempts.is_none());
+                    assert!(s.automatic_reply_releases.0.is_empty());
+                    if phase == "save-failure" {
+                        assert_eq!(
+                            s.replies.as_ref().unwrap()[0].claimed,
+                            Some(true),
+                            "failed initial row removal does not become unclaimed/replayable"
+                        );
+                    }
+                });
+            } else {
+                core.store.read(|s| {
+                    assert_eq!(s.replies, before.replies, "{phase}: row unchanged");
+                    assert_eq!(
+                        s.automatic_reply_attempts, before.automatic_reply_attempts,
+                        "{phase}: attempt unchanged"
+                    );
+                    assert_eq!(
+                        s.reply_claims, before.reply_claims,
+                        "{phase}: protected evidence unchanged"
+                    );
+                    assert!(s.automatic_reply_releases.0.is_empty());
+                });
+            }
+        }
+    }
 }

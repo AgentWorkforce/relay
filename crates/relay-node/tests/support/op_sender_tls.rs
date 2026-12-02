@@ -464,7 +464,9 @@ impl GateModel {
         let key = r.header("Idempotency-Key").unwrap_or_default().to_string();
         match r.path.as_str() {
             "/v1/register" => {
-                if r.method != "POST" { return fail(405, "method_not_allowed"); }
+                if r.method != "POST" {
+                    return fail(405, "method_not_allowed");
+                }
                 // relaygate registers with the device credential only.
                 if !bearer.starts_with("sh_at_") {
                     return fail(401, "relaygate_unauthenticated");
@@ -633,6 +635,9 @@ impl GateModel {
                 if let Some(prior) = g.accepted_operations.get(&key) {
                     if prior != &original {
                         return fail(409, "sender_incarnation_conflict");
+                    }
+                    if g.deleted_originals.contains(&key) {
+                        return fail(410, "sender_original_unavailable");
                     }
                 } else {
                     g.accepted_operations.insert(key.clone(), original);
@@ -1095,10 +1100,12 @@ mod contract_tests {
         );
     }
 
-
     #[test]
     fn register_rejects_wrong_methods_without_issuing_or_consuming_hooks() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
         for unavailable in [false, true] {
             let model = GateModel::default();
             let hits = Arc::new(AtomicUsize::new(0));
@@ -1107,21 +1114,33 @@ mod contract_tests {
                 let mut g = model.state.lock().unwrap();
                 g.register_down = unavailable;
                 g.valid.insert("rg_existing".into());
-                g.bindings.insert("rg_existing".into(), "si_existing".into());
+                g.bindings
+                    .insert("rg_existing".into(), "si_existing".into());
                 g.conversations_after_register = Some(listing.clone());
                 g.control_down_on_register = true;
                 let hits = hits.clone();
-                g.on_register = Some(Box::new(move || { hits.fetch_add(1, Ordering::SeqCst); }));
+                g.on_register = Some(Box::new(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }));
             }
             let registration = |method: &str, bearer: &str| {
-                let mut r = request(method, "/v1/register", serde_json::json!({"name":"fixture"}));
+                let mut r = request(
+                    method,
+                    "/v1/register",
+                    serde_json::json!({"name":"fixture"}),
+                );
                 r.headers[0].1 = format!("Bearer {bearer}");
                 r
             };
             for method in ["GET", "HEAD", "PUT", "DELETE"] {
-                let (status, body) = model.answer(&registration(method, "sh_at_fixture")).unwrap();
+                let (status, body) = model
+                    .answer(&registration(method, "sh_at_fixture"))
+                    .unwrap();
                 assert_eq!(status, 405, "{method}/unavailable={unavailable}");
-                assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["code"], "method_not_allowed");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+                    "method_not_allowed"
+                );
                 let g = model.state.lock().unwrap();
                 assert_eq!(g.registers, 0);
                 assert_eq!(g.valid.len(), 1);
@@ -1133,13 +1152,31 @@ mod contract_tests {
                 assert_eq!(g.register_down, unavailable);
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
             }
-            assert_eq!(model.answer(&registration("POST", "rg_existing")).unwrap().0, 401);
+            assert_eq!(
+                model
+                    .answer(&registration("POST", "rg_existing"))
+                    .unwrap()
+                    .0,
+                401
+            );
             if unavailable {
-                assert_eq!(model.answer(&registration("POST", "sh_at_fixture")).unwrap().0, 503);
+                assert_eq!(
+                    model
+                        .answer(&registration("POST", "sh_at_fixture"))
+                        .unwrap()
+                        .0,
+                    503
+                );
                 assert_eq!(hits.load(Ordering::SeqCst), 0);
                 model.state.lock().unwrap().register_down = false;
             }
-            assert_eq!(model.answer(&registration("POST", "sh_at_fixture")).unwrap().0, 200);
+            assert_eq!(
+                model
+                    .answer(&registration("POST", "sh_at_fixture"))
+                    .unwrap()
+                    .0,
+                200
+            );
             let g = model.state.lock().unwrap();
             assert_eq!(g.registers, 1);
             assert_eq!(g.valid.len(), 2);
@@ -1152,7 +1189,7 @@ mod contract_tests {
 
     #[test]
     fn held_signed_send_rechecks_revoked_bearer_before_acceptance() {
-        use std::sync::{Arc, mpsc};
+        use std::sync::{mpsc, Arc};
         for revoke in [false, true] {
             let (model, pair) = gate_with_signing_key();
             let model = Arc::new(model);
@@ -1162,13 +1199,18 @@ mod contract_tests {
             model.state.lock().unwrap().send_hold = Some(hold.clone());
             let (sent, received) = mpsc::channel();
             let sender = model.clone();
-            let worker = std::thread::spawn(move || { let _ = sent.send(sender.answer(&post)); });
+            let worker = std::thread::spawn(move || {
+                let _ = sent.send(sender.answer(&post));
+            });
             // Release and join even when arrival/completion assertions fail.
             let arrived = hold.arrived(Duration::from_secs(5));
             if arrived && revoke {
                 let mut g = model.state.lock().unwrap();
                 assert!(g.valid.remove("rg_fixture"));
-                assert_eq!(g.bindings["rg_fixture"], "si_fixture", "binding alone cannot authorize");
+                assert_eq!(
+                    g.bindings["rg_fixture"], "si_fixture",
+                    "binding alone cannot authorize"
+                );
             }
             drop(release);
             let answer = received.recv_timeout(Duration::from_secs(5));
@@ -1179,7 +1221,69 @@ mod contract_tests {
             let g = model.state.lock().unwrap();
             assert_eq!(g.accepted.len(), usize::from(!revoke));
             assert_eq!(g.accepted_operations.len(), usize::from(!revoke));
-            if !revoke { assert!(g.accepted.contains_key("held-original")); }
+            if !revoke {
+                assert!(g.accepted.contains_key("held-original"));
+            }
         }
+    }
+
+    #[test]
+    fn deleted_original_send_replay_is_gone_after_exact_tuple_validation() {
+        let (model, pair) = gate_with_signing_key();
+        let (post, intent) = signed_gate_request(&pair, "deleted-send", "si_fixture", "original");
+        let accepted = model.answer(&post).unwrap();
+        assert_eq!(accepted.0, 201);
+        assert_eq!(
+            model.answer(&post),
+            Some(accepted.clone()),
+            "live exact replay preserves receipt"
+        );
+        let original = model.state.lock().unwrap().accepted_operations["deleted-send"].clone();
+        model
+            .state
+            .lock()
+            .unwrap()
+            .deleted_originals
+            .insert("deleted-send".into());
+        let (status, body) = model.answer(&post).unwrap();
+        assert_eq!(status, 410);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+            "sender_original_unavailable"
+        );
+        let lookup = serde_json::json!({
+            "request_key":"deleted-send", "incarnation_id":"si_fixture",
+            "original_proof_sha256":intent.digest(),
+        });
+        assert_eq!(
+            model
+                .answer(&request(
+                    "POST",
+                    "/v1/agent/sender-incarnation/outcome",
+                    lookup
+                ))
+                .unwrap()
+                .0,
+            410
+        );
+        let (conflict, _) =
+            signed_gate_request(&pair, "deleted-send", "si_fixture", "different signed body");
+        assert_eq!(
+            model.answer(&conflict).unwrap().0,
+            409,
+            "conflict wins over deletion"
+        );
+        let g = model.state.lock().unwrap();
+        assert_eq!(g.accepted.len(), 1);
+        assert_eq!(g.accepted_operations.len(), 1);
+        assert_eq!(g.accepted_operations["deleted-send"], original);
+        assert_eq!(g.accepted["deleted-send"], original.message_id);
+        drop(g);
+        let (fresh, _) = signed_gate_request(&pair, "fresh-live", "si_fixture", "independent body");
+        assert_eq!(
+            model.answer(&fresh).unwrap().0,
+            201,
+            "other operations remain live"
+        );
     }
 }

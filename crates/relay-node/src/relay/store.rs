@@ -1262,7 +1262,11 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub pre_queue_intents: Option<Vec<ReplyClaim>>,
-    #[serde(rename = "automaticReplyAttempts", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "automaticReplyAttempts",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub automatic_reply_attempts: Option<Vec<AutomaticReplyAttempt>>,
     /// Put into a session: never injected again; a redelivery is acked.
     #[serde(rename = "injectedDeliveryIDs", default)]
@@ -1291,7 +1295,11 @@ pub struct Store {
     )]
     pub pending_refusal_settlements: Option<Vec<PendingRefusal>>,
     /// None means an older store writer omitted the journal.
-    #[serde(rename = "pendingNativeSettlements", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "pendingNativeSettlements",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
     /// Append-only host observations. Merge preserves history present in any snapshot.
     /// An offline rewrite that removes this field can erase history; an absent
@@ -1606,7 +1614,9 @@ impl Store {
                 && existing.recipient_id == attempt.recipient_id
                 && existing.base_url == attempt.base_url
         }) {
-            if existing.session_id != attempt.session_id || existing.message_id != attempt.message_id {
+            if existing.session_id != attempt.session_id
+                || existing.message_id != attempt.message_id
+            {
                 return false;
             }
             if existing.ready_to_submit && attempt.acceptance.is_none() {
@@ -2095,8 +2105,7 @@ impl Store {
                 }
                 // Positive row evidence survives a missing or partial legacy
                 // route. Unknown route fields cannot erase a known channel.
-                if r
-                    .channel_id
+                if r.channel_id
                     .as_deref()
                     .is_some_and(|c| !c.starts_with("dmch_"))
                 {
@@ -2115,11 +2124,10 @@ impl Store {
                     {
                         false
                     }
-                    Some("dm")
-                        if route
-                            .channel_id
-                            .as_deref()
-                            .is_some_and(|c| c.starts_with("gdm_")) =>
+                    _ if route
+                        .channel_id
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("gdm_")) =>
                     {
                         false
                     }
@@ -2238,7 +2246,11 @@ impl Store {
             .find(|r| r.agent_id == agent_id && r.message_id == target)
             .map(|r| r.claimed == Some(true));
         if !owners.is_empty() {
-            return if row.is_some() { TargetClaim::Owned } else { TargetClaim::Gone };
+            return if row.is_some() {
+                TargetClaim::Owned
+            } else {
+                TargetClaim::Gone
+            };
         }
         let claimed = match (row, reply_to) {
             // A legacy writer may retain the claimed bit while omitting its
@@ -2398,7 +2410,8 @@ impl Store {
             return Replaced;
         }
         if self.replies.iter().flatten().any(|r| {
-            r.agent_id == attempt.agent_id && r.message_id == attempt.message_id
+            r.agent_id == attempt.agent_id
+                && r.message_id == attempt.message_id
                 && r.targets_integration(owner)
         }) {
             return Replaced;
@@ -2528,8 +2541,12 @@ impl Store {
             }
             self.replies = (!list.is_empty()).then_some(list);
         }
-        let retained: HashSet<_> = self.replies.iter().flatten()
-            .map(|r| (r.agent_id.as_str(), r.message_id.as_str())).collect();
+        let retained: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+            .collect();
         if let Some(mut claims) = self.reply_claims.take() {
             claims.retain(|c| retained.contains(&(c.agent_id.as_str(), c.message_id.as_str())));
             self.reply_claims = (!claims.is_empty()).then_some(claims);
@@ -2958,11 +2975,16 @@ pub(crate) struct StoreReadProbe(PathBuf, std::sync::Arc<std::sync::atomic::Atom
 #[cfg(test)]
 impl StoreReadProbe {
     pub(crate) fn new(path: &Path) -> Self {
-        Self(path.to_path_buf(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+        Self(
+            path.to_path_buf(),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
     }
     // Tokio restores the outer task-local scope after a nested observation.
     pub(crate) async fn observe<F: std::future::Future>(&self, future: F) -> F::Output {
-        STORE_READ_PROBE.scope((self.0.clone(), self.1.clone()), future).await
+        STORE_READ_PROBE
+            .scope((self.0.clone(), self.1.clone()), future)
+            .await
     }
     pub(crate) fn count(&self) -> usize {
         self.1.load(std::sync::atomic::Ordering::SeqCst)
@@ -2995,6 +3017,9 @@ impl StoreFile {
                 Ok((Store::default(), None))
             }
             Contents::Store(decoded) => {
+                // A validated current file replaces an earlier missing/unreadable
+                // load result; absent or undecodable bytes never grant this.
+                file.blocked = None;
                 // A migration that cannot be written back yet still loads:
                 // the next save writes the migrated store.
                 let error = match decoded.migrated {
@@ -3009,7 +3034,8 @@ impl StoreFile {
                 file.baseline = Store::default();
                 // This handle deliberately returns fresh empty authority. It
                 // may publish that replacement; other stale handles may not.
-                file.observed_present.store(false, std::sync::atomic::Ordering::Relaxed);
+                file.observed_present
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok((Store::default(), Some(StoreError::SetAside { aside })))
             }
             Contents::Unreadable(reason) => {

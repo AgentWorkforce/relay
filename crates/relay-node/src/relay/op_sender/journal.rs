@@ -59,6 +59,11 @@ pub struct Entry {
     /// never dispatched. Missing on older entries means unknown, not false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     may_have_sent: Option<bool>,
+    /// Changes durably before every POST, including retries. A callback may
+    /// dispatch this same operation under the caller's actor guard; a bool
+    /// alone cannot distinguish a nested retry of an already uncertain send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_revision: Option<u64>,
     #[serde(flatten)]
     status: Status,
 }
@@ -109,7 +114,6 @@ impl Entry {
             Status::Pending => None,
         }
     }
-
 }
 
 fn refusal_name(refusal: Refusal) -> &'static str {
@@ -147,7 +151,10 @@ fn refusal_from(name: &str) -> Refusal {
 fn runtime_key_matches(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
     state.incarnation.as_ref().is_some_and(|incarnation| {
         keys.settle().is_ok()
-            && keys.load(&entry.agent).ok().flatten()
+            && keys
+                .load(&entry.agent)
+                .ok()
+                .flatten()
                 .is_some_and(|key| key.public_key() == incarnation.runtime_public_key)
     })
 }
@@ -165,10 +172,21 @@ fn resend_authorized(entry: &Entry, state: &super::SenderState, keys: &KeyStore)
 }
 
 impl Prepared {
+    /// A cached result remains scoped to its frozen identity until dispatch.
+    pub(super) fn completed(&self) -> bool {
+        match self {
+            Prepared::Done(_) => true,
+            Prepared::Ready { entry, .. } => !matches!(entry.status, Status::Pending),
+        }
+    }
+
     /// The answer claim of the operation this prepares, when it has one.
     pub(super) fn answer_plan(&self) -> Option<AnswerPlan> {
         match self {
-            Prepared::Ready { entry, .. } => entry.answer.clone(),
+            Prepared::Ready { entry, .. } if matches!(entry.status, Status::Pending) => {
+                entry.answer.clone()
+            }
+            Prepared::Ready { .. } => None,
             Prepared::Done(_) => None,
         }
     }
@@ -187,6 +205,9 @@ impl Prepared {
         else {
             return false;
         };
+        if !matches!(entry.status, Status::Pending) {
+            return false;
+        }
         let (Some(pending), Some(incarnation)) = (&state.pending, &state.incarnation) else {
             return false;
         };
@@ -205,7 +226,9 @@ impl Prepared {
     }
 
     pub(super) fn own_renewal_allowed_now(&self) -> Result<bool, SendError> {
-        let Prepared::Ready { states, entry, .. } = self else { return Ok(false); };
+        let Prepared::Ready { states, entry, .. } = self else {
+            return Ok(false);
+        };
         states.settle().map_err(|_| SendError::Storage)?;
         let state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
         Ok(self.awaits_same_family_renewal(&state))
@@ -475,20 +498,9 @@ impl Outbox {
                         return Err(SendError::Unconfigured);
                     }
                 }
-                match &entry.status {
-                    Status::Accepted { receipt } => return Ok(Prepared::Done(Ok(receipt.clone()))),
-                    // The same error as when it was first learned.
-                    Status::Refused { refusal } if refusal == ANSWERED => {
-                        return Ok(Prepared::Done(Err(SendError::AnswerTaken)));
-                    }
-                    Status::Refused { refusal } => {
-                        return Ok(Prepared::Done(Err(match refusal_from(refusal) {
-                            Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
-                            other => SendError::Refused(other),
-                        })));
-                    }
-                    Status::Pending => entry,
-                }
+                // Keep terminal identity/state context until dispatch too:
+                // a split caller may change lifecycle under this same guard.
+                entry
             }
             None => {
                 let state = states.load(agent).map_err(|_| SendError::Storage)?;
@@ -513,6 +525,7 @@ impl Outbox {
                     proof_header: frozen.proof_header.clone(),
                     answer,
                     may_have_sent: Some(false),
+                    dispatch_revision: None,
                     status: Status::Pending,
                 };
                 // Durable before the first network call.
@@ -532,7 +545,10 @@ impl Outbox {
         // The actor's approved enrollment or incarnation changed since this
         // was signed: never resend it; only learn what became of it.
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
-        let still_bound = resend_authorized(&entry, &state, keys);
+        // Short-circuit terminal results before any key I/O. They still
+        // recheck current known workspace/actor at dispatch, even after retire.
+        let still_bound =
+            matches!(entry.status, Status::Pending) && resend_authorized(&entry, &state, keys);
         Ok(Prepared::Ready {
             file,
             entry,
@@ -621,7 +637,9 @@ impl Outbox {
         }
         let mut still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
         if !still_bound {
-            if let Some(observe) = on_outcome_only.as_mut() { observe(); }
+            if let Some(observe) = on_outcome_only.as_mut() {
+                observe();
+            }
         }
         if still_bound
             && entry
@@ -633,6 +651,7 @@ impl Outbox {
             return Err(SendError::AnswerUnknown);
         }
         let result = if still_bound {
+            let before_callback_revision = entry.dispatch_revision;
             let claimed = match before_send.as_mut() {
                 Some(claim) => (*claim)(),
                 None => Ok(()),
@@ -659,59 +678,81 @@ impl Outbox {
             }
             still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
             if !still_bound {
-                if let Some(observe) = on_outcome_only.as_mut() { observe(); }
+                if let Some(observe) = on_outcome_only.as_mut() {
+                    observe();
+                }
                 match frozen.outcome(client) {
                     Ok(receipt) => Ok(receipt),
                     Err(SendError::NotAccepted) => Err(SendError::Unconfigured),
                     Err(other) => Err(other),
                 }
+            } else if entry.dispatch_revision != before_callback_revision {
+                if let Some(observe) = on_outcome_only.as_mut() {
+                    observe();
+                }
+                // A nested dispatch advanced this operation during the claim
+                // callback. Reconcile it before any outer POST, even if the
+                // callback returned Ok or the old witness was already true.
+                // This call stays uncertain when no outcome is known; a later
+                // separately admitted exact retry retains its resend authority.
+                match frozen.outcome(client) {
+                    Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                    other => other,
+                }
             } else {
-            match claimed {
-                Ok(()) => {
-                    // Persist possible dispatch BEFORE HTTP. A crash or lost
-                    // answer must never turn this operation into "unsent".
-                    let earlier_dispatch_possible = entry.may_have_sent != Some(false);
-                    if entry.may_have_sent != Some(true) {
+                match claimed {
+                    Ok(()) => {
+                        // Persist possible dispatch BEFORE HTTP. A crash or lost
+                        // answer must never turn this operation into "unsent".
+                        let earlier_dispatch_possible = entry.may_have_sent != Some(false);
+                        entry.dispatch_revision = Some(
+                            entry
+                                .dispatch_revision
+                                .unwrap_or(0)
+                                .checked_add(1)
+                                .ok_or(SendError::InDoubt)?,
+                        );
                         entry.may_have_sent = Some(true);
                         self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
-                    }
-                    match frozen.send(client) {
-                        Err(SendError::Refused(Refusal::Forbidden))
-                            if earlier_dispatch_possible =>
-                        {
-                            match frozen.outcome(client) {
-                                Err(SendError::NotAccepted) => Err(SendError::InDoubt),
-                                other => other,
+                        match frozen.send(client) {
+                            Err(SendError::Refused(Refusal::Forbidden | Refusal::RateLimited))
+                                if earlier_dispatch_possible =>
+                            {
+                                match frozen.outcome(client) {
+                                    Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                                    other => other,
+                                }
                             }
+                            other => other,
                         }
-                        other => other,
                     }
-                }
-                // A current foreign owner proves nothing about a prior send
-                // after retention erased this operation's old ownership.
-                // Only our durable never-dispatched witness permits a
-                // terminal unsent verdict. Legacy entries are uncertain.
-                Err(SendError::AnswerTaken) if entry.may_have_sent == Some(false) => {
-                    Err(SendError::AnswerTaken)
-                }
-                Err(SendError::AnswerReserved) if entry.may_have_sent == Some(false) => {
-                    Err(SendError::AnswerReserved)
-                }
-                Err(
-                    SendError::AnswerTaken | SendError::AnswerUnknown | SendError::AnswerReserved,
-                ) => match frozen.outcome(client) {
-                    Ok(receipt) => Ok(receipt),
-                    Err(SendError::NotAccepted) => Err(SendError::InDoubt),
-                    Err(other) => Err(other),
-                },
-                Err(SendError::ClaimNotSaved) if entry.may_have_sent != Some(false) => {
-                    match frozen.outcome(client) {
+                    // A current foreign owner proves nothing about a prior send
+                    // after retention erased this operation's old ownership.
+                    // Only our durable never-dispatched witness permits a
+                    // terminal unsent verdict. Legacy entries are uncertain.
+                    Err(SendError::AnswerTaken) if entry.may_have_sent == Some(false) => {
+                        Err(SendError::AnswerTaken)
+                    }
+                    Err(SendError::AnswerReserved) if entry.may_have_sent == Some(false) => {
+                        Err(SendError::AnswerReserved)
+                    }
+                    Err(
+                        SendError::AnswerTaken
+                        | SendError::AnswerUnknown
+                        | SendError::AnswerReserved,
+                    ) => match frozen.outcome(client) {
+                        Ok(receipt) => Ok(receipt),
                         Err(SendError::NotAccepted) => Err(SendError::InDoubt),
-                        other => other,
+                        Err(other) => Err(other),
+                    },
+                    Err(SendError::ClaimNotSaved) if entry.may_have_sent != Some(false) => {
+                        match frozen.outcome(client) {
+                            Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                            other => other,
+                        }
                     }
+                    Err(other) => return Err(other),
                 }
-                Err(other) => return Err(other),
-            }
             }
         } else {
             match frozen.outcome(client) {
@@ -986,7 +1027,7 @@ mod tests {
                 .message_id,
             "77"
         );
-        assert!(matches!(prepare("fixed"), Prepared::Done(Ok(_))));
+        assert!(prepare("fixed").completed());
         outcome.store(3, SeqCst);
         assert_eq!(
             outbox.dispatch_with(prepare("deleted"), &client, &mut || Err(
@@ -994,10 +1035,11 @@ mod tests {
             )),
             Err(SendError::OriginalUnavailable)
         );
-        assert!(matches!(
-            prepare("deleted"),
-            Prepared::Done(Err(SendError::OriginalUnavailable))
-        ));
+        assert!(prepare("deleted").completed());
+        assert_eq!(
+            outbox.dispatch(prepare("deleted"), &client),
+            Err(SendError::OriginalUnavailable)
+        );
         let legacy = prepare("legacy-foreign");
         if let Prepared::Ready {
             file, mut entry, ..
@@ -1034,10 +1076,11 @@ mod tests {
             )),
             Err(SendError::AnswerTaken)
         );
-        assert!(matches!(
-            prepare("never-dispatched"),
-            Prepared::Done(Err(SendError::AnswerTaken))
-        ));
+        assert!(prepare("never-dispatched").completed());
+        assert_eq!(
+            outbox.dispatch(prepare("never-dispatched"), &client),
+            Err(SendError::AnswerTaken)
+        );
     }
 
     #[test]
