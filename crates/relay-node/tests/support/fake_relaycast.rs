@@ -1396,6 +1396,10 @@ fn route(
             }
             answer
         }
+        ("GET", ["v1", "agent"]) => match caller {
+            Some(agent) => ok(agent.record()),
+            None => error(401, "unauthorized"),
+        },
         ("PATCH", ["v1", "agent"]) if bearer.starts_with("rg_") => {
             let Some(agent) = caller.and_then(|c| world.agents.get_mut(&c.name)) else {
                 return error(401, "relaygate_unauthenticated");

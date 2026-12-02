@@ -271,6 +271,9 @@ pub struct GateState {
     /// listing (a conversation that changed during the renewal).
     pub conversations_after_register: Option<serde_json::Value>,
     pub conversations: Option<serde_json::Value>,
+    /// Ordinary authenticated self lookup in the upstream ID domain.
+    /// An override is a complete HTTP response, for identity/error tests.
+    pub conversation_self_response: Option<(u16, String)>,
     /// Bearers relaygate refuses (401) when binding (enroll/renew), though
     /// it accepts them elsewhere.
     pub refuse_binding: std::collections::HashSet<String>,
@@ -384,6 +387,10 @@ impl GateModel {
             // relaygate's own authentication answer for a bearer it does
             // not accept.
             _ if !g.valid.contains(&bearer) => fail(401, "relaygate_unauthenticated"),
+            "/v1/agent" => g
+                .conversation_self_response
+                .clone()
+                .or_else(|| ok(serde_json::json!({"id": g.agent_id}))),
             // Authenticated fault injection: only a bearer relaygate accepts
             // reaches (or consumes) these.
             "/v1/dm/conversations"

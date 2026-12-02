@@ -188,10 +188,16 @@ async fn opted_in_over_https(
         }
         // The test's responder first (a Gate model may refuse the bearer).
         let answer = responder(r);
-        if answer.is_some() || r.path != "/v1/dm/conversations" {
+        if answer.is_some() {
             return answer;
         }
         let me = listed.lock().unwrap().clone();
+        if r.path == "/v1/agent" {
+            return tls::ok(json!({"id": me}));
+        }
+        if r.path != "/v1/dm/conversations" {
+            return None;
+        }
         tls::ok(json!([{
             "id": format!("dm_{PRIVATE_PAIR}"), "type": "1:1", "unread_count": 0,
             "participants": [
@@ -534,6 +540,220 @@ fn gate_token_of(h: &Harness) -> String {
         .unwrap()
         .expose()
         .to_string()
+}
+
+#[tokio::test]
+async fn a_protected_reply_uses_authenticated_self_in_the_conversation_id_domain() {
+    use support::op_sender_tls as tls;
+    let (h, model, _, seen, local_id, _fake) = gate_over_https().await;
+    let upstream_id = "300000000000000001";
+    assert_ne!(local_id, upstream_id, "distinct Gate and Engine identities");
+    {
+        let mut g = model.state.lock().unwrap();
+        g.conversation_self_response = tls::ok(json!({"id": upstream_id}));
+        g.conversations = Some(json!([{
+            "id": format!("dm_{PRIVATE_PAIR}"), "type": "1:1",
+            "participants": [
+                {"agent_id": upstream_id, "agent_name": "codex-api"},
+                {"agent_id": ALICE_ID, "agent_name": "alice"}
+            ]
+        }]));
+    }
+    h.core
+        .store
+        .update(|s| record_private_dm_route(s, &local_id, "4601"))
+        .unwrap();
+    seed_unclaimed(&h, &local_id, "4601");
+    let body = json!({"to":"alice", "text":"domain-bound reply", "reply_to":"4601"});
+    let bearer = gate_token_of(&h);
+    let sent = socket_send(&h, body.clone(), "authenticated-self")
+        .await
+        .unwrap();
+    assert!(sent["message_id"].is_string());
+    assert_eq!(claim_of(&h, "4601"), Some(true));
+    let lookups = requests(&seen, "/v1/agent", None);
+    assert_eq!(lookups.len(), 1);
+    assert_eq!(lookups[0].method, "GET");
+    assert!(lookups[0].header("Authorization") == Some(format!("Bearer {bearer}").as_str()));
+    assert!(lookups[0].header("Relay-Sender-Proof").is_none());
+    assert!(lookups[0].header("Relay-Sender-Incarnation").is_none());
+    assert_eq!(
+        h.core.store.read(|s| s
+            .registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()),
+        local_id
+    );
+    let non_poll_requests = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !(r.method == "GET" && r.path.split('?').next() == Some("/v1/deliveries")))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let count = non_poll_requests().len();
+    assert_eq!(
+        socket_send(&h, body, "authenticated-self").await.unwrap()["message_id"],
+        sent["message_id"]
+    );
+    let after = non_poll_requests();
+    assert_eq!(
+        after.len(),
+        count,
+        "cached replay makes no lookup or send; extra paths: {:?}",
+        after[count..]
+            .iter()
+            .map(|r| (&r.method, &r.path))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        requests(
+            &seen,
+            "/v1/messages/4601/replies",
+            Some("authenticated-self")
+        )
+        .len(),
+        1
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protected_reply_never_guesses_self_after_a_failed_or_malformed_lookup() {
+    use support::op_sender_tls as tls;
+    let (h, model, _, seen, local_id, _fake) = gate_over_https().await;
+    h.core
+        .store
+        .update(|s| record_private_dm_route(s, &local_id, "4602"))
+        .unwrap();
+    seed_unclaimed(&h, &local_id, "4602");
+    let cases = vec![
+        tls::fail(503, "unavailable"),
+        tls::ok(json!({})),
+        tls::ok(json!({"id": null})),
+        tls::ok(json!({"id": 123})),
+        tls::ok(json!({"id": ""})),
+        tls::ok(json!({"id": "bad id"})),
+        tls::ok(json!({"id": "a".repeat(129)})),
+    ];
+    let accepted = model.state.lock().unwrap().accepted.len();
+    let lists = requests(&seen, "/v1/dm/conversations", None).len();
+    for (i, response) in cases.into_iter().enumerate() {
+        model.state.lock().unwrap().conversation_self_response = response;
+        assert_eq!(
+            code(
+                socket_send(
+                    &h,
+                    json!({"to":"alice", "text":"refused", "reply_to":"4602"}),
+                    &format!("invalid-self-{i}")
+                )
+                .await
+            ),
+            (409, "reply_target_unverified".into())
+        );
+        assert_eq!(claim_of(&h, "4602"), None);
+    }
+    assert_eq!(
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        lists,
+        "failed self lookup stops before the list"
+    );
+    assert!(requests(&seen, "/v1/messages/4602/replies", None).is_empty());
+    assert_eq!(model.state.lock().unwrap().accepted.len(), accepted);
+    // A valid but different self id must not be replaced by the matching
+    // local registration id or display name in the listed conversation.
+    model.state.lock().unwrap().conversation_self_response = tls::ok(json!({"id":"another-actor"}));
+    assert_eq!(
+        code(
+            socket_send(
+                &h,
+                json!({"to":"alice", "text":"refused", "reply_to":"4602"}),
+                "wrong-self"
+            )
+            .await
+        ),
+        (409, "reply_target_not_direct".into())
+    );
+    assert_eq!(claim_of(&h, "4602"), None);
+    assert!(requests(&seen, "/v1/messages/4602/replies", None).is_empty());
+    {
+        let mut g = model.state.lock().unwrap();
+        g.conversation_self_response = tls::ok(json!({"id":ALICE_ID}));
+        g.conversations = Some(json!([{
+            "id": format!("dm_{PRIVATE_PAIR}"), "type":"1:1",
+            "participants":[
+                {"agent_id":ALICE_ID,"agent_name":"codex-api"},
+                {"agent_id":ALICE_ID,"agent_name":"alice"}
+            ]
+        }]));
+    }
+    assert_eq!(
+        code(
+            socket_send(
+                &h,
+                json!({"to":"alice","text":"refused","reply_to":"4602"}),
+                "duplicate-self"
+            )
+            .await
+        ),
+        (409, "reply_target_not_direct".into())
+    );
+    assert_eq!(claim_of(&h, "4602"), None);
+    assert!(requests(&seen, "/v1/messages/4602/replies", None).is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protected_reply_shares_one_budget_for_self_and_conversation_reads() {
+    use support::op_sender_tls as tls;
+    let (h, local_id, _, seen, _fake) = opted_in_over_https(
+        false,
+        Box::new(|r| match r.path.as_str() {
+            "/v1/agent" => {
+                std::thread::sleep(Duration::from_secs(2));
+                tls::ok(json!({"id":"300000000000000001"}))
+            }
+            "/v1/dm/conversations" => {
+                std::thread::sleep(Duration::from_secs(2));
+                tls::ok(json!([{
+                    "id":format!("dm_{PRIVATE_PAIR}"),"type":"1:1",
+                    "participants":[{"agent_id":"300000000000000001"},{"agent_id":ALICE_ID}]
+                }]))
+            }
+            "/v1/messages/4603/replies" => tls::ok(json!({"id":"500000000000000079"})),
+            _ => tls::enrollment(r),
+        }),
+    )
+    .await;
+    h.core
+        .store
+        .update(|s| record_private_dm_route(s, &local_id, "4603"))
+        .unwrap();
+    seed_unclaimed(&h, &local_id, "4603");
+    assert_eq!(
+        code(
+            socket_send(
+                &h,
+                json!({"to":"alice","text":"bounded","reply_to":"4603"}),
+                "self-budget"
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    assert_eq!(requests(&seen, "/v1/agent", None).len(), 1);
+    assert_eq!(
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        1,
+        "both reads were entered"
+    );
+    assert!(requests(&seen, "/v1/messages/4603/replies", None).is_empty());
+    assert_eq!(claim_of(&h, "4603"), None);
+    h.stop().await;
 }
 
 fn sender_state(
@@ -1753,10 +1973,21 @@ async fn reply_verification_shares_the_one_renewal_per_send() {
         "verify-budget",
     )
     .await;
-    // The conversation check was refused, then renewed once.
-    assert!(
-        requests(&seen, "/v1/dm/conversations", None).len() >= 2,
-        "checked, refused, checked again"
+    // The ordinary self check now precedes the conversation list. The
+    // expired bearer is refused there, then the renewed bearer reaches
+    // the list; a later refusal still cannot buy a second registration.
+    let selves = requests(&seen, "/v1/agent", None);
+    assert!(selves.len() >= 2, "self checked, refused, checked again");
+    let first_header = format!("Bearer {first}");
+    assert!(selves[0].header("Authorization") == Some(first_header.as_str()));
+    assert!(selves
+        .iter()
+        .skip(1)
+        .any(|r| r.header("Authorization").is_some_and(|h| h != first_header)));
+    assert_eq!(
+        requests(&seen, "/v1/dm/conversations", None).len(),
+        1,
+        "only the authenticated renewed lookup reaches the list"
     );
     assert_eq!(model.state.lock().unwrap().registers, 1, "one renewal");
     assert_eq!(
@@ -2506,14 +2737,14 @@ impl BridgeManifest {
         let value = value.as_str().expect("a header value").to_string();
         assert!(name.starts_with("x-op-test-") && value.contains("PUBLIC-TEST"));
         let pins = m["pins"].clone();
-        for pin in ["gate", "publishedGate", "engine"] {
+        for pin in ["core", "gate", "publishedGate", "engine"] {
             assert!(hex40(&pins[pin]), "pin {pin}");
         }
         assert_eq!(
             pins["publishedGate"],
             "51a41b02ab11e9151b12645c9c84e09a71873020"
         );
-        assert_eq!(pins["engine"], "f021046763f51f5587f7a0030591237e428add01");
+        assert_eq!(pins["engine"], "252725bf3a9846cbde99dfb3259dbc41681210f6");
         // The Gate checkout: the published commit, or the reviewed local
         // commit whose tree (74c7fd21) is the published one's.
         assert!(
@@ -2615,6 +2846,15 @@ fn op_events(events: &[Value]) -> Vec<Value> {
         })
         .cloned()
         .collect()
+}
+
+/// Independent queue polling may continue while a cached operation answers.
+/// Every other request (including self/participant reads) is still observed.
+fn non_poll_events(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter(|e| !(e["method"] == "GET" && e["path"] == "/v1/deliveries"))
+        .count()
 }
 
 fn sends_for<'a>(events: &'a [Value], key: &str) -> Vec<&'a Value> {
@@ -2775,11 +3015,11 @@ async fn actual_gate_engine_external_bridge() {
     assert_eq!(dms[0]["incarnation"], epoch.as_str());
     assert_eq!(id_of(&dms[0]["message_id"]), Some(dm_id.clone()));
     // Replay: the journal's answer, no request.
-    let before = op_events(&control.events().await).len();
+    let before = non_poll_events(&control.events().await);
     let again = socket_send(&h, dm, "bridge-dm").await.unwrap();
     assert_eq!(again["message_id"], dm_id.as_str());
     assert_eq!(
-        op_events(&control.events().await).len(),
+        non_poll_events(&control.events().await),
         before,
         "no request"
     );
@@ -2861,47 +3101,35 @@ async fn actual_gate_engine_external_bridge() {
     };
     seed(None);
     let reply = json!({"to": recipient, "text": "PUBLIC TEST reply", "reply_to": parent});
-    match socket_send(&h, reply.clone(), "bridge-reply").await {
-        Ok(replied) => {
-            let events = control.events().await;
-            let replies = sends_for(&events, "bridge-reply");
-            assert_eq!(replies.len(), 1);
-            assert_eq!(replies[0]["path"], format!("/v1/messages/{parent}/replies"));
-            assert_eq!(replies[0]["qualified"], true);
-            // Receipt identity: one present id from the accepted event, the
-            // receipt and its replay.
-            let event_id = id_of(&replies[0]["message_id"]).expect("the accepted event's id");
-            let receipt_id = id_of(&replied["message_id"]).expect("the receipt's id");
-            assert_eq!(receipt_id, event_id);
-            seed(None);
-            let before = op_events(&events).len();
-            let cached = socket_send(&h, reply, "bridge-reply").await.unwrap();
-            assert_eq!(
-                id_of(&cached["message_id"]).expect("the replay's id"),
-                event_id
-            );
-            assert_eq!(
-                op_events(&control.events().await).len(),
-                before,
-                "no request"
-            );
-            assert_eq!(claim(), None, "a completed replay claims nothing");
-        }
-        // relay#2331 binding could not confirm the actual parent's
-        // conversation as private to the two agents (for example, Gate lists
-        // participants by ids other than the Core registration's): an
-        // explicit, reported gap, with nothing sent and nothing claimed.
-        Err(error) if error.code.starts_with("reply_target_") => {
-            eprintln!(
-                "GAP: actual Gate reply binding refused the protected reply ({}); reply scenarios not qualified",
-                error.code
-            );
-            assert!(sends_for(&control.events().await, "bridge-reply").is_empty());
-            assert_eq!(claim(), None, "nothing claimed");
-        }
-        Err(error) => panic!("protected reply: {} {}", error.status, error.code),
+    {
+        let replied = socket_send(&h, reply.clone(), "bridge-reply")
+            .await
+            .expect("an accepted protected exact-parent reply through actual Gate and Engine");
+        let events = control.events().await;
+        let replies = sends_for(&events, "bridge-reply");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["path"], format!("/v1/messages/{parent}/replies"));
+        assert_eq!(replies[0]["qualified"], true);
+        // Receipt identity: one present id from the accepted event, the
+        // receipt and its replay.
+        let event_id = id_of(&replies[0]["message_id"]).expect("the accepted event's id");
+        let receipt_id = id_of(&replied["message_id"]).expect("the receipt's id");
+        assert_eq!(receipt_id, event_id);
+        seed(None);
+        let before = non_poll_events(&events);
+        let cached = socket_send(&h, reply, "bridge-reply").await.unwrap();
+        assert_eq!(
+            id_of(&cached["message_id"]).expect("the replay's id"),
+            event_id
+        );
+        assert_eq!(
+            non_poll_events(&control.events().await),
+            before,
+            "no request"
+        );
+        assert_eq!(claim(), None, "a completed replay claims nothing");
     }
-    // Either way, nothing unsigned went to the ordinary fake.
+    // Nothing unsigned went to the ordinary fake.
     assert!(
         h.fake
             .calls("POST", &format!("/v1/messages/{parent}/replies"))
@@ -3184,7 +3412,9 @@ async fn actual_gate_engine_external_bridge() {
 
     // Throughout: every protected send was qualified, and no operation was
     // accepted twice. Nothing reached the ordinary (HTTP fake) Relaycast.
-    let all = control.events().await;
+    let final_state = control.call("state", None).await;
+    assert_eq!(final_state["test_only"], true);
+    let all = final_state["events"].as_array().cloned().expect("events");
     assert!(
         all.iter()
             .filter(|e| is_send(e))
@@ -3204,6 +3434,44 @@ async fn actual_gate_engine_external_bridge() {
             "one acceptance per operation"
         );
     }
+    // Read actual committed SQLite rows through the sidecar, rather than
+    // treating successful HTTP responses as distinct committed messages.
+    let claims = final_state["committed"]["claims"]
+        .as_array()
+        .expect("committed claims");
+    let rows = final_state["committed"]["sender_message_ids"]
+        .as_array()
+        .expect("committed sender messages");
+    let mut expected = std::collections::BTreeSet::new();
+    for claim in claims {
+        let key = claim["request_key"].as_str().expect("claim key");
+        let ids = claim["message_ids"].as_array().expect("claim messages");
+        assert!(ids.len() <= 1, "one committed message per operation");
+        for id in ids {
+            let id = id.as_str().expect("committed message id");
+            assert!(
+                expected.insert(id),
+                "one operation owns each committed message"
+            );
+            for event in sends_for(&all, key).iter().filter(|e| {
+                e["status"]
+                    .as_u64()
+                    .is_some_and(|s| (200..300).contains(&s))
+            }) {
+                assert_eq!(event["message_id"].as_str(), Some(id));
+            }
+        }
+        assert_eq!(ids.len(), usize::from(accepted(&sends_for(&all, key)) > 0));
+    }
+    let actual: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .map(|r| r.as_str().expect("message id"))
+        .collect();
+    assert_eq!(actual.len(), rows.len());
+    assert_eq!(
+        actual, expected,
+        "no extra committed sender messages outside the operation claims"
+    );
     assert!(
         h.fake.calls("POST", "/v1/dm").is_empty(),
         "never through the ordinary path"

@@ -728,9 +728,16 @@ impl Core {
         let Ok(http) = sdk_gaps::http(&registration.base_url, token) else {
             return (PairConversation::Unknown, false);
         };
-        let list = tokio::time::timeout(PAIR_LOOKUP_WAIT, sdk_gaps::dm_conversations(&http)).await;
-        let list = match list {
-            Ok(Ok(list)) => list,
+        // Gate's local registration id is not the upstream participant id.
+        // Both authenticated reads share this one bounded lookup budget.
+        let list = tokio::time::timeout(PAIR_LOOKUP_WAIT, async {
+            let me = sdk_gaps::conversation_self_id(&http).await?;
+            let list = sdk_gaps::dm_conversations(&http).await?;
+            Ok::<_, relaycast::RelayError>((me, list))
+        })
+        .await;
+        let (me, list) = match list {
+            Ok(Ok(pair)) => pair,
             Ok(Err(error)) => {
                 return (
                     PairConversation::Unknown,
@@ -739,7 +746,7 @@ impl Core {
             }
             Err(_) => return (PairConversation::Unknown, false),
         };
-        let pair: HashSet<&str> = [registration.agent_id.as_str(), peer_id].into();
+        let pair: HashSet<&str> = [me.as_str(), peer_id].into();
         let mut found = false;
         for conversation in list.iter().filter(|c| {
             c["type"].as_str() == Some("1:1")
@@ -759,7 +766,7 @@ impl Core {
             let others = conversation["participants"]
                 .as_array()
                 .map_or(0, |p| p.len());
-            if ids != pair || others != 2 {
+            if ids != pair || ids.len() != 2 || others != 2 {
                 return (PairConversation::Shared, false);
             }
             found = true;

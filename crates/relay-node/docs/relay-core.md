@@ -1113,6 +1113,7 @@ upstream request and is deleted once the SDK has it.
 | `POST /v1/integrations/relayfile/inbound-target`                    | `rk_` | **gap**: no method (`sdk_gaps::relayfile_inbound_target`)                                                                                                                                                                                                                          |
 | `POST /v1/dm`                                                       | `at_` | `AgentClient::dm` for a name — **gap**: `SendDmRequest` has no `address` (exact `agent@machine` endpoint) (`sdk_gaps::dm_address`)                                                                                                                                                 |
 | `POST /v1/messages/{id}/replies`                                    | `at_` | `AgentClient::reply`                                                                                                                                                                                                                                                               |
+| `GET /v1/agent`                                                    | `at_` / `rg_` | SDK `HttpClient`, reading only the authenticated conversation-domain id (`sdk_gaps::conversation_self_id`); a Gate registration's local id stays separate |
 | `GET /v1/dm/conversations`                                          | `at_` | `AgentClient::dm_conversations` — **gap**: participants are flattened to names, losing the immutable `agent_id` exact-address proof needs (`sdk_gaps::dm_conversations`)                                                                                                           |
 | `GET /v1/dm/{id}/messages`                                          | `at_` | `AgentClient::dm_messages` — **gap**: `MessageWithMeta` has no `agent_address` or `thread_id` (`sdk_gaps::dm_messages`)                                                                                                                                                            |
 | `GET /v1/messages/{id}`                                             | `at_` | `AgentClient::message` — same gap (`sdk_gaps::message`); also the kept-message re-check (see **Kept messages**)
@@ -1657,7 +1658,12 @@ answers when all of these hold:
   every 1:1 conversation that includes the sender to have exactly the two
   of them as participants (one who left included); when the delivery names
   its `dmch_` channel, only the conversation that carried it decides. A
-  failed lookup answers nothing, and the pair (and the attestation's `exp`)
+  failed lookup answers nothing. The authenticated `GET /v1/agent` id
+  supplies self in that participant domain; relaygate's local registration
+  id remains the local/runtime authority. Both ordinary bearer reads share
+  one three-second budget and carry no sender-incarnation proof. A failed
+  or malformed self lookup never falls back to a name or local id. The pair
+  (and the attestation's `exp`)
   is checked again after Cloud's attestation, right before the answer
   settles. The same check guards a workspace leader's
   approve/deny (`spawn_leader_approvals`). An approval notice goes to a
