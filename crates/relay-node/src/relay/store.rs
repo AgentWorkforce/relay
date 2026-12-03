@@ -2493,6 +2493,15 @@ impl Store {
             .filter(|row| row.agent_id == agent_id && row.targets_integration(owner))
             .map(|row| row.message_id.as_str())
             .collect();
+        // Retained claims include legacy owners as well as protected owners.
+        // Index this owner's parents once instead of rescanning for every row.
+        let claimed_parents: HashSet<&str> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .filter(|claim| claim.agent_id == agent_id)
+            .map(|claim| claim.message_id.as_str())
+            .collect();
         // One scan per owed decision, then exact owner/parent candidates only.
         let mut attempts: std::collections::HashMap<&str, Vec<&AutomaticReplyAttempt>> =
             std::collections::HashMap::new();
@@ -2508,14 +2517,9 @@ impl Store {
             if reply.agent_id != agent_id {
                 return false;
             }
-            // Protected ownership vetoes the automatic producer even when a
+            // Retained ownership vetoes the automatic producer even when a
             // mixed writer omitted the redundant claimed bit on its row.
-            if self
-                .reply_claims
-                .iter()
-                .flatten()
-                .any(|c| c.agent_id == agent_id && c.message_id == reply.message_id)
-            {
+            if claimed_parents.contains(reply.message_id.as_str()) {
                 return false;
             }
             if integration_parents.contains(reply.message_id.as_str()) {

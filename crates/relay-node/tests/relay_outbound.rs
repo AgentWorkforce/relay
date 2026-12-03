@@ -7248,3 +7248,99 @@ fn gate_identity_clean_roots(full_name: &str) -> bool {
     );
     true
 }
+
+#[tokio::test]
+async fn default_fake_dm_keeps_its_private_parent_when_a_plain_send_answers_it() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    // A hinted ordinary delivery normally grants a manual route only. This
+    // fixture explicitly enables final answers so actual delivery queues the
+    // opportunity that the subsequent ordinary socket send must consume.
+    h.core
+        .store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_dm("alice", "codex-api", "Default DM question");
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        while h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() != Some("acked") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let item = h.fake.delivery_state(&delivery).map(|d| d.item);
+    let actor = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    let before = h.core.store.read(|s| {
+        s.replies
+            .iter()
+            .flatten()
+            .find(|r| r.agent_id == actor && r.message_id == parent)
+            .cloned()
+    });
+    let prior_posts = h.fake.calls("POST", "/v1/dm").len();
+    let response = if delivered {
+        Some(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to":"alice","text":"Default DM answer"}),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let after = h.core.store.read(|s| {
+        s.replies
+            .iter()
+            .flatten()
+            .find(|r| r.agent_id == actor && r.message_id == parent)
+            .cloned()
+    });
+    let posts = h.fake.calls("POST", "/v1/dm").len();
+    let explicit_replies = h
+        .fake
+        .calls("POST", &format!("/v1/messages/{parent}/replies"))
+        .len();
+    h.stop().await;
+    assert!(
+        delivered,
+        "actual default DM delivery completed before the send"
+    );
+    let item = item.unwrap();
+    assert_eq!(item["channel_id"], "dmch_alice_codex-api");
+    assert_eq!(item["message"]["channel_id"], item["channel_id"]);
+    assert!(
+        before.is_some_and(|r| r.claimed != Some(true)),
+        "default DM is a real open reply opportunity"
+    );
+    assert!(
+        matches!(response, Some(Ok(_))),
+        "ordinary send completed: {response:?}"
+    );
+    assert!(
+        after.is_some_and(|r| r.claimed == Some(true)),
+        "the implicit answer claims its exact default-DM parent"
+    );
+    assert_eq!(posts, prior_posts + 1);
+    assert_eq!(
+        explicit_replies, 0,
+        "plain named DM stays a plain DM while consuming its own opportunity"
+    );
+}

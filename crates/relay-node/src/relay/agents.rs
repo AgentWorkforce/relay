@@ -167,6 +167,11 @@ pub fn normalize_name(raw: &str) -> Option<String> {
 pub struct KeyedLocks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl KeyedLocks {
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
     pub fn get(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.0
             .lock()

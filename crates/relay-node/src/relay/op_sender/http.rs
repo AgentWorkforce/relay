@@ -591,11 +591,19 @@ pub(crate) mod tests {
         stop: Arc<std::sync::atomic::AtomicBool>,
         received: Arc<std::sync::atomic::AtomicUsize>,
         finished: Arc<std::sync::atomic::AtomicBool>,
+        last_exchange_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+        incoming_deadline: Option<Arc<Mutex<Option<std::time::Instant>>>>,
         worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     }
     impl Drop for OwnedEngineServer {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Stop is published first. The controlled partial-read factory
+            // then permits a finite fallback even if stop checking regresses.
+            if let Some(deadline) = &self.incoming_deadline {
+                *deadline.lock().unwrap() =
+                    Some(std::time::Instant::now() + Duration::from_secs(2));
+            }
             if let Some(worker) = self.worker.take() {
                 worker.thread().unpark();
                 let result = worker.join();
@@ -613,14 +621,30 @@ pub(crate) mod tests {
         stop: Arc<std::sync::atomic::AtomicBool>,
         received: Arc<std::sync::atomic::AtomicUsize>,
         deadline: std::time::Instant,
+        incoming_deadline: Option<Arc<Mutex<Option<std::time::Instant>>>>,
     }
     impl EngineIo {
+        fn stopped(&self) -> bool {
+            self.stop.load(std::sync::atomic::Ordering::SeqCst)
+        }
         fn check(&self) -> std::io::Result<()> {
-            if self.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.stopped() {
                 return Err(std::io::ErrorKind::ConnectionAborted.into());
             }
-            if std::time::Instant::now() >= self.deadline {
-                return Err(std::io::ErrorKind::TimedOut.into());
+            let deadline = self
+                .incoming_deadline
+                .as_ref()
+                .map(|deadline| *deadline.lock().unwrap())
+                .unwrap_or(Some(self.deadline));
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                // A stop may have arrived after the first check, including
+                // while a preempted worker held a now-expired fallback.
+                return Err(if self.stopped() {
+                    std::io::ErrorKind::ConnectionAborted
+                } else {
+                    std::io::ErrorKind::TimedOut
+                }
+                .into());
             }
             Ok(())
         }
@@ -712,6 +736,9 @@ pub(crate) mod tests {
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
         reader.get_ref().check()?;
+        // The private control freezes only incomplete input. Full requests
+        // retain the normal finite response-write budget below.
+        reader.get_mut().incoming_deadline = None;
         let request = Seen {
             path,
             headers,
@@ -728,6 +755,13 @@ pub(crate) mod tests {
     /// A fake Engine with real envelopes and an owned listener/worker.
     /// None drops one connection, simulating a lost answer.
     pub(crate) fn fake_engine(responder: Responder) -> (String, OwnedEngineSeen) {
+        fake_engine_with_incoming_deadline(responder, false)
+    }
+
+    fn fake_engine_with_incoming_deadline(
+        responder: Responder,
+        freeze_until_stop: bool,
+    ) -> (String, OwnedEngineSeen) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -739,6 +773,10 @@ pub(crate) mod tests {
         let progress = received.clone();
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = finished.clone();
+        let last_exchange_error = Arc::new(Mutex::new(None));
+        let exchange_error = last_exchange_error.clone();
+        let incoming_deadline = freeze_until_stop.then(|| Arc::new(Mutex::new(None)));
+        let worker_deadline = incoming_deadline.clone();
         let worker = std::thread::spawn(move || {
             let result = (|| -> std::io::Result<()> {
                 while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -750,10 +788,13 @@ pub(crate) mod tests {
                                 stop: stopping.clone(),
                                 received: progress.clone(),
                                 deadline: std::time::Instant::now() + Duration::from_secs(2),
+                                incoming_deadline: worker_deadline.clone(),
                             };
                             // A malformed, closed, timed-out or interrupted exchange
                             // drops only its socket. Callback panics still fail the test.
-                            let _ = engine_exchange(io, &log, &responder);
+                            if let Err(error) = engine_exchange(io, &log, &responder) {
+                                *exchange_error.lock().unwrap() = Some(error.kind());
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::park_timeout(Duration::from_millis(10))
@@ -775,6 +816,8 @@ pub(crate) mod tests {
                     stop,
                     received,
                     finished,
+                    last_exchange_error,
+                    incoming_deadline,
                     worker: Some(worker),
                 }),
             },
@@ -789,7 +832,10 @@ pub(crate) mod tests {
             Some(b"POST /partial HTTP/1.1\r\nX-Held: ".as_slice()),
             Some(b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx".as_slice()),
         ] {
-            let (url, seen) = fake_engine(Box::new(|_| ok(serde_json::json!({"owned":true}))));
+            let (url, seen) = fake_engine_with_incoming_deadline(
+                Box::new(|_| ok(serde_json::json!({"owned":true}))),
+                partial.is_some(),
+            );
             let address = url.strip_prefix("http://").unwrap().parse().unwrap();
             let mut complete =
                 std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
@@ -806,6 +852,7 @@ pub(crate) mod tests {
             assert_eq!(seen.lock().unwrap().len(), 1);
             let finished = seen.server.finished.clone();
             let progress = seen.server.received.clone();
+            let exchange_error = seen.server.last_exchange_error.clone();
             let log = seen.log.clone();
             let retained = seen.clone();
             drop(seen);
@@ -828,6 +875,15 @@ pub(crate) mod tests {
             assert!(!finished.load(Ordering::SeqCst));
             drop(retained); // Last owning log: stop, wake and join before fixture storage drops.
             assert!(finished.load(Ordering::SeqCst));
+            if partial.is_some() {
+                assert_eq!(
+                    *exchange_error.lock().unwrap(),
+                    Some(std::io::ErrorKind::ConnectionAborted),
+                    "last-owner stop, not request timeout, must end the partial exchange"
+                );
+            } else {
+                assert_eq!(*exchange_error.lock().unwrap(), None);
+            }
             assert_eq!(
                 log.lock().unwrap().len(),
                 1,
@@ -857,6 +913,35 @@ pub(crate) mod tests {
 
     /// The enrollment routes, like the Engine: the record echoes the
     /// request's key and ref; a retire answer confirms it explicitly.
+    #[test]
+    fn fake_engine_partial_exchange_timeout_is_distinct_from_owner_stop() {
+        let (url, seen) = fake_engine(Box::new(|_| ok(serde_json::json!({"unreachable":true}))));
+        let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+        let mut socket =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        socket
+            .write_all(b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx")
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.server.last_exchange_error.lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "actual incomplete exchange must expire while owner remains live"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert_eq!(
+            *seen.server.last_exchange_error.lock().unwrap(),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(!seen.server.stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(seen.lock().unwrap().is_empty());
+        let finished = seen.server.finished.clone();
+        drop(seen); // still owns and joins the listener after timeout
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+        drop(socket);
+    }
+
     pub(crate) fn enrollment_answer(request: &Seen) -> Option<(u16, String)> {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         match request.path.as_str() {

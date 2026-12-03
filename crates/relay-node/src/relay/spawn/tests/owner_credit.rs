@@ -635,10 +635,158 @@ fn credit_clean_roots(full_name: &str) -> bool {
     output.rewind().unwrap();
     let mut text = String::new();
     output.read_to_string(&mut text).unwrap();
-    assert!(status.success(), "exact credit fixture child failed");
+    assert!(
+        status.success(),
+        "exact credit fixture child failed: status={status}; output={text}"
+    );
     assert!(
         text.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-        "exact credit child must really execute"
+        "exact credit child must really execute: output={text}"
     );
     true
+}
+
+#[tokio::test]
+async fn first_time_credit_never_promotes_a_retry_node_credential_to_patch_authority() {
+    if credit_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "first_time_credit_never_promotes_a_retry_node_credential_to_patch_authority"
+    )) {
+        return;
+    }
+    for node_retry in [true, false] {
+        let new_key = if node_retry {
+            "sh_wk_retry_fixture"
+        } else {
+            "rk_live_retry_fixture"
+        };
+        let broker = credit_broker(move |method, path, bearer| {
+            assert_eq!(
+                (method, path, bearer),
+                (
+                    "GET",
+                    "/relay-node/v1/agents/w1",
+                    "Bearer sh_wk_retry_fixture"
+                )
+            );
+            (
+                200,
+                json!({"ok":true,"data":{"id":"agent_w1","name":"w1","type":"agent","status":"offline","metadata":{}}}),
+            )
+        });
+        let cast = credit_broker(move |method, path, bearer| {
+            assert_eq!(path, "/v1/agents/w1");
+            assert!(
+                bearer == "Bearer rk_live_initial_fixture"
+                    || (!node_retry && bearer == "Bearer rk_live_retry_fixture"),
+                "no retry node credential reaches Relaycast"
+            );
+            if method == "PATCH" && bearer == "Bearer rk_live_initial_fixture" {
+                (
+                    401,
+                    json!({"ok":false,"error":{"code":"unauthorized","message":"expired initial fixture"}}),
+                )
+            } else {
+                assert!(method == "GET" || (!node_retry && method == "PATCH"));
+                (
+                    200,
+                    json!({"ok":true,"data":{"id":"agent_w1","name":"w1","type":"agent","status":"offline","metadata":{}}}),
+                )
+            }
+        });
+        let home = tempfile::tempdir().unwrap();
+        let core = core_signed_in(
+            home.path(),
+            Arc::new(FakeSpawner::default()),
+            Arc::new(SignedIn),
+            &cast.url,
+        );
+        claimed(&core, USER, "me");
+        core.store.update_current(|s| {
+            s.accept_spawns=Some(false);
+            let owner=serde_json::from_value(json!({"name":"w1","agentID":"agent_w1","baseURL":cast.url,
+                "workspaceKey":"rk_live_initial_fixture","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-03T00:00:00Z","spawn":{"nodeID":"node_desktop_1","nodeName":"desk","invocationID":"inv_w1","harness":"codex"}})).unwrap();
+            s.add(owner,crate::relay::workspace::Secret::new("at_fixture"));
+        }).unwrap();
+        *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
+            key: crate::relay::workspace::Secret::new(new_key),
+            base_url: cast.url.clone(),
+            workspace_id: Some(WORKSPACE.into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: node_retry.then(|| broker.url.clone()),
+            gate_url: None,
+        });
+        assert!(core.wanted_spawn_node().is_err());
+        assert!(core.node_owner("node_desktop_1").is_some());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            core.credit_spawned("w1", "agent_w1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            if node_retry {
+                Credit::Later
+            } else {
+                Credit::Credited
+            }
+        );
+        let calls = cast.seen.lock().unwrap().clone();
+        assert_eq!(
+            calls.iter().filter(|(m, _, _)| m == "PATCH").count(),
+            if node_retry { 1 } else { 2 },
+            "first refused PATCH is real; only ordinary workspace credential may retry"
+        );
+        assert_eq!(
+            calls.first().unwrap(),
+            &(
+                "GET".into(),
+                "/v1/agents/w1".into(),
+                "Bearer rk_live_initial_fixture".into()
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                "PATCH".into(),
+                "/v1/agents/w1".into(),
+                "Bearer rk_live_initial_fixture".into()
+            )
+        );
+        assert_eq!(
+            broker.seen.lock().unwrap().len(),
+            if node_retry { 1 } else { 0 },
+            "same-agent proof actually reaches the selected route"
+        );
+        assert!(
+            broker
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(m, _, _)| m == "GET"),
+            "no invented broker PATCH"
+        );
+        assert_eq!(
+            core.store.read(|s| s.agent_owners.contains_key("agent_w1")),
+            !node_retry,
+            "unsupported retry stays Later with no owner bind"
+        );
+        core.store.read(|s| {
+            let row = s.registration_named("w1").unwrap();
+            assert_eq!(
+                row.workspace_key.as_ref().unwrap().expose(),
+                new_key,
+                "actual same-agent proof may retain typed credential progress"
+            );
+            assert_eq!(
+                row.control_url.as_deref(),
+                node_retry.then_some(broker.url.as_str())
+            );
+        });
+        core.stop().await;
+    }
 }

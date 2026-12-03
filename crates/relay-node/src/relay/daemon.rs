@@ -1109,6 +1109,8 @@ async fn run_owned_with_replies(
     // A finished panic is not normal shutdown cancellation.
     let push_settled = stop_push_pump(pump).await;
 
+    #[cfg(test)]
+    lifecycle_probe::outbound_started(&core.store.path());
     let outbound_settled = if let Some(relay_send) = relay_send {
         relay_send.stop().await
     } else {

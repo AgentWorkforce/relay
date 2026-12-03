@@ -513,6 +513,18 @@ pub fn run_locked(
     // A retry may yet succeed (or already have): before it can reach the
     // network again, it loses the permission to be abandoned, durably.
     let mut state = states.load(agent)?;
+    // A local renewal-key refusal is not a new transport attempt. Preserve
+    // safe explicit abandonment of a definitively failed signed operation.
+    if operation == Operation::Renew {
+        if let Some(pending) = state
+            .pending
+            .as_ref()
+            .filter(|p| p.operation == operation && p.terminal)
+        {
+            keys.settle()?;
+            validate_pending_renewal_key(keys, agent, pending)?;
+        }
+    }
     if let Some(pending) = state
         .pending
         .as_mut()
@@ -554,6 +566,22 @@ fn definitive(error: &EnrollError) -> bool {
         ),
         _ => false,
     }
+}
+
+fn validate_pending_renewal_key(
+    keys: &KeyStore,
+    agent: &str,
+    pending: &Pending,
+) -> Result<(), EnrollError> {
+    let key = keys
+        .load(agent)?
+        .ok_or(EnrollError::State("runtime key is missing"))?;
+    if key.public_key() != pending.runtime_public_key {
+        return Err(EnrollError::State(
+            "runtime key changed under a pending operation",
+        ));
+    }
+    Ok(())
 }
 
 fn run_steps(
@@ -611,14 +639,7 @@ fn run_steps(
     // A saved signature does not authorize renewal with a different local key.
     // Confirm continuity before either challenge or enrollment transport.
     if operation == Operation::Renew {
-        let key = keys
-            .load(agent)?
-            .ok_or(EnrollError::State("runtime key is missing"))?;
-        if key.public_key() != pending.runtime_public_key {
-            return Err(EnrollError::State(
-                "runtime key changed under a pending operation",
-            ));
-        }
+        validate_pending_renewal_key(keys, agent, &pending)?;
     }
     let request = ChallengeRequest {
         operation,
@@ -1648,6 +1669,121 @@ mod tests {
                 .as_deref(),
             Some("approved-original")
         );
+    }
+
+    #[test]
+    fn terminal_signed_renewal_key_preflight_preserves_safe_abandonment_and_exact_retry() {
+        for changed_key in [false, true] {
+            for restore in [false, true] {
+                let (folder, states, keys) = setup();
+                states
+                    .set_approved_ref(AGENT, Some("approved-original"))
+                    .unwrap();
+                let engine = FakeEngine::default();
+                let issued = run(&states, &keys, AGENT, Operation::Enroll, &engine)
+                    .unwrap()
+                    .unwrap();
+                let key_dir = folder.path().join("op-sender-keys");
+                let key_path = key_dir.join(format!("{AGENT}.pkcs8"));
+                let original_key = std::fs::read(&key_path).unwrap();
+                *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Invalid));
+                assert_eq!(
+                    run(&states, &keys, AGENT, Operation::Renew, &engine),
+                    Err(EnrollError::Transport(TransportError::Refused(
+                        Refusal::Invalid
+                    )))
+                );
+                let terminal = states.load(AGENT).unwrap();
+                let pending = terminal.pending.as_ref().unwrap();
+                assert!(pending.terminal && pending.signature.is_some());
+                let frozen_request = engine.enrolls.borrow().last().unwrap().clone();
+                let guard = states.lock(AGENT).unwrap();
+                keys.remove(AGENT).unwrap();
+                if changed_key {
+                    keys.create(AGENT).unwrap();
+                }
+                let changed_bytes = std::fs::read(&key_path).ok();
+                drop(guard);
+                let before = (
+                    engine.challenges.borrow().len(),
+                    engine.enrolls.borrow().len(),
+                );
+                let error = run(&states, &keys, AGENT, Operation::Renew, &engine).unwrap_err();
+                assert_eq!(
+                    error,
+                    EnrollError::State(if changed_key {
+                        "runtime key changed under a pending operation"
+                    } else {
+                        "runtime key is missing"
+                    })
+                );
+                assert_eq!(
+                    states.load(AGENT).unwrap(),
+                    terminal,
+                    "local preflight must preserve the terminal signed record exactly"
+                );
+                assert_eq!(
+                    (
+                        engine.challenges.borrow().len(),
+                        engine.enrolls.borrow().len()
+                    ),
+                    before,
+                    "no challenge/enroll on local key refusal"
+                );
+                assert!(
+                    std::fs::read(&key_path).ok() == changed_bytes,
+                    "refused retry must not create or replace runtime key material"
+                );
+                if !restore {
+                    assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
+                    let abandoned = states.load(AGENT).unwrap();
+                    assert!(abandoned.pending.is_none());
+                    assert_eq!(abandoned.incarnation, Some(issued));
+                    assert!(
+                        std::fs::read(&key_path).ok() == changed_bytes,
+                        "explicit abandon does not invent or adopt a runtime key"
+                    );
+                } else {
+                    let guard = states.lock(AGENT).unwrap();
+                    keys.remove(AGENT).unwrap();
+                    super::super::write_private(
+                        &key_dir,
+                        &key_path,
+                        &original_key,
+                        super::super::sync_dir,
+                    )
+                    .unwrap();
+                    drop(guard);
+                    let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let witness = reached.clone();
+                    let dir = folder.path().to_path_buf();
+                    *engine.during_enroll.borrow_mut() = Some(Box::new(move || {
+                        let visible = SenderStates::new(&dir).load(AGENT).unwrap();
+                        let p = visible.pending.as_ref().unwrap();
+                        assert!(!p.terminal, "actual retry transport requires durable loss of abandonment permission");
+                        assert!(p.signature.is_some());
+                        witness.set(true);
+                    }));
+                    let renewed = run(&states, &keys, AGENT, Operation::Renew, &engine)
+                        .unwrap()
+                        .unwrap();
+                    assert!(reached.get());
+                    assert_eq!(renewed.id, issued.id);
+                    assert_eq!(
+                        engine.challenges.borrow().len(),
+                        before.0,
+                        "saved challenge reused"
+                    );
+                    assert_eq!(engine.enrolls.borrow().len(), before.1 + 1);
+                    assert_eq!(
+                        engine.enrolls.borrow().last().unwrap(),
+                        &frozen_request,
+                        "exact prior signed request, no replacement enrollment"
+                    );
+                    assert!(states.load(AGENT).unwrap().pending.is_none());
+                }
+            }
+        }
     }
 }
 

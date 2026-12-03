@@ -286,7 +286,9 @@ impl Outbound {
                     .map_err(|_| {
                         OutboundError::new(500, "send_failed", "The channel reply stopped.")
                     })?
-                    .map_err(|error| super::op_send_error(error, key.is_some()))?;
+                    .map_err(|error| {
+                        super::op_admission_error(error, key.as_deref(), key.is_some())
+                    })?;
                 if admission.mode == hook::Mode::Protected {
                     return Err(OutboundError::new(
                         409,
@@ -294,12 +296,17 @@ impl Outbound {
                         "This agent sends only protected direct messages and replies: no channel posts or channel-thread replies.",
                     ));
                 }
-                // An ordinary channel reply: no earlier protected attempt.
-                super::send_trace::earlier_attempt(false);
+                // Ordinary admission says nothing about earlier ordinary
+                // delivery under this key. Keep the caller's trace uncertainty.
                 Some(admission)
             }
             None => None,
         };
+        #[cfg(test)]
+        {
+            let path = self.core.store.path();
+            prewrite_test_hold::wait(&path).await;
+        }
         let route = thread_route(&channel, &thread);
         if !self.core.reply_parents(&registration.name).contains(&route) {
             return Err(OutboundError::new(
@@ -829,3 +836,6 @@ mod tests {
         assert!(cli.starts_with("curl "), "{cli}");
     }
 }
+
+#[cfg(test)]
+pub(crate) mod prewrite_test_hold;

@@ -73,6 +73,21 @@ fn current_scope(
             == crate::relay::store::AutomaticAttemptScope::Current
 }
 
+// More than one witness is persisted ambiguity, including identical duplicate
+// tuples. An exact producer cleanup is not authority to elect the remaining
+// witness while the parent is live. Explicit row retirement/pruning may remove
+// that parent's whole history; ordinary cleanup must keep it closed.
+fn ambiguous_automatic_parent(store: &Store, reply: &Reply) -> bool {
+    store
+        .automatic_reply_attempts
+        .iter()
+        .flatten()
+        .filter(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
+        .take(2)
+        .count()
+        > 1
+}
+
 fn reserve(
     store: &crate::relay::store::StoreHandle,
     reply: &Reply,
@@ -95,6 +110,9 @@ fn reserve(
     };
     store.update_current(|s| {
         if !current_scope(s, registration, &candidate) {
+            return None;
+        }
+        if ambiguous_automatic_parent(s, reply) {
             return None;
         }
         // Never take a protected owner's visible claim, even if a
@@ -316,6 +334,11 @@ impl Core {
         let nonce = &memo.attempt.nonce;
         if !memo.visible {
             let changed = self.store.update_current(|s| {
+                if ambiguous_automatic_parent(s, reply) {
+                    // Keep the local cleanup intention and every durable
+                    // witness. No successful settlement resolves ambiguity.
+                    return None;
+                }
                 let current = s
                     .automatic_reply_attempts
                     .iter()
@@ -454,6 +477,9 @@ impl Core {
         // The index skips negative cached scans; this decision still adopts
         // and validates current authoritative state before any retirement.
         let changed = self.store.update_current(|s| {
+            if ambiguous_automatic_parent(s, reply) {
+                return None;
+            }
             let Some(old) = s
                 .automatic_reply_attempts
                 .iter()
@@ -565,6 +591,14 @@ impl Core {
                     .flatten()
                     .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
             {
+                return false;
+            }
+            if ambiguous_automatic_parent(s, reply) {
+                possible_dispatch = s.automatic_reply_attempts.iter().flatten().any(|a| {
+                    a.agent_id == reply.agent_id
+                        && a.message_id == reply.message_id
+                        && a.may_have_sent
+                });
                 return false;
             }
             let current = s
@@ -1858,6 +1892,173 @@ mod tests {
                     reopened.read(|s| s.replies.is_none() && s.automatic_reply_attempts.is_none()),
                     "same actor with rotated bearer remains eligible for exact cancellation"
                 );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflicting_automatic_witnesses_cannot_become_unique_through_exact_cleanup() {
+        use crate::relay::store::{
+            AutomaticReplyCancellation, AutomaticReplyRecovery, StoreHandle,
+        };
+        for operation in [
+            "terminal",
+            "restore",
+            "refused",
+            "cancel",
+            "cancel-memo",
+            "policy-off",
+        ] {
+            for conflict in [
+                "none",
+                "duplicate",
+                "different-unsent",
+                "different-possible",
+            ] {
+                for reverse in [false, true] {
+                    let label = format!("{operation}/{conflict}/reverse={reverse}");
+                    let (core, _home, owner, reply) = b66_cas_fixture();
+                    let (registration, captured) = core
+                        .store
+                        .read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+                    let _guard = core.automatic_reply_lock(&reply).unwrap();
+                    let mut attempt =
+                        reserve(&core.store, &reply, &registration, "frozen A", &captured)
+                            .unwrap()
+                            .unwrap();
+                    attempt.may_have_sent = matches!(operation, "terminal" | "restore" | "refused");
+                    let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+                    other
+                        .update_current(|s| {
+                            s.automatic_reply_attempts = Some(vec![attempt.clone()]);
+                            if conflict != "none" {
+                                let mut second = attempt.clone();
+                                if conflict != "duplicate" {
+                                    second.nonce = "different-nonce".into();
+                                    second.text = "independent frozen B".into();
+                                    second.request_key = "different-key".into();
+                                    second.may_have_sent = conflict == "different-possible";
+                                }
+                                let list = s.automatic_reply_attempts.as_mut().unwrap();
+                                list.push(second);
+                                if reverse {
+                                    list.reverse();
+                                }
+                            }
+                            if operation == "policy-off" {
+                                s.registrations[0].reply_with_final_answer = Some(false);
+                            }
+                        })
+                        .unwrap();
+                    // Adopt the actual other-handle journal via the real merge
+                    // before invoking the production cleanup paths.
+                    core.store.update_current(|_| ()).unwrap();
+                    let before = core.store.snapshot();
+                    let row = before.replies.as_ref().unwrap()[0].clone();
+                    match operation {
+                        "terminal" | "restore" | "refused" => core.recover_automatic_reply(
+                            &attempt,
+                            match operation {
+                                "terminal" => AutomaticReplyRecovery::FinishTerminal,
+                                "restore" => AutomaticReplyRecovery::RestoreUnsent,
+                                _ => AutomaticReplyRecovery::RequeueRefused,
+                            },
+                        ),
+                        "cancel" => {
+                            core.cancel_requester_reply(
+                                &row,
+                                &registration,
+                                &captured.identity(),
+                                Some(&attempt),
+                            );
+                        }
+                        "cancel-memo" => {
+                            core.store.automatic_reply_releases(|m| {
+                                m.0.push(crate::relay::store::AutomaticReplyRelease {
+                                    attempt: attempt.clone(),
+                                    visible: false,
+                                    recovery: AutomaticReplyRecovery::CancelRequester(Box::new(
+                                        AutomaticReplyCancellation {
+                                            reply: row.clone(),
+                                            registration: registration.clone(),
+                                            sender_identity: captured.identity(),
+                                        },
+                                    )),
+                                })
+                            });
+                            assert!(core.cleanup_automatic_release(&row));
+                        }
+                        "policy-off" => {
+                            core.retire_obsolete_automatic(&row);
+                        }
+                        _ => unreachable!(),
+                    }
+                    let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+                    if conflict != "none" {
+                        assert_eq!(
+                            reopened.read(|s| s.automatic_reply_attempts.clone()),
+                            before.automatic_reply_attempts,
+                            "{label}: exact multiplicity/tuples retained"
+                        );
+                        assert_eq!(
+                            reopened.read(|s| s.replies.clone()),
+                            before.replies,
+                            "{label}: cleanup does not unclaim/remove a live ambiguous row"
+                        );
+                        assert!(
+                            reserve(
+                                &core.store,
+                                &row,
+                                &registration,
+                                "replacement body",
+                                &captured
+                            )
+                            .unwrap()
+                            .is_none(),
+                            "{label}: no witness elected as reusable"
+                        );
+                        assert!(
+                            !core.admit_automatic_reply(&attempt, &registration),
+                            "{label}: ambiguity cannot grant HTTP admission"
+                        );
+                        let mut possible = attempt.clone();
+                        possible.may_have_sent = true;
+                        assert!(
+                            !reopened.settle_automatic_reply_attempt(&possible).unwrap(),
+                            "{label}: no strict dispatch witness"
+                        );
+                        // Existing explicit answer-row retirement remains the
+                        // boundary for removing all of this parent's history.
+                        core.store
+                            .update_current(|s| {
+                                s.replies = None;
+                                s.prune_replies();
+                            })
+                            .unwrap();
+                        let retired = StoreHandle::open(core.store.path(), &core.machine_prefix);
+                        assert!(
+                            retired.read(|s| s.automatic_reply_attempts.is_none()),
+                            "{label}"
+                        );
+                    } else if operation == "restore" {
+                        let mut unsent = attempt.clone();
+                        unsent.may_have_sent = false;
+                        assert_eq!(
+                            reopened.read(|s| s.automatic_reply_attempts.clone()),
+                            Some(vec![unsent]),
+                            "{label}: unique producer still restores its own unsent witness"
+                        );
+                    } else {
+                        assert!(
+                            reopened.read(|s| s.automatic_reply_attempts.is_none()),
+                            "{label}: unique cleanup still progresses"
+                        );
+                        if operation == "cancel" || operation == "cancel-memo" {
+                            assert!(reopened.read(|s| s.replies.is_none()), "{label}");
+                        }
+                    }
+                }
             }
         }
     }

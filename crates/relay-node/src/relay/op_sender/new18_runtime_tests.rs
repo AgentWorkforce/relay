@@ -962,7 +962,11 @@ async fn new18_dispatch_revision_failure_never_reposts_an_uncertain_operation() 
             posts_before,
             "revision failure makes no new POST"
         );
-        let after_http = seen.lock().unwrap()[all_http_before..].to_vec();
+        let after_http = seen.lock().unwrap()[all_http_before..]
+            .iter()
+            .filter(|r| foreground_op_request(r))
+            .cloned()
+            .collect::<Vec<_>>();
         if fault == "overflow" {
             // Exhaustion is outcome-only: it must not claim, increment/wrap,
             // bind, renew or POST the operation, but can recover its original.

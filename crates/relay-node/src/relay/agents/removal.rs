@@ -3,7 +3,7 @@
 
 use super::roster_publication::rejected_keys::KeyProof;
 use super::{key_gone, removal_guards};
-use crate::relay::client;
+use crate::relay::client::{self, delete_once};
 use crate::relay::daemon::Core;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::state::{Level, Listing};
@@ -209,7 +209,9 @@ impl Core {
             return Ok(());
         }
         if mode.removes_integrations() {
-            if let Some((key, control_url)) = self.remove_integrations(&registration, name).await? {
+            if let Some((key, control_url)) =
+                self.remove_integrations(&registration, name, mode).await?
+            {
                 // Only the exact credential progress this call proved. Do not
                 // adopt a fresh registration/alias/route/launch by mutable name.
                 registration.workspace_key = Some(key);
@@ -355,7 +357,7 @@ impl Core {
             .remove_remotely(&mut verified, name, &key, archived)
             .await;
         if let Err(RemovalFailure::Remote(error)) = &removed {
-            match self.prove_rejected_key(registration, &key, error).await {
+            match self.prove_rejected_key(&verified, &key, error).await {
                 KeyProof::Current {
                     key: current,
                     control_url,
@@ -555,7 +557,7 @@ impl Core {
                 archived,
             )
             .await?;
-            self.forget_removed_alias(remaining, &alias.name, &alias.agent_id);
+            self.forget_removed_alias(remaining, &alias.name, &alias.agent_id)?;
             // Advance only our own successful exact-role removal. The next
             // fresh decision must see this expected remaining snapshot, so
             // a failed local save or independent add/remap cannot be hidden.
@@ -601,11 +603,15 @@ impl Core {
         &self,
         registration: &Registration,
         name: &str,
+        mode: RemovalMode,
     ) -> Result<Option<(Secret, Option<String>)>, RpcError> {
         if !registration.has_integrations() {
             return Ok(None);
         }
         let mut proved_rotation = None;
+        let mut remaining = registration.clone();
+        #[cfg(test)]
+        integration_wait_probe::run(&self.store.path());
         let _integrating = self.integration_lock.lock().await;
         let entries: Vec<(String, String)> = registration
             .integrations
@@ -618,29 +624,52 @@ impl Core {
         // later integration of this removal.
         let mut key_settled = false;
         let mut workspace_unreachable = false;
+        let before_delete = |pending: &Registration| {
+            // The helper's pending snapshot was captured before effects and
+            // may include only this call's already-proved credential progress.
+            // Do not compare to the stale pre-rotation Control/key pair.
+            self.removal_preflight(pending, mode == RemovalMode::Archived)
+        };
         for (provider, resource) in entries {
             loop {
                 // Boxed, so removal (reached from the outbound router and
                 // the archive sweep) does not carry the cleanup's state.
-                let Err(error) =
-                    Box::pin(self.unsubscribe_integration_held(name, &provider, &resource, true))
-                        .await
-                else {
+                let mut own_progress = None;
+                let result = Box::pin(self.unsubscribe_integration_held_checked(
+                    name,
+                    &provider,
+                    &resource,
+                    true,
+                    Some(crate::relay::integrations::IntegrationRemovalCheck {
+                        expected: &remaining,
+                        progress: &mut own_progress,
+                        before_delete: &before_delete,
+                    }),
+                ))
+                .await;
+                if let Some(progress) = own_progress {
+                    // Only this call's exact initial/pending/final CAS progress,
+                    // including on an error AFTER its pending save. Never a
+                    // post-await arbitrary Store read or replacement adoption.
+                    remaining = progress;
+                }
+                let Err(error) = result else {
                     break;
                 };
                 if error.data.kind == ErrorKind::Unauthorized {
                     if !key_settled {
                         key_settled = true;
-                        match self.settle_rejected_key(registration).await {
+                        match self.settle_rejected_key(&remaining).await {
                             // Carry only this call's actual same-agent proof,
                             // including its Control route, to canonical cleanup.
                             KeyProof::Current { key, control_url } => {
-                                let mut proved = registration.clone();
+                                let mut proved = remaining.clone();
                                 proved.workspace_key = Some(key.clone());
                                 proved.control_url = control_url.clone();
                                 // The proof HTTP itself awaited: do not retry
                                 // integration cleanup on a replacement by name.
                                 self.removal_preflight(&proved, false)?;
+                                remaining = proved;
                                 proved_rotation = Some((key, control_url));
                                 continue;
                             }
@@ -650,7 +679,7 @@ impl Core {
                                 // may have observed a replacement while away.
                                 // Preserve unknown transport failures, but do
                                 // not continue cleanup on a changed local scope.
-                                self.removal_preflight(registration, false)?;
+                                self.removal_preflight(&remaining, false)?;
                             }
                         }
                     }
@@ -973,72 +1002,41 @@ mod cr19_removal_identity_tests {
 // Removal by mutable name needs a fresh local decision for each attempt, so
 // this private gap makes exactly one guarded transport request. It changes no
 // upstream route, conditional header, node scope or TLS/redirect policy.
-async fn delete_once(base: &str, key: &Secret, path: &str) -> relaycast::Result<()> {
-    use serde_json::Value;
-    let url = format!("{}{}", base.trim_end_matches('/'), path);
-    crate::relay::request_log::observe("DELETE", &url, Value::Null, key.expose(), async {
-        let options = relaycast::ClientOptions::new(key.expose())
-            .with_base_url(base)
-            .with_origin("relay-desktop", crate::VERSION);
-        let transport = crate::relay::sdk_http::guarded_transport(&options)?;
-        let mut response = transport
-            .delete(&url)
-            .bearer_auth(key.expose())
-            .header("X-Relaycast-Origin-Client", "relay-desktop")
-            .header("X-Relaycast-Origin-Version", crate::VERSION)
-            .send()
-            .await?;
-        let status = response.status().as_u16();
-        if status == 204 || status == 404 {
-            return Ok(());
+
+#[cfg(test)]
+pub(super) mod integration_wait_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    static NEXT: Mutex<Vec<(PathBuf, tokio::sync::oneshot::Sender<()>)>> = Mutex::new(Vec::new());
+    pub(in crate::relay::agents) struct Guard(PathBuf);
+    pub(in crate::relay::agents) fn arm(
+        path: &Path,
+    ) -> (Guard, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut next = NEXT.lock().unwrap();
+        if next.iter().any(|(p, _)| p == path) {
+            drop(next);
+            panic!("duplicate exact integration wait probe");
         }
-        let retry_after_ms = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .and_then(|v| v.checked_mul(1000));
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len().saturating_add(chunk.len()) > 65536 {
-                return Err(relaycast::RelayError::InvalidResponse(
-                    "Deletion response exceeds bounded envelope".into(),
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
+        next.push((path.into(), tx));
+        (Guard(path.into()), rx)
+    }
+    pub(super) fn run(path: &Path) {
+        let tx = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|(p, _)| p == path)
+                .map(|i| next.remove(i).1)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(());
         }
-        let data: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            relaycast::RelayError::api(
-                "invalid_response_body",
-                "Deletion endpoint returned an unreadable response",
-                status,
-            )
-        })?;
-        if (200..300).contains(&status) && data.get("ok") == Some(&Value::Bool(true)) {
-            // Match pinned SDK delete::<()>: a present null is the unit
-            // confirmation; absent or non-unit data is not deletion evidence.
-            if data.get("data") != Some(&Value::Null) {
-                return Err(relaycast::RelayError::InvalidResponse(
-                    "Deletion response requires an explicit null data field".into(),
-                ));
-            }
-            return Ok(());
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NEXT.lock().unwrap().retain(|(p, _)| p != &self.0);
         }
-        Err(relaycast::RelayError::Api {
-            code: data["error"]["code"]
-                .as_str()
-                .unwrap_or("delete_refused")
-                .to_string(),
-            message: data["error"]["message"]
-                .as_str()
-                .unwrap_or("Deletion was not confirmed")
-                .to_string(),
-            status,
-            request_id: None,
-            attempts: 1,
-            retry_after_ms,
-            details: None,
-        })
-    })
-    .await
+    }
 }

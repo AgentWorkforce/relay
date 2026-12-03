@@ -11,7 +11,7 @@ use std::{
 struct State {
     writers: AtomicUsize,
     forwarders: AtomicUsize,
-    blocked: AtomicBool,
+    pending_writers: AtomicUsize,
     panic_next_event: AtomicBool,
     panic_next_line: AtomicBool,
     writer_panics: AtomicUsize,
@@ -39,7 +39,7 @@ impl Probe {
         )
     }
     pub(super) fn blocked(&self) -> bool {
-        self.1.blocked.load(Ordering::Acquire)
+        self.1.pending_writers.load(Ordering::Acquire) != 0
     }
     pub(super) fn panic_on_next_line(&self) {
         self.1.panic_next_line.store(true, Ordering::Release);
@@ -59,7 +59,7 @@ impl Drop for Probe {
         registry().lock().unwrap().remove(&self.0);
     }
 }
-pub(super) struct Running(Option<Arc<State>>, &'static str);
+pub(super) struct Running(Option<Arc<State>>, &'static str, AtomicBool);
 pub(super) fn running(path: &Path, kind: &'static str) -> Running {
     let s = registry().lock().unwrap().get(path).cloned();
     if let Some(s) = &s {
@@ -69,22 +69,27 @@ pub(super) fn running(path: &Path, kind: &'static str) -> Running {
             s.forwarders.fetch_add(1, Ordering::AcqRel);
         }
     }
-    Running(s, kind)
+    Running(s, kind, AtomicBool::new(false))
 }
 impl Running {
     pub(super) fn blocked(&self) {
         if let Some(s) = &self.0 {
-            s.blocked.store(true, Ordering::Release);
+            if self.1 == "writer" && !self.2.swap(true, Ordering::AcqRel) {
+                s.pending_writers.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
     pub(super) fn ready(&self) {
         if let Some(s) = &self.0 {
-            s.blocked.store(false, Ordering::Release);
+            if self.2.swap(false, Ordering::AcqRel) {
+                s.pending_writers.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }
 impl Drop for Running {
     fn drop(&mut self) {
+        self.ready();
         if let Some(s) = &self.0 {
             if self.1 == "writer" {
                 s.writers.fetch_sub(1, Ordering::AcqRel);
@@ -116,4 +121,29 @@ pub(super) fn writer_line(running: &Running) {
             panic!("fixed test-only actual writer panic");
         }
     }
+}
+
+#[test]
+fn pending_writer_evidence_is_owned_per_writer_and_cleared_on_drop() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("store.json");
+    let probe = Probe::new(&path);
+    let a = running(&path, "writer");
+    let b = running(&path, "writer");
+    a.blocked();
+    a.blocked(); // same Pending observation cannot double count
+    b.ready(); // another connection's completed write cannot clear A
+    assert!(probe.blocked());
+    a.ready();
+    assert!(!probe.blocked());
+    a.blocked();
+    b.blocked();
+    drop(a);
+    assert!(probe.blocked(), "B is still a real pending writer");
+    drop(b);
+    assert!(
+        !probe.blocked(),
+        "dropping a pending writer releases its evidence"
+    );
+    assert_eq!(probe.active(), (0, 0));
 }

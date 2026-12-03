@@ -1,6 +1,7 @@
-//! The daemon's Relaycast calls, all on the published `relaycast` SDK.
-//! Nothing here speaks HTTP itself; the endpoints the SDK lacks are in
-//! `sdk_gaps`, still over the SDK's `HttpClient`.
+//! The daemon's Relaycast calls and exact-fenced deletion transport.
+//! Most calls use the SDK; the exact-fenced one-shot DELETE below preserves
+//! its confirmation schema without hidden retries. Endpoints the SDK lacks
+//! are in `sdk_gaps`, still over the SDK's `HttpClient`.
 //!
 //! Workspace-key calls register and remove agents and own webhooks and
 //! subscriptions; agent-token calls read and settle an agent's delivery
@@ -644,6 +645,79 @@ pub async fn send_channel(
             })
         },
     )
+    .await
+}
+
+// Exact local pre-effect fences cannot surround retries hidden inside the SDK.
+// Shared by canonical removal and checked integration cleanup only. Same
+// guarded TLS/node policy and strict delete::<()> confirmation, ONE attempt.
+pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relaycast::Result<()> {
+    use serde_json::Value;
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    crate::relay::request_log::observe("DELETE", &url, Value::Null, key.expose(), async {
+        let options = relaycast::ClientOptions::new(key.expose())
+            .with_base_url(base)
+            .with_origin("relay-desktop", crate::VERSION);
+        let transport = crate::relay::sdk_http::guarded_transport(&options)?;
+        let mut response = transport
+            .delete(&url)
+            .bearer_auth(key.expose())
+            .header("X-Relaycast-Origin-Client", "relay-desktop")
+            .header("X-Relaycast-Origin-Version", crate::VERSION)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if status == 204 || status == 404 {
+            return Ok(());
+        }
+        let retry_after_ms = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.checked_mul(1000));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > 65536 {
+                return Err(relaycast::RelayError::InvalidResponse(
+                    "Deletion response exceeds bounded envelope".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let data: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            relaycast::RelayError::api(
+                "invalid_response_body",
+                "Deletion endpoint returned an unreadable response",
+                status,
+            )
+        })?;
+        if (200..300).contains(&status) && data.get("ok") == Some(&Value::Bool(true)) {
+            // Match pinned SDK delete::<()>: a present null is the unit
+            // confirmation; absent or non-unit data is not deletion evidence.
+            if data.get("data") != Some(&Value::Null) {
+                return Err(relaycast::RelayError::InvalidResponse(
+                    "Deletion response requires an explicit null data field".into(),
+                ));
+            }
+            return Ok(());
+        }
+        Err(relaycast::RelayError::Api {
+            code: data["error"]["code"]
+                .as_str()
+                .unwrap_or("delete_refused")
+                .to_string(),
+            message: data["error"]["message"]
+                .as_str()
+                .unwrap_or("Deletion was not confirmed")
+                .to_string(),
+            status,
+            request_id: None,
+            attempts: 1,
+            retry_after_ms,
+            details: None,
+        })
+    })
     .await
 }
 

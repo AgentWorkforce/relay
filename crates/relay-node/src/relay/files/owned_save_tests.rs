@@ -110,6 +110,9 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
         let release = SaveHold(path.clone(), gate.clone());
         let saving_core = core.clone();
         let saving_root = root.clone();
+        // Freeze only this runtime's deadline before enqueue; a real-wall
+        // watchdog below keeps startup bounded without expiring the budget.
+        tokio::time::pause();
         let mut saving = tokio::spawn(async move {
             if fetch {
                 fetch_by_id_owned(
@@ -135,14 +138,22 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
                 delivery.attachments.remove(0).local.unwrap()
             }
         });
-        let entered = tokio::time::timeout(Duration::from_secs(5), async {
-            while !gate.entered.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .is_ok();
-        let timed = tokio::time::timeout(Duration::from_secs(3), &mut saving).await;
+        let entered =
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), async {
+                while !gate.entered.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+        // Only AFTER the actual store writer is held do we expire its await.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let timed =
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), &mut saving)
+                .await;
+        let deadline_expired_while_held =
+            entered && !*gate.released.lock().unwrap() && !gate.finished.load(Ordering::SeqCst);
+        tokio::time::resume();
         let was_timeout = matches!(&timed,Ok(Ok(Err(reason))) if reason=="timed out");
         let outer = InstanceLock::acquire(&core.config.paths).unwrap();
         let owner_core = core.clone();
@@ -176,7 +187,8 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
                 .await
                 .ok(),
         };
-        assert!(entered && was_timeout && still_owned && real_writer_finished);
+        assert!(entered && was_timeout && deadline_expired_while_held && still_owned && real_writer_finished,
+            "fetch={fetch} entered={entered} timeout={was_timeout} held_at_timeout={deadline_expired_while_held} owned={still_owned} finished={real_writer_finished}");
         assert!(
             matches!(done, Some(Ok(true))),
             "real bytes saved before outer lock release: {done:?}"

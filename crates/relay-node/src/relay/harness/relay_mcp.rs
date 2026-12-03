@@ -77,7 +77,7 @@ fn tool() -> Value {
     let description = format!(
         "Send a reply or direct message on Agent Relay as this exact agent session. Uses the \
          local authenticated session socket, without shell commands. Prefer a full agent@machine \
-         address for \"to\". Optional idempotency_key is a caller-chosen operation key: \
+         address for \"to\". idempotency_key is optional for ordinary sends and required for protected DMs and replies. It is a caller-chosen stable operation key: \
          reuse it unchanged for an exact retry, including after a timeout. {}",
         crate::relay::hosted_mcp::ETIQUETTE
     );
@@ -120,12 +120,37 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         text.as_bytes(),
         crate::relay::cli::SOCKET_TIMEOUT,
         arguments["idempotency_key"].as_str(),
-    )?;
+    )
+    .map_err(|_| UnknownDelivery {
+        keyed: arguments["idempotency_key"].as_str().is_some(),
+    })?;
     if !(200..300).contains(&status) {
         return Err(Refused::from_body(&body, status).into());
     }
-    receipt(&body, recipient)
+    receipt(&body, recipient).map_err(|_| {
+        UnknownDelivery {
+            keyed: arguments["idempotency_key"].as_str().is_some(),
+        }
+        .into()
+    })
 }
+
+/// A complete request may already have reached Core. Never expose a raw
+/// transport/receipt error or infer a refusal from the missing answer.
+#[derive(Debug)]
+struct UnknownDelivery {
+    keyed: bool,
+}
+impl std::fmt::Display for UnknownDelivery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(if self.keyed {
+            "Agent Relay delivery is unknown because its send receipt was lost or invalid. Preserve the exact recipient, parent and text, and reuse the same idempotency_key for any retry."
+        } else {
+            "Agent Relay delivery is unknown because its send receipt was lost or invalid. No idempotency key was supplied; inspect the conversation before deciding whether to send again."
+        })
+    }
+}
+impl std::error::Error for UnknownDelivery {}
 
 /// The session socket's explanation of a refused send: the core writes
 /// it (never a provider body), so unlike other failures it is shown.
@@ -202,7 +227,10 @@ fn dispatch(request: &Value, send: &mut impl FnMut(&Value) -> Result<Value>) -> 
                         Some(Refused(reason)) => format!(
                             "Agent Relay could not send this message: {reason} No broader permission was granted."
                         ),
-                        None => "Agent Relay could not send this message. No broader permission was granted.".into(),
+                        None => match error.downcast_ref::<UnknownDelivery>() {
+                            Some(unknown) => format!("{unknown} No broader permission was granted."),
+                            None => "Agent Relay could not send this message. No broader permission was granted.".into(),
+                        },
                     };
                     json!({"isError":true,"content":[{"type":"text","text":text}]})
                 }

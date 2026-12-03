@@ -39,6 +39,7 @@ impl Store {
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
+            result.preserve_duplicate_integration_vetoes(&[base, ours, theirs]);
             result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
             return result;
@@ -54,6 +55,7 @@ impl Store {
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
+            result.preserve_duplicate_integration_vetoes(&[base, ours, theirs]);
             result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
             return result;
@@ -369,6 +371,7 @@ impl Store {
         result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
         result.merge_reply_claimed(base, ours, theirs);
         result.preserve_baseline_claim_conflicts(base);
+        result.preserve_duplicate_integration_vetoes(&[base, ours, theirs]);
         result.preserve_automatic_conflicts(&[base, ours, theirs]);
         result.normalize_reply_ownership();
         for list in [
@@ -464,6 +467,52 @@ impl Store {
             while *present < count {
                 list.push(attempt.clone());
                 *present += 1;
+            }
+        }
+    }
+
+    // First-match routing remains first-match. A later duplicate's positive
+    // integration evidence is a veto, not an alternative route to elect. Keep
+    // that existing row after deduplication only while this exact parent lives.
+    // No field/schema or unrelated owner's evidence is manufactured.
+    fn preserve_duplicate_integration_vetoes(&mut self, inputs: &[&Store]) {
+        let live: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.clone(), r.message_id.clone()))
+            .collect();
+        let owners: HashMap<_, _> = self
+            .registrations
+            .iter()
+            .map(|r| (r.agent_id.as_str(), r))
+            .collect();
+        for input in inputs {
+            let mut count = HashMap::new();
+            for row in input.replies.iter().flatten() {
+                *count
+                    .entry((row.agent_id.as_str(), row.message_id.as_str()))
+                    .or_insert(0usize) += 1;
+            }
+            for row in input.replies.iter().flatten() {
+                let key = (row.agent_id.as_str(), row.message_id.as_str());
+                let Some(owner) = owners.get(key.0) else {
+                    continue;
+                };
+                if count[&key] < 2
+                    || !live.contains(&(row.agent_id.clone(), row.message_id.clone()))
+                    || !row.targets_integration(owner)
+                {
+                    continue;
+                }
+                let rows = self.replies.get_or_insert_with(Vec::new);
+                if !rows.iter().any(|r| {
+                    r.agent_id == row.agent_id
+                        && r.message_id == row.message_id
+                        && r.targets_integration(owner)
+                }) {
+                    rows.push(row.clone());
+                }
             }
         }
     }

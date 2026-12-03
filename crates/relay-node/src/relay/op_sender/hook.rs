@@ -220,7 +220,9 @@ fn admit_with_transition(
 }
 
 /// A protected operation prepared under its admission's exclusive lock:
-/// durable as Pending (or already answered) before any claim or network.
+/// durable as Pending (or already answered) before any claim or message POST.
+/// Preparation may renew a Gate bearer binding or query an original outcome;
+/// those lifecycle/recovery calls can precede a fresh message journal entry.
 pub struct ProtectedOp {
     outbox: Outbox,
     client: Client,

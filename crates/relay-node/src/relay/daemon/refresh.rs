@@ -10,7 +10,10 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task:
     let mut failed_pass = None;
     while !*stopping.borrow() {
         tokio::select! {
-            _ = ticks.tick() => {},
+            _scheduled = ticks.tick() => {
+                #[cfg(test)]
+                lifecycle_probe::refresh_next_tick(&core.store.path(), _scheduled + core.config.rediscover_every);
+            },
             _ = stopping.changed() => break,
         }
         if *stopping.borrow() {

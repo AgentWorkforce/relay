@@ -12,6 +12,8 @@ use std::{
 #[derive(Default)]
 struct State {
     started: AtomicBool,
+    outbound_started: AtomicBool,
+    refresh_next_tick: Mutex<Option<tokio::time::Instant>>,
     outbound: Mutex<Option<bool>>,
     retained: AtomicUsize,
 }
@@ -19,16 +21,35 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
     static VALUES: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
     VALUES.get_or_init(Default::default)
 }
+// Reject duplicates without replacing a live observer or poisoning its mutex.
+fn insert_unique<T>(values: &Mutex<HashMap<PathBuf, Arc<T>>>, path: &Path, state: Arc<T>) {
+    let inserted = {
+        let mut values = values.lock().unwrap();
+        match values.entry(path.into()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(state);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    };
+    assert!(inserted, "duplicate exact-path lifecycle probe");
+}
 pub(crate) struct SyncProbe(PathBuf, Arc<State>);
 impl SyncProbe {
     pub(crate) fn new(path: &Path) -> Self {
         let flag = Arc::new(State::default());
-        let prior = registry().lock().unwrap().insert(path.into(), flag.clone());
-        assert!(prior.is_none());
+        insert_unique(registry(), path, flag.clone());
         Self(path.into(), flag)
     }
     pub(crate) fn started(&self) -> bool {
         self.1.started.load(Ordering::Acquire)
+    }
+    pub(crate) fn outbound_started(&self) -> bool {
+        self.1.outbound_started.load(Ordering::Acquire)
+    }
+    pub(crate) fn refresh_next_tick(&self) -> Option<tokio::time::Instant> {
+        *self.1.refresh_next_tick.lock().unwrap()
     }
     pub(crate) fn outbound(&self) -> Option<bool> {
         *self.1.outbound.lock().unwrap()
@@ -86,6 +107,16 @@ pub(crate) async fn within<F: Future>(
     tokio::select! {biased; value=&mut future=>Ok(value), _=deadline=>Err("real wall-clock watchdog expired")}
 }
 
+pub(crate) fn refresh_next_tick(path: &Path, deadline: tokio::time::Instant) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        *state.refresh_next_tick.lock().unwrap() = Some(deadline);
+    }
+}
+pub(crate) fn outbound_started(path: &Path) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        state.outbound_started.store(true, Ordering::Release);
+    }
+}
 pub(crate) fn outbound_settled(path: &Path, healthy: bool) {
     if let Some(state) = registry().lock().unwrap().get(path).cloned() {
         *state.outbound.lock().unwrap() = Some(healthy);
@@ -135,11 +166,7 @@ pub(crate) struct ChannelAdmissionHold(PathBuf, Arc<ChannelAdmissionState>);
 impl ChannelAdmissionHold {
     pub(crate) fn new(dir: &Path) -> Self {
         let state = Arc::new(ChannelAdmissionState::default());
-        assert!(channel_registry()
-            .lock()
-            .unwrap()
-            .insert(dir.into(), state.clone())
-            .is_none());
+        insert_unique(channel_registry(), dir, state.clone());
         Self(dir.into(), state)
     }
     pub(crate) fn entered(&self) -> bool {
@@ -204,11 +231,7 @@ pub(crate) struct PumpPanic(PathBuf, Arc<PumpFailure>);
 impl PumpPanic {
     pub(crate) fn new(path: &Path) -> Self {
         let state = Arc::new(PumpFailure::default());
-        assert!(pump_failures()
-            .lock()
-            .unwrap()
-            .insert(path.into(), state.clone())
-            .is_none());
+        insert_unique(pump_failures(), path, state.clone());
         Self(path.into(), state)
     }
     pub(crate) fn arm(&self) {
@@ -231,4 +254,35 @@ pub(crate) fn pump_wake(path: &Path) {
             panic!("fixed test-only actual push-consumer wake panic");
         }
     }
+}
+
+#[test]
+fn duplicate_lifecycle_probes_keep_the_original_and_leave_registries_usable() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("store.json");
+    let sync = SyncProbe::new(&path);
+    assert!(std::panic::catch_unwind(|| SyncProbe::new(&path)).is_err());
+    sync_started(&path);
+    outbound_started(&path);
+    assert!(sync.started() && sync.outbound_started());
+    drop(sync);
+    drop(SyncProbe::new(&path));
+
+    let channel = ChannelAdmissionHold::new(&path);
+    assert!(std::panic::catch_unwind(|| ChannelAdmissionHold::new(&path)).is_err());
+    channel.release();
+    let completed = channel_admission(&path);
+    assert!(channel.entered());
+    drop(completed);
+    assert!(channel.finished());
+    drop(channel);
+    drop(ChannelAdmissionHold::new(&path));
+
+    let pump = PumpPanic::new(&path);
+    assert!(std::panic::catch_unwind(|| PumpPanic::new(&path)).is_err());
+    pump.arm();
+    assert!(std::panic::catch_unwind(|| pump_wake(&path)).is_err());
+    assert_eq!(pump.hits(), 1);
+    drop(pump);
+    drop(PumpPanic::new(&path));
 }

@@ -149,7 +149,8 @@ mod pair_budget_tests {
         let (release_first, first_ready) = oneshot::channel();
         let (second_entered, second_seen) = oneshot::channel();
         let (release_second, second_ready) = oneshot::channel();
-        let task = tokio::spawn(pair_reads(
+        let original_deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
+        let mut task = tokio::spawn(pair_reads(
             async move {
                 first_entered.send(()).unwrap();
                 first_ready.await.unwrap();
@@ -167,16 +168,19 @@ mod pair_budget_tests {
         second_seen.await.unwrap();
         tokio::time::advance(Duration::from_millis(if expire { 1100 } else { 1000 })).await;
         if expire {
-            // Keep the second read blocked. A reset deadline would still
-            // be pending here; awaiting it would let paused time hide that.
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
+            // Allow the timer driver to process its expired deadline, but
+            // stop BEFORE a buggy restarted second-read budget could expire.
+            let result =
+                tokio::time::timeout_at(original_deadline + Duration::from_secs(1), &mut task)
+                    .await;
+            if result.is_err() {
+                task.abort();
+                let _ = task.await;
             }
             assert!(
-                task.is_finished(),
-                "both reads must share the original deadline"
+                matches!(result, Ok(Ok(Err(_)))),
+                "both reads must expire before a reset deadline: {result:?}"
             );
-            assert!(task.await.unwrap().is_err());
         } else {
             release_second.send(()).unwrap();
             assert_eq!(
@@ -194,6 +198,7 @@ mod pair_budget_tests {
         use std::task::{Context, Poll, Waker};
         let (release, ready) = oneshot::channel();
         let constructed = std::cell::Cell::new(false);
+        let original_deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
         let mut reads = Box::pin(pair_reads(
             async {
                 ready.await.unwrap();
@@ -208,10 +213,21 @@ mod pair_budget_tests {
         assert!(matches!(reads.as_mut().poll(&mut context), Poll::Pending));
         tokio::time::advance(PAIR_LOOKUP_WAIT).await;
         release.send(()).unwrap();
-        assert!(matches!(
-            reads.as_mut().poll(&mut context),
-            Poll::Ready(Err(_))
-        ));
+        // A timer may still be Pending in this first boundary poll. Never
+        // accept a late pair, and finish under a deadline after the original.
+        let result = match reads.as_mut().poll(&mut context) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => {
+                assert!(
+                    !constructed.get(),
+                    "first read at deadline cannot construct read two"
+                );
+                tokio::time::timeout_at(original_deadline + Duration::from_millis(1), &mut reads)
+                    .await
+                    .ok()
+            }
+        };
+        assert!(matches!(result, Some(Err(_))), "no late pair: {result:?}");
         assert!(!constructed.get());
     }
 
@@ -220,6 +236,7 @@ mod pair_budget_tests {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
         let (release, ready) = oneshot::channel();
+        let original_deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
         let mut reads = Box::pin(pair_reads(async { Ok::<_, ()>(1) }, || async {
             ready.await.unwrap();
             Ok::<_, ()>(2)
@@ -228,10 +245,17 @@ mod pair_budget_tests {
         assert!(matches!(reads.as_mut().poll(&mut context), Poll::Pending));
         tokio::time::advance(PAIR_LOOKUP_WAIT).await;
         release.send(()).unwrap();
-        assert!(matches!(
-            reads.as_mut().poll(&mut context),
-            Poll::Ready(Err(_))
-        ));
+        // A timer may still be Pending in this first boundary poll. Never
+        // accept a late pair, and finish under a deadline after the original.
+        let result = match reads.as_mut().poll(&mut context) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => {
+                tokio::time::timeout_at(original_deadline + Duration::from_millis(1), &mut reads)
+                    .await
+                    .ok()
+            }
+        };
+        assert!(matches!(result, Some(Err(_))), "no late pair: {result:?}");
     }
 
     #[tokio::test(start_paused = true)]

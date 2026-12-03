@@ -764,3 +764,107 @@ async fn failed_unsent_retirement_settlement_blocks_same_process_reuse_until_set
         && a.preview == "fresh after CR15 cancellation"));
     h.stop().await;
 }
+
+#[tokio::test]
+async fn unkeyed_opted_in_admission_failures_do_not_offer_a_nonexistent_recovery_key() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "unkeyed_opted_in_admission_failures_do_not_offer_a_nonexistent_recovery_key"
+    )) {
+        return;
+    }
+    let h = Harness::start_inner_using(
+        true,
+        false,
+        true,
+        false,
+        true,
+        daemon::run_with_manual_replies,
+    )
+    .await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let actor = h
+        .core
+        .store
+        .read(|s| s.registration_named("codex-api").unwrap().agent_id.clone());
+    let store_path = h.core.store.path();
+    let private = store_path.parent().unwrap();
+    let states = super::super::SenderStates::new(private);
+    states
+        .set_approved_ref(&actor, Some("approved-but-not-enrolled"))
+        .unwrap();
+    let state_path = private
+        .join("op-sender-state")
+        .join(format!("{actor}.json"));
+    let valid = std::fs::read(&state_path).unwrap();
+    for phase in ["busy", "unreadable"] {
+        let guard = if phase == "busy" {
+            Some(states.lock(&actor).unwrap())
+        } else {
+            None
+        };
+        if phase == "unreadable" {
+            std::fs::write(&state_path, b"invalid sender state").unwrap();
+        }
+        let posts = h.fake.calls("POST", "/v1/dm").len();
+        let op_rpcs = h
+            .fake
+            .requests()
+            .iter()
+            .filter(|r| r.path.contains("/sender-incarnation/"))
+            .count();
+        let (status, answer) =
+            cr15_unkeyed_socket_send(&h, json!({"to":"alice","text":"unkeyed refused"})).await;
+        let expected = if phase == "busy" {
+            (409, "sender_proof_busy")
+        } else {
+            (503, "save_failed")
+        };
+        assert_eq!(
+            (status, answer["error"]["code"].as_str().unwrap()),
+            expected
+        );
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("This unkeyed admission did not send"));
+        assert!(!message.contains("Idempotency-Key") && !message.contains("same key"));
+        // The same local fault with an actual caller key must retain the
+        // existing unknown-prior-delivery classification, not borrow the
+        // unkeyed diagnostic or pretend it knows the journal's contents.
+        let keyed = socket_send(
+            &h,
+            json!({"to":"alice","text":"keyed refused"}),
+            "admission-unknown-key",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((keyed.status, keyed.code.as_str()), (504, "send_in_doubt"));
+        assert!(keyed.message.contains("same Idempotency-Key"));
+        assert_eq!(h.fake.calls("POST", "/v1/dm").len(), posts);
+        assert_eq!(
+            h.fake
+                .requests()
+                .iter()
+                .filter(|r| r.path.contains("/sender-incarnation/"))
+                .count(),
+            op_rpcs
+        );
+        drop(guard);
+        if phase == "unreadable" {
+            std::fs::write(&state_path, &valid).unwrap();
+            states.settle().unwrap();
+        }
+    }
+    let (status, answer) =
+        cr15_unkeyed_socket_send(&h, json!({"to":"alice","text":"healthy but unkeyed"})).await;
+    assert_eq!(
+        (status, answer["error"]["code"].as_str()),
+        (400, Some("idempotency_key_required"))
+    );
+    let guidance = answer["error"]["message"].as_str().unwrap();
+    assert!(guidance.contains("send --idempotency-key") && guidance.contains("idempotency_key"));
+    assert!(guidance.contains("same key") && guidance.contains("exact recipient, parent and text"));
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}

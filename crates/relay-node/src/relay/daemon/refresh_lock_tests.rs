@@ -481,6 +481,7 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
         configured_core_with_settings(home.0.as_ref().unwrap().path(), settings.clone());
     let _stop = StopOnDrop(core.clone());
     let mut events = core.hub.subscribe();
+    let probe = crate::relay::daemon::lifecycle_probe::SyncProbe::new(&core.store.path());
     let mut refresh = tokio::spawn(super::refresh::run(core.clone()));
     let warned = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -497,10 +498,29 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
     .is_ok();
     // Only the periodic timer is virtual; no held blocking callback remains.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(3601)).await;
-    let retried = tokio::time::timeout(Duration::from_secs(2), async {
+    let next_tick = probe
+        .refresh_next_tick()
+        .expect("actual first interval tick observed");
+    let before_tick = next_tick - Duration::from_millis(1);
+    tokio::time::advance(before_tick.saturating_duration_since(tokio::time::Instant::now())).await;
+    // Keep virtual time below the scheduled tick while allowing ready work
+    // and the blocking callback to run; this wall watchdog cannot auto-advance.
+    let early_retry =
+        crate::relay::daemon::lifecycle_probe::within(Duration::from_millis(50), async {
+            loop {
+                if settings.0.load(Ordering::SeqCst) != 1 {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+    let count_before_tick = settings.0.load(Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let retried = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), async {
         while settings.0.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -509,8 +529,8 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
     core.request_shutdown();
     let result = tokio::time::timeout(Duration::from_secs(5), &mut refresh).await;
     assert!(
-        warned && retried,
-        "one callback panic cannot disable all later refresh passes"
+        warned && !early_retry && count_before_tick == 1 && retried,
+        "failed pass must wait for the next tick: warned={warned} early_retry={early_retry} count_before_tick={count_before_tick} retried={retried}"
     );
     assert!(
         matches!(result, Ok(Ok(Err(ref error))) if error.is_panic()),

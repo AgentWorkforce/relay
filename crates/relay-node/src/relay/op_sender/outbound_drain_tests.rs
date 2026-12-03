@@ -83,6 +83,8 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
                 );
             },
         );
+        let drain_probe =
+            crate::relay::daemon::lifecycle_probe::SyncProbe::new(&h.core.store.path());
         let log_start = seen.lock().unwrap().len();
         let mut events = h.core.hub.subscribe();
         let core = h.core.clone();
@@ -109,6 +111,18 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
                 && held_entries[0]["may_have_sent"] == true;
 
             core.request_shutdown();
+            let quick_drain_entered_while_held = if !delayed && entered {
+                crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), async {
+                    while !drain_probe.outbound_started() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .is_ok()
+                    && hold.holding()
+            } else {
+                false
+            };
             let mut early_exit = None;
             let warned = if delayed && entered {
                 tokio::time::timeout(Duration::from_secs(5), async {
@@ -144,6 +158,7 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             let accepted_at_exit = at_real_exit.load(std::sync::atomic::Ordering::SeqCst);
             (
                 entered,
+                quick_drain_entered_while_held,
                 pending_journal_while_held && held_witness,
                 warned,
                 pending_at_warning,
@@ -159,6 +174,7 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             sent,
             (
                 entered,
+                quick_drain_entered_while_held,
                 pending_journal,
                 warned,
                 pending_at_warning,
@@ -184,6 +200,12 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             assert!(
                 pending_at_warning,
                 "actual daemon/RelaySocket.stop still awaits admitted signed request"
+            );
+        }
+        if !delayed {
+            assert!(
+                quick_drain_entered_while_held,
+                "quick control must reach actual outbound settlement with the POST still held"
             );
         }
         let sent =

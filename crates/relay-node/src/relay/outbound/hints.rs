@@ -69,7 +69,7 @@ pub fn reply_hint_with_token(
             };
             let send = probe_session_command(socket, &reply, Some("your reply"))?;
             let agents = probe_session_command(socket, &SessionCommand::Agents, None)?;
-            Some(format!("[reply: {send}]\n[agents: {agents}]"))
+            Some(format!("[reply: {send}]\n[agents: {agents}]\n[protected sending: add --idempotency-key <stable-key> to send; choose the key once and reuse it with the exact recipient, parent and text on every retry.]"))
         })();
         // Only where curl cannot reach the socket is there no fallback.
         if probe.is_some() || probe_client(needs_probe) {
@@ -88,7 +88,7 @@ pub fn reply_hint_with_token(
     ];
     let agents = ["curl", "-s", "--unix-socket", path, "http://relay/agents"];
     Some(format!(
-        "[reply: {}]\n[agents: {}]",
+        "[reply: {}]\n[agents: {}]\n[protected sending: add --header 'Idempotency-Key: <stable-key>' to curl; choose the key once and reuse it with the exact recipient, parent and text on every retry.]",
         curl_hint(&send, kind),
         curl_hint(&agents, kind)
     ))

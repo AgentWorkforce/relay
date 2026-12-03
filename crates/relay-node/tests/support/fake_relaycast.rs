@@ -1138,10 +1138,17 @@ fn queue(
         .get(recipient)
         .map(|a| a.id.clone())
         .unwrap_or_default();
+    // Default DMs carry their real conversation channel. Explicit overrides
+    // still model unknown, group and channel routes for negative fixtures.
+    let dm_channel = (reason == "dm")
+        .then(|| message.conversation.strip_prefix("dm_"))
+        .flatten()
+        .map(|id| format!("dmch_{id}"));
+    let channel_id = channel_id.or(dm_channel.as_deref()).unwrap_or("dmch");
     let mut payload = message_json(world, message, true);
-    payload["channel_id"] = json!(channel_id.unwrap_or("dmch"));
+    payload["channel_id"] = json!(channel_id);
     let item = json!({
-        "id": id, "message_id": message.id, "channel_id": channel_id.unwrap_or("dmch"),
+        "id": id, "message_id": message.id, "channel_id": channel_id,
         "agent_id": recipient_id, "status": "queued", "reason": reason, "mode": "wait",
         "priority": "normal", "created_at": CREATED_AT, "message": payload,
     });

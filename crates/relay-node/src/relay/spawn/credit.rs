@@ -167,6 +167,12 @@ impl Core {
             .write_with_saved_key(&registration, &key, |key| {
                 let metadata = metadata.clone();
                 async move {
+                    // Key proof may select a node credential only on retry.
+                    // That read capability never authorizes this first-time
+                    // metadata PATCH, even at a verified Control origin.
+                    if workspace::is_node_key(key.expose()) {
+                        return Err(crate::relay::node_credential::unavailable());
+                    }
                     client::update_agent_metadata(base, &key, name, metadata, Some(status)).await
                 }
             })

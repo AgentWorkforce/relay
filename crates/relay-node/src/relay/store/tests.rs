@@ -6129,3 +6129,69 @@ fn b66_conflict_restoration_preserves_first_seen_three_witness_order() {
         }
     }
 }
+
+#[test]
+fn duplicate_integration_veto_survives_fast_and_full_merge_without_routing_election() {
+    for path in ["ours-fast", "theirs-fast", "full"] {
+        for other_owner in [false, true] {
+            for claimed in [false, true] {
+                let mut owner = fresh("integration-merge");
+                owner.reply_with_final_answer = Some(true);
+                owner.integration_channel_id = Some("provider-channel".into());
+                let mut base = Store::default();
+                base.add(owner.clone(), token("at_fixture"));
+                let first = automatic_row(&owner, "42", claimed);
+                let mut positive = first.clone();
+                positive.channel_id = Some("provider-channel".into());
+                positive.sender_name = Some("different-secondary-routing-metadata".into());
+                if other_owner {
+                    positive.agent_id = "other-owner".into();
+                }
+                base.replies = Some(vec![first.clone(), positive.clone()]);
+                let attempt = frozen_automatic(&owner, "42", false);
+                if claimed {
+                    base.automatic_reply_attempts = Some(vec![attempt.clone()]);
+                }
+                assert_eq!(base.owes_automatic_reply(&owner.agent_id), other_owner);
+                let mut ours = base.clone();
+                let mut theirs = base.clone();
+                match path {
+                    "ours-fast" => theirs.registrations[0].title = "theirs".into(),
+                    "theirs-fast" => ours.registrations[0].title = "ours".into(),
+                    _ => {
+                        ours.registrations[0].title = "ours".into();
+                        theirs.registrations[0].missing_since = Some("2026-12-03T00:00:00Z".into());
+                    }
+                }
+                let merged = Store::merged(&base, &ours, &theirs);
+                assert_eq!(
+                    merged.replies.as_ref().unwrap()[0],
+                    first,
+                    "{path}: original first routing row is unchanged"
+                );
+                assert_eq!(
+                    merged.owes_automatic_reply(&owner.agent_id),
+                    other_owner,
+                    "{path}/claimed={claimed}: positive veto remains exact-owner scoped"
+                );
+                if !other_owner {
+                    assert!(
+                        merged.replies.iter().flatten().any(|r| r == &positive),
+                        "actual existing positive row retained, no invented field"
+                    );
+                    assert_eq!(
+                        merged.automatic_attempt_scope(&attempt),
+                        AutomaticAttemptScope::Replaced
+                    );
+                }
+                let mut retired = ours.clone();
+                retired.replies = None;
+                let gone = Store::merged(&base, &retired, &theirs);
+                assert!(
+                    gone.replies.is_none(),
+                    "{path}: no parent resurrected by negative evidence"
+                );
+            }
+        }
+    }
+}

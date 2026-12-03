@@ -833,17 +833,23 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
         // No shutdown/client EOF has been supplied: child failure itself must
         // wake the connection owner and fire the hook before effect release.
         drop(release);
-        let eof = within(Duration::from_secs(5), async {
+        let closure = within(Duration::from_secs(5), async {
             loop {
                 match lines.next_line().await {
                     Ok(Some(_)) => {}
-                    Ok(None) => return true,
-                    Err(_) => return false,
+                    Ok(None) => return Ok("eof"),
+                    // A failed Unix peer may close with unread queued Ping
+                    // bytes. Only a reset is equivalent terminal closure;
+                    // timeout, InvalidData and other I/O failures still fail.
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                        return Ok("connection-reset")
+                    }
+                    Err(error) => return Err(error.kind()),
                 }
             }
         })
-        .await
-        .unwrap_or(false);
+        .await;
+        let closed = matches!(&closure, Ok(Ok(_)));
         served.stop.send_replace(true);
         let result = within(Duration::from_secs(5), &mut served.server).await;
         let active = tasks.active();
@@ -857,7 +863,12 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
             }
         }
         assert!(subscription.get("error").is_none());
-        assert!(admitted && observed && retained && eof);
+        assert!(
+            admitted && observed && retained && closed,
+            "writer_panics={writer_panics} admitted={admitted} observed={observed} retained={retained} closure={closure:?} closed_hooks={} recorded={} active={active:?} forwarder_panics={} writer_panics_observed={}",
+            served.probe.closed_count(), served.probe.recorded.load(Ordering::SeqCst),
+            tasks.forwarder_panics(), tasks.writer_panics()
+        );
         assert!(
             matches!(result, Ok(Ok(false))),
             "actual child panic must fail bridge health: {result:?}"

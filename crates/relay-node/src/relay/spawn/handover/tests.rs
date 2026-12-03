@@ -696,6 +696,99 @@ async fn native_rpc_response(
     .flatten()
 }
 
+// Positive observation tolerates dropped unrelated events, but only the exact
+// warning proves the admitted-call grace was crossed. Closed is termination.
+async fn native_drain_warning(
+    events: &mut tokio::sync::broadcast::Receiver<crate::relay::protocol::Event>,
+) -> bool {
+    loop {
+        match events.recv().await {
+            Ok(event)
+                if event.data["message"]
+                    == "Waiting for admitted calls to finish before stopping." =>
+            {
+                return true;
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+        }
+    }
+}
+
+// Unlike positive observation, a no-warning claim needs the whole tail. A
+// lagged receiver cannot prove absence, even if the retained events are quiet.
+fn native_drain_warning_tail(
+    events: &mut tokio::sync::broadcast::Receiver<crate::relay::protocol::Event>,
+) -> (bool, bool) {
+    let mut warned = false;
+    let mut complete = true;
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                warned |= event.data["message"]
+                    == "Waiting for admitted calls to finish before stopping.";
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => complete = false,
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return (warned, complete),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return (warned, false),
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_drain_warning_lag_needs_a_retained_warning_and_closed_terminates() {
+    use crate::relay::protocol::{Event, Topic};
+    let event = |message: &str| Event {
+        topic: Topic::Activity,
+        seq: 1,
+        data: serde_json::json!({"message": message}),
+    };
+    let warning = "Waiting for admitted calls to finish before stopping.";
+    // Capacity one guarantees Lagged before the retained exact warning.
+    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+    tx.send(event("unrelated old event")).unwrap();
+    tx.send(event(warning)).unwrap();
+    drop(tx);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), native_drain_warning(&mut rx)).await,
+        Ok(true)
+    );
+    // A warning that was itself lost must not be invented from the lag.
+    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+    tx.send(event(warning)).unwrap();
+    tx.send(event("retained unrelated event")).unwrap();
+    drop(tx);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), native_drain_warning(&mut rx)).await,
+        Ok(false)
+    );
+}
+
+#[test]
+fn native_drain_warning_negative_requires_a_complete_event_tail() {
+    use crate::relay::protocol::{Event, Topic};
+    let event = |message: &str| Event {
+        topic: Topic::Activity,
+        seq: 1,
+        data: serde_json::json!({"message": message}),
+    };
+    let warning = "Waiting for admitted calls to finish before stopping.";
+    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+    tx.send(event(warning)).unwrap();
+    tx.send(event("retained unrelated event")).unwrap();
+    assert_eq!(native_drain_warning_tail(&mut rx), (false, false));
+    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+    tx.send(event("unrelated old event")).unwrap();
+    tx.send(event(warning)).unwrap();
+    assert_eq!(native_drain_warning_tail(&mut rx), (true, false));
+    let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+    tx.send(event("quiet complete tail")).unwrap();
+    assert_eq!(native_drain_warning_tail(&mut rx), (false, true));
+    drop(tx);
+    assert_eq!(native_drain_warning_tail(&mut rx), (false, false));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
     use crate::relay::daemon::{self, BoundSocket};
@@ -783,26 +876,26 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
             .spawn
             .is_some_and(|s| s.taken_over_at.is_none() && s.process == Some(HEADLESS));
         let mut events = core.hub.subscribe();
-        // Quick control releases the admitted stop before shutdown begins,
-        // so it cannot legitimately cross the admitted-call grace.
-        if !delayed {
+        // Quick control waits for the actual admitted RPC's response, not
+        // merely the fake stop release: durable bookkeeping must finish first.
+        // Record failure until after owned cleanup instead of panicking here.
+        let quick_response = if !delayed {
             drop(release.take());
-        }
+            native_rpc_response(&mut reader, 2).await
+        } else {
+            None
+        };
         core.request_shutdown();
         let mut early_exit = None;
         let warned = if delayed && entered {
             tokio::time::timeout(Duration::from_secs(15), async {
-                loop {
-                    tokio::select! {
-                        result = &mut daemon => { early_exit = Some(result); break false; }
-                        event = events.recv() => match event {
-                            Ok(event) if event.data["message"] == "Waiting for admitted calls to finish before stopping." => break true,
-                            Err(_) => break false,
-                            _ => {},
-                        }
-                    }
+                tokio::select! {
+                    result = &mut daemon => { early_exit = Some(result); false }
+                    warned = native_drain_warning(&mut events) => warned,
                 }
-            }).await.unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
         } else {
             false
         };
@@ -819,17 +912,7 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
                 .await
                 .ok(),
         };
-        let mut extra_warning = false;
-        let events_complete = loop {
-            match events.try_recv() {
-                Ok(event) => {
-                    extra_warning |= event.data["message"]
-                        == "Waiting for admitted calls to finish before stopping.";
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break true,
-                Err(_) => break false,
-            }
-        };
+        let (extra_warning, events_complete) = native_drain_warning_tail(&mut events);
         let persisted_at_exit = persisted_at_real_exit.load(Ordering::SeqCst);
         let worker_finished = tokio::time::timeout(Duration::from_secs(5), async {
             while !gate.finished.load(Ordering::SeqCst) {
@@ -859,6 +942,11 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
             );
         }
         if !delayed {
+            assert!(
+                matches!(&quick_response, Some(response)
+                    if response.get("result").is_some() && response.get("error").is_none()),
+                "quick case must complete the actual takeover RPC before requesting shutdown: {quick_response:?}"
+            );
             assert!(events_complete && !extra_warning, "quick admitted-call drain must not emit the grace warning through actual daemon exit");
         }
         assert!(

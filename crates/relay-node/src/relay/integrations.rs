@@ -35,6 +35,26 @@ use create::SubscriptionIntent;
 pub(crate) use event_filters::normalize_event_types;
 pub(crate) use relayfile_error::retry_after_seconds;
 
+// Removal supplies its captured owner, not permission to adopt a fresh row.
+// Progress is ONLY a snapshot produced by this helper's successful exact CAS;
+// it is reported before remote awaits too, so a rejected-key retry can carry
+// the pending marker forward without reading/relabeling an arbitrary current row.
+// Store::decode fills ONLY a missing machine prefix from this StoreHandle's
+// fixed local prefix. Compare the same known projection on captured and sampled
+// snapshots; never adopt a fresh row or rewrite an already-known prefix.
+fn decoded_integration_owner(mut registration: Registration, machine_prefix: &str) -> Registration {
+    if registration.machine_prefix.is_none() {
+        registration.machine_prefix = Some(machine_prefix.into());
+    }
+    registration
+}
+
+pub(crate) struct IntegrationRemovalCheck<'a> {
+    pub(crate) expected: &'a Registration,
+    pub(crate) progress: &'a mut Option<Registration>,
+    pub(crate) before_delete: &'a (dyn Fn(&Registration) -> Result<(), RpcError> + Sync),
+}
+
 pub const PROVIDERS: [&str; 4] = ["github", "linear", "slack", "jira"];
 
 /// How long a subscription waits for a person to connect the provider in
@@ -651,8 +671,34 @@ impl Core {
         resource: &str,
         agent_leaving: bool,
     ) -> Result<IntegrationChange, RpcError> {
+        self.unsubscribe_integration_held_checked(name, provider, resource, agent_leaving, None)
+            .await
+    }
+
+    // A removal caller carries its mode-specific eligibility decision through
+    // discovery. The synchronous preflight is re-run immediately before EVERY
+    // destructive request; it is not held across the remote await.
+    pub(crate) async fn unsubscribe_integration_held_checked(
+        &self,
+        name: &str,
+        provider: &str,
+        resource: &str,
+        agent_leaving: bool,
+        mut removal_check: Option<IntegrationRemovalCheck<'_>>,
+    ) -> Result<IntegrationChange, RpcError> {
         let resource = resource.trim();
         let (registration, key) = self.integration_target(name)?;
+        let registration = decoded_integration_owner(registration, &self.machine_prefix);
+        if let Some(check) = removal_check.as_ref() {
+            let expected = decoded_integration_owner(check.expected.clone(), &self.machine_prefix);
+            if registration != expected {
+                return Err(RpcError::new(ErrorKind::Busy,
+                    "The captured integration removal owner changed before cleanup; its current metadata was kept."));
+            }
+            // Revalidate mode/due/refusal after waiting for integration_lock,
+            // before any pending-entry metadata save or delegated credential.
+            (check.before_delete)(&registration)?;
+        }
         // The same subscription may be named another way than it was made:
         // `owner/repo#123` and that pull request's address are one resource.
         let glob = relayfile_glob(provider, resource);
@@ -677,12 +723,31 @@ impl Core {
                 already_unsubscribed: true,
             });
         };
+        // Capture the owner BEFORE any remote await. Mark only the exact
+        // sampled entry pending in the same fresh decision, so a cached save
+        // cannot overwrite a concurrently replaced/edited registration.
+        let (expected_current, leave_token) = self.store.update_current(|store| {
+            let token = store.tokens.get(name).cloned();
+            let mut rows = store.registrations.iter_mut().filter(|r| r.name == registration.name);
+            let latest = rows.next()?;
+            if rows.next().is_some() || *latest != registration {
+                return None;
+            }
+            let list = latest.integrations.as_mut()?;
+            let current_entry = list.iter_mut().find(|i| i.id == entry.id)?;
+            if *current_entry != entry {
+                return None;
+            }
+            current_entry.ready = Some(false);
+            Some((latest.clone(), token))
+        }).map_err(|e| RpcError::store(&e))?.ok_or_else(|| RpcError::new(
+            ErrorKind::Busy, "The integration's registration changed before cleanup. Inspect its current identity and retry."))?;
+        if let Some(check) = removal_check.as_mut() {
+            *check.progress = Some(expected_current.clone());
+        }
         let files = self.relayfile(&entry.workspace_id).await?;
         let base = &registration.base_url;
         let agent_id = &registration.agent_id;
-        let mut pending = entry.clone();
-        pending.ready = Some(false);
-        self.save_integration(agent_id, &pending)?;
         let channel_name = registration
             .integration_channel_name
             .clone()
@@ -706,6 +771,9 @@ impl Core {
             .collect();
         cloud_ids.extend(entry.cloud_subscription_id.clone());
         for id in &cloud_ids {
+            if let Some(check) = removal_check.as_ref() {
+                (check.before_delete)(&expected_current)?;
+            }
             files.delete_subscription(id).await?;
         }
         let mut outbound_ids: HashSet<String> = outbound
@@ -718,9 +786,20 @@ impl Core {
             .collect();
         outbound_ids.extend(entry.subscription_id.clone());
         for id in &outbound_ids {
-            client::delete_subscription(base, &key, id)
+            if let Some(check) = removal_check.as_ref() {
+                (check.before_delete)(&expected_current)?;
+            }
+            let removed = if removal_check.is_some() {
+                client::delete_once(
+                    base,
+                    &key,
+                    &format!("/v1/subscriptions/{}", sdk_gaps::segment(id)),
+                )
                 .await
-                .map_err(|e| relaycast(&e, "Could not remove the reply subscription."))?;
+            } else {
+                client::delete_subscription(base, &key, id).await
+            };
+            removed.map_err(|e| relaycast(&e, "Could not remove the reply subscription."))?;
         }
         // Subscriptions made by earlier versions also created a Relaycast
         // webhook per subscription.
@@ -731,20 +810,24 @@ impl Core {
             .collect();
         hook_ids.extend(entry.webhook_id.clone());
         for id in &hook_ids {
-            client::delete_webhook(base, &key, id)
+            if let Some(check) = removal_check.as_ref() {
+                (check.before_delete)(&expected_current)?;
+            }
+            let removed = if removal_check.is_some() {
+                client::delete_once(
+                    base,
+                    &key,
+                    &format!("/v1/webhooks/{}", sdk_gaps::segment(id)),
+                )
                 .await
-                .map_err(|e| relaycast(&e, "Could not remove the integration webhook."))?;
+            } else {
+                client::delete_webhook(base, &key, id).await
+            };
+            removed.map_err(|e| relaycast(&e, "Could not remove the integration webhook."))?;
         }
-        let mut current = self
-            .store
-            .read(|s| {
-                s.registrations
-                    .iter()
-                    .find(|r| &r.agent_id == agent_id)
-                    .cloned()
-            })
-            .ok_or_else(|| RpcError::new(ErrorKind::NotFound, "The agent no longer exists."))?;
-        let expected_current = current.clone();
+        // Results are progress for the pre-effect owner, not permission to
+        // adopt whichever row a concurrent refresh happens to expose now.
+        let mut current = expected_current.clone();
         if let Some(list) = current.integrations.as_mut() {
             list.retain(|i| i.id != entry.id);
         }
@@ -765,16 +848,32 @@ impl Core {
                     })
                 });
         if !current.has_integrations() && !others_use_channel && !agent_leaving {
-            let token = self
+            // Never borrow a replacement owner's freshly observed token.
+            // Revalidate the original row/token before this additional remote
+            // effect; this is a local preflight, not a server-side CAS.
+            let unchanged = self
                 .store
-                .read(|s| s.tokens.get(name).cloned())
-                .ok_or_else(|| {
-                    RpcError::new(
-                        ErrorKind::Refused,
-                        "The agent's token is missing; could not leave its integration channel.",
-                    )
-                })?;
-            client::leave_channel(base, &token, &channel_name)
+                .update_current(|store| {
+                    let mut rows = store
+                        .registrations
+                        .iter()
+                        .filter(|r| r.name == expected_current.name);
+                    rows.next() == Some(&expected_current)
+                        && rows.next().is_none()
+                        && store.tokens.get(name) == leave_token.as_ref()
+                })
+                .map_err(|e| RpcError::store(&e))?;
+            if !unchanged {
+                return Err(RpcError::new(ErrorKind::Busy,
+                    "Integration cleanup reached a changed registration; remote resources may already be removed. Inspect the current identity before retrying."));
+            }
+            let token = leave_token.as_ref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::Refused,
+                    "The agent's token is missing; could not leave its integration channel.",
+                )
+            })?;
+            client::leave_channel(base, token, &channel_name)
                 .await
                 .map_err(|e| relaycast(&e, "Could not leave the integration channel."))?;
             // Keep the reserved channel identity as a routing tombstone: queue
@@ -805,7 +904,10 @@ impl Core {
                 let Some(latest) = rows.next() else {
                     return confirmed_absence;
                 };
-                if rows.next().is_some() || *latest != expected_current {
+                if rows.next().is_some()
+                    || *latest != expected_current
+                    || store.tokens.get(name) != leave_token.as_ref()
+                {
                     return false;
                 }
                 // Only this cleanup's metadata progress, never a stale full row.
@@ -817,6 +919,9 @@ impl Core {
         if !saved {
             return Err(RpcError::new(ErrorKind::Busy,
                 "Integration cleanup reached a changed registration; its current state was kept. Remote resources may already be removed; inspect the current identity before retrying."));
+        }
+        if let Some(check) = removal_check.as_mut() {
+            *check.progress = Some(current.clone());
         }
         self.hub.invalidated(Listing::Agents);
         Ok(IntegrationChange {

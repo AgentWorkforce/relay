@@ -258,7 +258,47 @@ impl Core {
                     .spawner
                     .stop(&registration.target, spawn.process.as_ref());
             }
+            #[cfg(test)]
+            before_forget_probe::run(&self.store.path(), &registration.name);
             self.forget_spawned(&registration.name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod before_forget_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    type Hook = Box<dyn FnOnce() + Send>;
+    static NEXT: Mutex<Vec<(PathBuf, String, Hook)>> = Mutex::new(Vec::new());
+    pub(super) struct Guard(PathBuf, String);
+    pub(super) fn once(path: &Path, name: &str, hook: Hook) -> Guard {
+        let mut next = NEXT.lock().unwrap();
+        if next.iter().any(|(p, n, _)| p == path && n == name) {
+            drop(next);
+            panic!("duplicate exact before-forget probe");
+        }
+        next.push((path.into(), name.into(), hook));
+        Guard(path.into(), name.into())
+    }
+    pub(super) fn run(path: &Path, name: &str) {
+        let hook = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|(p, n, _)| p == path && n == name)
+                .map(|i| next.remove(i).2)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NEXT.lock()
+                .unwrap()
+                .retain(|(p, n, _)| p != &self.0 || n != &self.1);
         }
     }
 }
@@ -2694,6 +2734,19 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release = ReleaseStop(Some(release_tx));
         *spawner.stop_pause.lock().unwrap() = Some((entered_tx, release_rx));
+        let (forget_tx, forget_rx) = tokio::sync::oneshot::channel();
+        let (forget_release_tx, forget_release_rx) = std::sync::mpsc::channel();
+        let forget_release = ReleaseStop(Some(forget_release_tx));
+        let _forget_probe = before_forget_probe::once(
+            &core.store.path(),
+            "w1",
+            Box::new(move || {
+                let _ = forget_tx.send(());
+                forget_release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("controller must release the actual pre-forget boundary");
+            }),
+        );
         let removing = {
             let running = core.clone();
             tokio::spawn(
@@ -2711,10 +2764,19 @@ mod tests {
         let premature = sent.try_recv().ok();
         let no_new_launch = spawner.launched.lock().unwrap().len() == 1;
         drop(release);
+        let at_forget = tokio::time::timeout(Duration::from_secs(5), forget_rx).await;
+        let action_owned_at_forget = core.try_lock_spawn_action("w1").is_none();
+        let still_pending_at_forget =
+            matches!(futures_util::poll!(&mut newer), std::task::Poll::Pending);
+        let premature_at_forget = sent.try_recv().ok();
+        let only_old_launch_at_forget = spawner.launched.lock().unwrap().len() == 1;
+        let old_record_at_forget = core.ledger().lock().agents.contains_key("w1");
+        drop(forget_release);
         let removed = tokio::time::timeout(Duration::from_secs(10), removing).await;
+        let old_record_forgotten = !core.ledger().lock().agents.contains_key("w1");
         // If the action fence is removed as a mutation, register may already
         // be queued. Answer it so failure cleanup still completes normally.
-        if let Some(frame) = &premature {
+        for frame in premature.iter().chain(premature_at_forget.iter()) {
             if frame["type"] == "agent.register" {
                 link.answer(&json!({"v":1,"id":frame["id"],"type":"reply","ok":true,"data":{"agent_id":"agent_w1","name":"w1","token":"at_live_w1"}}));
             }
@@ -2722,9 +2784,14 @@ mod tests {
         let frames = relaycast(link, sent);
         let replacement = tokio::time::timeout(Duration::from_secs(10), &mut newer).await;
         let frames = frames.await.unwrap();
+        // This manual fixture has no background observer. A spawn saves its
+        // registration, but creates AgentRecord only on observation. Inspect
+        // BEFORE that real creation; do not call it retained old history.
+        let current_before_observation = named(&core, "w1");
+        let absent_before_observation = !core.ledger().lock().agents.contains_key("w1");
         core.observe_spawned().await;
         let current = named(&core, "w1");
-        let retained = core.ledger().lock().agents.contains_key("w1");
+        let observed_new_record = core.ledger().lock().agents.contains_key("w1");
         let stopped = spawner.stopped.lock().unwrap().clone();
         core.stop().await;
         assert!(
@@ -2732,6 +2799,22 @@ mod tests {
             "actual provider stop boundary was reached"
         );
         assert!(action_owned&&new_pending&&premature.is_none()&&no_new_launch,"same-name actual spawn must wait before registration/launch while old stop owns the name");
+        assert!(
+            matches!(at_forget, Ok(Ok(()))),
+            "real provider stop completed and exact pre-forget checkpoint was reached"
+        );
+        assert!(
+            action_owned_at_forget
+                && still_pending_at_forget
+                && premature_at_forget.is_none()
+                && only_old_launch_at_forget
+                && old_record_at_forget,
+            "same-name registration/launch must remain blocked THROUGH actual ledger forget"
+        );
+        assert!(
+            old_record_forgotten,
+            "actual old cleanup removed its ledger before a replacement was allowed"
+        );
         assert!(matches!(removed, Ok(Ok(Ok(())))));
         assert!(erased.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -2745,7 +2828,22 @@ mod tests {
             "inv_replacement_after_old_stop"
         );
         assert_ne!(current.target, old.target);
-        assert!(retained, "newer ledger survives old name cleanup");
+        assert_eq!(
+            current_before_observation
+                .spawn
+                .as_ref()
+                .unwrap()
+                .invocation_id,
+            "inv_replacement_after_old_stop"
+        );
+        assert!(
+            absent_before_observation,
+            "no implicit observation is used to manufacture the ledger witness"
+        );
+        assert!(
+            observed_new_record,
+            "explicit observation now creates the replacement's record"
+        );
         assert_eq!(
             frames
                 .iter()

@@ -127,13 +127,62 @@ fn run_with_clean_tls_roots(full_test_name: &str) -> bool {
     output.read_to_string(&mut captured).unwrap();
     assert!(
         status.success(),
-        "controlled TLS fixture child failed: {test_name}"
+        "controlled TLS fixture child failed: {test_name}\n{}",
+        tls_child_failure_diagnostics(&captured)
     );
     assert!(
         captured.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
         "the exact TLS fixture must execute once, not filter out or ignore: {test_name}"
     );
     true
+}
+
+// Bound failure output and redact recognizable test bearer values. These
+// fixtures use only test-owned credentials; never print transport internals.
+fn tls_child_failure_diagnostics(captured: &str) -> String {
+    let mut safe = String::new();
+    let mut at = 0;
+    while at < captured.len() {
+        let rest = &captured[at..];
+        let boundary = at == 0
+            || !captured.as_bytes()[at - 1].is_ascii_alphanumeric()
+                && captured.as_bytes()[at - 1] != b'_';
+        if boundary
+            && ["sh_at_", "rg_", "at_"]
+                .iter()
+                .any(|prefix| rest.starts_with(prefix))
+        {
+            let length = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
+                .count();
+            safe.push_str("[REDACTED_TEST_BEARER]");
+            at += length;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            safe.push(ch);
+            at += ch.len_utf8();
+        }
+    }
+    let mut tail = safe.chars().rev().take(16_384).collect::<Vec<_>>();
+    tail.reverse();
+    tail.into_iter().collect()
+}
+
+#[test]
+fn tls_child_failure_diagnostics_keep_the_assertion_but_redact_test_bearers() {
+    let safe = tls_child_failure_diagnostics("panic file.rs:42 expected=7 got=9 Bearer rg_fake_value \"at_other_value\" sh_at_session_value");
+    assert!(safe.contains("file.rs:42 expected=7 got=9"));
+    for bearer in ["rg_fake_value", "at_other_value", "sh_at_session_value"] {
+        assert!(!safe.contains(bearer));
+    }
+    assert_eq!(safe.matches("[REDACTED_TEST_BEARER]").count(), 3);
+    assert_eq!(
+        tls_child_failure_diagnostics(&"x".repeat(20_000))
+            .chars()
+            .count(),
+        16_384
+    );
 }
 
 // MARK: Test trust isolation
@@ -1497,21 +1546,23 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
 
 /// All foreground routes, including identity and conversation reads.
 /// The TLS recorder keeps the query string, unlike bridge URL.pathname.
+fn foreground_op_request(r: &support::op_sender_tls::Seen) -> bool {
+    let path = r.path.split('?').next().unwrap_or(&r.path);
+    let queue = r.method == "GET" && path == "/v1/deliveries";
+    let ack = r.method == "POST"
+        && path
+            .strip_prefix("/v1/deliveries/")
+            .and_then(|p| p.strip_suffix("/ack"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    let heartbeat = r.method == "POST" && path == "/v1/agents/heartbeat";
+    !queue && !ack && !heartbeat
+}
+
 fn op_requests(seen: &Mutex<Vec<support::op_sender_tls::Seen>>) -> usize {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|r| {
-            let path = r.path.split('?').next().unwrap_or(&r.path);
-            let queue = r.method == "GET" && path == "/v1/deliveries";
-            let ack = r.method == "POST"
-                && path
-                    .strip_prefix("/v1/deliveries/")
-                    .and_then(|p| p.strip_suffix("/ack"))
-                    .is_some_and(|id| !id.is_empty() && !id.contains('/'));
-            let heartbeat = r.method == "POST" && path == "/v1/agents/heartbeat";
-            !queue && !ack && !heartbeat
-        })
+        .filter(|r| foreground_op_request(r))
         .count()
 }
 
@@ -9134,3 +9185,6 @@ async fn fixture_restart_cancelled_or_timed_out_wait_retains_join_before_same_ha
         );
     }
 }
+
+#[path = "additional_reply_uncertainty_tests.rs"]
+mod additional_reply_uncertainty_regressions;

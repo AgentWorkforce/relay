@@ -74,6 +74,13 @@ async fn drain_actual_pump(core: &Core) -> bool {
 
 #[tokio::test]
 async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping_finishes() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping_finishes"
+    )) {
+        return;
+    }
     use crate::relay::protocol::Topic;
     let expected = Arc::new(Mutex::new(None::<String>));
     let exit_saved = Arc::new(AtomicBool::new(false));
@@ -224,6 +231,13 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
 
 #[tokio::test]
 async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "real_daemon_healthy_settlement_drains_held_pump_before_restart_edit"
+    )) {
+        return;
+    }
     let (mut h, exits) = actual_daemon_with_recorded_exit().await;
     let retained_home = std::mem::replace(&mut h._temp, tempfile::tempdir().unwrap());
     h.register(IN_CODEX, json!({"name":"codex-api"})).await;
@@ -356,6 +370,13 @@ impl Drop for StartupSyncRelease {
 
 #[tokio::test]
 async fn shutdown_during_real_startup_sync_waits_for_already_running_injection() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "shutdown_during_real_startup_sync_waits_for_already_running_injection"
+    )) {
+        return;
+    }
     use crate::relay::push::{PushSignal, PushState};
     let blocked = Arc::new(AtomicBool::new(false));
     let gate = blocked.clone();

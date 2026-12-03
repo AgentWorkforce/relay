@@ -221,8 +221,13 @@ fn startup_os_signal_is_observed_while_real_sync_is_held() {
     const CHILD: &str = "RELAY_TEST_C13_OWNED_SIGNAL_CHILD";
     if std::env::var_os(CHILD).is_some() {
         actual_signal_child();
+        let marker =
+            std::env::var_os("RELAY_TEST_C13_SIGNAL_COMPLETION").expect("owned child marker path");
+        std::fs::write(marker, b"owned-signal-child-complete\n").unwrap();
         return;
     }
+    let completed = tempfile::tempdir().unwrap();
+    let marker = completed.path().join("signal-completed");
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -230,6 +235,7 @@ fn startup_os_signal_is_observed_while_real_sync_is_held() {
             "--nocapture",
         ])
         .env(CHILD, "1")
+        .env("RELAY_TEST_C13_SIGNAL_COMPLETION", &marker)
         .spawn()
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -245,7 +251,8 @@ fn startup_os_signal_is_observed_while_real_sync_is_held() {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(
-        status.is_some_and(|status| status.success()),
-        "owned signal child must finish safely"
+        status.is_some_and(|status| status.success())
+            && std::fs::read(&marker).ok().as_deref() == Some(b"owned-signal-child-complete\n"),
+        "owned signal child must execute its assertions and finish safely: {status:?}"
     );
 }

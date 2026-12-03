@@ -91,10 +91,57 @@ impl Core {
         }
         Ok(())
     }
+    async fn preflight_sender_recovery_actor(
+        &self,
+        name: &str,
+        expected: Option<&str>,
+    ) -> Result<String, RpcError> {
+        let core = self
+            .me
+            .upgrade()
+            .ok_or_else(|| RpcError::new(ErrorKind::ShuttingDown, "The local core is stopping."))?;
+        let name = name.to_string();
+        let expected = expected.map(str::to_string);
+        self.spawn_blocking_write(move || {
+            let actor = core
+                .store
+                .update_current(|s| local_actor_named(s, &name))
+                .map_err(|_| {
+                    RpcError::new(
+                        ErrorKind::StoreFailed,
+                        "The current sender identity could not be read safely.",
+                    )
+                })?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorKind::NotFound,
+                        "No current local sender has that name.",
+                    )
+                })?;
+            if expected.as_deref().is_some_and(|id| id != actor.as_str()) {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    "The name no longer names the expected local sender identity.",
+                ));
+            }
+            Ok(actor)
+        })
+        .await
+        .map_err(|_| {
+            RpcError::new(
+                ErrorKind::Internal,
+                "Local sender recovery preflight did not complete.",
+            )
+        })?
+    }
+
     pub(crate) async fn sender_proof_status(
         &self,
         request: SenderProofStatusParams,
     ) -> Result<SenderProofStatus, RpcError> {
+        let local_agent_id = self
+            .preflight_sender_recovery_actor(&request.name, None)
+            .await?;
         let gate = self.gate_locks.get(&request.name);
         let gate_guard = gate.lock_owned().await;
         let core = self
@@ -110,21 +157,8 @@ impl Core {
                     "Sender recovery storage is unavailable.",
                 )
             })?;
-            let local_agent_id = core
-                .store
-                .update_current(|s| local_actor_named(s, &request.name))
-                .map_err(|_| {
-                    RpcError::new(
-                        ErrorKind::StoreFailed,
-                        "The current sender identity could not be read safely.",
-                    )
-                })?
-                .ok_or_else(|| {
-                    RpcError::new(
-                        ErrorKind::NotFound,
-                        "No current local sender has that name.",
-                    )
-                })?;
+            // Recheck after the Gate wait and before creating any actor file.
+            core.check_sender_recovery_identity(&request.name, &local_agent_id)?;
             let states = SenderStates::new(private);
             let actor = states.lock(&local_agent_id).map_err(recovery_error)?;
             core.check_sender_recovery_identity(&request.name, &local_agent_id)?;
@@ -160,6 +194,10 @@ impl Core {
         .map_err(|_| {
             RpcError::invalid_params("An exact pending enrollment request id is required.")
         })?;
+        super::local_id(&request.expected_local_agent_id)
+            .map_err(|_| RpcError::invalid_params("The exact local sender identity is invalid."))?;
+        self.preflight_sender_recovery_actor(&request.name, Some(&request.expected_local_agent_id))
+            .await?;
         let gate = self.gate_locks.get(&request.name);
         let gate_guard = gate.lock_owned().await;
         let core = self
@@ -175,6 +213,7 @@ impl Core {
                     "Sender recovery storage is unavailable.",
                 )
             })?;
+            core.check_sender_recovery_identity(&request.name, &request.expected_local_agent_id)?;
             let states = SenderStates::new(private);
             let actor = states
                 .lock(&request.expected_local_agent_id)
@@ -278,5 +317,145 @@ mod tests {
         assert!(!private.join("op-sender-keys").exists());
         core.request_shutdown();
         assert!(core.blocking_writes_stopped().await);
+    }
+
+    fn recovery_fixture(name: &str, actor: &str) -> (tempfile::TempDir, std::sync::Arc<Core>) {
+        use crate::relay::daemon::{lifecycle_probe, Plugins};
+        use crate::relay::store::Registration;
+        use crate::relay::workspace::Secret;
+        let home = tempfile::tempdir().unwrap();
+        let (core, _signals) = lifecycle_probe::core(home.path(), Plugins::default());
+        let row: Registration = serde_json::from_value(serde_json::json!({
+            "name":name,"agentID":actor,"target":{"kind":"codex","id":"recovery-preflight-session"},
+            "baseURL":"http://127.0.0.1:9","registeredAt":"2026-12-03T00:00:00Z"
+        }))
+        .unwrap();
+        core.store
+            .update_current(|s| s.add(row, Secret::new("at_public_recovery_fixture")))
+            .unwrap();
+        (home, core)
+    }
+
+    #[tokio::test]
+    async fn rejected_recovery_names_and_actor_mismatches_allocate_no_gate_or_actor_locks() {
+        let (_home, core) = recovery_fixture("known-sender", "known-local-actor");
+        let before = core.gate_locks.entry_count();
+        for index in 0..16 {
+            let name = format!("unknown-recovery-{index}");
+            assert_eq!(
+                core.sender_proof_status(SenderProofStatusParams { name: name.clone() })
+                    .await
+                    .unwrap_err()
+                    .data
+                    .kind,
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                core.sender_proof_abandon_pending(SenderProofAbandonParams {
+                    name,
+                    expected_local_agent_id: "known-local-actor".into(),
+                    expected_enrollment_request_id: "fixture-pending".into(),
+                })
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+                ErrorKind::NotFound
+            );
+        }
+        let mismatch = core
+            .sender_proof_abandon_pending(SenderProofAbandonParams {
+                name: "known-sender".into(),
+                expected_local_agent_id: "different-local-actor".into(),
+                expected_enrollment_request_id: "fixture-pending".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.data.kind, ErrorKind::Conflict);
+        assert_eq!(core.gate_locks.entry_count(), before);
+        let store_path = core.store.path();
+        let states_dir = store_path.parent().unwrap().join("op-sender-state");
+        assert!(
+            !states_dir.exists(),
+            "rejected names/actors do not create any OP lock namespace"
+        );
+        let status = core
+            .sender_proof_status(SenderProofStatusParams {
+                name: "known-sender".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(status.local_agent_id, "known-local-actor");
+        assert!(status.pending.is_none());
+        assert_eq!(core.gate_locks.entry_count(), before + 1);
+        assert!(!states_dir.join("different-local-actor.lock").exists());
+        core.request_shutdown();
+        assert!(core.blocking_writes_stopped().await);
+    }
+
+    #[tokio::test]
+    async fn recovery_rechecks_identity_after_the_gate_wait_before_creating_an_actor_lock() {
+        for abandoning in [false, true] {
+            let (_home, core) = recovery_fixture("race-sender", "race-original");
+            let gate = core.gate_locks.get("race-sender");
+            let held = gate.clone().lock_owned().await;
+            let references = std::sync::Arc::strong_count(&gate);
+            let running = core.clone();
+            let task = tokio::spawn(async move {
+                if abandoning {
+                    running
+                        .sender_proof_abandon_pending(SenderProofAbandonParams {
+                            name: "race-sender".into(),
+                            expected_local_agent_id: "race-original".into(),
+                            expected_enrollment_request_id: "fixture-pending".into(),
+                        })
+                        .await
+                        .map(|_| ())
+                } else {
+                    running
+                        .sender_proof_status(SenderProofStatusParams {
+                            name: "race-sender".into(),
+                        })
+                        .await
+                        .map(|_| ())
+                }
+            });
+            let reached = crate::relay::daemon::lifecycle_probe::within(
+                std::time::Duration::from_secs(5),
+                async {
+                    while std::sync::Arc::strong_count(&gate) <= references {
+                        tokio::task::yield_now().await;
+                    }
+                },
+            )
+            .await
+            .is_ok();
+            let other =
+                crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+            other
+                .update_current(|s| s.registrations[0].agent_id = "race-replacement".into())
+                .unwrap();
+            drop(held); // cleanup before asserting any witness
+            let ended = crate::relay::daemon::lifecycle_probe::within(
+                std::time::Duration::from_secs(5),
+                task,
+            )
+            .await;
+            let store_path = core.store.path();
+            let states = store_path.parent().unwrap().join("op-sender-state");
+            let no_actor_file = !states.join("race-original.lock").exists()
+                && !states.join("race-replacement.lock").exists();
+            core.request_shutdown();
+            assert!(core.blocking_writes_stopped().await);
+            assert!(
+                reached,
+                "actual preflight completed before the held Gate wait"
+            );
+            assert!(matches!(ended, Ok(Ok(Err(error))) if error.data.kind == ErrorKind::Conflict));
+            assert!(
+                no_actor_file,
+                "the fresh post-wait mismatch precedes actor-file creation"
+            );
+        }
     }
 }

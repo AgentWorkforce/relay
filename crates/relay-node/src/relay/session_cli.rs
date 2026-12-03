@@ -547,8 +547,9 @@ pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Resul
     run_with_idempotency_key(socket, command, body, None)
 }
 
-/// The explicit caller key belongs only to `Send`. Keeping it separate from
-/// generated hints preserves their existing keyless behavior: no key is minted.
+/// The explicit caller key belongs only to `Send`. Generated commands remain
+/// keyless for ordinary sends; their conditional protected-mode guidance tells
+/// the caller to choose one stable key and reuse it. No key is minted here.
 pub(crate) fn run_with_idempotency_key(
     socket: &Path,
     command: &SessionCommand,
