@@ -934,6 +934,37 @@ async fn run_with_replies(
     );
     let mut refresher = Some(tokio::spawn(refresh::run(core.clone())));
     core.sync_agents().await;
+    // sync_agents may have awaited an in-flight reconciliation while a
+    // retained stop arrived. Only the pump and refresher exist at this point;
+    // own their settlement instead of starting later services after the stop.
+    if core.stopping() {
+        if let Some(account) = &core.plugins.account {
+            account.shutdown().await;
+        }
+        let mut delivery = None;
+        let mut replies = None;
+        let settlement =
+            background_settlement(&core, &mut delivery, &mut replies, &mut refresher, async {})
+                .await;
+        let settled = matches!(settlement, Ok(true));
+        if !settled {
+            core.hub.activity(
+                Level::Warning,
+                "Stopped before background work settled; state must not be reused yet.",
+            );
+        }
+        // A missed deadline is not cancellation of a blocking refresh pass.
+        if let Some(task) = refresher.take() {
+            let _ = task.await;
+        }
+        pump.abort();
+        let _ = pump.await;
+        core.stop().await;
+        if !settled {
+            anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
+        }
+        return Ok(());
+    }
     let mut delivery = Some(tokio::spawn(core.clone().delivery_loop()));
     let mut replies = background_replies.then(|| tokio::spawn(core.clone().reply_loop()));
     let signal_watch = tokio::spawn(stop_on_signals(core.clone(), stop_signals));
@@ -974,22 +1005,22 @@ async fn run_with_replies(
     // Work in progress settles before the core stops: an injection is
     // recorded and acknowledged (or a restart would inject it again), a
     // registration is saved or removed, and an answer claimed is sent.
-    let settlement = tokio::time::timeout(
-        Duration::from_secs(10),
-        settle_background(
-            &mut delivery,
-            &mut replies,
-            &mut refresher,
-            core.deliveries_stopped(),
-        ),
+    let settlement = background_settlement(
+        &core,
+        &mut delivery,
+        &mut replies,
+        &mut refresher,
+        core.deliveries_stopped(),
     )
     .await;
     let fully_settled = matches!(settlement, Ok(true));
-    if settlement.is_err() {
+    if !fully_settled {
         core.hub.activity(
             Level::Warning,
             "Stopped before background work settled; state must not be reused yet.",
         );
+    }
+    if settlement.is_err() {
         // The deadline is a failed grace period, not cancellation proof.
         // Delivery pumps have their own completion fence. Stop/join their
         // supervisor wrappers, retaining the failed-shutdown result below.
@@ -1039,13 +1070,41 @@ async fn run_with_replies(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) mod settlement_probe;
+
+/// Construct the real grace deadline once. The test probe records this exact
+/// deadline, not a guessed number of scheduler yields before timer creation.
+async fn background_settlement(
+    core: &Core,
+    delivery: &mut Option<tokio::task::JoinHandle<()>>,
+    replies: &mut Option<tokio::task::JoinHandle<()>>,
+    refresher: &mut Option<
+        tokio::task::JoinHandle<std::result::Result<(), tokio::task::JoinError>>,
+    >,
+    pumps: impl std::future::Future<Output = ()>,
+) -> std::result::Result<bool, tokio::time::error::Elapsed> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let settlement = tokio::time::timeout_at(
+        deadline,
+        settle_background(delivery, replies, refresher, pumps),
+    );
+    #[cfg(test)]
+    settlement_probe::armed(&core.store.path(), deadline);
+    #[cfg(not(test))]
+    let _ = core;
+    settlement.await
+}
+
 /// A failed worker must not take the remaining workers' grace period away.
 /// Borrowed handles survive an observation timeout so callers can still join
 /// the actual work instead of mistaking a dropped future for cancellation.
 async fn settle_background(
     delivery: &mut Option<tokio::task::JoinHandle<()>>,
     replies: &mut Option<tokio::task::JoinHandle<()>>,
-    refresher: &mut Option<tokio::task::JoinHandle<()>>,
+    refresher: &mut Option<
+        tokio::task::JoinHandle<std::result::Result<(), tokio::task::JoinError>>,
+    >,
     pumps: impl std::future::Future<Output = ()>,
 ) -> bool {
     let mut joined = true;
@@ -1054,11 +1113,15 @@ async fn settle_background(
         *delivery = None;
     }
     pumps.await;
-    for task in [replies, refresher] {
-        if let Some(handle) = task.as_mut() {
-            joined &= handle.await.is_ok();
-            *task = None;
-        }
+    if let Some(handle) = replies.as_mut() {
+        joined &= handle.await.is_ok();
+        *replies = None;
+    }
+    if let Some(handle) = refresher.as_mut() {
+        // Both a panic in the async wrapper and the actual blocking pass are
+        // failed settlement; neither may be converted into a healthy exit.
+        joined &= matches!(handle.await, Ok(Ok(())));
+        *refresher = None;
     }
     joined
 }
@@ -1868,7 +1931,7 @@ mod background_grace_tests {
             held.await.unwrap();
             wrote.store(true, Ordering::SeqCst);
         }));
-        let mut refresher = Some(tokio::spawn(async {}));
+        let mut refresher = Some(tokio::spawn(async { Ok(()) }));
         let drain_witness = pumped.clone();
         let result = {
             let settling =
@@ -1911,7 +1974,7 @@ mod background_grace_tests {
 
         let mut delivery = Some(tokio::spawn(async {}));
         let mut replies = Some(tokio::spawn(async {}));
-        let mut refresher = Some(tokio::spawn(async {}));
+        let mut refresher = Some(tokio::spawn(async { Ok(()) }));
         assert!(
             settle_background(&mut delivery, &mut replies, &mut refresher, async {}).await,
             "healthy completed workers retain success"

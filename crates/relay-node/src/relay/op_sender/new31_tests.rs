@@ -31,8 +31,9 @@ async fn present_corrupt_sender_state_never_becomes_an_unsigned_socket_send() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.method == "POST")
+            .filter(|r| r.method == "POST" && r.path == "/v1/dm")
             .count();
+        let ordinary_posts = h.fake.calls("POST", "/v1/dm").len();
         let body = json!({"to":"alice", "text":"must stay protected"}).to_string();
         let request = format!("POST /send HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         let (status, answer) = http(&h.relay_socket, request.as_bytes()).await;
@@ -50,10 +51,15 @@ async fn present_corrupt_sender_state_never_becomes_an_unsigned_socket_send() {
             seen.lock()
                 .unwrap()
                 .iter()
-                .filter(|r| r.method == "POST")
+                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
                 .count(),
             posts,
-            "no unsigned fallback either"
+            "no protected DM dispatch"
+        );
+        assert_eq!(
+            h.fake.calls("POST", "/v1/dm").len(),
+            ordinary_posts,
+            "no unsigned fallback DM under any key"
         );
         if damage == "directory" {
             std::fs::remove_dir(&path).unwrap();

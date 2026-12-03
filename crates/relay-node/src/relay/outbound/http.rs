@@ -25,7 +25,11 @@ use super::{
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-pub(super) async fn connection(outbound: Arc<Outbound>, mut stream: CoreStream) {
+pub(super) async fn connection(
+    outbound: Arc<Outbound>,
+    mut stream: CoreStream,
+    mut socket_stopping: tokio::sync::watch::Receiver<bool>,
+) {
     let request = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
         Err(_) | Ok(Ok(None)) => return,
         Ok(Err(error)) if error.code == "closed" => return,
@@ -48,6 +52,19 @@ pub(super) async fn connection(outbound: Arc<Outbound>, mut stream: CoreStream) 
         write_error(&mut stream, &OutboundError::not_a_session()).await;
         return;
     };
+    if request.method == "GET" && request.path == super::mobile_handoff::WATCH {
+        // Only this read-only doorbell is cancellable. Include its entire
+        // identity/listener/READY/ring I/O future so a blocked write also ends.
+        // Admitted sends and other request effects retain their normal drain.
+        let mut core_stopping = outbound.core.shutdown_requested();
+        tokio::select! {
+            biased;
+            _ = core_stopping.wait_for(|stopping| *stopping) => {},
+            _ = socket_stopping.wait_for(|stopping| *stopping) => {},
+            _ = outbound.handle_connection(pid, peer.uid, &request, &mut stream) => {},
+        }
+        return;
+    }
     let Some(response) = outbound
         .handle_connection(pid, peer.uid, &request, &mut stream)
         .await

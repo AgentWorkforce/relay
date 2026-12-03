@@ -2658,17 +2658,22 @@ impl Core {
             }
         }
         let pending: Vec<Reply> = self.store.read(|s| {
+            // Index once: possibly-sent retained attempts never grant an
+            // automatic send right, even when many claimed rows are owed.
+            let known_unsent: std::collections::HashSet<_> = s
+                .automatic_reply_attempts
+                .iter()
+                .flatten()
+                .filter(|attempt| !attempt.may_have_sent)
+                .map(|attempt| (attempt.agent_id.as_str(), attempt.message_id.as_str()))
+                .collect();
             s.replies
                 .iter()
                 .flatten()
                 .filter(|r| {
                     !releasing.contains(&(r.agent_id.clone(), r.message_id.clone()))
                         && (r.claimed != Some(true)
-                            || s.automatic_reply_attempts.iter().flatten().any(|a| {
-                                a.agent_id == r.agent_id
-                                    && a.message_id == r.message_id
-                                    && !a.may_have_sent
-                            }))
+                            || known_unsent.contains(&(r.agent_id.as_str(), r.message_id.as_str())))
                 })
                 .cloned()
                 .collect()

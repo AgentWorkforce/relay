@@ -115,7 +115,16 @@ reach the same daemon. One transport serves every case.
 - **Shutdown.** SIGTERM, SIGINT, `daemon.shutdown`, or stdin closing (with
   `--exit-on-stdin-eof`). The daemon publishes the `shutdown` event to every
   greeted client, stops push channels, closes connections, and removes its
-  socket only if the inode is still its own.
+  socket only if the inode is still its own. Read-only mobile watches observe
+  the stop request; admitted calls retain their saved-work completion path.
+  The ten-second background grace is an observation bound, not a total shutdown
+  deadline. A missed grace makes shutdown fail and emits a warning. A running
+  blocking refresh callback is still awaited, with the instance lock retained,
+  so it cannot write after a replacement daemon takes ownership. A callback
+  that never returns therefore prevents orderly exit; a timeout does not cancel
+  it or authorize directory reuse. Callback implementations must return on
+  their own. Cooperative callback cancellation or process isolation would need
+  a separate plugin contract.
 - **Upgrades.** A client that finds a daemon on another bridge version may
   call `daemon.shutdown` without a handshake; whatever hosts the core starts
   the new binary.

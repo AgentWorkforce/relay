@@ -260,6 +260,7 @@ async fn a_plain_403_after_ambiguity_queries_the_original_and_never_invents_fres
         1,
         "original acceptance preceded all retries"
     );
+    let register_attempts_before = requests(&seen, "/v1/register", None).len();
     model.state.lock().unwrap().forbid.insert(key.into());
     let outcomes_before = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
     assert_eq!(
@@ -313,9 +314,9 @@ async fn a_plain_403_after_ambiguity_queries_the_original_and_never_invents_fres
     );
     assert!(!model.state.lock().unwrap().accepted.contains_key(fresh_key));
     assert_eq!(
-        model.state.lock().unwrap().registers,
-        0,
-        "plain403 never renews a bearer"
+        requests(&seen, "/v1/register", None).len(),
+        register_attempts_before,
+        "plain403 never attempts registration, including refused attempts"
     );
     h.stop().await;
 }

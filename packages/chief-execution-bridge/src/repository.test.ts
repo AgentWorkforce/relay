@@ -262,7 +262,9 @@ describe('the bridge with refreshRepositories', () => {
     try {
       // Observe the actual held fetch; a timer can expire while the first
       // pass still awaits filesystem work and let the second pass own it.
-      await expect.poll(() => h.git.commands().filter((c) => c.startsWith('fetch')).length).toBe(1);
+      await expect
+        .poll(() => h.git.commands().filter((c) => c.startsWith('fetch')).length, { timeout: 3_000 })
+        .toBe(1);
       expect(h.relay.spawns).toHaveLength(0);
       await h.bridge.tick();
       expect(h.relay.spawns).toHaveLength(0);

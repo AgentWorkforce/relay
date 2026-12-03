@@ -297,7 +297,14 @@ impl Core {
             let owes = self
                 .store
                 .read(|store| store.owes_automatic_reply(&registration.agent_id));
-            if owes {
+            if owes
+                && self
+                    .store
+                    .update_current(|store| store.owes_automatic_reply(&registration.agent_id))
+                    .unwrap_or(true)
+            {
+                // An earlier candidate's queue await may have outlived this
+                // cached owed result. Failed adoption still keeps the leader.
                 continue;
             }
             if self

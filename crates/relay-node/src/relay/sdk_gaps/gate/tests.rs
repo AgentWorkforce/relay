@@ -433,3 +433,111 @@ async fn a_refresh_sends_the_agent_token_and_reads_the_new_one() {
     ));
     server.join().unwrap();
 }
+
+#[tokio::test]
+async fn renewal_budget_counts_failed_transport_attempts_but_not_local_rejections() {
+    let device = Secret::new(DEVICE_TOKEN);
+    let mut attempted = false;
+    assert!(gate_register_counted(
+        "http://127.0.0.1:1",
+        &device,
+        "builder",
+        "short",
+        &mut attempted
+    )
+    .await
+    .is_err());
+    assert!(!attempted, "bad recovery is rejected before HTTP");
+    assert!(gate_register_counted(
+        "https://example.invalid/with-path",
+        &device,
+        "builder",
+        RECOVERY,
+        &mut attempted
+    )
+    .await
+    .is_err());
+    assert!(!attempted, "bad origin is rejected before HTTP");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bad_header_origin = format!("http://{}", listener.local_addr().unwrap());
+    let invalid_bearer = Secret::new(format!(
+        "{DEVICE_TOKEN}{}{}Injected: value",
+        char::from(13),
+        char::from(10)
+    ));
+    assert!(gate_register_counted(
+        &bad_header_origin,
+        &invalid_bearer,
+        "builder",
+        RECOVERY,
+        &mut attempted
+    )
+    .await
+    .is_err());
+    assert!(
+        !attempted,
+        "a retained invalid Authorization header is rejected before transport"
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    drop(listener);
+    let mut connection_attempted = false;
+    assert!(gate_register_counted(
+        &bad_header_origin,
+        &device,
+        "builder",
+        RECOVERY,
+        &mut connection_attempted
+    )
+    .await
+    .is_err());
+    assert!(
+        connection_attempted,
+        "a failed connection is still a transport attempt"
+    );
+    let (url, server) = gate(
+        "503 Service Unavailable",
+        &[("Retry-After", "1".into())],
+        &error_body(GATE_UNAVAILABLE),
+    );
+    assert!(
+        gate_register_counted(&url, &device, "builder", RECOVERY, &mut attempted)
+            .await
+            .is_err()
+    );
+    assert!(server.join().unwrap().starts_with("POST /v1/register "));
+    assert!(attempted, "a failed actual register spends the budget");
+    // A separate session identity owns a different budget.
+    let mut other_attempted = false;
+    let (url, server) = gate("201 Created", &[], &registration_body());
+    assert!(gate_register_counted(
+        &url,
+        &device,
+        "older-identity",
+        RECOVERY,
+        &mut other_attempted
+    )
+    .await
+    .is_ok());
+    assert!(server.join().unwrap().starts_with("POST /v1/register "));
+    assert!(other_attempted);
+    assert!(attempted, "another identity never clears the sender budget");
+    let mut refresh_attempted = false;
+    let (url, server) = gate(
+        "503 Service Unavailable",
+        &[],
+        &error_body(GATE_UNAVAILABLE),
+    );
+    assert!(
+        gate_refresh_counted(&url, &Secret::new(AGENT_TOKEN), &mut refresh_attempted)
+            .await
+            .is_err()
+    );
+    assert!(server
+        .join()
+        .unwrap()
+        .starts_with("POST /v1/token/refresh "));
+    assert!(refresh_attempted);
+}

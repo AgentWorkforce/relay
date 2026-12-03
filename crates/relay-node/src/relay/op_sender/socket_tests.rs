@@ -197,6 +197,22 @@ async fn opted_in_with_reply_driver(
     Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
     support::op_sender_tls::Fake,
 ) {
+    opted_in_with_reply_driver_retry_after(gate, responder, automatic, manual_replies, None).await
+}
+
+async fn opted_in_with_reply_driver_retry_after(
+    gate: bool,
+    responder: support::op_sender_tls::Responder,
+    automatic: Option<(&str, &str)>,
+    manual_replies: bool,
+    retry_after: Option<u64>,
+) -> (
+    Harness,
+    String,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    support::op_sender_tls::Fake,
+) {
     use agent_relay_node::relay::op_sender::{self, http, KeyStore, Operation, SenderStates};
     use support::op_sender_tls as tls;
     // Like Relaycast, the fake lists this agent's private 1:1 conversation
@@ -255,7 +271,10 @@ async fn opted_in_with_reply_driver(
         }]))
     });
     // The fake's CA is trusted for its own origin only, while it runs.
-    let fake = tls::start(responder);
+    let fake = match retry_after {
+        Some(seconds) => tls::start_with_retry_after(responder, seconds),
+        None => tls::start(responder),
+    };
     let (engine, seen) = (fake.url.clone(), fake.seen.clone());
     let h = if manual_replies {
         Harness::start_inner_using(
@@ -7676,3 +7695,185 @@ mod outbound_drain_regressions;
 
 #[path = "requester_cancellation_tests.rs"]
 mod requester_cancellation_regressions;
+
+#[tokio::test]
+async fn a_failed_sender_register_spends_the_budget_even_when_another_identity_restores_privacy() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use support::op_sender_tls as tls;
+    let model = Arc::new(tls::GateModel::default());
+    model.state.lock().unwrap().valid.insert("at_enroll".into());
+    let active = Arc::new(AtomicBool::new(false));
+    let healthy = Arc::new(AtomicBool::new(false));
+    let sender_attempts = Arc::new(AtomicUsize::new(0));
+    let other_attempts = Arc::new(AtomicUsize::new(0));
+    let failed_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+    let reached_later_binding = Arc::new(AtomicBool::new(false));
+    let m = model.clone();
+    let (a, ok, sender, other, when, binding) = (
+        active.clone(),
+        healthy.clone(),
+        sender_attempts.clone(),
+        other_attempts.clone(),
+        failed_at.clone(),
+        reached_later_binding.clone(),
+    );
+    let responder = Box::new(move |r: &tls::Seen| {
+        if !a.load(Ordering::SeqCst) {
+            return m.answer(r);
+        }
+        let bearer = r.header("Authorization").unwrap_or_default();
+        if r.method == "POST" && r.path == "/v1/register" {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            if body["name"] == "codex-api" {
+                let n = sender.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    *when.lock().unwrap() = Some(std::time::Instant::now());
+                    return tls::fail(503, "relaygate_unavailable");
+                }
+            } else if body["name"] == "older-identity" {
+                other.fetch_add(1, Ordering::SeqCst);
+                // Exceed both Retry-After:1 and Core's real minimum spacing.
+                std::thread::sleep(Duration::from_millis(1_200));
+                m.state.lock().unwrap().valid.insert("rg_older_new".into());
+                return tls::ok(
+                    json!({"token":"rg_older_new", "expires_at":"2099-01-01T00:00:00Z", "gid":4202,
+                    "agent_id":"older-actor", "user_id":"user_fake"}),
+                );
+            }
+        }
+        if r.path == "/v1/agent" {
+            if bearer == "Bearer rg_older_new" {
+                return tls::ok(json!({"id":"older-actor"}));
+            }
+            if bearer == "Bearer rg_older_old"
+                || (!ok.load(Ordering::SeqCst) && bearer == "Bearer rg_sender_budget")
+            {
+                return tls::fail(401, "relaygate_unauthenticated");
+            }
+        }
+        if r.path == "/v1/dm/conversations" && bearer == "Bearer rg_older_new" {
+            return tls::ok(
+                json!([{"id":format!("dm_{PRIVATE_PAIR}"),"type":"1:1", "participants":[
+                    {"agent_id":"older-actor","agent_name":"older-identity"},
+                    {"agent_id":ALICE_ID,"agent_name":"alice"}
+                ]}]),
+            );
+        }
+        if r.path == "/v1/agent/sender-incarnation/enroll"
+            && bearer == "Bearer rg_sender_budget"
+            && !ok.load(Ordering::SeqCst)
+        {
+            assert!(when.lock().unwrap().unwrap().elapsed() >= Duration::from_secs(1));
+            binding.store(true, Ordering::SeqCst);
+            return tls::fail(401, "relaygate_unauthenticated");
+        }
+        m.answer(r)
+    });
+    let (h, agent, _, seen, _fake) =
+        opted_in_with_reply_driver_retry_after(true, responder, None, true, Some(1)).await;
+    {
+        let mut g = model.state.lock().unwrap();
+        g.agent_id = agent.clone();
+        g.valid.insert(gate_token_of(&h));
+    }
+    socket_send(&h, json!({"to":"alice","text":"warm"}), "warm-budget")
+        .await
+        .unwrap();
+    let setup_completed = {
+        let lock = h.core.gate_locks.get("codex-api");
+        let _held = lock.lock().await;
+        let before = requests(&seen, "/v1/register", None).len();
+        let mut attempted = false;
+        assert_eq!(
+            h.core
+                .renew_gate_locked_counted("codex-api", None, &mut attempted)
+                .await,
+            crate::relay::agents::Renewal::NotRenewed
+        );
+        assert!(!attempted, "not-due preflight spends no sender budget");
+        assert_eq!(requests(&seen, "/v1/register", None).len(), before);
+        let superseded = crate::relay::workspace::Secret::new("rg_superseded_fixture");
+        assert_eq!(
+            h.core
+                .renew_gate_locked_counted("codex-api", Some(&superseded), &mut attempted)
+                .await,
+            crate::relay::agents::Renewal::Renewed
+        );
+        assert!(!attempted, "adopting the already-current token is not HTTP");
+        assert_eq!(requests(&seen, "/v1/register", None).len(), before);
+        let current = crate::relay::workspace::Secret::new(gate_token_of(&h));
+        assert_eq!(
+            h.core
+                .renew_gate_locked_counted("codex-api", Some(&current), &mut attempted)
+                .await,
+            crate::relay::agents::Renewal::Renewed
+        );
+        assert!(
+            attempted,
+            "the still-unspent budget permits an actual register"
+        );
+        assert_eq!(requests(&seen, "/v1/register", None).len(), before + 1);
+        tokio::time::Instant::now()
+    };
+    h.core
+        .store
+        .update(|s| {
+            let mut older = s
+                .registrations
+                .iter()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .clone();
+            older.name = "older-identity".into();
+            older.agent_id = "older-actor".into();
+            older.alias = None;
+            older.retired_aliases = None;
+            s.registrations.push(older);
+            s.tokens.insert(
+                "older-identity".into(),
+                crate::relay::workspace::Secret::new("rg_older_old"),
+            );
+            record_private_dm_route(s, &agent, "9824");
+        })
+        .unwrap();
+    seed_unclaimed(&h, &agent, "9824");
+    model
+        .state
+        .lock()
+        .unwrap()
+        .valid
+        .insert("rg_older_old".into());
+    swap_in_unbound_token(&h, &model, "rg_sender_budget");
+    // The setup's actual register left Core's real one-second renewal
+    // spacing in place. Start the causal journey only after it has elapsed;
+    // never clear the production guard to manufacture the first 503.
+    tokio::time::sleep_until(setup_completed + Duration::from_millis(1_100)).await;
+    active.store(true, Ordering::SeqCst);
+    let body = json!({"to":"alice","text":"one sender attempt", "reply_to":"9824"});
+    let refused = socket_send(&h, body.clone(), "failed-renewal-budget").await;
+    assert!(refused.is_err());
+    assert!(
+        reached_later_binding.load(Ordering::SeqCst),
+        "private proof from the renewed other identity reaches binding401"
+    );
+    assert_eq!(
+        sender_attempts.load(Ordering::SeqCst),
+        1,
+        "failed sender HTTP still consumes this send's budget"
+    );
+    assert_eq!(
+        other_attempts.load(Ordering::SeqCst),
+        1,
+        "another identity may renew independently"
+    );
+    assert!(requests(&seen, "/v1/messages/9824/replies", None).is_empty());
+    // A later independently admitted caller has a fresh budget and succeeds.
+    healthy.store(true, Ordering::SeqCst);
+    model.state.lock().unwrap().valid.remove("rg_sender_budget");
+    let sent = socket_send(&h, body, "later-renewal-budget").await.unwrap();
+    assert!(sent["message_id"].is_string());
+    assert_eq!(sender_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(other_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(requests(&seen, "/v1/messages/9824/replies", None).len(), 1);
+    h.stop().await;
+}

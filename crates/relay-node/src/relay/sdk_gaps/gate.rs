@@ -169,6 +169,17 @@ pub async fn gate_register(
     name: &str,
     recovery: &str,
 ) -> Result<GateRegistration, GateError> {
+    let mut attempted = false;
+    gate_register_counted(gate_url, device_token, name, recovery, &mut attempted).await
+}
+
+pub(crate) async fn gate_register_counted(
+    gate_url: &str,
+    device_token: &Secret,
+    name: &str,
+    recovery: &str,
+    attempted: &mut bool,
+) -> Result<GateRegistration, GateError> {
     if !RECOVERY_CHARS.contains(&recovery.chars().count()) {
         return Err(GateError::Invalid(
             "A relaygate recovery proof must be 16 to 512 characters.",
@@ -177,13 +188,14 @@ pub async fn gate_register(
     let body = json!({"name": name, "recovery": recovery});
     // The recovery proof is a secret too: it is never logged.
     let logged = json!({"name": name, "recovery": "[redacted]"});
-    let data = call(
+    let data = call_counted(
         reqwest::Method::POST,
         gate_url,
         "/v1/register",
         device_token,
         Some(body),
         logged,
+        Some(attempted),
     )
     .await?;
     registration_of(&data)
@@ -224,13 +236,23 @@ pub struct GateRefresh {
 /// `POST {gate}/v1/token/refresh` with an agent's current `rg_` token:
 /// relaygate issues a new token for the same agent and revokes this one.
 pub async fn gate_refresh(gate_url: &str, token: &Secret) -> Result<GateRefresh, GateError> {
-    let data = call(
+    let mut attempted = false;
+    gate_refresh_counted(gate_url, token, &mut attempted).await
+}
+
+pub(crate) async fn gate_refresh_counted(
+    gate_url: &str,
+    token: &Secret,
+    attempted: &mut bool,
+) -> Result<GateRefresh, GateError> {
+    let data = call_counted(
         reqwest::Method::POST,
         gate_url,
         "/v1/token/refresh",
         token,
         None,
         Value::Null,
+        Some(attempted),
     )
     .await?;
     let invalid = |what: &str| GateError::Other(Box::new(RelayError::InvalidResponse(what.into())));
@@ -303,6 +325,18 @@ async fn call(
     body: Option<Value>,
     logged: Value,
 ) -> Result<Value, GateError> {
+    call_counted(method, gate_url, path, credential, body, logged, None).await
+}
+
+async fn call_counted(
+    method: reqwest::Method,
+    gate_url: &str,
+    path: &str,
+    credential: &Secret,
+    body: Option<Value>,
+    logged: Value,
+    mut attempted: Option<&mut bool>,
+) -> Result<Value, GateError> {
     let gate = validated_base_url(gate_url).ok_or(GateError::Invalid(
         "The relaygate URL must be a bare https origin.",
     ))?;
@@ -323,7 +357,14 @@ async fn call(
             if let Some(body) = &body {
                 request = request.json(body);
             }
-            let response = request.send().await?;
+            // Spend the caller's budget immediately before the transport attempt,
+            // after local validation/transport construction. RequestBuilder may
+            // retain invalid header/body errors: build before spending it.
+            let request = request.build()?;
+            if let Some(attempted) = attempted.as_deref_mut() {
+                *attempted = true;
+            }
+            let response = transport.execute(request).await?;
             let status = response.status().as_u16();
             let header = |name: &str| {
                 response

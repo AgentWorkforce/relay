@@ -4898,6 +4898,16 @@ fn new18_deciding_success_adopts_volatile_changes_but_failed_save_rolls_them_bac
     // decision; migration itself is a real persistent change.
     handle.update_current(|_| ()).unwrap();
     let disk_before = fs::read(&dir.path).unwrap();
+    #[cfg(unix)]
+    let original_identity = {
+        use std::os::unix::fs::MetadataExt;
+        let held = fs::File::open(&dir.path).unwrap();
+        let identity = (
+            held.metadata().unwrap().dev(),
+            held.metadata().unwrap().ino(),
+        );
+        (held, identity)
+    };
     let called = std::sync::atomic::AtomicBool::new(false);
     handle
         .update_current(|s| {
@@ -4919,10 +4929,31 @@ fn new18_deciding_success_adopts_volatile_changes_but_failed_save_rolls_them_bac
         "volatile-only success does not rewrite persistent authority"
     );
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = fs::metadata(&dir.path).unwrap();
+        assert_eq!(
+            (after.dev(), after.ino()),
+            original_identity.1,
+            "volatile-only success makes no identical-byte atomic replacement"
+        );
+    }
+
     seed();
     handle
         .update(|s| s.registrations[0].title = "ordinary persistent save".into())
         .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let persisted = fs::metadata(&dir.path).unwrap();
+        assert_ne!(
+            (persisted.dev(), persisted.ino()),
+            original_identity.1,
+            "real persistent change proves the held-identity witness detects rename"
+        );
+    }
     handle.read(|s| {
         assert!(s.launch_gates.0.get(&owner.name) == Some(&gate));
         assert_eq!(s.automatic_reply_releases.0[0].attempt, attempt);
@@ -5227,7 +5258,6 @@ fn new18_duplicate_intents_stay_non_authorizing_through_legacy_dedup_and_known_r
     );
 }
 
-// UNEXECUTED Reviewer-B-authored additions for store/tests.rs; existing helpers.
 #[test]
 fn cr19_known_group_route_never_consumes_or_reserves_a_plain_private_dm() {
     let owner = fresh("cr19-group");
@@ -5397,4 +5427,167 @@ fn cr19_duplicate_reply_first_match_is_independent_of_merge_shortcut() {
             }
         }
     }
+}
+
+// Successful quarantine restores fresh authority only for its owning handle.
+#[test]
+fn cr4_successful_own_quarantine_clears_a_prior_missing_block_only_for_that_handle() {
+    for deciding in [false, true] {
+        let dir = Dir::new();
+        let owner = fresh("cr4-old-owner");
+        let mut initial = Store::default();
+        initial.add(owner.clone(), token("at_old_fixture"));
+        dir.write(&initial);
+        let mut own = dir.file();
+        let mut other = dir.file();
+        assert!(own.load().1.is_none());
+        assert!(other.load().1.is_none());
+        let stale = StoreHandle::open(dir.path.clone(), PREFIX);
+        fs::remove_file(&dir.path).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(own.load().1, Some(StoreError::Unreadable { .. })));
+            assert!(own.blocked.is_some());
+            assert!(own
+                .observed_present
+                .load(std::sync::atomic::Ordering::Relaxed));
+            assert!(own.save(&initial).is_err());
+            assert!(
+                !dir.path.exists(),
+                "repeated missing never authorizes stale reconstruction"
+            );
+        }
+        assert!(other.load().1.is_some());
+        let broken = b"corrupt bytes after known-file disappearance";
+        fs::write(&dir.path, broken).unwrap();
+        let (mut empty, error) = own.load();
+        assert_eq!(empty, Store::default());
+        let aside = match error {
+            Some(StoreError::SetAside { aside }) => aside,
+            _ => panic!("own successful quarantine returns its explicit fresh store"),
+        };
+        assert_eq!(fs::read(&aside).unwrap(), broken);
+        assert!(!dir.path.exists());
+        assert!(own.blocked.is_none());
+        assert!(!own
+            .observed_present
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert!(
+            other.blocked.is_some(),
+            "other handle's old block was not reset"
+        );
+        assert!(other.save(&initial).is_err());
+        let mut other_called = false;
+        assert!(other
+            .save_deciding(&initial, |_| {
+                other_called = true;
+            })
+            .is_err());
+        assert!(!other_called);
+        let mut stale_called = false;
+        assert!(stale
+            .update_current(|_| {
+                stale_called = true;
+            })
+            .is_err());
+        assert!(!stale_called);
+        assert!(!dir.path.exists());
+
+        empty.cloud = Some(cloud());
+        if deciding {
+            own.save_deciding(&empty, |current| {
+                assert!(current.registrations.is_empty());
+                current.cloud = empty.cloud.clone();
+            })
+            .unwrap();
+        } else {
+            own.save(&empty).unwrap();
+        }
+        assert_eq!(dir.on_disk().cloud, Some(cloud()));
+        assert!(
+            dir.on_disk().registrations.is_empty(),
+            "old credential identity not revived"
+        );
+        assert!(own
+            .observed_present
+            .load(std::sync::atomic::Ordering::Relaxed));
+        fs::remove_file(&dir.path).unwrap();
+        assert!(own.load().1.is_some());
+        assert!(own.save(&empty).is_err());
+        let mut called = false;
+        assert!(own
+            .save_deciding(&empty, |_| {
+                called = true;
+            })
+            .is_err());
+        assert!(!called);
+        assert!(
+            !dir.path.exists(),
+            "new successful publication reinstates presence guard"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cr4_a_real_failed_quarantine_preserves_presence_baseline_and_write_block() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir().unwrap();
+    let c_dir = std::ffi::CString::new(home.path().as_os_str().as_bytes()).unwrap();
+    // Read-only filesystem capability query. The source+lock basenames fit;
+    // the quarantine suffix then exceeds the same real NAME_MAX bound.
+    let bound = unsafe { libc::pathconf(c_dir.as_ptr(), libc::_PC_NAME_MAX) };
+    assert!(
+        (64..=1024).contains(&bound),
+        "fixture needs a finite supported filename limit"
+    );
+    let name = "q".repeat(bound as usize - ".lock".len());
+    let path = home.path().join(&name);
+    let mut initial = Store::default();
+    let owner = fresh("cr4-known-owner");
+    initial.add(owner.clone(), token("at_old_fixture"));
+    fs::write(&path, initial.encode()).unwrap();
+    let mut file = StoreFile::new(path.clone(), PREFIX);
+    assert!(file.load().1.is_none());
+    fs::remove_file(&path).unwrap();
+    assert!(file.load().1.is_some());
+    assert!(file.blocked.is_some());
+    let broken = b"real corrupt file whose quarantine destination is over NAME_MAX";
+    fs::write(&path, broken).unwrap();
+    let (_, error) = file.load();
+    assert!(
+        matches!(error, Some(StoreError::Unreadable { .. })),
+        "actual rename failure is not successful SetAside"
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        broken,
+        "failed quarantine never removed corrupt original"
+    );
+    assert!(file.blocked.is_some());
+    assert!(file
+        .observed_present
+        .load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        file.baseline
+            .registrations
+            .iter()
+            .any(|r| r.agent_id == owner.agent_id),
+        "failed quarantine does not claim a fresh empty baseline"
+    );
+    assert!(file.save(&initial).is_err());
+    let mut called = false;
+    assert!(file
+        .save_deciding(&initial, |_| {
+            called = true;
+        })
+        .is_err());
+    assert!(!called);
+    assert_eq!(fs::read(&path).unwrap(), broken);
+    fs::remove_file(&path).unwrap();
+    assert!(file.load().1.is_some());
+    assert!(file.save(&initial).is_err());
+    assert!(
+        !path.exists(),
+        "failed-quarantine handle cannot reconstruct after repeated missing"
+    );
 }

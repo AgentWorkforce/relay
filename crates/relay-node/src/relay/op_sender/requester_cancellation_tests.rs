@@ -1,7 +1,6 @@
 //! Requester identity cancellation through actual owned HTTP and Core producer.
 use super::*;
-// UNEXECUTED Reviewer-B-authored test, intended INSIDE op_sender/socket_tests
-// (or a child `use super::*` module), reusing its owned scoped TLS fake.
+// Uses the owned scoped TLS fixture from the parent socket_tests module.
 // No daemon/provider is started. Exact false saved tuples are explicit fixture
 // phase setup; automatic-cancellation-tests separately use actual reserve().
 #[cfg(unix)]
@@ -16,6 +15,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         "raced-nonce",
         "raced-invocation",
         "raced-protected",
+        "raced-dispatch-witness",
     ] {
         let mode = Arc::new(AtomicUsize::new(match phase {
             "missing" => 2,
@@ -132,6 +132,11 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                             s.registrations[0].spawn.as_mut().unwrap().invocation_id =
                                 "inv-2".into()
                         }
+                        "raced-dispatch-witness" => {
+                            // Only dispatch knowledge changes while the actual
+                            // requester GET is pending; the owned tuple stays fixed.
+                            s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true;
+                        }
                         "raced-protected" => {
                             s.reply_claims = Some(vec![ReplyClaim {
                                 agent_id: "worker-owner".into(),
@@ -200,6 +205,19 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                     assert_eq!(kept.nonce, "newer-nonce");
                     assert_eq!(kept.text, "newer body");
                     assert_eq!(kept.request_key, "newer-key");
+                } else if phase == "raced-dispatch-witness" {
+                    let mut possibly_sent = attempt.clone();
+                    possibly_sent.may_have_sent = true;
+                    assert_eq!(kept, &possibly_sent, "only the dispatch witness changed");
+                    assert_eq!(s.replies.as_ref().unwrap()[0], row);
+                    assert!(
+                        s.reply_claims.is_none(),
+                        "no competing claim was introduced"
+                    );
+                    assert_eq!(
+                        s.registrations[0].spawn.as_ref().unwrap().invocation_id,
+                        "inv-1"
+                    );
                 } else {
                     assert_eq!(kept, &attempt);
                 }
@@ -213,6 +231,19 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                     assert_eq!(s.reply_claims.as_ref().unwrap()[0].owner, "protected-key");
                 }
                 assert!(s.automatic_reply_releases.0.is_empty());
+            });
+        }
+        if phase == "raced-dispatch-witness" {
+            let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            reopened.read(|s| {
+                let mut possibly_sent = attempt.clone();
+                possibly_sent.may_have_sent = true;
+                assert_eq!(
+                    s.automatic_reply_attempts.as_ref().unwrap()[0],
+                    possibly_sent
+                );
+                assert_eq!(s.replies.as_ref().unwrap()[0], row);
+                assert!(s.reply_claims.is_none());
             });
         }
         core.stop().await;

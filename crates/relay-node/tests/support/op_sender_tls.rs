@@ -156,6 +156,21 @@ pub fn start(responder: Responder) -> Fake {
 /// Starts a fake serving `identity`; clients for its origin trust `trusted`
 /// (none: no test trust at all).
 pub fn start_with(identity: &Identity, trusted: Option<&[u8]>, responder: Responder) -> Fake {
+    start_configured(identity, trusted, responder, None)
+}
+
+/// A fixture-local retry hint, for exercising real renewal spacing.
+/// Existing fakes retain their original response headers.
+pub fn start_with_retry_after(responder: Responder, seconds: u64) -> Fake {
+    start_configured(&A, Some(A.ca), responder, Some(seconds))
+}
+
+fn start_configured(
+    identity: &Identity,
+    trusted: Option<&[u8]>,
+    responder: Responder,
+    retry_after: Option<u64>,
+) -> Fake {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -195,9 +210,16 @@ pub fn start_with(identity: &Identity, trusted: Option<&[u8]>, responder: Respon
             log.lock().unwrap().push(request.clone());
             let tls = reader.get_mut();
             if let Some((status, json)) = responder(&request) {
+                let retry = if status == 503 {
+                    retry_after
+                        .map(|s| format!("Retry-After: {s}\r\n"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let _ = write!(
                     tls,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{json}",
                     json.len()
                 );
                 let _ = tls.flush();
@@ -494,6 +516,11 @@ impl GateModel {
             // relaygate's own authentication answer for a bearer it does
             // not accept.
             _ if !g.valid.contains(&bearer) => fail(401, "relaygate_unauthenticated"),
+            "/v1/agent/sender-incarnation/challenge" | "/v1/agent/sender-incarnation/enroll"
+                if r.method != "POST" =>
+            {
+                fail(405, "method_not_allowed")
+            }
             "/v1/agent/sender-incarnation/outcome" if r.method != "POST" => {
                 fail(405, "method_not_allowed")
             }
@@ -798,6 +825,86 @@ mod contract_tests {
             );
         }
         (model, pair)
+    }
+
+    #[test]
+    fn lifecycle_non_post_requests_never_bind_or_consume_hooks() {
+        let (model, _) = gate_with_signing_key();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit = hits.clone();
+        {
+            let mut g = model.state.lock().unwrap();
+            g.refuse_binding.insert("rg_fixture".into());
+            g.on_next_binding = Some(Box::new(move || {
+                hit.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let original = {
+            let g = model.state.lock().unwrap();
+            (g.bindings.clone(), g.epoch.clone(), g.runtime_key.clone())
+        };
+        let body = serde_json::json!({"operation":"enroll", "runtime_public_key":"new-test-key", "approved_enrollment_ref":"test-ref"});
+        for method in ["GET", "PUT", "PATCH", "DELETE"] {
+            for path in [
+                "/v1/agent/sender-incarnation/challenge",
+                "/v1/agent/sender-incarnation/enroll",
+            ] {
+                assert_eq!(
+                    model
+                        .answer(&request(method, path, body.clone()))
+                        .unwrap()
+                        .0,
+                    405
+                );
+                let g = model.state.lock().unwrap();
+                assert_eq!(
+                    (g.bindings.clone(), g.epoch.clone(), g.runtime_key.clone()),
+                    original
+                );
+                assert!(g.on_next_binding.is_some());
+                assert!(g.refuse_binding.contains("rg_fixture"));
+                assert_eq!(hits.load(Ordering::SeqCst), 0);
+            }
+        }
+        assert_eq!(
+            model
+                .answer(&request(
+                    "POST",
+                    "/v1/agent/sender-incarnation/challenge",
+                    body.clone()
+                ))
+                .unwrap()
+                .0,
+            200
+        );
+        assert_eq!(
+            model
+                .answer(&request(
+                    "POST",
+                    "/v1/agent/sender-incarnation/enroll",
+                    body.clone()
+                ))
+                .unwrap()
+                .0,
+            401
+        );
+        model.state.lock().unwrap().refuse_binding.clear();
+        assert_eq!(
+            model
+                .answer(&request(
+                    "POST",
+                    "/v1/agent/sender-incarnation/enroll",
+                    body
+                ))
+                .unwrap()
+                .0,
+            200
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let g = model.state.lock().unwrap();
+        assert!(g.on_next_binding.is_none());
+        assert_eq!(g.runtime_key.as_deref(), Some("new-test-key"));
+        assert_eq!(g.bindings.get("rg_fixture"), g.epoch.as_ref());
     }
 
     #[test]

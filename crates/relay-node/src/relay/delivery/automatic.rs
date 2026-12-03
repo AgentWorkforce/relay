@@ -875,7 +875,6 @@ mod tests {
         }
     }
 
-    // UNEXECUTED Reviewer-B-authored tests to append INSIDE automatic.rs::tests.
     // Uses actual reserve, Core cancellation and strict cleanup, but no requester
     // HTTP in this layer; the separate socket-module draft covers that client path.
     #[cfg(unix)]

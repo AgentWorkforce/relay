@@ -3031,6 +3031,9 @@ impl StoreFile {
             }
             Contents::Undecodable => {
                 let aside = file.set_aside()?;
+                // Only this successful quarantine grants fresh empty authority;
+                // an earlier missing-file block must not survive that grant.
+                file.blocked = None;
                 file.baseline = Store::default();
                 // This handle deliberately returns fresh empty authority. It
                 // may publish that replacement; other stale handles may not.

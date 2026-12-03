@@ -15,8 +15,8 @@
 
 use super::*;
 use crate::relay::sdk_gaps::{
-    gate_refresh, gate_register_launch, GATE_DENIED, GATE_NAME_SCOPE, GATE_NAME_TAKEN,
-    GATE_UNAUTHENTICATED, GATE_UNAVAILABLE,
+    gate_register_launch, GATE_DENIED, GATE_NAME_SCOPE, GATE_NAME_TAKEN, GATE_UNAUTHENTICATED,
+    GATE_UNAVAILABLE,
 };
 use crate::relay::store::LaunchGate;
 
@@ -92,17 +92,27 @@ impl Core {
         let lock = self.gate_locks.get(name);
         let _renewals = lock.lock().await;
         let launched = match owing {
-            Some(agent_id) => self.store.update_current(|store| {
-                let owes_answer = store.registrations.iter().any(|r| {
-                    r.agent_id == agent_id
-                        && r.spawn.as_ref().is_some_and(|s| s.invocation_id == invocation_id)
-                }) && store.owes_automatic_reply(agent_id);
-                if owes_answer { return None; }
-                match store.launch_gates.0.get(name) {
-                    Some(held) if held.invocation_id == invocation_id => store.launch_gates.0.remove(name),
-                    _ => None,
-                }
-            }).ok().flatten(),
+            Some(agent_id) => self
+                .store
+                .update_current(|store| {
+                    let owes_answer = store.registrations.iter().any(|r| {
+                        r.agent_id == agent_id
+                            && r.spawn
+                                .as_ref()
+                                .is_some_and(|s| s.invocation_id == invocation_id)
+                    }) && store.owes_automatic_reply(agent_id);
+                    if owes_answer {
+                        return None;
+                    }
+                    match store.launch_gates.0.get(name) {
+                        Some(held) if held.invocation_id == invocation_id => {
+                            store.launch_gates.0.remove(name)
+                        }
+                        _ => None,
+                    }
+                })
+                .ok()
+                .flatten(),
             // Explicit unconditional cleanup keeps its existing volatile-only
             // behavior; no new persisted-work decision is required here.
             None => self.store.launch_gates(|gates| match gates.0.get(name) {
@@ -112,7 +122,9 @@ impl Core {
         };
         // Failed deciding saves retain both persisted work and this handle's
         // held registration. The local owed decision/removal is atomic.
-        let Some(launched) = launched else { return; };
+        let Some(launched) = launched else {
+            return;
+        };
         self.forget_gate_renewal(name);
         if let Err(error) = gate_delete_self(&launched.gate_url, &launched.token).await {
             self.hub.activity(
@@ -135,7 +147,24 @@ impl Core {
         token: &Secret,
         gate: &GateEnrolment,
     ) -> Renewal {
-        let refreshed = match gate_refresh(gate_url, token).await {
+        let mut attempted = false;
+        self.refresh_launch_gate_counted(name, gate_url, token, gate, &mut attempted)
+            .await
+    }
+
+    pub(super) async fn refresh_launch_gate_counted(
+        &self,
+        name: &str,
+        gate_url: &str,
+        token: &Secret,
+        gate: &GateEnrolment,
+        attempted: &mut bool,
+    ) -> Renewal {
+        let refreshed = match crate::relay::sdk_gaps::gate_refresh_counted(
+            gate_url, token, attempted,
+        )
+        .await
+        {
             Ok(refreshed) => refreshed,
             Err(error) => {
                 let expired = chrono::DateTime::parse_from_rfc3339(&gate.expires_at)

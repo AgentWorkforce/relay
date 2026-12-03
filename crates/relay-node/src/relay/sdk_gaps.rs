@@ -1176,3 +1176,5 @@ mod tests {
         );
     }
 }
+
+pub(crate) use gate::{gate_refresh_counted, gate_register_counted};

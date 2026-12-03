@@ -16,52 +16,303 @@ const CURRENT: &str = "rk_live_current";
 /// One request as Relaycast saw it: method, path, and the bearer key.
 type Seen = (String, String, String);
 
-/// A Relaycast stand-in: every request is recorded and answered by
-/// `answer(method, path, key)` with a status and a JSON body.
+/// Owns this case's worker/listener; intentionally not Clone.
+struct OwnedServerGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    received: Arc<std::sync::atomic::AtomicUsize>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Drop for OwnedServerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        // Nonblocking accept and I/O both park this same owned thread.
+        worker.thread().unpark();
+        let result = worker.join();
+        if !std::thread::panicking() {
+            match result {
+                Ok(result) => result.expect("owned Relaycast fixture worker failed"),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    }
+}
+
+/// Absolute accepted-I/O deadline, also interruptible by guard teardown.
+struct FixtureStream {
+    stream: std::net::TcpStream,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    received: Arc<std::sync::atomic::AtomicUsize>,
+    deadline: std::time::Instant,
+}
+impl FixtureStream {
+    fn check(&self) -> std::io::Result<()> {
+        if self.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        if std::time::Instant::now() >= self.deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+    fn pause(&self) {
+        std::thread::park_timeout(
+            self.deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_millis(5)),
+        );
+    }
+}
+impl Read for FixtureStream {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            self.check()?;
+            match self.stream.read(bytes) {
+                Ok(n) => {
+                    self.received
+                        .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.pause(),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+impl Write for FixtureStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        loop {
+            self.check()?;
+            match self.stream.write(bytes) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.pause(),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fixture_exchange(
+    stream: std::net::TcpStream,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    received: Arc<std::sync::atomic::AtomicUsize>,
+    log: &Mutex<Vec<Seen>>,
+    answer: &impl Fn(&str, &str, &str) -> (u16, String),
+) -> std::io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let mut reader = BufReader::new(FixtureStream {
+        stream,
+        stop,
+        received,
+        deadline: std::time::Instant::now() + Duration::from_secs(2),
+    });
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let mut remaining = 16 * 1024;
+    let mut line = String::new();
+    let mut read_header = |reader: &mut BufReader<FixtureStream>, line: &mut String| {
+        line.clear();
+        let n = reader.by_ref().take(remaining as u64).read_line(line)?;
+        remaining -= n;
+        if n == 0 || !line.ends_with("\r\n") {
+            return Err(invalid());
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    read_header(&mut reader, &mut line)?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().ok_or_else(invalid)?.to_string();
+    let path = parts.next().ok_or_else(invalid)?.to_string();
+    let (mut key, mut length) = (String::new(), None);
+    loop {
+        read_header(&mut reader, &mut line)?;
+        let header = line.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        let lower = header.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("authorization: bearer ") {
+            key = header[header.len() - value.len()..].to_string();
+        }
+        if let Some(value) = lower.strip_prefix("content-length: ") {
+            if length.is_some() {
+                return Err(invalid());
+            }
+            let n = value.trim().parse::<usize>().map_err(|_| invalid())?;
+            if n > 64 * 1024 {
+                return Err(invalid());
+            }
+            length = Some(n);
+        }
+        if lower.starts_with("transfer-encoding:") {
+            return Err(invalid());
+        }
+    }
+    let mut body = vec![0; length.unwrap_or(0)];
+    reader.read_exact(&mut body)?;
+    reader.get_ref().check()?;
+    let (status, body) = answer(&method, &path, &key);
+    log.lock().unwrap().push((method, path, key));
+    if body.len() > 64 * 1024 {
+        return Err(invalid());
+    }
+    let reply = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()
+    );
+    reader.get_mut().deadline = std::time::Instant::now() + Duration::from_secs(2);
+    reader.get_mut().write_all(reply.as_bytes())
+}
+
+/// Every complete request is recorded and answered. Retain the third value
+/// for the entire test/loop iteration, including failures and unwind.
 fn relaycast(
     answer: impl Fn(&str, &str, &str) -> (u16, String) + Send + 'static,
-) -> (String, Arc<Mutex<Vec<Seen>>>) {
+) -> (String, Arc<Mutex<Vec<Seen>>>, OwnedServerGuard) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let mut parts = line.split_whitespace();
-            let method = parts.next().unwrap_or_default().to_string();
-            let path = parts.next().unwrap_or_default().to_string();
-            let (mut key, mut length) = (String::new(), 0usize);
-            loop {
-                let mut header = String::new();
-                reader.read_line(&mut header).unwrap();
-                let header = header.trim_end();
-                if header.is_empty() {
-                    break;
-                }
-                let lower = header.to_ascii_lowercase();
-                if let Some(value) = lower.strip_prefix("authorization: bearer ") {
-                    key = header[header.len() - value.len()..].to_string();
-                }
-                if let Some(value) = lower.strip_prefix("content-length: ") {
-                    length = value.trim().parse().unwrap_or(0);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let worker_received = received.clone();
+    let worker_finished = finished.clone();
+    let worker = std::thread::spawn(move || {
+        let result = (|| -> std::io::Result<()> {
+            while !worker_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        // Malformed, unfinished and closed requests are local
+                        // failures; their socket is always dropped on return.
+                        let _ = fixture_exchange(
+                            stream,
+                            worker_stop.clone(),
+                            worker_received.clone(),
+                            &log,
+                            &answer,
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(10));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
                 }
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let (status, body) = answer(&method, &path, &key);
-            log.lock().unwrap().push((method, path, key));
-            let reply = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(reply.as_bytes());
-        }
+            Ok(())
+        })();
+        worker_finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        result
     });
-    (base, seen)
+    (
+        base,
+        seen,
+        OwnedServerGuard {
+            stop,
+            received,
+            finished,
+            worker: Some(worker),
+        },
+    )
+}
+
+#[test]
+fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
+    use std::net::TcpStream;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    const POSITIVE: &[u8] = b"GET /guard-positive HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer MiXeD_fixture\r\n\r\n";
+    fn positive(address: std::net::SocketAddr) {
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(POSITIVE).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(response.ends_with(r#"{"ok":true,"data":[]}"#));
+    }
+    for phase in ["idle", "partial-header", "partial-body", "invalid-length"] {
+        let (base, seen, server) = relaycast(|method, path, key| {
+            assert_eq!(
+                (method, path, key),
+                ("GET", "/guard-positive", "MiXeD_fixture")
+            );
+            (200, r#"{"ok":true,"data":[]}"#.into())
+        });
+        let address = base.strip_prefix("http://").unwrap().parse().unwrap();
+        // Same server first proves actual response framing and request capture.
+        positive(address);
+        assert_eq!(seen.lock().unwrap().len(), 1, "phase={phase}");
+        let finished = server.finished.clone();
+        let mut held = None;
+        if phase != "idle" {
+            let bytes: &[u8] = match phase {
+                "partial-header" => b"POST /partial HTTP/1.1\r\nContent-Length: 9\r\n",
+                "partial-body" => b"POST /partial HTTP/1.1\r\nContent-Length: 9\r\n\r\nx",
+                "invalid-length" => b"POST /partial HTTP/1.1\r\nContent-Length: 65537\r\n\r\n",
+                _ => unreachable!(),
+            };
+            let before = server.received.load(Ordering::SeqCst);
+            let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(bytes).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while server.received.load(Ordering::SeqCst) < before + bytes.len() {
+                assert!(
+                    Instant::now() < deadline,
+                    "phase={phase}: worker never read partial request"
+                );
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            // A real byte-read witness, not merely a connected client, proves
+            // the worker reached the unfinished exchange before guard drop.
+            assert!(!finished.load(Ordering::SeqCst), "phase={phase}");
+            if phase == "invalid-length" {
+                match stream.read(&mut [0u8; 1]) {
+                    Ok(0) | Err(_) => {}
+                    other => panic!("invalid request unexpectedly received a response: {other:?}"),
+                }
+                positive(address); // one bad connection must not kill the server
+            }
+            held = Some(stream);
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            if phase == "invalid-length" { 2 } else { 1 },
+            "phase={phase}"
+        );
+        assert!(!finished.load(Ordering::SeqCst), "phase={phase}");
+        drop(server); // signals, unparks and joins while partial client stays open
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "phase={phase}: worker was detached"
+        );
+        assert!(
+            TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err(),
+            "phase={phase}: listener survived guard"
+        );
+        drop(held);
+    }
 }
 
 fn rejected() -> (u16, String) {
@@ -156,7 +407,7 @@ fn names(core: &Core) -> Vec<String> {
 
 #[tokio::test]
 async fn a_rotated_key_is_proved_by_agent_id_and_every_saved_copy_moves() {
-    let (base, seen) = relaycast(|method, path, key| match (method, key) {
+    let (base, seen, _server) = relaycast(|method, path, key| match (method, key) {
         (_, OLD) => rejected(),
         ("GET", CURRENT) if path == "/v1/agents/gone" => agent("agent-gone", "gone"),
         ("DELETE", CURRENT) => (204, String::new()),
@@ -197,7 +448,7 @@ async fn an_agent_the_current_workspace_does_not_hold_leaves_this_computer_only(
     // The current workspace has a different agent under that name: nothing
     // is deleted with the current key, and the stranded registration stops
     // costing writes here.
-    let (base, seen) = relaycast(|method, _, key| match (method, key) {
+    let (base, seen, _server) = relaycast(|method, _, key| match (method, key) {
         (_, OLD) => rejected(),
         ("GET", CURRENT) => agent("someone-else", "gone"),
         _ => (204, String::new()),
@@ -227,7 +478,7 @@ async fn an_agent_the_current_workspace_does_not_hold_leaves_this_computer_only(
 async fn a_rejection_the_current_key_cannot_settle_keeps_the_registration() {
     // The current key is rejected too (the core itself needs to sign in
     // again): nothing is proved, the registration stays for a later pass.
-    let (base, _seen) = relaycast(|_, _, _| rejected());
+    let (base, _seen, _server) = relaycast(|_, _, _| rejected());
     let (core, _temp) = core(&base);
     stranded(&core, &base);
 
@@ -239,7 +490,7 @@ async fn a_rejection_the_current_key_cannot_settle_keeps_the_registration() {
 
 #[tokio::test]
 async fn a_forbidden_write_is_never_retried_with_another_key() {
-    let (base, seen) = relaycast(|_, _, _| {
+    let (base, seen, _server) = relaycast(|_, _, _| {
         (
             403,
             r#"{"ok":false,"error":{"code":"forbidden","message":"no"}}"#.into(),
@@ -272,7 +523,7 @@ fn only_an_invalid_key_is_a_rejected_key() {
 
 #[tokio::test]
 async fn a_presence_write_on_a_rotated_key_lands_with_the_current_one_and_one_out_of_reach_stops() {
-    let (base, seen) = relaycast(|method, path, key| match (method, key) {
+    let (base, seen, _server) = relaycast(|method, path, key| match (method, key) {
         (_, OLD) => rejected(),
         ("GET", CURRENT) if path == "/v1/agents/gone" => agent("agent-gone", "gone"),
         ("GET", CURRENT) => not_found(),
@@ -313,7 +564,7 @@ async fn a_presence_write_on_a_rotated_key_lands_with_the_current_one_and_one_ou
 
 #[tokio::test]
 async fn a_name_marker_on_a_rotated_key_is_published_with_the_current_one() {
-    let (base, seen) = relaycast(|method, path, key| match (method, key) {
+    let (base, seen, _server) = relaycast(|method, path, key| match (method, key) {
         (_, OLD) => rejected(),
         ("GET", CURRENT) if path == "/v1/agents/gone" => agent("agent-gone", "gone"),
         ("GET", CURRENT) => not_found(),
@@ -345,7 +596,7 @@ async fn a_name_marker_on_a_rotated_key_is_published_with_the_current_one() {
 
 #[tokio::test]
 async fn a_name_marker_out_of_reach_is_not_retried_but_a_transient_failure_is() {
-    let (base, _seen) = relaycast(|method, _, key| match (method, key) {
+    let (base, _seen, _server) = relaycast(|method, _, key| match (method, key) {
         (_, OLD) => rejected(),
         _ => not_found(),
     });
@@ -392,7 +643,7 @@ async fn an_agent_out_of_reach_leaves_revoking_its_webhook_by_id_and_naming_what
     // Nothing is removed by name with the current key (a channel named like
     // its webhook's there may be someone else's); the webhook is revoked by
     // its id, which only this agent's webhook carries.
-    let (base, seen) = relaycast(|method, _, key| match (method, key) {
+    let (base, seen, _server) = relaycast(|method, _, key| match (method, key) {
         (_, OLD) => rejected(),
         ("DELETE", CURRENT) => (204, String::new()),
         _ => not_found(),
@@ -439,7 +690,7 @@ async fn an_agent_out_of_reach_leaves_revoking_its_webhook_by_id_and_naming_what
 
 #[tokio::test]
 async fn a_presence_change_out_of_reach_is_dropped_not_retried() {
-    let (base, seen) = relaycast(|method, _, key| match (method, key) {
+    let (base, seen, _server) = relaycast(|method, _, key| match (method, key) {
         (_, OLD) => rejected(),
         _ => not_found(),
     });
@@ -545,7 +796,7 @@ async fn a_revoked_agent_token_does_not_keep_an_agent_whose_integrations_are_rem
     // The workspace key works; only the agent's own token is revoked. The
     // agent is deleted next, so its integration channel is not left with
     // that token, and removal finishes instead of repeating forever.
-    let (base, seen) = relaycast(|method, _, key| match (method, key) {
+    let (base, seen, _server) = relaycast(|method, _, key| match (method, key) {
         (_, "at_gone") => rejected(),
         ("GET", RELAYFILE) => (200, r#"{"subscriptions":[]}"#.into()),
         ("GET", CURRENT) => empty_list(),
@@ -569,7 +820,7 @@ async fn a_workspace_proved_out_of_reach_lets_every_later_integration_go() {
     // The saved key is rejected and the current workspace holds another
     // agent of that name. The first integration proves the workspace out
     // of reach; the second must not keep the agent for the same rejection.
-    let (base, _) = relaycast(|method, path, key| match (method, key) {
+    let (base, _, _server) = relaycast(|method, path, key| match (method, key) {
         (_, OLD) => rejected(),
         ("GET", RELAYFILE) => (200, r#"{"subscriptions":[]}"#.into()),
         ("GET", CURRENT) if path.starts_with("/v1/agents/") => agent("someone-else", "gone"),
@@ -606,62 +857,120 @@ fn a_kept_cleanup_error_keeps_its_kind_and_retry_after() {
         .starts_with("Could not remove @gone's github subscription: relayfile returned HTTP 429."));
 }
 
-// UNEXECUTED addition for agents/rejected_keys_tests.rs. Uses existing fake.
 #[tokio::test]
-async fn cr19_a_late_store_replacement_is_not_deleted_locally_after_remote_cleanup() {
-    type Hook = Box<dyn FnOnce() + Send>;
-    let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
-    let effect = hook.clone();
-    let (base, seen) = relaycast(move |method, _path, _key| {
-        if method == "DELETE" {
-            if let Some(effect) = effect.lock().unwrap().take() {
-                effect();
+async fn cr19_post_remote_local_fence_surfaces_kept_identity_and_preserves_true_completion() {
+    use crate::relay::protocol::Topic;
+    for late in ["replacement", "revival", "already-absent", "unchanged"] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let (base, seen, _server) = relaycast(move |method, _path, _key| {
+            if method == "DELETE" {
+                if let Some(effect) = effect.lock().unwrap().take() {
+                    effect();
+                }
+                (204, String::new())
+            } else {
+                not_found()
             }
-            (204, String::new())
-        } else {
-            not_found()
-        }
-    });
-    let (core, _home) = core(&base);
-    core.store
-        .update(|s| {
-            let mut r = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
-            r.auto_activated = Some(true);
-            s.registrations.push(r);
-            s.tokens.insert("gone".into(), Secret::new("at_old"));
-        })
-        .unwrap();
-    let other = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
-    *hook.lock().unwrap() = Some(Box::new(move || {
-        other
-            .update_current(|s| {
-                let r = &mut s.registrations[0];
-                r.agent_id = "new-identity".into();
-                r.target.id = "new-target".into();
-                r.missing_since = None;
+        });
+        let (core, _home) = core(&base);
+        core.store
+            .update(|s| {
+                let mut r = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+                r.auto_activated = Some(true);
+                s.registrations.push(r);
+                s.tokens.insert("gone".into(), Secret::new("at_old"));
             })
             .unwrap();
-    }));
-    core.unregister_archived("gone").await.unwrap();
-    assert!(
-        hook.lock().unwrap().is_none(),
-        "actual remote request hit the independent-writer barrier"
-    );
-    assert_eq!(
-        seen.lock()
-            .unwrap()
-            .iter()
-            .filter(|(m, _, _)| m == "DELETE")
-            .count(),
-        1,
-        "decision-point fencing is not a guarantee against a later remote effect"
-    );
-    core.store.read(|s| {
-        let kept = s.registrations.iter().find(|r| r.name == "gone").unwrap();
-        assert_eq!(kept.agent_id, "new-identity");
-        assert_eq!(kept.target.id, "new-target");
-        assert!(kept.missing_since.is_none());
-    });
+        let original = core.store.read(|s| s.registrations[0].clone());
+        let other = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            other
+                .update_current(|s| match late {
+                    "replacement" => {
+                        let r = &mut s.registrations[0];
+                        r.agent_id = "new-identity".into();
+                        r.target.id = "new-target".into();
+                        r.missing_since = None;
+                    }
+                    "revival" => s.registrations[0].missing_since = None,
+                    "already-absent" => s.remove("gone"),
+                    "unchanged" => {}
+                    _ => unreachable!(),
+                })
+                .unwrap();
+        }));
+        // Real sync witness: final conflict handling must stop retaining an
+        // unregistered stale push view; no fabricated remote-restoration flag.
+        core.hub.update(|status| {
+            status.push.insert(
+                "stale-post-cleanup".into(),
+                crate::relay::push::PushState::Live,
+            );
+        });
+        let mut events = core.hub.subscribe();
+        let outcome = core.unregister_archived("gone").await;
+        let hook_hit = hook.lock().unwrap().is_none();
+        let current = core
+            .store
+            .read(|s| s.registrations.iter().find(|r| r.name == "gone").cloned());
+        let synced = !core.hub.snapshot().push.contains_key("stale-post-cleanup");
+        let mut invalidated = false;
+        let mut warning = false;
+        while let Ok(event) = events.try_recv() {
+            invalidated |= event.topic == Topic::Invalidated && event.data["what"] == "agents";
+            warning |= event.topic == Topic::Activity
+                && event.data["message"].as_str().is_some_and(|m| {
+                    m.contains("reached its local commit") && m.contains("Verify or reconnect")
+                });
+        }
+        // Retained live rows may start their ordinary push channel during
+        // resync; stop/join those before any assertions or fixture deletion.
+        core.stop().await;
+        let calls = seen.lock().unwrap().clone();
+        assert!(
+            hook_hit,
+            "actual DELETE, not an unhit current-state fixture"
+        );
+        assert_eq!(
+            calls.iter().filter(|(m, _, _)| m == "DELETE").count(),
+            1,
+            "pre-effect decision cannot undo remote cleanup after an independent write"
+        );
+        assert!(
+            !calls.iter().any(|(m, _, _)| m == "POST"),
+            "no blind registration repair/new identity"
+        );
+        assert!(
+            synced && invalidated,
+            "actual retained/removed current roster is resynchronized"
+        );
+        if late == "replacement" || late == "revival" {
+            let error = outcome.expect_err("post-effect kept state is not successful cleanup");
+            assert_eq!(error.data.kind, crate::relay::protocol::ErrorKind::Busy);
+            assert!(error.data.retryable);
+            assert!(warning);
+            assert!(error
+                .message
+                .contains("Remote resources may already be removed"));
+            let kept = current.expect("kept current row");
+            assert!(kept.missing_since.is_none());
+            if late == "replacement" {
+                assert_eq!(kept.agent_id, "new-identity");
+                assert_eq!(kept.target.id, "new-target");
+                assert!(error.message.contains("different identity or route"));
+            } else {
+                assert_eq!(kept.agent_id, original.agent_id);
+                assert_eq!(kept.target, original.target);
+                assert!(error.message.contains("same identity changed"));
+            }
+        } else {
+            outcome.expect("unchanged or independently completed local removal remains successful");
+            assert!(current.is_none());
+            assert!(!warning);
+        }
+    }
 }
 
 // Uses its existing
@@ -669,7 +978,7 @@ async fn cr19_a_late_store_replacement_is_not_deleted_locally_after_remote_clean
 #[tokio::test]
 async fn cr19_roster_cleanup_rechecks_current_due_before_any_remote_delete() {
     for live_again in [true, false] {
-        let (base, seen) = relaycast(|method, _path, _key| {
+        let (base, seen, _server) = relaycast(|method, _path, _key| {
             if method == "DELETE" {
                 (204, String::new())
             } else {
@@ -725,7 +1034,7 @@ async fn cr19_roster_cleanup_rechecks_current_due_before_any_remote_delete() {
 #[tokio::test]
 async fn cr19_current_due_removal_still_waits_for_actual_pending_refusal() {
     for pending in [true, false] {
-        let (base, seen) = relaycast(|method, _, _| {
+        let (base, seen, _server) = relaycast(|method, _, _| {
             if method == "DELETE" {
                 (204, String::new())
             } else {
@@ -780,7 +1089,6 @@ async fn cr19_current_due_removal_still_waits_for_actual_pending_refusal() {
     }
 }
 
-// EXTERNAL UNEXECUTED AUTHOR DRAFT. Append inside agents/rejected_keys_tests.
 // Reuses existing owned ephemeral loopback fake; no real provider/credential.
 #[tokio::test]
 async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress_safe() {
@@ -800,12 +1108,14 @@ async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress
         "added",
         "remapped",
         "swapped-pairs",
+        "active-to-retired",
+        "retired-to-active",
         "replacement",
         "partial-failure",
     ] {
         let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
         let effect = hook.clone();
-        let (base, seen) = relaycast(move |method, path, _key| {
+        let (base, seen, _server) = relaycast(move |method, path, _key| {
             if method != "DELETE" {
                 return not_found();
             }
@@ -846,7 +1156,12 @@ async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress
         let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
         if matches!(
             phase,
-            "added" | "remapped" | "swapped-pairs" | "replacement"
+            "added"
+                | "remapped"
+                | "swapped-pairs"
+                | "active-to-retired"
+                | "retired-to-active"
+                | "replacement"
         ) {
             *hook.lock().unwrap() = Some(Box::new(move || {
                 other
@@ -859,6 +1174,19 @@ async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress
                             }),
                             "remapped" => {
                                 r.alias.as_mut().unwrap().agent_id = "new-owner-id".into()
+                            }
+                            "active-to-retired" => {
+                                let active = r.alias.take().unwrap();
+                                r.retired_aliases
+                                    .get_or_insert_with(Vec::new)
+                                    .push(RetiredAlias {
+                                        alias: active,
+                                        retired_at: "2026-12-02T00:00:00Z".into(),
+                                    });
+                            }
+                            "retired-to-active" => {
+                                let promoted = r.retired_aliases.as_mut().unwrap().remove(0).alias;
+                                r.alias = Some(promoted);
                             }
                             "replacement" => {
                                 r.agent_id = "replacement-owner".into();
@@ -886,7 +1214,12 @@ async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress
             .map(|(_, path, _)| path.clone())
             .collect();
         if phase == "partial-failure" {
-            assert!(result.is_err());
+            let error = result.expect_err("partial remote503 remains an upstream failure");
+            assert_eq!(
+                error.data.kind,
+                crate::relay::protocol::ErrorKind::RelaycastUnreachable
+            );
+            assert!(error.data.retryable);
             assert!(deletes.len() >= 2);
             assert_eq!(
                 deletes.first().map(String::as_str),
@@ -918,7 +1251,17 @@ async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress
                 );
             });
         } else {
-            result.unwrap();
+            if phase == "ordinary" {
+                result.expect("own successful alias deletion remains healthy cleanup");
+            } else {
+                let error = result
+                    .expect_err("post-effect added/remapped/replaced state is not healthy cleanup");
+                assert_eq!(error.data.kind, crate::relay::protocol::ErrorKind::Busy);
+                assert!(error.data.retryable);
+                assert!(error
+                    .message
+                    .contains("Remote resources may already be removed"));
+            }
             assert_eq!(
                 deletes,
                 [
@@ -969,6 +1312,21 @@ async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress
                                 r.retired_aliases.is_none(),
                                 "only own old retired pair forgotten"
                             );
+                        }
+                        "active-to-retired" => {
+                            assert!(r.alias.is_none());
+                            let surviving = r.retired_aliases.as_ref().unwrap();
+                            assert_eq!(surviving.len(), 1);
+                            assert_eq!(
+                                (&*surviving[0].alias.name, &*surviving[0].alias.agent_id),
+                                ("alias-now", "id-now"),
+                                "moved role must survive own pair forgetting"
+                            );
+                        }
+                        "retired-to-active" => {
+                            let active = r.alias.as_ref().unwrap();
+                            assert_eq!((&*active.name, &*active.agent_id), ("alias-old", "id-old"));
+                            assert!(r.retired_aliases.as_deref().unwrap_or_default().is_empty());
                         }
                         "replacement" => {
                             assert_eq!(r.target.id, "replacement-target");

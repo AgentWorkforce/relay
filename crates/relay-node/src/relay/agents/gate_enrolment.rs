@@ -621,6 +621,19 @@ impl Core {
     /// entry in [`Core::gate_locks`] already (removal, a send). `name` may
     /// be an alias: it renews with its own recovery proof.
     pub(crate) async fn renew_gate_locked(&self, name: &str, failed: Option<&Secret>) -> Renewal {
+        let mut attempted = false;
+        self.renew_gate_locked_counted(name, failed, &mut attempted)
+            .await
+    }
+
+    /// A caller-held per-send budget, spent only when a register/refresh
+    /// reaches its transport attempt. Other session identities use their own budget.
+    pub(crate) async fn renew_gate_locked_counted(
+        &self,
+        name: &str,
+        failed: Option<&Secret>,
+        attempted: &mut bool,
+    ) -> Renewal {
         let Some((registration, token, alias)) = self.store.read(|s| {
             let (registration, token) = s.credential_named(name)?;
             Some((registration, token, s.registration_named(name).is_none()))
@@ -660,7 +673,7 @@ impl Core {
         // refreshed with its own token instead.
         let Some(recovery) = gate.recovery.clone() else {
             return self
-                .refresh_launch_gate(name, &registration.base_url, &token, &gate)
+                .refresh_launch_gate_counted(name, &registration.base_url, &token, &gate, attempted)
                 .await;
         };
         let device = match self.device_token().await {
@@ -670,7 +683,14 @@ impl Core {
                 return Renewal::NotRenewed;
             }
         };
-        let result = gate_register(&registration.base_url, &device, name, recovery.expose()).await;
+        let result = crate::relay::sdk_gaps::gate_register_counted(
+            &registration.base_url,
+            &device,
+            name,
+            recovery.expose(),
+            attempted,
+        )
+        .await;
         let issued = match result {
             Ok(issued) => issued,
             Err(error) => {

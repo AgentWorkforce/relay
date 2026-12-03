@@ -201,7 +201,7 @@ fn read_capped(response: ureq::Response) -> Option<Value> {
 /// A non-success answer as a fixed category. Only the documented code in
 /// the structured `{"ok": false, "error": {"code": …}}` envelope is read.
 fn refusal(status: u16, value: &Value) -> TransportError {
-    if status == 503 {
+    if !matches!(status, 401 | 403 | 409 | 410 | 429) {
         return TransportError::Unavailable;
     }
     let code = match (
@@ -211,15 +211,17 @@ fn refusal(status: u16, value: &Value) -> TransportError {
         (Some(Value::Bool(false)), Some(Value::String(code))) => code.as_str(),
         _ => "",
     };
-    match code {
-        "sender_incarnation_unavailable" => TransportError::Unavailable,
-        "sender_challenge_expired" => TransportError::ChallengeExpired,
-        "sender_incarnation_stale" => TransportError::Refused(Refusal::Stale),
-        "sender_incarnation_invalid" => TransportError::Refused(Refusal::Invalid),
-        "sender_enrollment_conflict" => TransportError::Refused(Refusal::EnrollmentConflict),
-        "idempotency_key_reused" => TransportError::Refused(Refusal::IdempotencyReused),
-        "sender_original_unavailable" => TransportError::Refused(Refusal::OriginalUnavailable),
-        "rate_limited" => TransportError::Refused(Refusal::RateLimited),
+    match (status, code) {
+        (_, "sender_incarnation_unavailable") => TransportError::Unavailable,
+        (409, "sender_challenge_expired") => TransportError::ChallengeExpired,
+        (409, "sender_incarnation_stale") => TransportError::Refused(Refusal::Stale),
+        (403, "sender_incarnation_invalid") => TransportError::Refused(Refusal::Invalid),
+        (409, "sender_enrollment_conflict") => TransportError::Refused(Refusal::EnrollmentConflict),
+        (409, "idempotency_key_reused") => TransportError::Refused(Refusal::IdempotencyReused),
+        (410, "sender_original_unavailable") => {
+            TransportError::Refused(Refusal::OriginalUnavailable)
+        }
+        (429, "rate_limited") => TransportError::Refused(Refusal::RateLimited),
         _ if status == 429 => TransportError::Refused(Refusal::RateLimited),
         // A 410 without the documented code does not establish a deleted
         // original: no definite answer.
@@ -1070,6 +1072,88 @@ pub(crate) mod tests {
         assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
         *lost.lock().unwrap() = true;
         assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+    }
+
+    #[test]
+    fn refusal_codes_do_not_turn_unexpected_statuses_into_terminal_answers() {
+        let documented = [
+            (
+                409,
+                "sender_incarnation_stale",
+                TransportError::Refused(Refusal::Stale),
+            ),
+            (
+                403,
+                "sender_incarnation_invalid",
+                TransportError::Refused(Refusal::Invalid),
+            ),
+            (
+                409,
+                "sender_enrollment_conflict",
+                TransportError::Refused(Refusal::EnrollmentConflict),
+            ),
+            (
+                409,
+                "idempotency_key_reused",
+                TransportError::Refused(Refusal::IdempotencyReused),
+            ),
+            (
+                410,
+                "sender_original_unavailable",
+                TransportError::Refused(Refusal::OriginalUnavailable),
+            ),
+            (
+                429,
+                "rate_limited",
+                TransportError::Refused(Refusal::RateLimited),
+            ),
+        ];
+        for (expected_status, code, expected) in documented {
+            let body = serde_json::json!({"ok":false,"error":{"code":code}});
+            assert_eq!(refusal(expected_status, &body), expected);
+            for status in [200, 201, 202, 302, 400, 404, 500, 502, 503] {
+                assert_eq!(
+                    refusal(status, &body),
+                    TransportError::Unavailable,
+                    "{status}/{code}"
+                );
+            }
+        }
+        for (status, expected) in [
+            (401, Refusal::Unauthorized),
+            (403, Refusal::Forbidden),
+            (429, Refusal::RateLimited),
+        ] {
+            assert_eq!(
+                refusal(status, &Value::Null),
+                TransportError::Refused(expected)
+            );
+        }
+        assert_eq!(refusal(410, &Value::Null), TransportError::Unavailable);
+    }
+
+    #[test]
+    fn a_proxy_502_with_a_stale_code_recovers_the_original_receipt() {
+        let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => fail(502, "sender_incarnation_stale"),
+            "/v1/agent/sender-incarnation/outcome" => ok(serde_json::json!({
+                "status":"accepted", "message_id":"500000000000000077",
+                "outcome":{"id":"500000000000000077"},
+            })),
+            _ => enrollment_answer(r),
+        }));
+        let (_folder, states, keys, client) = enrolled(&url);
+        let send = ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "proxy-stale")
+            .unwrap();
+        assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|r| r.path == "/v1/dm").count(), 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                .count(),
+            1
+        );
     }
 
     #[test]

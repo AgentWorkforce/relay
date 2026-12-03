@@ -1,7 +1,7 @@
 //! Workspace, integration defaults and automatic MCP setup refresh.
 use super::*;
 
-pub(super) async fn run(core: Arc<Core>) {
+pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task::JoinError> {
     let mut ticks = tokio::time::interval(core.config.rediscover_every);
     // A slow verification delays the next refresh rather than queueing
     // missed ticks to fire back to back.
@@ -12,7 +12,9 @@ pub(super) async fn run(core: Arc<Core>) {
             _ = ticks.tick() => {},
             _ = stopping.changed() => break,
         }
-        if *stopping.borrow() { break; }
+        if *stopping.borrow() {
+            break;
+        }
         core.refresh_workspace().await;
         if let Some(account) = &core.plugins.account {
             account.maintain().await;
@@ -20,7 +22,7 @@ pub(super) async fn run(core: Arc<Core>) {
         // A tool installed since the last pass gets its integration default,
         // unless the relay CLI manages this core and chose the tools itself.
         let defaults = core.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             defaults.reclaim_own_integrations();
             if defaults
                 .integration_defaults
@@ -36,8 +38,9 @@ pub(super) async fn run(core: Arc<Core>) {
                 }
             }
         })
-        .await;
+        .await?;
     }
+    Ok(())
 }
 
 impl Core {

@@ -260,15 +260,27 @@ impl Core {
             if !super::removal::same_archived_removal_owner_scope(&current, expected) {
                 return;
             }
-            if current
+            // Preserve an independent active/retired role move as evidence
+            // for the final local fence; forget only our expected role.
+            let was_active = expected
                 .alias
                 .as_ref()
-                .is_some_and(|a| a.name == alias && a.agent_id == agent_id)
+                .is_some_and(|a| a.name == alias && a.agent_id == agent_id);
+            let was_retired = expected
+                .retired()
+                .any(|a| a.name == alias && a.agent_id == agent_id);
+            if was_active
+                && current
+                    .alias
+                    .as_ref()
+                    .is_some_and(|a| a.name == alias && a.agent_id == agent_id)
             {
                 current.alias = None;
             }
-            if let Some(retired) = current.retired_aliases.as_mut() {
-                retired.retain(|r| r.alias.name != alias || r.alias.agent_id != agent_id);
+            if was_retired {
+                if let Some(retired) = current.retired_aliases.as_mut() {
+                    retired.retain(|r| r.alias.name != alias || r.alias.agent_id != agent_id);
+                }
             }
             if current.retired_aliases.as_ref().is_some_and(Vec::is_empty) {
                 current.retired_aliases = None;

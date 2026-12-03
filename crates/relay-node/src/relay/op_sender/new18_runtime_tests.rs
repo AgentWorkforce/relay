@@ -668,8 +668,11 @@ async fn new18_callback_dispatch_revision_resolves_original_without_second_post(
                 }
             }
             let before = requests(&seen, "/v1/dm", Some(&key)).len();
-            let outcomes_before =
-                requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+            let frozen_entry: Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let frozen_intent: super::super::Intent =
+                serde_json::from_value(frozen_entry["intent"].clone()).unwrap();
+            let mut outcomes_after_nested = None;
             let mut callbacks = 0;
             let observed = AtomicBool::new(false);
             let result = outbox.dispatch_observed(
@@ -695,6 +698,10 @@ async fn new18_callback_dispatch_revision_resolves_original_without_second_post(
                         assert!(matches!(nested, Err(SendError::InDoubt)));
                         assert!(model.state.lock().unwrap().accepted.contains_key(&key));
                     }
+                    // The nested send may already have queried outcome. Measure
+                    // only the later lookup owed by this outer dispatch.
+                    outcomes_after_nested =
+                        Some(requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len());
                     let mut g = model.state.lock().unwrap();
                     g.outcome_down = lookup == "unavailable";
                     if lookup == "deleted" {
@@ -720,12 +727,18 @@ async fn new18_callback_dispatch_revision_resolves_original_without_second_post(
                 "only nested POST, never outer second POST: {initial}/{lookup}"
             );
             let outcomes = requests(&seen, "/v1/agent/sender-incarnation/outcome", None);
-            assert!(
-                outcomes.len() > outcomes_before,
-                "must consult the exact original after callback activity"
+            assert_eq!(
+                outcomes.len(),
+                outcomes_after_nested.expect("the actual callback completed its nested dispatch")
+                    + 1,
+                "outer dispatch must add exactly one original lookup: {initial}/{lookup}"
             );
-            let requested: Value = serde_json::from_slice(&outcomes.last().unwrap().body).unwrap();
+            let outer_lookup = outcomes.last().unwrap();
+            assert_eq!(outer_lookup.method, "POST");
+            let requested: Value = serde_json::from_slice(&outer_lookup.body).unwrap();
             assert_eq!(requested["request_key"], key);
+            assert_eq!(requested["incarnation_id"], frozen_entry["incarnation_id"]);
+            assert_eq!(requested["original_proof_sha256"], frozen_intent.digest());
             let persisted: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
             assert_eq!(persisted["may_have_sent"], true);
             assert_eq!(

@@ -1842,3 +1842,6 @@ async fn a_hold_stops_a_mobile_turn_at_the_journal() {
         json!({"action": null})
     );
 }
+
+#[cfg(unix)]
+mod watch_shutdown;

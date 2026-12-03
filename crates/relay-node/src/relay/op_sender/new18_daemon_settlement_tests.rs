@@ -72,12 +72,30 @@ async fn real_daemon_settlement_timeout_refuses_restart_until_held_pump_is_relea
     let entered = wait_actual_injection(&h.injector).await;
     let edited = Arc::new(AtomicBool::new(false));
     let edit_witness = edited.clone();
-    // Pause only after the real blocking injection is observed. Tokio's clock
-    // drives daemon timers; the injector's wall-clock hold is explicitly released.
-    if entered {
+    let settlement = daemon::settlement_probe::SettlementProbe::new(&old_core.store.path());
+    old_core.request_shutdown();
+    // Drive the shutdown prelude without consuming either virtual budget. The
+    // probe is emitted only after constructing the real ten-second timeout.
+    let armed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(deadline) = settlement.deadline() {
+                break deadline;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .ok();
+    let paused = entered && armed.is_some();
+    if paused {
         tokio::time::pause();
     }
-    let shutdown_started = tokio::time::Instant::now();
+    let shutdown_started = armed
+        .map(|d| d - Duration::from_secs(10))
+        .unwrap_or_else(tokio::time::Instant::now);
+    // restart_after's independent fifteen-second guard starts below, after
+    // observing the daemon timer. A harness timeout cannot masquerade as Err.
+    let harness_started = tokio::time::Instant::now();
     let result = {
         let attempted = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
             edit_witness.store(true, Ordering::SeqCst);
@@ -85,15 +103,15 @@ async fn real_daemon_settlement_timeout_refuses_restart_until_held_pump_is_relea
         .catch_unwind();
         tokio::pin!(attempted);
         let mut completed = None;
-        // Poll the REAL restart and REAL old daemon. Advance in steps so socket
-        // shutdown can finish before run_with_replies arms its ten-second timer.
+        // Poll the real restart after the daemon timer is known to exist.
+        // Stop before the independent fifteen-second harness deadline.
         for _ in 0..14 {
             if let std::task::Poll::Ready(result) = futures_util::poll!(&mut attempted) {
                 completed = Some(result);
                 break;
             }
             tokio::task::yield_now().await;
-            if entered {
+            if paused {
                 tokio::time::advance(Duration::from_secs(1)).await;
             } else {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -110,7 +128,8 @@ async fn real_daemon_settlement_timeout_refuses_restart_until_held_pump_is_relea
         completed
     };
     let shutdown_elapsed = shutdown_started.elapsed();
-    if entered {
+    let harness_elapsed = harness_started.elapsed();
+    if paused {
         tokio::time::resume();
     }
     let held_at_result = h.injector.holding.load(Ordering::SeqCst);
@@ -150,6 +169,14 @@ async fn real_daemon_settlement_timeout_refuses_restart_until_held_pump_is_relea
         "bounded clock driver exhausted fourteen seconds before observing restart completion"
     );
     assert!(entered, "actual delivery pump reached blocking injector");
+    assert!(
+        armed.is_some(),
+        "observed actual daemon settlement deadline while work was held"
+    );
+    assert!(
+        harness_elapsed < Duration::from_secs(15),
+        "independent harness deadline was not consumed: {harness_elapsed:?}"
+    );
     assert!(
         held_at_result,
         "deadline outcome was observed BEFORE releasing real work"

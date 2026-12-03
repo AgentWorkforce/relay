@@ -838,7 +838,16 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
         assert_eq!(spawn.process, None);
         assert_eq!(claude.stops.load(Ordering::SeqCst), 1);
         let (reopened, _) = self::core(&home, claude.clone());
-        assert!(reopened.session_spawn(&saved).unwrap().taken_over);
+        let loaded = reopened
+            .store
+            .read(|store| store.registrations.iter().find(|r| r.name == "c1").cloned())
+            .expect("reopened Core must load the completed c1 registration");
+        assert_eq!(
+            loaded.spawn.as_ref().unwrap().taken_over_at,
+            spawn.taken_over_at
+        );
+        assert_eq!(loaded.spawn.as_ref().unwrap().process, None);
+        assert!(reopened.session_spawn(&loaded).unwrap().taken_over);
         // A resumed client's ability is keyed by durable completion, not a late
         // socket response; shutdown may intentionally drop that response.
         drop(reopened);

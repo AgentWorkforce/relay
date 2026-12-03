@@ -1042,3 +1042,250 @@ async fn a_taken_over_agent_leaves_once_the_persons_session_has_ended() {
     // The person's process is theirs: nothing was stopped.
     assert!(spawner.stopped.lock().unwrap().is_empty());
 }
+
+// Later idle candidates adopt answers completed while an earlier queue was awaited.
+#[tokio::test]
+async fn cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_await() {
+    use crate::relay::store::{AutomaticReplyAttempt, Destination, Reply, StoreHandle};
+    const CHILD: &str = "RELAY_CR4_IDLE_TWO_CANDIDATE_CHILD";
+    const WITNESS: &str = "RELAY_CR4_IDLE_TWO_CANDIDATE_WITNESS";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let proof = tempfile::tempdir().unwrap();
+        let witness = proof.path().join("completed-three-cases");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["relay::spawn::tests::session_end::cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_await",
+                "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").env(WITNESS, &witness)
+            .env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true).spawn().unwrap();
+        let status =
+            match tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await {
+                Ok(status) => status.unwrap(),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    panic!("exact isolated child exceeded60s");
+                }
+            };
+        assert!(status.success());
+        assert_eq!(std::fs::read(&witness).unwrap(), b"completed:3");
+        return;
+    }
+    assert!(std::env::var_os("SSL_CERT_FILE").is_none());
+    assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+    for phase in ["completed", "still-owed", "adoption-failed"] {
+        let home = tempfile::tempdir().unwrap();
+        let holder: Arc<Mutex<Option<(std::sync::Weak<Core>, String)>>> = Arc::default();
+        let access = holder.clone();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let count = entered.clone();
+        let stale_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_witness = stale_seen.clone();
+        let valid_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let saved = valid_bytes.clone();
+        let (base_a, deleted_a) = relaycast_with_queue_hook(
+            r#"{"ok":true,"data":null}"#.into(), // A MUST keep before prepare_removal can adopt B.
+            Some(Arc::new(move || {
+                let Some((core, b_id)) = access
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|(weak, id)| weak.upgrade().map(|c| (c, id.clone())))
+                else {
+                    return;
+                };
+                if count.fetch_add(1, Ordering::SeqCst) != 0 {
+                    return;
+                }
+                // This executes on A's real HTTP queue handler while the actual
+                // observe loop awaits A. No Core reload is called after B's write.
+                assert!(core.store.read(|s| s.owes_automatic_reply(&b_id)));
+                if phase == "completed" {
+                    let other = StoreHandle::open(core.store.path(), "test");
+                    other
+                        .update_current(|s| {
+                            s.automatic_reply_attempts
+                                .as_mut()
+                                .unwrap()
+                                .retain(|a| a.agent_id != b_id);
+                            s.replies
+                                .as_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|r| r.agent_id == b_id)
+                                .unwrap()
+                                .claimed = Some(true);
+                        })
+                        .unwrap();
+                    assert!(!other.read(|s| s.owes_automatic_reply(&b_id)));
+                } else if phase == "adoption-failed" {
+                    *saved.lock().unwrap() = Some(std::fs::read(core.store.path()).unwrap());
+                    std::fs::write(
+                        core.store.path(),
+                        b"corrupt only during the later candidate decision",
+                    )
+                    .unwrap();
+                }
+                stale_witness.store(
+                    core.store.read(|s| s.owes_automatic_reply(&b_id)),
+                    Ordering::SeqCst,
+                );
+            })),
+        );
+        let b_reads = Arc::new(AtomicUsize::new(0));
+        let b_count = b_reads.clone();
+        let (base_b, deleted_b) = relaycast_with_queue_hook(
+            r#"{"ok":true,"data":[]}"#.into(),
+            Some(Arc::new(move || {
+                b_count.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core_at(home.path(), spawner.clone(), &base_a);
+        let observer = observed(&core);
+        spawn(&core, "leader-a").await;
+        spawn(&core, "leader-b").await;
+        core.store
+            .update(|s| {
+                for r in &mut s.registrations {
+                    r.target.kind = crate::relay::store::SessionKind::Grok;
+                    r.spawn.as_mut().unwrap().harness =
+                        crate::relay::harness::grok::ID.name().into();
+                    r.reply_with_final_answer = Some(true);
+                    if r.name == "leader-b" {
+                        r.base_url = base_b.clone();
+                        r.workspace_key =
+                            Some(crate::relay::workspace::Secret::new("rk_live_test0000"));
+                    }
+                }
+            })
+            .unwrap();
+        for name in ["leader-a", "leader-b"] {
+            observer.set(name, ProcessLiveness::Running, WorkState::Idle, false);
+        }
+        let b_before_warmup = b_reads.load(Ordering::SeqCst);
+        core.observe_spawned().await; // establish real observed idle state, no old clock yet
+        let b_after_warmup = b_reads.load(Ordering::SeqCst);
+        assert_eq!(
+            core.spawned_registrations()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["leader-a", "leader-b"],
+            "A's actual await must precede B's cached decision"
+        );
+        for name in ["leader-a", "leader-b"] {
+            core.ledger()
+                .lock()
+                .agents
+                .get_mut(name)
+                .unwrap()
+                .idle_since = Some(chrono::Utc::now() - chrono::Duration::hours(25));
+        }
+        let b = named(&core, "leader-b");
+        core.store
+            .update(|s| {
+                s.replies = Some(vec![Reply {
+                    agent_id: b.agent_id.clone(),
+                    message_id: "owed-b".into(),
+                    destination: Destination::thread("owed-b"),
+                    claimed: Some(true),
+                    sender_name: Some("alice".into()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                }]);
+                s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                    agent_id: b.agent_id.clone(),
+                    message_id: "owed-b".into(),
+                    nonce: "frozen-b".into(),
+                    sender_agent_id: b.agent_id.clone(),
+                    invocation_id: b.spawn.as_ref().map(|s| s.invocation_id.clone()),
+                    base_url: b.base_url.clone(),
+                    target: b.target.clone(),
+                    destination: Destination::thread("owed-b"),
+                    text: "frozen B".into(),
+                    request_key: "automatic-b".into(),
+                    may_have_sent: false,
+                }]);
+            })
+            .unwrap();
+        assert!(core.store.read(|s| s.owes_automatic_reply(&b.agent_id)));
+        assert!(core.store.error().is_none());
+        drop_spawn_receipts(home.path());
+        // Successful spawn starts an actual asynchronous queue drain. Finish
+        // its line (including response/bookkeeping), not merely its HTTP hook,
+        // before arming A's target-only side effect. No shutdown is requested.
+        let b_before_setup_drain = b_reads.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
+            .await
+            .unwrap_or_else(|_| panic!("phase={phase}: actual spawn delivery lines did not settle before target observation"));
+        let b_after_setup_drain = b_reads.load(Ordering::SeqCst);
+        *holder.lock().unwrap() = Some((Arc::downgrade(&core), b.agent_id.clone()));
+        // Count only the target observation, not earlier setup or later
+        // fixture repair/shutdown. Any initial spawn drain that overlaps this
+        // window still counts; neither negative phase tolerates an extra read.
+        let b_before_target = b_reads.load(Ordering::SeqCst);
+        core.observe_spawned().await;
+        let b_after_target = b_reads.load(Ordering::SeqCst);
+        let b_target_reads = b_after_target.checked_sub(b_before_target).unwrap();
+        let barrier_entered = entered.load(Ordering::SeqCst) > 0;
+        let was_stale = stale_seen.load(Ordering::SeqCst);
+        let b_kept = registered(&core, "leader-b");
+        let a_kept = registered(&core, "leader-a");
+        let failure_observed = core.store.error().is_some();
+        *holder.lock().unwrap() = None;
+        if let Some(bytes) = valid_bytes.lock().unwrap().take() {
+            std::fs::write(core.store.path(), bytes).unwrap(); // fixture repair BEFORE cleanup/assertions
+            core.store.update_current(|_| ()).unwrap();
+        }
+        core.stop().await;
+        let b_after_cleanup = b_reads.load(Ordering::SeqCst);
+        eprintln!(
+            "cr4 idle phase={phase} B queue GET counts before_warmup={b_before_warmup} after_warmup={b_after_warmup} before_setup_drain={b_before_setup_drain} after_setup_drain={b_after_setup_drain} before_target={b_before_target} after_target={b_after_target} target_delta={b_target_reads} after_cleanup={b_after_cleanup}"
+        );
+        assert!(
+            barrier_entered && was_stale,
+            "phase={phase}: A's actual queue await must hold B's cached owed decision stale"
+        );
+        assert!(
+            a_kept,
+            "unreadable A queue keeps A before any final-removal adoption"
+        );
+        assert!(deleted_a.lock().unwrap().is_empty());
+        if phase == "completed" {
+            assert!(
+                !b_kept,
+                "same observation must adopt B completion after A's await"
+            );
+            assert!(
+                b_target_reads >= 2,
+                "phase={phase}: target observation must reach actual initial+final B queue checks; before={b_before_target}, after={b_after_target}"
+            );
+            assert_eq!(
+                deleted_b.lock().unwrap().as_slice(),
+                ["/v1/agents/leader-b"]
+            );
+            assert!(spawner
+                .stopped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t == &b.target));
+        } else {
+            assert!(b_kept);
+            assert_eq!(
+                b_target_reads, 0,
+                "phase={phase}: no B queue GET during target observation; before={b_before_target}, after={b_after_target}, after_cleanup={b_after_cleanup}"
+            );
+            assert!(deleted_b.lock().unwrap().is_empty());
+            assert!(spawner.stopped.lock().unwrap().is_empty());
+            assert_eq!(
+                failure_observed,
+                phase == "adoption-failed",
+                "fresh failed adoption, not cached keep alone, must record the Store error"
+            );
+        }
+    }
+    std::fs::write(std::env::var_os(WITNESS).unwrap(), b"completed:3").unwrap();
+}

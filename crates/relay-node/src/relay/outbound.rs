@@ -1008,11 +1008,14 @@ impl Outbound {
                         && !*registration_renewed
                         && self
                             .core
-                            .renew_gate_locked(&registration.name, Some(&*token))
+                            .renew_gate_locked_counted(
+                                &registration.name,
+                                Some(&*token),
+                                registration_renewed,
+                            )
                             .await
                             == crate::relay::agents::Renewal::Renewed
                     {
-                        *registration_renewed = true;
                         *token = gate_token()?;
                         identities[0].1 = token.clone();
                         renewed = true;
@@ -2224,13 +2227,16 @@ impl Outbound {
                 Err((error, true)) if registration.gate.is_some() && !registration_renewed => {
                     if self
                         .core
-                        .renew_gate_locked(&registration.name, Some(&token))
+                        .renew_gate_locked_counted(
+                            &registration.name,
+                            Some(&token),
+                            &mut registration_renewed,
+                        )
                         .await
                         != crate::relay::agents::Renewal::Renewed
                     {
                         return Err(error);
                     }
-                    registration_renewed = true;
                     token = gate_token()?;
                     // Admitted again only while a reply's parent conversation
                     // is still confirmed private with the renewed credential.
@@ -2521,7 +2527,11 @@ impl Outbound {
                 {
                     if self
                         .core
-                        .renew_gate_locked(&registration.name, Some(&token))
+                        .renew_gate_locked_counted(
+                            &registration.name,
+                            Some(&token),
+                            &mut registration_renewed,
+                        )
                         .await
                         != crate::relay::agents::Renewal::Renewed
                     {
@@ -2530,7 +2540,6 @@ impl Outbound {
                     token = gate_token().map_err(|_| in_doubt())?;
                     // This /send's one renewal is spent: no check below may
                     // renew this sender again.
-                    registration_renewed = true;
                     // The first dispatch may have reached Relaycast: no
                     // later failure of this request may report it unsent.
                     redispatched = true;
@@ -2635,7 +2644,11 @@ impl Outbound {
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)
             && self
                 .core
-                .renew_gate_locked(&registration.name, Some(&token))
+                .renew_gate_locked_counted(
+                    &registration.name,
+                    Some(&token),
+                    &mut registration_renewed,
+                )
                 .await
                 == crate::relay::agents::Renewal::Renewed
         {
@@ -3624,7 +3637,7 @@ async fn accept_loop(
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
-                    connections.spawn(connection(outbound.clone(), stream));
+                    connections.spawn(connection(outbound.clone(), stream, stop.clone()));
                 }
                 // Out of descriptors, typically: pause rather than spin.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,

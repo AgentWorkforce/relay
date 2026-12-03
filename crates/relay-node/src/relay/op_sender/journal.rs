@@ -652,6 +652,7 @@ impl Outbox {
         }
         let result = if still_bound {
             let before_callback_revision = entry.dispatch_revision;
+            let callback_ran = before_send.is_some();
             let claimed = match before_send.as_mut() {
                 Some(claim) => (*claim)(),
                 None => Ok(()),
@@ -660,14 +661,26 @@ impl Outbox {
             // lifecycle work inside this callback under the same actor guard.
             // A terminal result and a possible-dispatch witness always win
             // over the pre-callback snapshot, for every callback outcome.
-            self.settle().map_err(|_| SendError::Storage)?;
-            let current = self.load(&file)?.ok_or(SendError::Storage)?;
+            let revalidation_error = || {
+                if callback_ran {
+                    SendError::InDoubt
+                } else {
+                    SendError::Storage
+                }
+            };
+            self.settle().map_err(|_| revalidation_error())?;
+            let current = self
+                .load(&file)
+                .map_err(|_| revalidation_error())?
+                .ok_or_else(revalidation_error)?;
             if !current.matches_frozen(&entry) {
-                return Err(SendError::Storage);
+                return Err(revalidation_error());
             }
             entry = current;
-            states.settle().map_err(|_| SendError::Storage)?;
-            let current_state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
+            states.settle().map_err(|_| revalidation_error())?;
+            let current_state = states
+                .load(&entry.agent)
+                .map_err(|_| revalidation_error())?;
             if current_state.incarnation.as_ref().is_some_and(|i| {
                 i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
             }) {
@@ -2043,6 +2056,110 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cached, receipt);
+    }
+
+    #[test]
+    fn post_callback_sync_failures_preserve_nested_dispatch_uncertainty() {
+        thread_local! {
+            static FAIL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+            static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn sync(dir: &Path) -> std::io::Result<()> {
+            if FAIL.with(|f| {
+                f.get()
+                    .is_some_and(|name| dir.file_name().is_some_and(|n| n == name))
+            }) {
+                HITS.with(|h| h.set(h.get() + 1));
+                return Err(std::io::Error::other("injected post-callback sync"));
+            }
+            sync_dir(dir)
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL.with(|f| f.set(None));
+            }
+        }
+        for fault in ["op-sender-outbox", "op-sender-state"] {
+            for pending in [false, true] {
+                let _reset = Reset;
+                let dropped = Arc::new(Mutex::new(pending));
+                let (url, seen, _) = engine(dropped.clone(), true);
+                let (folder, _, keys, client) = enrolled(&url);
+                let states = SenderStates::with_sync(folder.path(), sync);
+                let outbox = Outbox::with_sync(folder.path(), sync);
+                let guard = states.lock("local-1").unwrap();
+                let prepare = || {
+                    outbox
+                        .prepare_locked(
+                            &states,
+                            &keys,
+                            "local-1",
+                            "/v1/dm",
+                            &dm(),
+                            "post-callback",
+                            &client,
+                            &guard,
+                        )
+                        .unwrap()
+                };
+                let outer = prepare();
+                let hits_before = HITS.with(|h| h.get());
+                let mut nested = Some(prepare());
+                let result = outbox.dispatch_with(outer, &client, &mut || {
+                    let inner = outbox.dispatch(nested.take().unwrap(), &client);
+                    if pending {
+                        // A dropped first response followed by an explicit
+                        // missing outcome is NotAccepted, but keeps the durable
+                        // possible-dispatch witness for an exact later retry.
+                        assert_eq!(inner, Err(SendError::NotAccepted));
+                        let persisted = outbox
+                            .load(&outbox.path("local-1", "post-callback").unwrap())
+                            .unwrap()
+                            .unwrap();
+                        assert!(matches!(persisted.status, Status::Pending));
+                        assert_eq!(persisted.may_have_sent, Some(true));
+                        assert_eq!(persisted.dispatch_revision, Some(1));
+                        assert_eq!(persisted.intent.request_key, "post-callback");
+                    } else {
+                        assert!(inner.is_ok());
+                    }
+                    assert_eq!(
+                        HITS.with(|h| h.get()),
+                        hits_before,
+                        "fault is not armed during nested dispatch"
+                    );
+                    FAIL.with(|f| f.set(Some(fault)));
+                    Ok(())
+                });
+                assert_eq!(result, Err(SendError::InDoubt), "{fault}/{pending}");
+                assert_eq!(
+                    HITS.with(|h| h.get()),
+                    hits_before + 1,
+                    "the post-callback sync fault actually fired"
+                );
+                assert_eq!(dm_requests(&seen).len(), 1, "outer never adds a POST");
+                let kept = outbox
+                    .load(&outbox.path("local-1", "post-callback").unwrap())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(kept.may_have_sent, Some(true));
+                assert_eq!(kept.dispatch_revision, Some(1));
+                if pending {
+                    assert!(
+                        matches!(kept.status, Status::Pending),
+                        "outer revalidation failure must not replace the pending witness"
+                    );
+                } else {
+                    assert!(matches!(kept.status, Status::Accepted { .. }));
+                }
+                FAIL.with(|f| f.set(None));
+                *dropped.lock().unwrap() = false;
+                let receipt = outbox.dispatch(prepare(), &client).unwrap();
+                assert_eq!(receipt.message_id, "700000000000000001");
+                assert_eq!(dm_requests(&seen).len(), if pending { 2 } else { 1 });
+            }
+        }
     }
 
     #[test]

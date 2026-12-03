@@ -78,6 +78,13 @@ fn configured_refresh_core(
     gate: Arc<RefreshGate>,
     marker: PathBuf,
 ) -> (Arc<Core>, mpsc::UnboundedReceiver<PushSignal>) {
+    configured_core_with_settings(home, Arc::new(HeldRefreshSettings { gate, marker }))
+}
+
+fn configured_core_with_settings(
+    home: &Path,
+    settings: Arc<dyn SettingsExtension>,
+) -> (Arc<Core>, mpsc::UnboundedReceiver<PushSignal>) {
     let config = Config {
         paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
         home: home.into(),
@@ -92,9 +99,7 @@ fn configured_refresh_core(
     // Same no-workspace/default NoSessions/NoInjector/SignedOut fakes as the
     // existing startup controls: refresh selects no provider/network client.
     let mut plugins = Plugins::default();
-    plugins
-        .settings
-        .push(Arc::new(HeldRefreshSettings { gate, marker }));
+    plugins.settings.push(settings);
     Core::with_plugins(config, plugins)
 }
 
@@ -112,10 +117,24 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
         let bound = BoundSocket::bind(&core.config.paths).unwrap();
         let mut events = core.hub.subscribe();
         let running = core.clone();
+        let write_before_unlock = Arc::new(AtomicBool::new(false));
+        let unlock_witness = write_before_unlock.clone();
+        let finishing_gate = gate.clone();
+        let finishing_marker = marker.clone();
+        let settlement = super::settlement_probe::SettlementProbe::new(&core.store.path());
         let mut task = tokio::spawn(async move {
             // Deliberately mirrors serve_with's OUTER lock lifetime around
             // the actual runner; it is NOT real serve_with/runtime shutdown.
             let result = run_with(running, bound, signals, None).await;
+            // Sample inside the owner before its explicit lock release; a
+            // later join/write observation cannot establish this ordering.
+            unlock_witness.store(
+                finishing_gate.finished.load(Ordering::SeqCst)
+                    && finishing_gate.wrote.load(Ordering::SeqCst)
+                    && fs::read(&finishing_marker).ok().as_deref()
+                        == Some(b"refresh-write-finished".as_slice()),
+                Ordering::SeqCst,
+            );
             drop(outer_lock);
             result
         });
@@ -126,14 +145,28 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
         })
         .await
         .is_ok();
-        if slow && entered {
+        core.request_shutdown();
+        // Observe creation of this runner's real deadline in wall-clock time
+        // before charging any virtual grace budget (startup may have awaited).
+        let armed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(deadline) = settlement.deadline() {
+                    break deadline;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .ok();
+        if slow && entered && armed.is_some() {
             tokio::time::pause();
         }
-        let shutdown_started = tokio::time::Instant::now();
-        core.request_shutdown();
+        let shutdown_started = armed
+            .map(|d| d - Duration::from_secs(10))
+            .unwrap_or_else(tokio::time::Instant::now);
         let mut early_exit = None;
         let mut deadline_seen = false;
-        if slow && entered {
+        if slow && entered && armed.is_some() {
             // Poll both real runner completion and actual grace-expiry event
             // while advancing only this runtime's clock. This never releases
             // the blocking condvar or pretends it follows Tokio virtual time.
@@ -182,7 +215,7 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
         let no_early_write = !marker.exists();
         // Real OS lock contention, no replacement process or configuration.
         let blocked_while_held = InstanceLock::acquire(&core.config.paths).is_err();
-        if slow && entered {
+        if slow && entered && armed.is_some() {
             tokio::time::resume();
         }
         // No assertion can strand the actual blocking settings callback.
@@ -236,7 +269,15 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
                 "release within grace is healthy: {exit:?}"
             );
         }
+        assert!(
+            armed.is_some(),
+            "actual daemon settlement deadline was created"
+        );
         assert!(worker_finished && late_write_finished && joined);
+        assert!(
+            write_before_unlock.load(Ordering::SeqCst),
+            "real refresh write completed before the runner released its outer lock"
+        );
         assert!(
             available_after_join,
             "instance lock available only after real runner has joined"
@@ -244,4 +285,147 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
         drop(core);
         drop(retained.0.take().unwrap());
     }
+}
+
+#[tokio::test]
+async fn shutdown_during_actual_startup_sync_settles_started_workers_without_starting_services() {
+    use crate::relay::push::PushState;
+    let mut retained = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
+    let home = retained.0.as_ref().unwrap().path().to_path_buf();
+    let marker = home.join("startup-refresh-completed");
+    let gate = Arc::new(RefreshGate::default());
+    let release = ReleaseRefresh(gate.clone());
+    let (core, _core_signals) = configured_refresh_core(&home, gate.clone(), marker.clone());
+    let (tx, signals) = mpsc::unbounded_channel();
+    let _stop_on_panic = StopOnDrop(core.clone());
+    // Real sync_agents awaits Core::sync_push on this mutex. The pump and
+    // refresher are spawned first, so they can supply independent witnesses.
+    let push_guard = core.push.lock().await;
+    let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    let mut events = core.hub.subscribe();
+    let settlement = super::settlement_probe::SettlementProbe::new(&core.store.path());
+    let running = core.clone();
+    let mut runner = tokio::spawn(async move { run_with(running, bound, signals, None).await });
+    let refresh_entered = tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.entered.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    // Feed the real runner's pump through its supplied receiver. No workspace
+    // or provider channels are created by this no-registration fixture.
+    tx.send(PushSignal::State {
+        agent: "startup-sync-held-pump".into(),
+        state: PushState::Live,
+    })
+    .unwrap();
+    let pumped = tokio::time::timeout(Duration::from_secs(5), async {
+        while core.hub.snapshot().push.get("startup-sync-held-pump") != Some(&PushState::Live) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    core.request_shutdown();
+    drop(push_guard);
+    let timer_seen = tokio::time::timeout(Duration::from_secs(5), async {
+        while settlement.deadline().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut runner).await;
+    let waited_for_refresh = early.is_err() && !gate.finished.load(Ordering::SeqCst);
+    drop(release);
+    let result = match early {
+        Ok(result) => Some(result),
+        Err(_) => tokio::time::timeout(Duration::from_secs(15), &mut runner)
+            .await
+            .ok(),
+    };
+    let started_later_services = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        event.topic == Topic::Activity && event.data["message"] == "Agent Relay core started."
+    });
+    assert!(
+        refresh_entered && pumped,
+        "already-started real workers reached their witnesses"
+    );
+    assert!(
+        timer_seen && waited_for_refresh,
+        "startup stop owns the real blocking refresh pass"
+    );
+    assert!(
+        matches!(result, Some(Ok(Ok(())))),
+        "healthy startup-stop settlement: {result:?}"
+    );
+    assert!(
+        !started_later_services,
+        "stop after sync must not announce/start later services"
+    );
+    assert!(gate.finished.load(Ordering::SeqCst) && marker.exists());
+    assert!(
+        !core.config.paths.socket.exists(),
+        "actual bound listener is cleaned up"
+    );
+    assert!(
+        tx.send(PushSignal::State {
+            agent: "after-startup-stop".into(),
+            state: PushState::Live,
+        })
+        .is_err(),
+        "already-started pump receiver is joined/dropped"
+    );
+    drop(core);
+    drop(retained.0.take().unwrap());
+}
+
+struct PanickingRefreshSettings(Arc<AtomicBool>);
+impl SettingsExtension for PanickingRefreshSettings {
+    fn get(&self) -> Map<String, Value> {
+        Map::new()
+    }
+    fn set(&self, _: &str, _: &Value) -> Option<Result<(), String>> {
+        None
+    }
+    fn reclaim(&self) {
+        self.0.store(true, Ordering::SeqCst);
+        panic!("fixture actual blocking refresh callback failed");
+    }
+}
+
+#[tokio::test]
+async fn actual_blocking_refresh_panic_is_failed_daemon_settlement() {
+    let mut retained = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
+    let home = retained.0.as_ref().unwrap().path().to_path_buf();
+    let entered = Arc::new(AtomicBool::new(false));
+    let (core, signals) =
+        configured_core_with_settings(&home, Arc::new(PanickingRefreshSettings(entered.clone())));
+    let _stop_on_panic = StopOnDrop(core.clone());
+    let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    let running = core.clone();
+    let mut runner = tokio::spawn(async move { run_with(running, bound, signals, None).await });
+    let callback_ran = tokio::time::timeout(Duration::from_secs(5), async {
+        while !entered.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    core.request_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(15), &mut runner)
+        .await
+        .ok();
+    assert!(
+        callback_ran,
+        "the actual refresh spawn_blocking invokes the callback"
+    );
+    assert!(
+        matches!(result, Some(Ok(Err(ref e))) if e.to_string().contains("background work did not settle")),
+        "actual blocking JoinError must reach daemon settlement: {result:?}"
+    );
+    assert!(!core.config.paths.socket.exists());
+    drop(core);
+    drop(retained.0.take().unwrap());
 }

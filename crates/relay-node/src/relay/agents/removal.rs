@@ -28,6 +28,14 @@ enum RemovalMode {
     IdleGrok { mark: Option<u64> },
 }
 
+// Result of only the final local decision. A retained registration is not
+// evidence that remote cleanup was rolled back or that its identity is healthy.
+enum RemovalCommit {
+    Removed,
+    AlreadyAbsent,
+    Kept { same_owner: bool },
+}
+
 impl RemovalMode {
     fn removes_integrations(self) -> bool {
         self != RemovalMode::User
@@ -60,16 +68,12 @@ pub(super) fn same_archived_removal_owner_scope(
 // writer already retired/reassigned before this decision.
 fn same_archived_removal_identity(current: &Registration, expected: &Registration) -> bool {
     same_archived_removal_owner_scope(current, expected)
+        && current.alias.as_ref().map(|a| (&a.name, &a.agent_id))
+            == expected.alias.as_ref().map(|a| (&a.name, &a.agent_id))
         && current
-            .alias
-            .iter()
-            .chain(current.retired())
+            .retired()
             .map(|a| (&a.name, &a.agent_id))
-            .eq(expected
-                .alias
-                .iter()
-                .chain(expected.retired())
-                .map(|a| (&a.name, &a.agent_id)))
+            .eq(expected.retired().map(|a| (&a.name, &a.agent_id)))
 }
 
 // FINAL LOCAL CAS ONLY: our successful remote alias removals deliberately
@@ -81,11 +85,14 @@ fn same_archived_removal_after_alias_cleanup(
     expected: &Registration,
 ) -> bool {
     same_archived_removal_owner_scope(current, expected)
-        && current.alias.iter().chain(current.retired()).all(|alias| {
+        && current.alias.as_ref().is_none_or(|alias| {
+            expected.alias.as_ref().is_some_and(|before| {
+                alias.name == before.name && alias.agent_id == before.agent_id
+            })
+        })
+        && current.retired().all(|alias| {
             expected
-                .alias
-                .iter()
-                .chain(expected.retired())
+                .retired()
                 .any(|before| alias.name == before.name && alias.agent_id == before.agent_id)
         })
 }
@@ -184,30 +191,59 @@ impl Core {
         // A launched agent of a gate-only install has no workspace key: its
         // relaygate registration is ended with its own token once the
         // registration is dropped (`release_launch_gate`, below).
-        let removed = if mode == RemovalMode::Archived {
+        let commit = if mode == RemovalMode::Archived {
             // Remote work awaited since the first decision. Never delete a
             // replacement/local revived registration by an old due name.
             // This cannot undo a remote effect already performed meanwhile.
             let ended = self.spawned_seen_ended();
             let now = chrono::Utc::now();
             self.store.update_current(|store| {
-                let allowed = store.registrations.iter().find(|r| r.name == name)
-                    .is_some_and(|current| same_archived_removal_after_alias_cleanup(current, &registration)
-                        && !store.has_pending_refusal_for(current)
-                        && super::roster_publication::current_removal_due(store, current, &ended, now));
-                if allowed { store.remove(name); }
-                allowed
+                let Some(current) = store.registrations.iter().find(|r| r.name == name) else {
+                    return RemovalCommit::AlreadyAbsent;
+                };
+                let same_owner = same_archived_removal_owner_scope(current, &registration);
+                let allowed = same_archived_removal_after_alias_cleanup(current, &registration)
+                    && !store.has_pending_refusal_for(current)
+                    && super::roster_publication::current_removal_due(store, current, &ended, now);
+                if allowed {
+                    store.remove(name);
+                    RemovalCommit::Removed
+                } else {
+                    RemovalCommit::Kept { same_owner }
+                }
             })
         } else {
-            self.store.update(|store| { store.remove(name); true })
+            self.store.update(|store| { store.remove(name); RemovalCommit::Removed })
         }.map_err(|error| {
             RpcError::new(
                 ErrorKind::StoreFailed,
                 format!("@{name} was removed from Agent Relay, but this computer could not save that. {error}"),
             )
         })?;
-        if !removed {
-            return Ok(());
+        match commit {
+            RemovalCommit::Removed => {}
+            RemovalCommit::AlreadyAbsent => {
+                self.sync_agents().await;
+                self.hub.invalidated(Listing::Agents);
+                return Ok(());
+            }
+            RemovalCommit::Kept { same_owner } => {
+                // Resync only the current saved identities/credentials. Never
+                // re-register, delete, or adopt the retained identity here.
+                // This cannot undo any remote effects from the old decision.
+                self.sync_agents().await;
+                self.hub.invalidated(Listing::Agents);
+                let detail = if same_owner {
+                    "this same identity changed during cleanup and was kept"
+                } else {
+                    "this name now records a different identity or route, which was kept"
+                };
+                let error = RpcError::new(ErrorKind::Busy, format!(
+                    "Cleanup for @{name} reached its local commit, but {detail}. Remote resources may already be removed. Verify or reconnect the current identity before retrying cleanup."
+                ));
+                self.hub.activity(Level::Warning, error.message.clone());
+                return Err(error);
+            }
         }
         self.stop_spawned(&registration);
         self.forget_agent_and_alias(&registration);
@@ -647,7 +683,6 @@ mod cr19_removal_identity_tests {
             );
         }
     }
-    // EXTERNAL UNEXECUTED AUTHOR DRAFT. Append INSIDE cr19_removal_identity_tests.
     #[test]
     fn alias_deletion_progress_is_final_only_and_checks_exact_name_id_pairs() {
         use crate::relay::store::{AgentAlias, RetiredAlias};
@@ -694,6 +729,30 @@ mod cr19_removal_identity_tests {
         replaced.agent_id = "new-owner".into();
         assert!(!same_archived_removal_after_alias_cleanup(
             &replaced, &expected
+        ));
+        let mut moved_to_retired = expected.clone();
+        let active = moved_to_retired.alias.take().unwrap();
+        moved_to_retired
+            .retired_aliases
+            .as_mut()
+            .unwrap()
+            .push(RetiredAlias {
+                alias: active,
+                retired_at: "2026-12-02T00:00:00Z".into(),
+            });
+        assert!(!same_archived_removal_identity(
+            &moved_to_retired,
+            &expected
+        ));
+        assert!(!same_archived_removal_after_alias_cleanup(
+            &moved_to_retired,
+            &expected
+        ));
+        let mut promoted = expected.clone();
+        promoted.alias = Some(promoted.retired_aliases.as_mut().unwrap().remove(0).alias);
+        assert!(!same_archived_removal_identity(&promoted, &expected));
+        assert!(!same_archived_removal_after_alias_cleanup(
+            &promoted, &expected
         ));
         let mut rotated = expected.clone();
         rotated.workspace_key = Some(Secret::new("rk_rotated_public_test"));

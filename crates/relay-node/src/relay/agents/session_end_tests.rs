@@ -408,7 +408,6 @@ async fn new18_roster_adopts_other_handle_unsent_state_and_keeps_unknown_work_cl
     assert_eq!(core.settled_leavers(vec![owner.name.clone()]), [owner.name]);
 }
 
-// UNEXECUTED Reviewer-B-authored addition for agents/session_end_tests.rs.
 #[tokio::test]
 async fn cr19_an_empty_due_pass_never_reads_or_rewrites_the_store() {
     let home = tempfile::tempdir().unwrap();
@@ -452,7 +451,6 @@ async fn cr19_an_empty_due_pass_never_reads_or_rewrites_the_store() {
     );
 }
 
-// UNEXECUTED addition INSIDE agents/session_end_tests.rs.
 #[test]
 fn cr19_current_due_keeps_live_manual_unseen_and_recent_owed_registrations() {
     let now = at("2026-12-02T12:00:00Z");
