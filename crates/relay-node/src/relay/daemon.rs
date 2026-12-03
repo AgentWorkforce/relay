@@ -1003,7 +1003,11 @@ async fn run_owned_with_replies(
     let waker = core.clone();
     let pump = tokio::spawn(
         core.clone()
-            .pump_push_signals(signals, move |agent, frame| waker.wake(agent, frame)),
+            .pump_push_signals(signals, move |agent, frame| {
+                #[cfg(test)]
+                lifecycle_probe::pump_wake(&waker.store.path());
+                waker.wake(agent, frame)
+            }),
     );
     let mut refresher = Some(tokio::spawn(refresh::run(core.clone())));
     {
@@ -1036,6 +1040,7 @@ async fn run_owned_with_replies(
         // Startup sync may have opened channels before observing the stop.
         // Stop those producers without tearing down native effect dependencies.
         core.push.lock().await.stop().await;
+        let push_settled = stop_push_pump(pump).await;
         let mut delivery = None;
         let mut replies = None;
         let settlement = background_settlement(
@@ -1067,10 +1072,8 @@ async fn run_owned_with_replies(
             .await;
         }
         let writers_settled = core.blocking_writes_stopped().await;
-        pump.abort();
-        let _ = pump.await;
         core.stop().await;
-        if !settled || !writers_settled {
+        if !settled || !writers_settled || !push_settled {
             anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
         }
         return Ok(());
@@ -1102,6 +1105,9 @@ async fn run_owned_with_replies(
     // Greeted bridge clients begin their bounded flush on this stop watch.
     // Publish before any retained effect/refresh join can outlive that window.
     core.hub.shutting_down();
+    // Quiesce this producer before the final delivery/writer observations.
+    // A finished panic is not normal shutdown cancellation.
+    let push_settled = stop_push_pump(pump).await;
 
     let outbound_settled = if let Some(relay_send) = relay_send {
         relay_send.stop().await
@@ -1177,8 +1183,6 @@ async fn run_owned_with_replies(
     core.stop_runtime().await;
     members.abort();
     let _ = members.await;
-    pump.abort();
-    let _ = pump.await;
     drop(socket);
     if !fully_settled
         || !outbound_settled
@@ -1186,11 +1190,28 @@ async fn run_owned_with_replies(
         || !watchers_settled
         || !producers_settled
         || !writers_settled
+        || !push_settled
     {
         anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
     }
     Ok(())
 }
+
+/// Stops only the push-signal consumer; an abort we request is expected,
+/// whereas a panic remains failed settlement even if it preceded shutdown.
+async fn stop_push_pump(pump: tokio::task::JoinHandle<()>) -> bool {
+    let requested_abort = !pump.is_finished();
+    if requested_abort {
+        pump.abort();
+    }
+    match pump.await {
+        Ok(()) => true,
+        Err(error) => requested_abort && error.is_cancelled(),
+    }
+}
+
+#[cfg(test)]
+mod push_pump_health_tests;
 
 #[cfg(test)]
 pub(crate) mod exit_probe;

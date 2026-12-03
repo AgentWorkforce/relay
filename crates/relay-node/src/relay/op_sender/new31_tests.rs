@@ -34,6 +34,7 @@ async fn present_corrupt_sender_state_never_becomes_an_unsigned_socket_send() {
             ),
         );
         let before = op_requests(&seen);
+        let old_origin_posts = h.fake.calls("POST", "/v1/dm").len();
         let posts = seen
             .lock()
             .unwrap()
@@ -61,6 +62,11 @@ async fn present_corrupt_sender_state_never_becomes_an_unsigned_socket_send() {
                 .count(),
             posts,
             "no protected or unsigned DM at the current registration origin under any key"
+        );
+        assert_eq!(
+            h.fake.calls("POST", "/v1/dm").len(),
+            old_origin_posts,
+            "no unsigned DM at the original fake origin either"
         );
         if damage == "directory" {
             std::fs::remove_dir(&path).unwrap();

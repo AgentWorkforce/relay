@@ -361,6 +361,8 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
     let gate = blocked.clone();
     let (release_sync, _) = tokio::sync::watch::channel(false);
     let sync_for_runner = release_sync.clone();
+    let startup_events = Arc::new(std::sync::Mutex::new(None));
+    let events_for_runner = startup_events.clone();
     let mut h = Harness::start_inner_using(
         false,
         false,
@@ -370,6 +372,7 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
         move |core, bound, signals| {
             let blocked = gate.load(Ordering::SeqCst);
             let mut released = sync_for_runner.subscribe();
+            let events_for_runner = events_for_runner.clone();
             async move {
                 if !blocked {
                     return daemon::run_with_manual_replies(core, bound, signals).await;
@@ -384,6 +387,8 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
                     state: PushState::Live,
                 })
                 .unwrap();
+                // Capture before the replacement can publish any startup event.
+                *events_for_runner.lock().unwrap() = Some(core.hub.subscribe());
                 let running = core.clone();
                 let task = tokio::spawn(daemon::run_with_manual_replies(running, bound, supplied));
                 while !*released.borrow() {
@@ -428,7 +433,11 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
     h.core.request_drain("codex-api");
     let entered = wait_actual_injection(&h.injector).await;
     let drain = crate::relay::delivery::drain_probe::DeliveryDrainProbe::new(&h.core.store.path());
-    let mut events = h.core.hub.subscribe();
+    let mut events = startup_events
+        .lock()
+        .unwrap()
+        .take()
+        .expect("replacement subscribed before runner spawn");
     h.core.request_shutdown();
     drop(sync_release);
     let actual_drain_seen = tokio::time::timeout(Duration::from_secs(5), async {

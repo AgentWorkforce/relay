@@ -23,6 +23,13 @@ async fn cr15_unkeyed_socket_send(h: &Harness, body: Value) -> (u16, Value) {
 // authority. Explicit null is accepted even without the optional old bound hash.
 #[tokio::test]
 async fn missing_or_duplicate_approval_never_authorizes_an_unsigned_socket_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "missing_or_duplicate_approval_never_authorizes_an_unsigned_socket_send"
+    )) {
+        return;
+    }
     let h = Harness::start_inner_using(
         true,
         false,
@@ -83,6 +90,13 @@ async fn missing_or_duplicate_approval_never_authorizes_an_unsigned_socket_send(
 
 #[tokio::test]
 async fn a_legacy_approved_record_without_only_the_bound_hash_still_sends_protected() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_legacy_approved_record_without_only_the_bound_hash_still_sends_protected"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https_with_reply_driver(true).await;
     let path = private
         .join("op-sender-state")
@@ -121,6 +135,13 @@ async fn a_legacy_approved_record_without_only_the_bound_hash_still_sends_protec
 // recovery dependency. File/link damage and namespaced sync failure are distinct.
 #[tokio::test]
 async fn unusable_key_directories_allow_cached_and_pending_receipts_but_no_new_dispatch() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "unusable_key_directories_allow_cached_and_pending_receipts_but_no_new_dispatch"
+    )) {
+        return;
+    }
     for damage in ["regular-file", "dangling-link", "unsettled"] {
         for phase in ["cached", "pending"] {
             let (h, model, private, seen, _agent, _fake) =
@@ -262,6 +283,13 @@ async fn unusable_key_directories_allow_cached_and_pending_receipts_but_no_new_d
 // 3510: the later plain403 does not disprove an earlier ambiguous acceptance.
 #[tokio::test]
 async fn a_plain_403_after_ambiguity_queries_the_original_and_never_invents_fresh_success() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_plain_403_after_ambiguity_queries_the_original_and_never_invents_fresh_success"
+    )) {
+        return;
+    }
     let (h, model, _private, seen, _agent, _fake) = gate_over_https_with_reply_driver(true).await;
     let key = "cr15-ambiguous-403";
     let body = json!({"to":"alice","text":"accepted before plain403"});
@@ -346,6 +374,13 @@ async fn a_plain_403_after_ambiguity_queries_the_original_and_never_invents_fres
 // preparation. A's attempted-send flag must not make that B receipt metadata.
 #[tokio::test]
 async fn renewed_route_preparation_recovery_omits_reply_metadata_but_a_real_b_send_keeps_it() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "renewed_route_preparation_recovery_omits_reply_metadata_but_a_real_b_send_keeps_it"
+    )) {
+        return;
+    }
     let (h, model, _private, seen, agent, _fake) = gate_over_https_with_reply_driver(true).await;
     let parent = "4932";
     let key = "cr15-route-recovery";
@@ -466,6 +501,13 @@ impl Drop for Cr15SettleCleanup {
 #[tokio::test]
 async fn an_orphan_terminal_memo_settles_after_external_history_pruning_without_http_or_extraction()
 {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_orphan_terminal_memo_settles_after_external_history_pruning_without_http_or_extraction"
+    )) {
+        return;
+    }
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     use support::op_sender_tls as tls;
     let holder: Arc<Mutex<Option<std::sync::Weak<crate::relay::daemon::Core>>>> = Arc::default();
@@ -586,6 +628,13 @@ async fn an_orphan_terminal_memo_settles_after_external_history_pruning_without_
 // settlement succeeds. This does not simulate a restart, crash or power loss.
 #[tokio::test]
 async fn failed_unsent_retirement_settlement_blocks_same_process_reuse_until_settled() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "failed_unsent_retirement_settlement_blocks_same_process_reuse_until_settled"
+    )) {
+        return;
+    }
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     use crate::relay::store::AutomaticReplyAttempt;
     use support::op_sender_tls as tls;

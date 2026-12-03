@@ -2824,13 +2824,12 @@ impl Core {
         if reply.targets_integration(&registration) {
             // Would be written back to the provider as a comment nobody
             // asked for.
-            let _ = self.store.update(|store| {
-                if let Some(list) = store.replies.as_mut() {
-                    list.retain(|r| {
-                        !(r.agent_id == reply.agent_id && r.message_id == reply.message_id)
-                    });
-                }
-            });
+            let _ = automatic::discard_integration_reply(
+                &self.store,
+                reply,
+                &registration,
+                &captured_sender,
+            );
             return;
         }
         let changing = || {
@@ -2859,7 +2858,11 @@ impl Core {
         let Some(answer) = answer else {
             return;
         };
-        if changing() || !self.requester_still_named(reply, &registration).await {
+        if changing()
+            || !self
+                .requester_still_named(reply, &registration, &captured_sender.identity())
+                .await
+        {
             return;
         }
         // A gate agent's token is read again under its renewal lock, held

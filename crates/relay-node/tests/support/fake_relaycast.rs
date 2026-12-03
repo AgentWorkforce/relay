@@ -227,6 +227,8 @@ struct Gate {
     /// Registers are carried out, then answered 503 as if the answer was
     /// lost on the way back.
     lose_register_replies: bool,
+    /// Optional Gate registration-row ID; authenticated/conversation actors keep Agent.id.
+    registration_agent_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -811,6 +813,11 @@ impl FakeRelaycast {
             Some(chrono::TimeDelta::from_std(ttl).unwrap());
     }
 
+    /// Opt in to distinct Gate registration and Relaycast conversation identities.
+    pub fn set_gate_registration_id(&self, id: Option<&str>) {
+        self.shared.lock().unwrap().world.gate.registration_agent_id = id.map(str::to_owned);
+    }
+
     /// Carries out each `POST /v1/register` but answers it 503, as if the
     /// answer was lost on the way back.
     pub fn lose_gate_register_replies(&self, lose: bool) {
@@ -951,7 +958,7 @@ fn gate_register(world: &mut World, bearer: &str, body: &Value) -> (u16, Value) 
     (
         200,
         json!({
-            "agent_id": agent.id,
+            "agent_id": world.gate.registration_agent_id.as_deref().unwrap_or(&agent.id),
             "gid": gid,
             "token": token,
             "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),

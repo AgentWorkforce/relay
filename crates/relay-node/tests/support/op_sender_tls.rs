@@ -768,7 +768,11 @@ impl GateModel {
                 if g.control_down {
                     return fail(503, "sender_incarnation_unavailable");
                 }
-                let renew = body["operation"] == "renew";
+                let renew = match body["operation"].as_str() {
+                    Some("enroll") => false,
+                    Some("renew") => true,
+                    _ => return fail(400, "sender_enrollment_invalid"),
+                };
                 let public_key = body["runtime_public_key"].as_str().map(str::to_string);
                 if body["operation"] == "enroll" && public_key.as_deref().is_none_or(str::is_empty)
                 {
@@ -835,6 +839,9 @@ impl GateModel {
                 }))
             }
             path if path == "/v1/dm" || path.ends_with("/replies") => {
+                if r.method != "POST" {
+                    return fail(405, "method_not_allowed");
+                }
                 if g.refuse_send_once.remove(&key) {
                     g.valid.remove(&bearer);
                     return fail(401, "relaygate_unauthenticated");
@@ -1045,26 +1052,39 @@ mod contract_tests {
     }
     #[test]
     fn complete_fixture_response_may_be_held_beyond_its_request_budget() {
-        let fake = start_configured(
+        let epoch = Instant::now();
+        let clock = Arc::new(Mutex::new(epoch));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let fake = start_configured_clock(
             &A,
             Some(A.ca),
-            Box::new(|_| {
-                std::thread::sleep(Duration::from_millis(550));
+            Box::new(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("actual responder release");
                 ok(serde_json::json!({"released":true}))
             }),
             None,
             Duration::from_millis(400),
+            FixtureClock::Controlled(clock.clone()),
         );
         let mut client = tls_client(&fake.url);
         client
             .write_all(b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         client.flush().unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("complete request reached responder before advancing controlled deadline");
+        assert_eq!(fake.seen.lock().unwrap().len(), 1);
+        *clock.lock().unwrap() = epoch + Duration::from_millis(550);
+        release_tx.send(()).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 "));
         assert!(response.contains("\"released\":true"));
-        assert_eq!(fake.seen.lock().unwrap().len(), 1);
         assert_eq!(*fake.io_error.lock().unwrap(), None);
     }
     #[test]
@@ -1236,6 +1256,103 @@ mod contract_tests {
             assert_eq!(model.answer(&request("POST", "/v1/agent/sender-incarnation/enroll", serde_json::json!({
                 "operation":operation, "expected_current_id":"si_fixture", "runtime_public_key":key, "approved_enrollment_ref":"test-ref"
             }))).unwrap().0, 200);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn non_post_send_cannot_consume_refusal_or_revoke_the_bearer() {
+        let (model, pair) = gate_with_signing_key();
+        let (post, _) = signed_gate_request(&pair, "method-fault", "si_fixture", "original");
+        model
+            .state
+            .lock()
+            .unwrap()
+            .refuse_send_once
+            .insert("method-fault".into());
+        for method in ["GET", "PUT", "PATCH", "DELETE"] {
+            let mut invalid = post.clone();
+            invalid.method = method.into();
+            assert_eq!(model.answer(&invalid).unwrap().0, 405);
+            let g = model.state.lock().unwrap();
+            assert!(g.valid.contains("rg_fixture"));
+            assert!(g.refuse_send_once.contains("method-fault"));
+            assert!(g.accepted.is_empty() && g.accepted_operations.is_empty());
+        }
+        assert_eq!(
+            model.answer(&post).unwrap().0,
+            401,
+            "the first actual POST still consumes its configured refusal"
+        );
+        {
+            let mut g = model.state.lock().unwrap();
+            assert!(!g.valid.contains("rg_fixture"));
+            assert!(!g.refuse_send_once.contains("method-fault"));
+            g.valid.insert("rg_fixture".into());
+        }
+        assert_eq!(
+            model.answer(&post).unwrap().0,
+            201,
+            "later restored valid POST still verifies and accepts"
+        );
+    }
+
+    #[test]
+    fn unknown_enrollment_operations_preserve_the_existing_signed_binding() {
+        let (model, pair) = gate_with_signing_key();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit = hits.clone();
+        model.state.lock().unwrap().on_next_binding = Some(Box::new(move || {
+            hit.fetch_add(1, Ordering::SeqCst);
+        }));
+        let original = {
+            let g = model.state.lock().unwrap();
+            (g.bindings.clone(), g.epoch.clone(), g.runtime_key.clone())
+        };
+        for operation in [
+            None,
+            Some(Value::Null),
+            Some(serde_json::json!(7)),
+            Some(serde_json::json!("refresh")),
+            Some(serde_json::json!("")),
+        ] {
+            for with_key in [false, true] {
+                let mut body = serde_json::json!({"approved_enrollment_ref":"test-ref"});
+                if let Some(op) = operation.clone() {
+                    body["operation"] = op;
+                }
+                if with_key {
+                    body["runtime_public_key"] = serde_json::json!("wrong-fixture-key");
+                }
+                assert_eq!(
+                    model
+                        .answer(&request(
+                            "POST",
+                            "/v1/agent/sender-incarnation/enroll",
+                            body
+                        ))
+                        .unwrap()
+                        .0,
+                    400
+                );
+                let g = model.state.lock().unwrap();
+                assert_eq!(
+                    (g.bindings.clone(), g.epoch.clone(), g.runtime_key.clone()),
+                    original
+                );
+                assert!(g.on_next_binding.is_some());
+                assert_eq!(hits.load(Ordering::SeqCst), 0);
+            }
+        }
+        let (post, _) = signed_gate_request(
+            &pair,
+            "after-invalid-operation",
+            "si_fixture",
+            "still original",
+        );
+        assert_eq!(model.answer(&post).unwrap().0, 201);
+        for operation in ["enroll", "renew"] {
+            assert_eq!(model.answer(&request("POST","/v1/agent/sender-incarnation/enroll",serde_json::json!({"operation":operation,"runtime_public_key":original.2,"expected_current_id":"si_fixture","approved_enrollment_ref":"test-ref"}))).unwrap().0,200);
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }

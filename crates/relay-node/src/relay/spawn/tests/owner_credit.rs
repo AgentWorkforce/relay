@@ -412,6 +412,13 @@ fn credit_broker(
 
 #[tokio::test]
 async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_proof() {
+    if credit_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_proof"
+    )) {
+        return;
+    }
     for phase in ["owned", "foreign", "unowned"] {
         let foreign = phase == "foreign";
         let already_owned = phase != "unowned";
@@ -515,6 +522,13 @@ async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_p
             "credit fixture phase: foreign={foreign}, old_requests={}, current_requests={}, node_owner_available={}, current_scope_unchanged={}",
             old_calls.len(), new_calls.len(), core.node_owner("node_desktop_1").is_some(),
             core.workspace().is_some_and(|w| w.base_url == workspace.base_url && w.key == workspace.key && w.control_url == workspace.control_url));
+        assert!(
+            core.workspace()
+                .is_some_and(|current| current.base_url == workspace.base_url
+                    && current.key == workspace.key
+                    && current.control_url == workspace.control_url),
+            "{phase}: credit does not select another workspace"
+        );
         assert_eq!(
             core.store.read(|s| s.agent_owners.contains_key("agent_w1")),
             !foreign && already_owned
@@ -571,4 +585,60 @@ async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_p
         drop(current);
         drop(old);
     }
+}
+
+// This unit fixture uses the SDK's real trust guard. Only the exact child has
+// inherited file-selected roots removed; the parent and production stay intact.
+fn credit_clean_roots(full_name: &str) -> bool {
+    if !["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
+    let selector = full_name
+        .strip_prefix("agent_relay_node::")
+        .expect("unit module includes the crate prefix");
+    let output = tempfile::tempfile().unwrap();
+    struct Owned(std::process::Child);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Owned(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", selector, "--nocapture", "--test-threads=1"])
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .stdout(std::process::Stdio::from(output.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(output.try_clone().unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "credit child exceeded bound"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    use std::io::{Read as _, Seek as _};
+    let mut output = output;
+    output.rewind().unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert!(status.success(), "exact credit fixture child failed");
+    assert!(
+        text.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "exact credit child must really execute"
+    );
+    true
 }

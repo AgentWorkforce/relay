@@ -26,7 +26,8 @@ async fn a_stalled_writer_is_aborted_before_connection_cleanup() {
         finish_writer(writer, Duration::from_millis(10)),
     )
     .await
-    .expect("a client that stopped reading must not hold cleanup open");
+    .expect("a client that stopped reading must not hold cleanup open")
+    .expect("deliberate bounded writer cancellation is healthy");
 }
 
 struct PanicCall;
@@ -88,6 +89,7 @@ struct Probe {
     /// Times `test.ping` entered the extension.
     ping_calls: AtomicUsize,
     panic_entered: AtomicBool,
+    panic_closed: AtomicBool,
 }
 
 /// Marks the probe's `slow_dropped` when a call is dropped before `finished`.
@@ -176,6 +178,9 @@ impl MethodExtension for Probe {
             .unwrap()
             .insert(context.connection_id);
         self.hook_fired.notify_waiters();
+        if self.panic_closed.load(Ordering::SeqCst) {
+            panic!("fixed test-only close-hook panic");
+        }
     }
 }
 
@@ -775,4 +780,163 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
         assert!(eof && elapsed < Duration::from_secs(3));
         assert_eq!(served.probe.closed_count(), 1);
     }
+}
+
+/// Real event/response children fail while the client remains connected. The
+/// handler already admitted stays owned; queued extension work never starts.
+#[tokio::test]
+async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    for writer_panics in [false, true] {
+        let mut served = serve();
+        let tasks = task_probe::Probe::new(&served.core.store.path());
+        let (mut lines, mut write) = greeted(&served.socket).await;
+        send(&mut write, 2, "subscribe", json!({"topics":["activity"]})).await;
+        let subscription = reply(&mut lines).await;
+        send(&mut write, 3, Effect::NAME, json!({})).await;
+        let admitted = within(
+            Duration::from_secs(5),
+            served.probe.effect_admitted.notified(),
+        )
+        .await
+        .is_ok();
+        // Release on any later test failure, not only the happy assertion path.
+        struct Release(Arc<Probe>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.effect_gate.notify_one();
+            }
+        }
+        let release = Release(served.probe.clone());
+        send(&mut write, 4, Ping::NAME, json!({})).await;
+        if writer_panics {
+            tasks.panic_on_next_line();
+        } else {
+            tasks.arm_forwarder_panic();
+        }
+        served
+            .core
+            .hub()
+            .activity(crate::relay::state::Level::Info, "actual-child-failure");
+        let observed = within(Duration::from_secs(5), async {
+            while tasks.forwarder_panics() + tasks.writer_panics() != 1
+                || served.probe.closed_count() == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let retained = !served.probe.effect_finished.load(Ordering::SeqCst)
+            && served.probe.admitted.load(Ordering::SeqCst) == 1
+            && served.probe.recorded.load(Ordering::SeqCst) == 0;
+        // No shutdown/client EOF has been supplied: child failure itself must
+        // wake the connection owner and fire the hook before effect release.
+        drop(release);
+        let eof = within(Duration::from_secs(5), async {
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return true,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        served.stop.send_replace(true);
+        let result = within(Duration::from_secs(5), &mut served.server).await;
+        let active = tasks.active();
+        drop((lines, write));
+        if result.is_err() {
+            served.core.request_shutdown();
+            let settled = within(Duration::from_secs(5), &mut served.server).await;
+            if settled.is_err() {
+                let _ = served._home.keep();
+                panic!("released child-failure fixture did not settle");
+            }
+        }
+        assert!(subscription.get("error").is_none());
+        assert!(admitted && observed && retained && eof);
+        assert!(
+            matches!(result, Ok(Ok(false))),
+            "actual child panic must fail bridge health: {result:?}"
+        );
+        assert_eq!(active, (0, 0));
+        assert_eq!(tasks.forwarder_panics(), usize::from(!writer_panics));
+        assert_eq!(tasks.writer_panics(), usize::from(writer_panics));
+        assert_eq!(served.probe.recorded.load(Ordering::SeqCst), 1);
+        assert!(!served.probe.slow_dropped.load(Ordering::SeqCst));
+        assert_eq!(served.probe.ping_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(served.probe.closed_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn close_hook_panic_does_not_cancel_actual_admitted_effect() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    let mut served = serve();
+    let tasks = task_probe::Probe::new(&served.core.store.path());
+    let (mut lines, mut write) = greeted(&served.socket).await;
+    send(&mut write, 2, Effect::NAME, json!({})).await;
+    let admitted = within(
+        Duration::from_secs(5),
+        served.probe.effect_admitted.notified(),
+    )
+    .await
+    .is_ok();
+    served.probe.panic_closed.store(true, Ordering::SeqCst);
+    served.core.request_shutdown();
+    served.stop.send_replace(true);
+    let closed = within(Duration::from_secs(5), async {
+        while served.probe.closed_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let retained = !served.probe.effect_finished.load(Ordering::SeqCst)
+        && served.probe.recorded.load(Ordering::SeqCst) == 0
+        && !served.server.is_finished();
+    served.probe.effect_gate.notify_one();
+    let result = within(Duration::from_secs(5), &mut served.server).await;
+    let active = tasks.active();
+    drop((lines, write));
+    if result.is_err() {
+        let settled = within(Duration::from_secs(5), &mut served.server).await;
+        if settled.is_err() {
+            let _ = served._home.keep();
+            panic!("released close-hook fixture did not settle");
+        }
+    }
+    assert!(admitted && closed && retained);
+    assert!(
+        matches!(result, Ok(Ok(false))),
+        "hook panic health retained: {result:?}"
+    );
+    assert_eq!(active, (0, 0));
+    assert_eq!(served.probe.recorded.load(Ordering::SeqCst), 1);
+    assert!(!served.probe.slow_dropped.load(Ordering::SeqCst));
+    assert_eq!(served.probe.closed_count(), 1);
+}
+
+#[tokio::test]
+async fn healthy_actual_notification_and_expected_child_cancellation_remain_healthy() {
+    let served = serve();
+    let tasks = task_probe::Probe::new(&served.core.store.path());
+    let (mut lines, mut write) = greeted(&served.socket).await;
+    send(&mut write, 2, "subscribe", json!({"topics":["activity"]})).await;
+    let subscribed = reply(&mut lines).await;
+    served
+        .core
+        .hub()
+        .activity(crate::relay::state::Level::Info, "actual-healthy-event");
+    let event = reply(&mut lines).await;
+    drop((lines, write));
+    let probe = served.finish().await;
+    assert!(subscribed.get("error").is_none());
+    assert_eq!(event["params"]["topic"], "activity");
+    assert_eq!(tasks.active(), (0, 0));
+    assert_eq!(tasks.forwarder_panics() + tasks.writer_panics(), 0);
+    assert_eq!(probe.closed_count(), 1);
 }

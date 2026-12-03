@@ -1973,19 +1973,29 @@ fn a_current_noop_does_not_rewrite_the_store_inode() {
 #[test]
 fn a_current_noop_persists_unsaved_remembered_changes() {
     use std::os::unix::fs::MetadataExt;
-    if running_as_root() {
-        return;
-    }
     let dir = Dir::new();
     dir.write(&Store::default());
     let handle = StoreHandle::open(dir.path.clone(), PREFIX);
     let original = fs::File::open(&dir.path).unwrap();
     let inode = original.metadata().unwrap().ino();
-    dir.chmod(0o000);
+    handle.fail_writes(true);
     assert!(handle
         .remember(|store| store.record_injected("unsaved"))
         .is_err());
-    dir.chmod(0o600);
+    handle.fail_writes(false);
+    assert!(
+        !dir.on_disk().was_injected("unsaved"),
+        "fault must prevent durable publication"
+    );
+    assert!(
+        handle.read(|s| s.was_injected("unsaved")),
+        "actual failed remember retains memory"
+    );
+    assert_eq!(
+        fs::metadata(&dir.path).unwrap().ino(),
+        inode,
+        "failed write did not replace inode"
+    );
     handle.update_current(|_| ()).unwrap();
     assert!(
         dir.on_disk().was_injected("unsaved"),
@@ -5900,6 +5910,221 @@ fn cr_current_protected_owner_vetoes_owed_work_without_a_claimed_bit() {
             assert_eq!(
                 handle.read(|s| s.owes_automatic_reply(&owner.agent_id)),
                 claim_kind != "exact"
+            );
+        }
+    }
+}
+
+#[test]
+fn b66_unclaimed_integration_rows_do_not_extend_automatic_lifetime() {
+    for phase in [
+        "integration",
+        "ordinary-channel",
+        "ordinary-dm",
+        "protected",
+        "other-owner",
+    ] {
+        let mut owner = fresh("b66-owed");
+        owner.reply_with_final_answer = Some(true);
+        owner.integration_channel_id = Some("integration-C".into());
+        let mut row = automatic_row(&owner, "parent", false);
+        row.channel_id = match phase {
+            "integration" | "protected" => Some("integration-C".into()),
+            "ordinary-channel" => Some("ordinary-D".into()),
+            _ => None,
+        };
+        if phase == "ordinary-dm" {
+            row.destination = Destination::Dm(Payload {
+                value: "alice".into(),
+            });
+        }
+        if phase == "other-owner" {
+            row.agent_id = "foreign-owner".into();
+        }
+        let mut store = Store::default();
+        store.add(owner.clone(), token("at_fixture"));
+        store.replies = Some(vec![row]);
+        if phase == "protected" {
+            store.reply_claims = Some(vec![ReplyClaim {
+                agent_id: owner.agent_id.clone(),
+                message_id: "parent".into(),
+                owner: "protected-key".into(),
+                journal_actor_id: Some("journal".into()),
+            }]);
+        }
+        assert_eq!(
+            store.owes_automatic_reply(&owner.agent_id),
+            matches!(phase, "ordinary-channel" | "ordinary-dm"),
+            "{phase}: actual unclaimed owed predicate"
+        );
+        if phase == "integration" {
+            store.registrations[0].integration_channel_id = Some("retargeted-D".into());
+            assert!(
+                store.owes_automatic_reply(&owner.agent_id),
+                "fresh retarget makes ordinary C work eligible again"
+            );
+        }
+    }
+}
+
+#[test]
+fn b66_automatic_conflicts_survive_full_fast_and_legacy_subset_merges_without_a_winner() {
+    for variant in [
+        "different-nonce",
+        "same-nonce-different-body",
+        "exact-duplicate",
+    ] {
+        for path in ["full", "ours-fast", "theirs-fast", "legacy-subset"] {
+            for reverse in [false, true] {
+                let mut owner = fresh("b66-conflicts");
+                owner.reply_with_final_answer = Some(true);
+                let first = frozen_automatic(&owner, "parent", true);
+                let mut second = first.clone();
+                if variant == "different-nonce" {
+                    second.nonce = "other-nonce".into();
+                    second.may_have_sent = false;
+                }
+                if variant == "same-nonce-different-body" {
+                    second.text = "independent frozen body".into();
+                    second.request_key = "independent-key".into();
+                }
+                let mut base = Store::default();
+                base.add(owner.clone(), token("at_fixture"));
+                base.replies = Some(vec![automatic_row(&owner, "parent", true)]);
+                base.automatic_reply_attempts = Some(vec![first.clone(), second.clone()]);
+                let mut ours = base.clone();
+                let mut theirs = base.clone();
+                if path != "ours-fast" {
+                    ours.allow_self_registration = Some(false);
+                }
+                if path != "theirs-fast" {
+                    theirs.show_relay_messages = Some(false);
+                }
+                if path == "legacy-subset" {
+                    ours.automatic_reply_attempts = Some(vec![first.clone()]);
+                }
+                let merged = if reverse {
+                    Store::merged(&base, &theirs, &ours)
+                } else {
+                    Store::merged(&base, &ours, &theirs)
+                };
+                let list = merged.automatic_reply_attempts.as_ref().unwrap();
+                assert_eq!(
+                    list.len(),
+                    2,
+                    "{variant}/{path}/{reverse}: no ambiguous parent becomes unique"
+                );
+                assert!(list.contains(&first) && list.contains(&second));
+                assert!(merged.replies.as_ref().unwrap()[0].claimed == Some(true));
+                let mut retired = base.clone();
+                retired.replies = None;
+                retired.automatic_reply_attempts = None;
+                let ended = Store::merged(&base, &retired, &base);
+                assert!(
+                    ended.replies.is_none() && ended.automatic_reply_attempts.is_none(),
+                    "explicit exact row retirement is not resurrected"
+                );
+            }
+        }
+    }
+    let mut owner = fresh("b66-single");
+    owner.reply_with_final_answer = Some(true);
+    let false_attempt = frozen_automatic(&owner, "single", false);
+    let mut true_attempt = false_attempt.clone();
+    true_attempt.may_have_sent = true;
+    let mut base = Store::default();
+    base.add(owner.clone(), token("at_fixture"));
+    base.replies = Some(vec![automatic_row(&owner, "single", true)]);
+    base.automatic_reply_attempts = Some(vec![false_attempt]);
+    let mut ours = base.clone();
+    ours.allow_self_registration = Some(false);
+    let mut theirs = base.clone();
+    theirs.show_relay_messages = Some(false);
+    theirs.automatic_reply_attempts = Some(vec![true_attempt.clone()]);
+    assert_eq!(
+        Store::merged(&base, &ours, &theirs).automatic_reply_attempts,
+        Some(vec![true_attempt]),
+        "ordinary single phase advance remains unique"
+    );
+    theirs.automatic_reply_attempts = None;
+    assert!(
+        Store::merged(&base, &ours, &theirs)
+            .automatic_reply_attempts
+            .is_none(),
+        "ordinary single terminal cleanup still propagates"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn b66_actual_handle_full_merge_keeps_conflicting_witnesses_and_strict_settlement_refuses() {
+    let dir = Dir::new();
+    let mut owner = fresh("b66-durable-conflict");
+    owner.reply_with_final_answer = Some(true);
+    let first = frozen_automatic(&owner, "parent", true);
+    let mut other = first.clone();
+    other.nonce = "other-nonce".into();
+    other.text = "different possible body".into();
+    let mut base = Store::default();
+    base.add(owner.clone(), token("at_fixture"));
+    base.replies = Some(vec![automatic_row(&owner, "parent", true)]);
+    base.automatic_reply_attempts = Some(vec![first.clone(), other.clone()]);
+    dir.write(&base);
+    let a = StoreHandle::open(dir.path.clone(), PREFIX);
+    let b = StoreHandle::open(dir.path.clone(), PREFIX);
+    a.update(|s| s.allow_self_registration = Some(false))
+        .unwrap();
+    b.update(|s| s.show_relay_messages = Some(false)).unwrap();
+    assert_eq!(
+        dir.on_disk()
+            .automatic_reply_attempts
+            .as_ref()
+            .unwrap()
+            .len(),
+        2,
+        "actual two-handle full merge preserves both possible witnesses"
+    );
+    assert!(
+        !b.settle_automatic_reply_attempt(&first).unwrap(),
+        "duplicate ambiguity cannot grant the exact current-file pre-HTTP fence"
+    );
+    let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+    assert_eq!(
+        reopened.read(|s| s.automatic_reply_attempts.as_ref().unwrap().len()),
+        2
+    );
+}
+
+#[test]
+fn b66_conflict_restoration_preserves_first_seen_three_witness_order() {
+    let mut owner = fresh("b66-ordered-conflicts");
+    owner.reply_with_final_answer = Some(true);
+    let first = frozen_automatic(&owner, "parent", true);
+    let mut second = first.clone();
+    second.nonce = "second".into();
+    let mut third = first.clone();
+    third.nonce = "third".into();
+    let expected = vec![first.clone(), second, third];
+    let mut base = Store::default();
+    base.add(owner.clone(), token("at_fixture"));
+    base.replies = Some(vec![automatic_row(&owner, "parent", true)]);
+    base.automatic_reply_attempts = Some(expected.clone());
+    let mut legacy = base.clone();
+    legacy.automatic_reply_attempts = Some(vec![first]);
+    legacy.allow_self_registration = Some(false);
+    let mut other = base.clone();
+    other.show_relay_messages = Some(false);
+    for _ in 0..16 {
+        for reverse in [false, true] {
+            let merged = if reverse {
+                Store::merged(&base, &other, &legacy)
+            } else {
+                Store::merged(&base, &legacy, &other)
+            };
+            assert_eq!(
+                merged.automatic_reply_attempts.as_ref(),
+                Some(&expected),
+                "all conflicting evidence remains in stable first-seen input order"
             );
         }
     }

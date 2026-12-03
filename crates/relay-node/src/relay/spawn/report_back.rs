@@ -444,6 +444,7 @@ impl Core {
         &self,
         reply: &Reply,
         registration: &Registration,
+        captured_sender: &(String, Option<String>),
     ) -> bool {
         let Destination::Dm(name) = &reply.destination else {
             return true;
@@ -463,8 +464,12 @@ impl Core {
         match requester_name_status(registration, &name.value, agent_id).await {
             Some(RequesterName::Same) => true,
             Some(status) => {
-                let possible_dispatch =
-                    self.cancel_requester_reply(reply, registration, observed.as_ref());
+                let possible_dispatch = self.cancel_requester_reply(
+                    reply,
+                    registration,
+                    captured_sender,
+                    observed.as_ref(),
+                );
                 let detail = match status {
                     RequesterName::Missing => {
                         format!("the requester lookup found no agent named @{}.", name.value)

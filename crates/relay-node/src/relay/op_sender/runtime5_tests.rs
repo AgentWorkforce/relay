@@ -208,6 +208,7 @@ async fn runtime5_prior_429_recovers_original_but_fresh_429_stays_refused() {
         }
         rate.store(true, Ordering::SeqCst);
         let lookups_before = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+        let retry_start = seen.lock().unwrap().len();
         let result = outbox.dispatch(prepare(&key), &client);
         let lookups = requests(&seen, "/v1/agent/sender-incarnation/outcome", None);
         assert_eq!(
@@ -218,6 +219,26 @@ async fn runtime5_prior_429_recovers_original_but_fresh_429_stays_refused() {
         let requested: Value = serde_json::from_slice(&lookups.last().unwrap().body).unwrap();
         assert_eq!(requested["request_key"], key);
         assert_eq!(requests(&seen, "/v1/dm", Some(&key)).len(), 2);
+        let retry_segment = seen.lock().unwrap()[retry_start..].to_vec();
+        let retry_post = retry_segment
+            .iter()
+            .position(|r| {
+                r.method == "POST"
+                    && r.path == "/v1/dm"
+                    && r.header("Idempotency-Key") == Some(key.as_str())
+            })
+            .unwrap();
+        let original_lookup = retry_segment
+            .iter()
+            .position(|r| {
+                r.path == "/v1/agent/sender-incarnation/outcome"
+                    && serde_json::from_slice::<Value>(&r.body).unwrap()["request_key"] == key
+            })
+            .unwrap();
+        assert!(
+            retry_post < original_lookup,
+            "this retry's refused POST precedes its exact-original lookup"
+        );
         match outcome {
             "accepted" => assert_eq!(
                 result.unwrap().message_id,
@@ -484,10 +505,11 @@ async fn runtime5_ordinary_keyed_reservation_preserves_an_earlier_accepted_send(
     let (status, answer) = http(&h.relay_socket, raw.as_bytes()).await;
     assert_eq!(status, 409);
     assert_eq!(answer["error"]["code"], "reply_answer_pending");
-    assert!(answer["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Nothing was sent"));
+    let unkeyed_message = answer["error"]["message"].as_str().unwrap();
+    assert!(unkeyed_message.contains("unfinished automatic answer"));
+    assert!(unkeyed_message.contains("Wait for that answer to settle, then retry"));
+    assert!(!unkeyed_message.contains("Idempotency-Key"));
+    assert!(!unkeyed_message.contains("protected operation"));
     assert_eq!(h.fake.calls("POST", "/v1/dm").len(), posts_before);
     assert_eq!(
         h.core
@@ -497,5 +519,59 @@ async fn runtime5_ordinary_keyed_reservation_preserves_an_earlier_accepted_send(
         "neither blocked path steals automatic ownership"
     );
     drop(_automatic_owner);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn runtime5_ordinary_acceptance_then_opt_in_refusal_preserves_prior_key_uncertainty() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "runtime5_ordinary_acceptance_then_opt_in_refusal_preserves_prior_key_uncertainty"
+    )) {
+        return;
+    }
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let body = json!({"to":"alice","text":"ordinary accepted before opt-in"});
+    let key = "ordinary-then-opt-in";
+    let original = socket_send(&h, body.clone(), key).await.unwrap();
+    assert!(original["message_id"].is_string());
+    let actor = h
+        .core
+        .store
+        .read(|s| s.registration_named("codex-api").unwrap().agent_id.clone());
+    let store_path = h.core.store.path();
+    let private = store_path.parent().unwrap();
+    let states = super::super::SenderStates::new(private);
+    assert!(!super::super::journal::Outbox::new(private)
+        .has_entry(&actor, key)
+        .unwrap());
+    states
+        .set_approved_ref(&actor, Some("operator-approved-but-not-enrolled"))
+        .unwrap();
+    let posts = h.fake.calls("POST", "/v1/dm").len();
+    assert_eq!(posts, 1, "the same key really delivered once before opt-in");
+    let refusal = socket_send(&h, body, key).await.unwrap_err();
+    assert_eq!(
+        (refusal.status, refusal.code.as_str()),
+        (409, "sender_proof_transport")
+    );
+    assert!(
+        refusal.message.contains("HTTPS origin"),
+        "strict protected transport refusal precedes enrollment for this plain-HTTP fixture"
+    );
+    assert!(refusal.message.contains("This protected admission"));
+    assert!(refusal
+        .message
+        .contains("Prior use of this Idempotency-Key may have delivered"));
+    assert!(refusal.message.contains("same key"));
+    assert!(!refusal
+        .message
+        .to_ascii_lowercase()
+        .contains("nothing was sent"));
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), posts);
+    assert!(states.load(&actor).unwrap().pending.is_none());
     h.stop().await;
 }

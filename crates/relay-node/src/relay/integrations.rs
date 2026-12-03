@@ -744,6 +744,7 @@ impl Core {
                     .cloned()
             })
             .ok_or_else(|| RpcError::new(ErrorKind::NotFound, "The agent no longer exists."))?;
+        let expected_current = current.clone();
         if let Some(list) = current.integrations.as_mut() {
             list.retain(|i| i.id != entry.id);
         }
@@ -784,9 +785,39 @@ impl Core {
             current.integration_channel_name = Some(channel_name);
             current.integrations = None;
         }
-        self.store
-            .update(|store| store.update(current))
+        let saved = self
+            .store
+            .update_current(|store| {
+                // There is no metadata left to change for an already-absent agent.
+                // Only a leaving caller may complete this no-op; any related
+                // current identity remains a refusal, never a recreated old row.
+                // Later removal/teardown still performs its own fresh decision.
+                let confirmed_absence = agent_leaving
+                    && !store.registrations.iter().any(|r| {
+                        r.name == expected_current.name
+                            || r.agent_id == expected_current.agent_id
+                            || r.target == expected_current.target
+                    });
+                let mut rows = store
+                    .registrations
+                    .iter_mut()
+                    .filter(|r| r.name == expected_current.name);
+                let Some(latest) = rows.next() else {
+                    return confirmed_absence;
+                };
+                if rows.next().is_some() || *latest != expected_current {
+                    return false;
+                }
+                // Only this cleanup's metadata progress, never a stale full row.
+                latest.integrations = current.integrations.clone();
+                latest.integration_channel_name = current.integration_channel_name.clone();
+                true
+            })
             .map_err(|e| RpcError::store(&e))?;
+        if !saved {
+            return Err(RpcError::new(ErrorKind::Busy,
+                "Integration cleanup reached a changed registration; its current state was kept. Remote resources may already be removed; inspect the current identity before retrying."));
+        }
         self.hub.invalidated(Listing::Agents);
         Ok(IntegrationChange {
             subscribed: false,

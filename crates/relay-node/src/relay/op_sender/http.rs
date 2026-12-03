@@ -373,7 +373,9 @@ pub enum SendError {
     /// this operation claims before it sends, so none of them was sent.
     AnswerTaken,
     /// Another operation still owns a pre-queue automatic-answer right.
-    /// This fresh attempt must wait; it has not journaled or sent anything.
+    /// The current attempt has not sent. A protected operation may already
+    /// be journaled Pending with may_have_sent=false; preserve its exact key
+    /// and retry after the reservation settles.
     AnswerReserved,
     /// The answer this operation fixed is no longer remembered, so whether
     /// another producer gave it is unknown: the operation may only learn its

@@ -321,9 +321,12 @@ async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
         } else {
             None
         };
-        tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
-            .await
-            .expect("actual setup drain must finish before idle-removal hook");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
+                .await
+                .expect("actual setup drain must finish before idle-removal hook"),
+            "setup delivery pump health must be true before arming the idle-removal hook"
+        );
         *holder.lock().unwrap() = Some(Arc::downgrade(&core));
         core.observe_spawned().await;
         assert!(
@@ -1220,9 +1223,10 @@ async fn cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_aw
         // its line (including response/bookkeeping), not merely its HTTP hook,
         // before arming A's target-only side effect. No shutdown is requested.
         let b_before_setup_drain = b_reads.load(Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
+        assert!(tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
             .await
-            .unwrap_or_else(|_| panic!("phase={phase}: actual spawn delivery lines did not settle before target observation"));
+            .unwrap_or_else(|_| panic!("phase={phase}: actual spawn delivery lines did not settle before target observation")),
+            "phase={phase}: setup delivery pump failed before target observation");
         let b_after_setup_drain = b_reads.load(Ordering::SeqCst);
         *holder.lock().unwrap() = Some((Arc::downgrade(&core), b.agent_id.clone()));
         // Count only the target observation, not earlier setup or later

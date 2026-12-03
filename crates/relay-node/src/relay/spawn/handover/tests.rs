@@ -710,7 +710,7 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
         let claude = FakeClaude::new(false);
         let gate = Arc::new(NativeStopGate::default());
         *claude.stop_hold.lock().unwrap() = Some(gate.clone());
-        let release = NativeStopRelease(gate.clone());
+        let mut release = Some(NativeStopRelease(gate.clone()));
         let (core, _turns, signals) = native_core_with_signals(&home, claude.clone());
         let persisted_at_real_exit = Arc::new(AtomicBool::new(false));
         let exit_flag = persisted_at_real_exit.clone();
@@ -783,6 +783,11 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
             .spawn
             .is_some_and(|s| s.taken_over_at.is_none() && s.process == Some(HEADLESS));
         let mut events = core.hub.subscribe();
+        // Quick control releases the admitted stop before shutdown begins,
+        // so it cannot legitimately cross the admitted-call grace.
+        if !delayed {
+            drop(release.take());
+        }
         core.request_shutdown();
         let mut early_exit = None;
         let warned = if delayed && entered {
@@ -792,7 +797,7 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
                         result = &mut daemon => { early_exit = Some(result); break false; }
                         event = events.recv() => match event {
                             Ok(event) if event.data["message"] == "Waiting for admitted calls to finish before stopping." => break true,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
+                            Err(_) => break false,
                             _ => {},
                         }
                     }
@@ -807,12 +812,23 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
         let not_finished_before_release = !gate.finished.load(Ordering::SeqCst);
         // Release BEFORE any assertions, then join the actual daemon/server
         // drain; do not equate dropped futures with cancelled blocking work.
-        drop(release);
+        drop(release.take());
         let exit = match early_exit {
             Some(result) => Some(result),
             None => tokio::time::timeout(Duration::from_secs(15), &mut daemon)
                 .await
                 .ok(),
+        };
+        let mut extra_warning = false;
+        let events_complete = loop {
+            match events.try_recv() {
+                Ok(event) => {
+                    extra_warning |= event.data["message"]
+                        == "Waiting for admitted calls to finish before stopping.";
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break true,
+                Err(_) => break false,
+            }
         };
         let persisted_at_exit = persisted_at_real_exit.load(Ordering::SeqCst);
         let worker_finished = tokio::time::timeout(Duration::from_secs(5), async {
@@ -841,6 +857,9 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
                     && running_before_release
                     && not_finished_before_release
             );
+        }
+        if !delayed {
+            assert!(events_complete && !extra_warning, "quick admitted-call drain must not emit the grace warning through actual daemon exit");
         }
         assert!(
             persisted_at_exit,

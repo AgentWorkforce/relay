@@ -255,6 +255,7 @@ struct Harness {
     manual_replies: bool,
     runner: FixtureRunner,
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    runner_failed: bool,
     /// A gate-only install's Cloud: its device token can be changed.
     #[allow(dead_code)]
     gate_cloud: Option<Arc<support::bridge::FakeCloud>>,
@@ -496,6 +497,7 @@ impl Harness {
             manual_replies,
             runner,
             task: Some(task),
+            runner_failed: false,
             gate_cloud,
         };
         if serve {
@@ -618,20 +620,45 @@ impl Harness {
             .await
     }
 
+    /// A cancelled wait retains the owned handle in `self`; no later retry
+    /// can reinterpret an absent/failed handle as successful settlement.
+    async fn settle_runner(&mut self) {
+        assert!(
+            !self.runner_failed,
+            "a failed old runner cannot authorize state reuse"
+        );
+        // Even if an outer future cancels this wait and drops the harness,
+        // do not delete backing state around its still-owned running task.
+        self._temp.disable_cleanup(true);
+        let task = self
+            .task
+            .as_mut()
+            .expect("old runner requires an owned join handle");
+        let joined = tokio::time::timeout(Duration::from_secs(15), task).await;
+        match joined {
+            Err(_) => panic!("old daemon must finish before editing its state"),
+            Ok(result) => {
+                // A completed handle must never be polled twice. Retain a
+                // sticky failure separately, including after a caught panic.
+                self.task.take();
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        self.runner_failed = true;
+                        panic!("old daemon must settle its work before restart: {error}");
+                    }
+                    Err(error) => {
+                        self.runner_failed = true;
+                        panic!("old daemon task must not panic: {error}");
+                    }
+                }
+            }
+        }
+    }
+
     async fn restart_after(&mut self, edit_stopped_state: impl FnOnce(&Path)) {
         self.core.request_shutdown();
-        if let Some(mut task) = self.task.take() {
-            let joined = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
-            if !matches!(&joined, Ok(Ok(Ok(())))) {
-                // A deadline/panic is not evidence that detached writers have
-                // stopped. Preserve their actual backing directory on unwind.
-                self._temp.disable_cleanup(true);
-            }
-            joined
-                .expect("old daemon must finish before editing its state")
-                .expect("old daemon task must not panic")
-                .expect("old daemon must settle its work before restart");
-        }
+        self.settle_runner().await;
         edit_stopped_state(&self.config.app_data_dir);
         paths::socket_directory(self.config.paths.directory()).unwrap();
         let bound = BoundSocket::bind(&self.config.paths).unwrap();
@@ -675,15 +702,17 @@ impl Harness {
 
     async fn stop(mut self) {
         self.core.request_shutdown();
-        if let Some(mut task) = self.task.take() {
-            let joined = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
-            if !matches!(&joined, Ok(Ok(Ok(())))) {
-                self._temp.disable_cleanup(true);
-            }
-            joined
-                .expect("daemon must finish before fixture cleanup")
-                .expect("daemon task must not panic")
-                .expect("daemon work must settle before fixture cleanup");
+        if self.task.is_some() {
+            self.settle_runner().await;
+            // Only actual successful settlement permits fixture-directory cleanup.
+            self._temp.disable_cleanup(false);
+        } else {
+            assert!(
+                !self.runner_failed,
+                "failed runner cannot authorize cleanup"
+            );
+            // Tests that explicitly moved/joined the handle own that proof;
+            // no absent handle is accepted by restart_after.
         }
     }
 }

@@ -163,12 +163,35 @@ impl Core {
             .await
     }
 
+    // Exact production archived-removal caller for the sibling spawn lifecycle
+    // regression only; no visibility change in the shipped Core API.
+    #[cfg(test)]
+    pub(crate) async fn unregister_archived_for_spawn_fence_test(
+        &self,
+        name: &str,
+    ) -> Result<(), RpcError> {
+        self.unregister_archived(name).await
+    }
+
     async fn unregister_with_integrations(
         &self,
         name: &str,
         mode: RemovalMode,
     ) -> Result<(), RpcError> {
         let registration = self.registration_named(name)?;
+        // Spawn/release/take-over hold agent/<name>. Ordinary cleanup did
+        // not, so a new invocation could replace its ledger during stop.
+        // Acquire without waiting BEFORE delivery locks: no reverse-order
+        // action wait is introduced. Explicit end/idle entry points already
+        // hold this same action guard across their complete removal call.
+        let _spawn_action = if registration.spawn.is_some() && !mode.ends_owned_spawn() {
+            Some(self.try_lock_spawn_action(name).ok_or_else(|| {
+                RpcError::new(ErrorKind::Busy,
+                    "This spawned agent is changing; cleanup was not started. Retry after its current action finishes.")
+            })?)
+        } else {
+            None
+        };
         let (_changing, _delivering) = removal_guards(
             &self.target_locks,
             &self.agent_locks,
@@ -176,7 +199,7 @@ impl Core {
             name,
         )
         .await;
-        let registration = self.registration_named(name)?;
+        let mut registration = self.registration_named(name)?;
         // A delivery in flight through any alias finishes first, too.
         let mut _delivering_aliases = Vec::new();
         for alias in registration.names().into_iter().skip(1) {
@@ -186,7 +209,12 @@ impl Core {
             return Ok(());
         }
         if mode.removes_integrations() {
-            self.remove_integrations(&registration, name).await?;
+            if let Some((key, control_url)) = self.remove_integrations(&registration, name).await? {
+                // Only the exact credential progress this call proved. Do not
+                // adopt a fresh registration/alias/route/launch by mutable name.
+                registration.workspace_key = Some(key);
+                registration.control_url = control_url;
+            }
         }
         // Held until the registration is dropped: a renewal can neither
         // run between the gate's delete and that, nor register it again.
@@ -573,10 +601,11 @@ impl Core {
         &self,
         registration: &Registration,
         name: &str,
-    ) -> Result<(), RpcError> {
+    ) -> Result<Option<(Secret, Option<String>)>, RpcError> {
         if !registration.has_integrations() {
-            return Ok(());
+            return Ok(None);
         }
+        let mut proved_rotation = None;
         let _integrating = self.integration_lock.lock().await;
         let entries: Vec<(String, String)> = registration
             .integrations
@@ -602,11 +631,27 @@ impl Core {
                 if error.data.kind == ErrorKind::Unauthorized {
                     if !key_settled {
                         key_settled = true;
-                        match self.settle_rejected_key(name).await {
-                            // The saved copies now hold the current key.
-                            KeyProof::Current { .. } => continue,
+                        match self.settle_rejected_key(registration).await {
+                            // Carry only this call's actual same-agent proof,
+                            // including its Control route, to canonical cleanup.
+                            KeyProof::Current { key, control_url } => {
+                                let mut proved = registration.clone();
+                                proved.workspace_key = Some(key.clone());
+                                proved.control_url = control_url.clone();
+                                // The proof HTTP itself awaited: do not retry
+                                // integration cleanup on a replacement by name.
+                                self.removal_preflight(&proved, false)?;
+                                proved_rotation = Some((key, control_url));
+                                continue;
+                            }
                             KeyProof::Unreachable => workspace_unreachable = true,
-                            KeyProof::Unknown => {}
+                            KeyProof::Unknown => {
+                                // A proof rejected by the fresh subject CAS
+                                // may have observed a replacement while away.
+                                // Preserve unknown transport failures, but do
+                                // not continue cleanup on a changed local scope.
+                                self.removal_preflight(registration, false)?;
+                            }
                         }
                     }
                     if workspace_unreachable {
@@ -621,15 +666,18 @@ impl Core {
                 break;
             }
         }
-        Ok(())
+        Ok(proved_rotation)
     }
 
-    /// Settles the saved key of `name` that Relaycast rejected during
-    /// integration cleanup, from the registration as saved now.
-    async fn settle_rejected_key(&self, name: &str) -> KeyProof {
-        let Ok(current) = self.registration_named(name) else {
+    /// Settles a rejected key only while the captured removal identity and
+    /// credential route still match. The returned progress is not a new owner.
+    async fn settle_rejected_key(&self, expected: &Registration) -> KeyProof {
+        let Ok(current) = self.registration_named(&expected.name) else {
             return KeyProof::Unknown;
         };
+        if !same_archived_removal_identity(&current, expected) {
+            return KeyProof::Unknown;
+        }
         let Some(key) = self.key_for(&current) else {
             return KeyProof::Unknown;
         };

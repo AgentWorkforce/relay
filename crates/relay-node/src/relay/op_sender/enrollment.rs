@@ -211,10 +211,19 @@ pub struct SenderStates {
 pub struct ActorLock {
     _file: std::fs::File,
     actor: String,
+    state_dir: PathBuf,
 }
 impl ActorLock {
     pub(crate) fn actor(&self) -> &str {
         &self.actor
+    }
+
+    pub(crate) fn owns(&self, states: &SenderStates, agent: &str) -> bool {
+        self.actor == agent
+            && states
+                .dir
+                .canonicalize()
+                .is_ok_and(|dir| dir == self.state_dir)
     }
 }
 
@@ -238,9 +247,15 @@ impl SenderStates {
 
     /// Takes the actor's lock without waiting: `Busy` while another call owns it.
     pub fn lock(&self, agent: &str) -> Result<ActorLock, EnrollError> {
-        self.lock_mode(agent, true).map(|file| ActorLock {
+        let file = self.lock_mode(agent, true)?;
+        let state_dir = self
+            .dir
+            .canonicalize()
+            .map_err(|_| EnrollError::State("OP sender lock directory could not be resolved"))?;
+        Ok(ActorLock {
             _file: file,
             actor: agent.to_string(),
+            state_dir,
         })
     }
 
@@ -352,7 +367,7 @@ impl SenderStates {
         agent: &str,
         owner: &ActorLock,
     ) -> Result<SenderState, EnrollError> {
-        if owner.actor() != agent {
+        if !owner.owns(self, agent) {
             return Err(EnrollError::Unconfigured);
         }
         match std::fs::symlink_metadata(self.path(agent)?) {
@@ -370,17 +385,17 @@ impl SenderStates {
     /// Durably replaces the actor's state: write and fsync a temporary file,
     /// rename it over the state, then fsync the directory. Only after all of
     /// that succeeds may the caller go on to a network call.
-    fn save(
-        &self,
-        agent: &str,
-        state: &SenderState,
-        _owner: &ActorLock,
-    ) -> Result<(), EnrollError> {
+    fn save(&self, agent: &str, state: &SenderState, owner: &ActorLock) -> Result<(), EnrollError> {
+        if !owner.owns(self, agent) {
+            return Err(EnrollError::Unconfigured);
+        }
         let path = self.path(agent)?;
         let bytes = serde_json::to_vec(state).expect("state always serializes");
         let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
-        super::write_private(&self.dir, &temp, &bytes, self.sync)
-            .map_err(|_| EnrollError::State("OP sender state could not be saved"))?;
+        super::write_private(&self.dir, &temp, &bytes, self.sync).map_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+            EnrollError::State("OP sender state could not be saved")
+        })?;
         std::fs::rename(&temp, &path).map_err(|_| {
             let _ = std::fs::remove_file(&temp);
             EnrollError::State("OP sender state could not be saved")
@@ -426,7 +441,7 @@ impl SenderStates {
         expected_request_id: Option<&str>,
         owner: &super::ActorLock,
     ) -> Result<Option<Operation>, EnrollError> {
-        if owner.actor() != agent {
+        if !owner.owns(self, agent) {
             return Err(EnrollError::Unconfigured);
         }
         self.settle()?;
@@ -492,6 +507,9 @@ pub fn run_locked(
     transport: &dyn EnrollmentTransport,
     owner: &ActorLock,
 ) -> Result<Option<Incarnation>, EnrollError> {
+    if !owner.owns(states, agent) {
+        return Err(EnrollError::Unconfigured);
+    }
     // A retry may yet succeed (or already have): before it can reach the
     // network again, it loses the permission to be abandoned, durably.
     let mut state = states.load(agent)?;
@@ -589,6 +607,18 @@ fn run_steps(
     if pending.retired {
         // Retirement already confirmed: finish local cleanup, nothing remote.
         return finish_retirement(states, keys, agent, state, owner);
+    }
+    // A saved signature does not authorize renewal with a different local key.
+    // Confirm continuity before either challenge or enrollment transport.
+    if operation == Operation::Renew {
+        let key = keys
+            .load(agent)?
+            .ok_or(EnrollError::State("runtime key is missing"))?;
+        if key.public_key() != pending.runtime_public_key {
+            return Err(EnrollError::State(
+                "runtime key changed under a pending operation",
+            ));
+        }
     }
     let request = ChallengeRequest {
         operation,
@@ -1508,6 +1538,116 @@ mod tests {
         assert_eq!(keys.load(AGENT).unwrap().unwrap().public_key(), public);
         states.settle().unwrap();
         assert_eq!(states.abandon_pending(AGENT), Ok(None));
+    }
+
+    #[test]
+    fn a_saved_signed_renewal_rechecks_the_local_key_before_any_transport() {
+        for changed in [false, true] {
+            let (_folder, states, keys) = setup();
+            states
+                .set_approved_ref(AGENT, Some("approved-original"))
+                .unwrap();
+            let engine = FakeEngine::default();
+            run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+            *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+            assert_eq!(
+                run(&states, &keys, AGENT, Operation::Renew, &engine),
+                Err(EnrollError::Transport(TransportError::Unavailable))
+            );
+            let owner = states.lock(AGENT).unwrap();
+            let mut state = states.load(AGENT).unwrap();
+            assert!(state.pending.as_ref().unwrap().signature.is_some());
+            if changed {
+                let other = tempfile::tempdir().unwrap();
+                state.pending.as_mut().unwrap().runtime_public_key = KeyStore::new(other.path())
+                    .create(AGENT)
+                    .unwrap()
+                    .public_key();
+                states.save(AGENT, &state, &owner).unwrap();
+            }
+            let before = (
+                engine.challenges.borrow().len(),
+                engine.enrolls.borrow().len(),
+            );
+            let result = run_locked(&states, &keys, AGENT, Operation::Renew, &engine, &owner);
+            if changed {
+                assert_eq!(
+                    result,
+                    Err(EnrollError::State(
+                        "runtime key changed under a pending operation"
+                    ))
+                );
+                assert_eq!(
+                    (
+                        engine.challenges.borrow().len(),
+                        engine.enrolls.borrow().len()
+                    ),
+                    before
+                );
+                assert_eq!(
+                    states.load(AGENT).unwrap(),
+                    state,
+                    "no pending work replaced"
+                );
+            } else {
+                assert!(result.unwrap().is_some());
+                assert_eq!(engine.challenges.borrow().len(), before.0);
+                assert_eq!(engine.enrolls.borrow().len(), before.1 + 1);
+                assert!(states.load(AGENT).unwrap().pending.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_temporary_state_write_removes_only_the_unpublished_temporary_file() {
+        let (folder, states, _keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("approved-original"))
+            .unwrap();
+        let before = std::fs::read(states.path(AGENT).unwrap()).unwrap();
+        let owner = states.lock(AGENT).unwrap();
+        thread_local! {
+            static POST_WRITE_HIT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        }
+        POST_WRITE_HIT.with(|hit| *hit.borrow_mut() = None);
+        let broken = SenderStates::with_sync(folder.path(), |dir| {
+            if dir.file_name() == Some(std::ffi::OsStr::new("op-sender-state")) {
+                assert!(
+                    std::fs::read_dir(dir).unwrap().any(|entry| entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tmp-")),
+                    "the fault is after the temporary file was actually written"
+                );
+                POST_WRITE_HIT.with(|hit| *hit.borrow_mut() = Some(dir.to_path_buf()));
+                Err(std::io::Error::other("injected post-write directory sync"))
+            } else {
+                super::super::sync_dir(dir)
+            }
+        });
+        let mut changed = states.load(AGENT).unwrap();
+        changed.approved_enrollment_ref = Some("unpublished".into());
+        assert!(broken.save(AGENT, &changed, &owner).is_err());
+        assert_eq!(
+            POST_WRITE_HIT.with(|hit| hit.borrow().clone()),
+            Some(states.dir.clone()),
+            "the exact post-write fault must run; an earlier save failure is not cleanup coverage"
+        );
+        assert_eq!(std::fs::read(states.path(AGENT).unwrap()).unwrap(), before);
+        assert!(std::fs::read_dir(&states.dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp-")));
+        assert_eq!(
+            states
+                .load(AGENT)
+                .unwrap()
+                .approved_enrollment_ref
+                .as_deref(),
+            Some("approved-original")
+        );
     }
 }
 

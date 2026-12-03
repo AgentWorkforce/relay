@@ -39,6 +39,7 @@ impl Store {
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
+            result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
             return result;
         }
@@ -53,6 +54,7 @@ impl Store {
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
+            result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
             return result;
         }
@@ -276,14 +278,13 @@ impl Store {
                     )
                 },
             )),
-            automatic_reply_attempts: non_empty(merge_keyed(
+            automatic_reply_attempts: non_empty(merge_automatic_reply_attempts(
                 base.automatic_reply_attempts.as_deref().unwrap_or_default(),
                 ours.automatic_reply_attempts.as_deref().unwrap_or_default(),
                 theirs
                     .automatic_reply_attempts
                     .as_deref()
                     .unwrap_or_default(),
-                |a| (a.agent_id.clone(), a.message_id.clone()),
             )),
             injected_delivery_ids: merge_keyed(
                 &base.injected_delivery_ids,
@@ -368,6 +369,7 @@ impl Store {
         result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
         result.merge_reply_claimed(base, ours, theirs);
         result.preserve_baseline_claim_conflicts(base);
+        result.preserve_automatic_conflicts(&[base, ours, theirs]);
         result.normalize_reply_ownership();
         for list in [
             &mut result.in_doubt_delivery_ids,
@@ -404,6 +406,68 @@ impl Store {
     }
 
     // Match merge_keyed's first row per owner+parent on both fast paths too.
+
+    // Conflict evidence is not a winner election. A legacy omission may not
+    // make a known ambiguous parent unique while its row remains live.
+    // Explicit row retirement is the existing authority to end that history.
+    fn preserve_automatic_conflicts(&mut self, inputs: &[&Store]) {
+        let live: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.clone(), r.message_id.clone()))
+            .collect();
+        let mut wanted = HashMap::new();
+        let mut wanted_order = Vec::new();
+        for input in inputs {
+            let mut parents = HashMap::new();
+            for a in input.automatic_reply_attempts.iter().flatten() {
+                *parents
+                    .entry((a.agent_id.clone(), a.message_id.clone()))
+                    .or_insert(0usize) += 1;
+            }
+            let mut counts = HashMap::new();
+            for a in input.automatic_reply_attempts.iter().flatten() {
+                let parent = (a.agent_id.clone(), a.message_id.clone());
+                if live.contains(&parent) && parents[&parent] > 1 {
+                    let entry = counts
+                        .entry(automatic_attempt_identity(a))
+                        .or_insert((0usize, a.clone()));
+                    entry.0 += 1;
+                }
+            }
+            for attempt in input.automatic_reply_attempts.iter().flatten() {
+                let key = automatic_attempt_identity(attempt);
+                let Some((count, _)) = counts.get(&key) else {
+                    continue;
+                };
+                if !wanted.contains_key(&key) {
+                    wanted_order.push(key.clone());
+                }
+                let entry = wanted.entry(key).or_insert((0usize, attempt.clone()));
+                entry.0 = entry.0.max(*count);
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let list = self.automatic_reply_attempts.get_or_insert_with(Vec::new);
+        let mut have = HashMap::new();
+        for a in list.iter() {
+            *have.entry(automatic_attempt_identity(a)).or_insert(0usize) += 1;
+        }
+        for key in wanted_order {
+            let Some((count, attempt)) = wanted.remove(&key) else {
+                continue;
+            };
+            let present = have.entry(key).or_insert(0usize);
+            while *present < count {
+                list.push(attempt.clone());
+                *present += 1;
+            }
+        }
+    }
+
     fn collapse_duplicate_reply_rows(&mut self) {
         let mut seen = HashSet::new();
         if let Some(rows) = self.replies.as_mut() {
@@ -674,6 +738,61 @@ fn pick<T: Clone + PartialEq>(base: &T, ours: &T, theirs: &T) -> T {
 
 /// A list merged entry by entry: `theirs`' order, then entries only `ours`
 /// has. An entry removed on either side stays removed.
+
+// The complete tuple, including the phase bit. Occurrence tags preserve even
+// byte-identical duplicate records: duplicates remain non-authorizing at the
+// current-file uniqueness fence. A single legitimate phase/release still uses
+// the ordinary three-way deletion/change rules.
+fn automatic_attempt_identity(a: &AutomaticReplyAttempt) -> impl std::hash::Hash + Eq + Clone {
+    let destination = match &a.destination {
+        Destination::Dm(p) => (0u8, p.value.clone()),
+        Destination::Address(p) => (1u8, p.value.clone()),
+        Destination::Thread(p) => (2u8, p.value.clone()),
+    };
+    (
+        (
+            a.agent_id.clone(),
+            a.message_id.clone(),
+            a.nonce.clone(),
+            a.sender_agent_id.clone(),
+            a.invocation_id.clone(),
+            a.base_url.clone(),
+        ),
+        (
+            a.target.clone(),
+            destination,
+            a.text.clone(),
+            a.request_key.clone(),
+            a.may_have_sent,
+        ),
+    )
+}
+fn merge_automatic_reply_attempts(
+    base: &[AutomaticReplyAttempt],
+    ours: &[AutomaticReplyAttempt],
+    theirs: &[AutomaticReplyAttempt],
+) -> Vec<AutomaticReplyAttempt> {
+    let tagged = |list: &[AutomaticReplyAttempt]| {
+        let mut counts = HashMap::new();
+        list.iter()
+            .map(|a| {
+                let n = counts
+                    .entry(automatic_attempt_identity(a))
+                    .or_insert(0usize);
+                let result = (a.clone(), *n);
+                *n += 1;
+                result
+            })
+            .collect::<Vec<_>>()
+    };
+    merge_keyed(&tagged(base), &tagged(ours), &tagged(theirs), |(a, n)| {
+        (automatic_attempt_identity(a), *n)
+    })
+    .into_iter()
+    .map(|(a, _)| a)
+    .collect()
+}
+
 fn merge_keyed<T: Clone + PartialEq, K: std::hash::Hash + Eq>(
     base: &[T],
     ours: &[T],

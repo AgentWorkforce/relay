@@ -587,9 +587,9 @@ fn not_delivered() -> OutboundError {
 /// A protected-send failure as a `/send` answer. `dispatched` says whether
 /// this operation may already have reached Relaycast: in this call, or in an
 /// earlier one under the same key (a journaled operation, or a key whose
-/// journal could not be read). Only a positively fresh operation's failure
-/// promises that nothing was sent; otherwise only a definite refusal is
-/// reported as one, and anything else is in doubt with same-key recovery.
+/// journal could not be read). Without a journal, refusal describes this
+/// protected admission only: an earlier ordinary use of the same key may
+/// have delivered. Known protected uncertainty retains same-key recovery.
 fn op_send_error(
     error: crate::relay::op_sender::http::SendError,
     dispatched: bool,
@@ -616,7 +616,7 @@ fn op_send_error(
                 } else {
                     "sender_proof_transport"
                 },
-                problem.message(),
+                format!("This protected admission did not send. {} Prior use of this Idempotency-Key may have delivered; preserve the same key for any retry. Earlier delivery remains uncertain.", problem.message()),
             )
         };
     }
@@ -648,18 +648,18 @@ fn op_send_error(
     }
     let (status, code, message) = match error {
         SendError::Configuration(_) => unreachable!("handled above"),
-        SendError::Unconfigured => (409, "sender_proof_unconfigured", "This agent is opted in to protected sending but has no usable enrollment, so nothing was sent."),
-        SendError::LifecycleUnsigned => (409, "sender_proof_pending", "An unsigned enroll or renew is pending. Use agent-relay-node call sender_proof.status, then sender_proof.abandon_pending with the exact local actor and pending request IDs before retrying. Nothing was sent."),
-        SendError::LifecyclePending => (409, "sender_proof_pending", "An enrollment operation for this agent is pending, so nothing was sent."),
-        SendError::LifecycleTerminal => (409, "sender_proof_pending", "An enrollment operation failed definitively. Inspect agent-relay-node call sender_proof.status and explicitly abandon the matching safe operation with sender_proof.abandon_pending before retrying. Nothing was sent."),
-        SendError::Busy => (409, "sender_proof_busy", "Another protected send or enrollment change for this agent is running, so nothing was sent; try again."),
-        SendError::Proof(_) => (400, "sender_proof_unsupported", "This message cannot be sent as a protected request, so nothing was sent."),
+        SendError::Unconfigured => (409, "sender_proof_unconfigured", "This protected admission has no usable enrollment and did not send. Prior use of this Idempotency-Key may have delivered; retry with the same key to recover it."),
+        SendError::LifecycleUnsigned => (409, "sender_proof_pending", "This protected admission did not send because an unsigned enroll or renew is pending. Use agent-relay-node call sender_proof.status, then sender_proof.abandon_pending with the exact local actor and pending request IDs. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::LifecyclePending => (409, "sender_proof_pending", "This protected admission did not send because an enrollment operation is pending. Prior use of this Idempotency-Key may have delivered; retry with the same key to recover it."),
+        SendError::LifecycleTerminal => (409, "sender_proof_pending", "This protected admission did not send because an enrollment operation failed definitively. Inspect agent-relay-node call sender_proof.status and explicitly abandon the matching safe operation with sender_proof.abandon_pending. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::Busy => (409, "sender_proof_busy", "This protected admission did not send because another protected send or enrollment change is running. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::Proof(_) => (400, "sender_proof_unsupported", "This protected admission cannot send this request. Prior use of this Idempotency-Key may have delivered; preserve the same key for recovery."),
         SendError::Refused(_) => (409, "sender_proof_refused", "Relaycast refused the protected send."),
         SendError::OriginalUnavailable => (410, "sender_original_unavailable", "The original message is no longer available."),
-        SendError::Storage => (503, "save_failed", "The protected send could not be saved, so nothing was sent."),
-        SendError::ClaimNotSaved => (503, "save_failed", "The answer claim could not be saved, so nothing was sent; retry with the same Idempotency-Key."),
+        SendError::Storage => (503, "save_failed", "This protected admission did not send because it could not be saved. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::ClaimNotSaved => (503, "save_failed", "This protected admission did not send because its answer claim could not be saved. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
         SendError::AnswerTaken => ANSWERED,
-        SendError::AnswerReserved => (409, "reply_answer_pending", "Another protected operation still reserves this unanswered message. Nothing was sent; wait for that answer to settle before retrying with the same Idempotency-Key."),
+        SendError::AnswerReserved => (409, "reply_answer_pending", "An unfinished operation still reserves this unanswered message. This protected attempt did not send; wait for that answer to settle and retry with the same Idempotency-Key. Prior use of the key may have delivered."),
         SendError::NotAccepted
         | SendError::InDoubt
         | SendError::OutcomeRefused(_)
@@ -826,8 +826,8 @@ impl Outbound {
                 1 => hook::Target::Address(&value),
                 _ => hook::Target::Reply(&value),
             };
-            // Only a positively fresh operation may promise nothing was
-            // sent; a journaled one keeps its uncertainty.
+            // Journal presence preserves known protected uncertainty. Absence
+            // cannot rule out earlier ordinary delivery under the same key.
             let journaled = admission.journaled();
             // A new operation fixes the automatic answer it will claim.
             let mut admission = admission;
@@ -2343,9 +2343,10 @@ impl Outbound {
                             "This attempt was blocked by an unfinished automatic answer. Earlier delivery with this Idempotency-Key remains uncertain; retry with the same key to recover it.",
                         )
                     } else if error.data.kind == ErrorKind::Conflict {
-                        op_send_error(
-                            crate::relay::op_sender::http::SendError::AnswerReserved,
-                            false,
+                        OutboundError::new(
+                            409,
+                            "reply_answer_pending",
+                            "This attempt did not send because an unfinished automatic answer reserves the message. Wait for that answer to settle, then retry.",
                         )
                     } else {
                         OutboundError::from_rpc(&error, "save_failed")
@@ -3734,27 +3735,53 @@ mod tests {
     #[test]
     fn local_tls_setup_guidance_is_distinct_and_preserves_same_key_uncertainty() {
         use crate::relay::op_sender::http::{ClientConfigurationError, SendError};
-        let fresh = op_send_error(
-            SendError::Configuration(ClientConfigurationError::UnsafeTrust),
-            false,
-        );
-        assert_eq!(
-            (fresh.status, fresh.code.as_str()),
-            (409, "sender_proof_tls")
-        );
-        assert!(fresh.message.contains("SSL_CERT_FILE/SSL_CERT_DIR"));
-        let pending = op_send_error(
-            SendError::Configuration(ClientConfigurationError::UnsafeTrust),
-            true,
-        );
-        let recovered = op_recovery_error(pending);
-        assert_eq!(
-            (recovered.status, recovered.code.as_str()),
-            (504, "send_in_doubt")
-        );
-        assert!(recovered.message.contains("SSL_CERT_FILE/SSL_CERT_DIR"));
-        assert!(recovered.message.contains("same Idempotency-Key"));
-        assert!(!recovered.message.contains("nothing was sent"));
+        for (problem, fresh_code, diagnostic) in [
+            (
+                ClientConfigurationError::InvalidOrigin,
+                "sender_proof_transport",
+                "HTTPS origin",
+            ),
+            (
+                ClientConfigurationError::InvalidBearer,
+                "sender_proof_transport",
+                "visible-ASCII bearer",
+            ),
+            (
+                ClientConfigurationError::UnsafeTrust,
+                "sender_proof_tls",
+                "SSL_CERT_FILE/SSL_CERT_DIR",
+            ),
+        ] {
+            let fresh = op_send_error(SendError::Configuration(problem.clone()), false);
+            assert_eq!((fresh.status, fresh.code.as_str()), (409, fresh_code));
+            assert!(fresh.message.contains(diagnostic));
+            assert!(fresh
+                .message
+                .contains("This protected admission did not send"));
+            assert!(fresh
+                .message
+                .contains("Prior use of this Idempotency-Key may have delivered"));
+            assert!(fresh.message.contains("same key"));
+            assert!(!fresh
+                .message
+                .to_ascii_lowercase()
+                .contains("nothing was sent"));
+            let pending = op_send_error(SendError::Configuration(problem), true);
+            let recovered = op_recovery_error(pending);
+            assert_eq!(
+                (recovered.status, recovered.code.as_str()),
+                (504, "send_in_doubt")
+            );
+            assert!(recovered.message.contains(diagnostic));
+            assert!(recovered
+                .message
+                .contains("Earlier delivery remains uncertain"));
+            assert!(recovered.message.contains("same Idempotency-Key"));
+            assert!(!recovered
+                .message
+                .to_ascii_lowercase()
+                .contains("nothing was sent"));
+        }
     }
 
     // curl carries the token in the query; the probe, which Windows always
@@ -4458,5 +4485,36 @@ mod tests {
             let fetch = fetch_hint(socket, "file_1", kind, false).unwrap();
             assert!(fetch.contains(" fetch-attachment --socket "), "{fetch}");
         }
+    }
+
+    #[test]
+    fn keyed_preparation_refusals_describe_only_this_admission_and_preserve_key_uncertainty() {
+        use crate::relay::op_sender::http::SendError;
+        for error in [
+            SendError::Unconfigured,
+            SendError::LifecyclePending,
+            SendError::Busy,
+            SendError::Storage,
+            SendError::ClaimNotSaved,
+            SendError::AnswerReserved,
+        ] {
+            let answer = op_send_error(error, false);
+            assert!(answer.message.contains("Prior use of"));
+            assert!(!answer.message.to_lowercase().contains("nothing was sent"));
+            assert!(
+                answer.message.contains("same key")
+                    || answer.message.contains("same Idempotency-Key")
+            );
+        }
+        let unconfigured = op_send_error(SendError::Unconfigured, false);
+        assert_eq!(
+            (unconfigured.status, unconfigured.code.as_str()),
+            (409, "sender_proof_unconfigured")
+        );
+        let journaled = op_send_error(SendError::Unconfigured, true);
+        assert_eq!(
+            (journaled.status, journaled.code.as_str()),
+            (504, "send_in_doubt")
+        );
     }
 }

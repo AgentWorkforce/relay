@@ -23,6 +23,13 @@ impl Drop for RequestShutdownOnDrop {
 
 #[tokio::test]
 async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_success() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "daemon_shutdown_drains_actual_signed_session_send_before_reporting_success"
+    )) {
+        return;
+    }
     use super::super::{
         http::Client,
         journal::{Outbox, Prepared},
@@ -268,10 +275,24 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
 
 #[tokio::test]
 async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writer_finishes() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writer_finishes"
+    )) {
+        return;
+    }
     actual_orphaned_writer(false).await;
 }
 #[tokio::test]
 async fn actual_post_accept_writer_panic_after_http_timeout_fails_socket_and_daemon_settlement() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "actual_post_accept_writer_panic_after_http_timeout_fails_socket_and_daemon_settlement"
+    )) {
+        return;
+    }
     actual_orphaned_writer(true).await;
 }
 async fn actual_orphaned_writer(panic_after_accept: bool) {
@@ -510,6 +531,13 @@ async fn actual_orphaned_writer(panic_after_accept: bool) {
 
 #[tokio::test]
 async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_callback_finishes() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_callback_finishes"
+    )) {
+        return;
+    }
     use crate::relay::daemon::lifecycle_probe::{within, ChannelAdmissionHold};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut h = Harness::start_gate().await;

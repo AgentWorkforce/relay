@@ -692,6 +692,8 @@ pub(crate) enum AutomaticReplyRecovery {
 pub(crate) struct AutomaticReplyCancellation {
     pub reply: Reply,
     pub registration: Registration,
+    /// Captured actual sender/invocation before requester HTTP; volatile only.
+    pub sender_identity: (String, Option<String>),
 }
 
 /// A local observation, never serialized or inherited by another StoreHandle.
@@ -2514,6 +2516,9 @@ impl Store {
                 .flatten()
                 .any(|c| c.agent_id == agent_id && c.message_id == reply.message_id)
             {
+                return false;
+            }
+            if integration_parents.contains(reply.message_id.as_str()) {
                 return false;
             }
             if reply.claimed != Some(true) {

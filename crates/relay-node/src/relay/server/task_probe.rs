@@ -12,6 +12,10 @@ struct State {
     writers: AtomicUsize,
     forwarders: AtomicUsize,
     blocked: AtomicBool,
+    panic_next_event: AtomicBool,
+    panic_next_line: AtomicBool,
+    writer_panics: AtomicUsize,
+    forwarder_panics: AtomicUsize,
 }
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
     static V: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
@@ -36,6 +40,18 @@ impl Probe {
     }
     pub(super) fn blocked(&self) -> bool {
         self.1.blocked.load(Ordering::Acquire)
+    }
+    pub(super) fn panic_on_next_line(&self) {
+        self.1.panic_next_line.store(true, Ordering::Release);
+    }
+    pub(super) fn writer_panics(&self) -> usize {
+        self.1.writer_panics.load(Ordering::Acquire)
+    }
+    pub(super) fn arm_forwarder_panic(&self) {
+        self.1.panic_next_event.store(true, Ordering::Release);
+    }
+    pub(super) fn forwarder_panics(&self) -> usize {
+        self.1.forwarder_panics.load(Ordering::Acquire)
     }
 }
 impl Drop for Probe {
@@ -75,6 +91,29 @@ impl Drop for Running {
             } else {
                 s.forwarders.fetch_sub(1, Ordering::AcqRel);
             }
+        }
+    }
+}
+
+// Called only after the actual forward_events child received a real Hub event.
+// Drop the registry mutex before the controlled panic, so its cleanup probe
+// and unrelated exact-Core fixtures are never poisoned by this injection.
+pub(super) fn forwarder_event(path: &Path) {
+    let state = registry().lock().unwrap().get(path).cloned();
+    if let Some(state) = state {
+        if state.panic_next_event.swap(false, Ordering::AcqRel) {
+            state.forwarder_panics.fetch_add(1, Ordering::AcqRel);
+            panic!("fixed test-only actual notification forwarder panic");
+        }
+    }
+}
+
+/// Runs only after the actual writer dequeues a line, without a held registry lock.
+pub(super) fn writer_line(running: &Running) {
+    if let Some(state) = &running.0 {
+        if state.panic_next_line.swap(false, Ordering::AcqRel) {
+            state.writer_panics.fetch_add(1, Ordering::AcqRel);
+            panic!("fixed test-only actual writer panic");
         }
     }
 }

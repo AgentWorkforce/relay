@@ -1,0 +1,101 @@
+//! Actual runner branches and actual spawned push consumer; no provider calls.
+use super::lifecycle_probe::{core as fixture_core, within, PumpPanic, SyncProbe};
+use super::*;
+
+#[tokio::test]
+async fn actual_push_consumer_panic_fails_normal_and_startup_stop_settlement() {
+    for during_startup in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let (core, original_signals) = fixture_core(home.path(), Plugins::default());
+        drop(original_signals);
+        let sync = if during_startup {
+            Some(core.spawn_node.lock().await)
+        } else {
+            None
+        };
+        let observed_sync = SyncProbe::new(&core.store.path());
+        let panic = PumpPanic::new(&core.store.path());
+        let mut events = core.hub.subscribe(); // subscribed before spawn
+        let bound = BoundSocket::bind(&core.config.paths).unwrap();
+        let (tx, signals) = mpsc::unbounded_channel();
+        let running = core.clone();
+        let mut runner = tokio::spawn(run_with_replies(running, bound, signals, None, false));
+        let stage = within(Duration::from_secs(5), async {
+            if during_startup {
+                while !observed_sync.started() {
+                    tokio::task::yield_now().await;
+                }
+                true
+            } else {
+                loop {
+                    match events.recv().await {
+                        Ok(event) if event.data["message"] == "Agent Relay core started." => {
+                            break true
+                        }
+                        Err(_) => break false,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        panic.arm();
+        let queued = tx
+            .send(PushSignal::Wake {
+                agent: "scoped-pump-failure".into(),
+                frame: None,
+            })
+            .is_ok();
+        let actual_child_failed = within(Duration::from_secs(5), async {
+            while panic.hits() != 1 || !tx.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        core.request_shutdown();
+        drop(sync);
+        let result = within(Duration::from_secs(15), &mut runner).await;
+        let socket_gone = !core.config.paths.socket.exists();
+        if result.is_err() {
+            let _ = home.keep();
+            panic!("failed push fixture did not settle; backing state retained");
+        }
+        assert!(stage && queued && actual_child_failed);
+        assert!(
+            matches!(result, Ok(Ok(Err(_)))),
+            "failed push join must survive both shutdown branches: {result:?}"
+        );
+        assert!(socket_gone);
+        assert_eq!(panic.hits(), 1);
+    }
+}
+
+#[tokio::test]
+async fn deliberate_push_shutdown_abort_and_normal_completion_are_healthy() {
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let running = tokio::spawn(async move {
+        let _ = entered.send(());
+        std::future::pending::<()>().await;
+    });
+    started.await.unwrap();
+    assert!(stop_push_pump(running).await);
+    let completed = tokio::spawn(async {});
+    // Prove the normal Ok-join branch, not a second deliberate abort.
+    within(Duration::from_secs(5), async {
+        while !completed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("normal push helper completion");
+    assert!(stop_push_pump(completed).await);
+    let failed = tokio::spawn(async {
+        panic!("fixed owned push helper panic");
+    });
+    while !failed.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(!stop_push_pump(failed).await);
+}

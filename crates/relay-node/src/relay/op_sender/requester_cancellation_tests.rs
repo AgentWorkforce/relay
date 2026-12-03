@@ -6,6 +6,13 @@ use super::*;
 #[cfg(unix)]
 #[tokio::test]
 async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work"
+    )) {
+        return;
+    }
     use crate::relay::store::{AutomaticReplyAttempt, ReplyClaim, SpawnRequester, StoreHandle};
     use std::sync::atomic::{AtomicUsize, Ordering};
     for phase in [

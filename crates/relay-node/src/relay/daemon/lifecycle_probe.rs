@@ -188,3 +188,47 @@ pub(crate) fn channel_admission(dir: &Path) -> ChannelAdmissionCompletion {
     }
     ChannelAdmissionCompletion(state)
 }
+
+// Exact-Core test injection in the actual push consumer's wake callback.
+// The registry mutex is released before a controlled panic.
+#[derive(Default)]
+struct PumpFailure {
+    armed: AtomicBool,
+    hits: AtomicUsize,
+}
+fn pump_failures() -> &'static Mutex<HashMap<PathBuf, Arc<PumpFailure>>> {
+    static V: OnceLock<Mutex<HashMap<PathBuf, Arc<PumpFailure>>>> = OnceLock::new();
+    V.get_or_init(Default::default)
+}
+pub(crate) struct PumpPanic(PathBuf, Arc<PumpFailure>);
+impl PumpPanic {
+    pub(crate) fn new(path: &Path) -> Self {
+        let state = Arc::new(PumpFailure::default());
+        assert!(pump_failures()
+            .lock()
+            .unwrap()
+            .insert(path.into(), state.clone())
+            .is_none());
+        Self(path.into(), state)
+    }
+    pub(crate) fn arm(&self) {
+        self.1.armed.store(true, Ordering::Release);
+    }
+    pub(crate) fn hits(&self) -> usize {
+        self.1.hits.load(Ordering::Acquire)
+    }
+}
+impl Drop for PumpPanic {
+    fn drop(&mut self) {
+        pump_failures().lock().unwrap().remove(&self.0);
+    }
+}
+pub(crate) fn pump_wake(path: &Path) {
+    let state = pump_failures().lock().unwrap().get(path).cloned();
+    if let Some(state) = state {
+        if state.armed.swap(false, Ordering::AcqRel) {
+            state.hits.fetch_add(1, Ordering::AcqRel);
+            panic!("fixed test-only actual push-consumer wake panic");
+        }
+    }
+}

@@ -513,6 +513,11 @@ impl Outbox {
         owner: &super::ActorLock,
         answer: Option<AnswerPlan>,
     ) -> Result<Prepared, SendError> {
+        // The guard belongs to the supplied sender-state root and actor.
+        // Public split APIs may select independent key and journal stores.
+        if !owner.owns(states, agent) {
+            return Err(SendError::Unconfigured);
+        }
         // Recovery reads state and journal, both durable. Runtime keys are
         // needed for new signing/binding/resend, never to learn an original.
         settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
@@ -3363,5 +3368,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preparation_requires_the_same_actor_and_sender_state_root_guard() {
+        let (url, seen) = fake_engine(Box::new(enrollment_answer));
+        let (folder, states, keys, client) = enrolled(&url);
+        let unrelated = tempfile::tempdir().unwrap();
+        let foreign = SenderStates::new(unrelated.path());
+        let wrong_root = foreign.lock("local-1").unwrap();
+        let wrong_actor = states.lock("other-local").unwrap();
+        let journal_folder = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(journal_folder.path());
+        let body = serde_json::json!({"to":"alice","text":"guarded"});
+        let before = seen.lock().unwrap().len();
+        for owner in [&wrong_root, &wrong_actor] {
+            assert!(matches!(
+                outbox.prepare_locked_with(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &body,
+                    "guard-check",
+                    &client,
+                    owner,
+                    None
+                ),
+                Err(SendError::Unconfigured)
+            ));
+            assert!(!outbox.has_entry("local-1", "guard-check").unwrap());
+        }
+        assert_eq!(seen.lock().unwrap().len(), before);
+        let clone = SenderStates::new(folder.path());
+        let owner = clone.lock("local-1").unwrap();
+        assert!(outbox
+            .prepare_locked_with(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &body,
+                "guard-check",
+                &client,
+                &owner,
+                None
+            )
+            .is_ok());
+        assert!(outbox.has_entry("local-1", "guard-check").unwrap());
+        assert_eq!(
+            outbox.reservation_needed("local-1", "guard-check", "42", &owner),
+            Ok(false),
+            "an independent journal remains readable under the original state actor guard"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "positive preparation has no transport either"
+        );
     }
 }

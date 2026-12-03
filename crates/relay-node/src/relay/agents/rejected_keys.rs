@@ -140,16 +140,46 @@ impl Core {
         let base = registration.base_url.clone();
         let control_url = current.control_url.clone();
         let current = current.key;
-        let saved = self.store.update(|store| {
-            store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref())
+        let saved = self.store.update_current(|store| {
+            let Some(held) = store.registration_named(&registration.name) else {
+                return None;
+            };
+            // Proof HTTP awaited. Never merge an old whole registration over
+            // a current replacement/target/launch/alias merely to rotate keys.
+            let same_subject = held.agent_id == registration.agent_id
+                && held.target == registration.target
+                && held.base_url == registration.base_url
+                && held.gate.is_some() == registration.gate.is_some()
+                && held
+                    .spawn
+                    .as_ref()
+                    .map(|s| (&s.invocation_id, s.gate_launch))
+                    == registration
+                        .spawn
+                        .as_ref()
+                        .map(|s| (&s.invocation_id, s.gate_launch))
+                && held.alias.as_ref().map(|a| (&a.name, &a.agent_id))
+                    == registration.alias.as_ref().map(|a| (&a.name, &a.agent_id))
+                && held
+                    .retired()
+                    .map(|a| (&a.name, &a.agent_id))
+                    .eq(registration.retired().map(|a| (&a.name, &a.agent_id)));
+            let known_old = held.workspace_key == registration.workspace_key
+                && held.control_url == registration.control_url;
+            let already_proved =
+                held.workspace_key.as_ref() == Some(&current) && held.control_url == control_url;
+            if !same_subject || !(known_old || already_proved) {
+                return None;
+            }
+            Some(store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref()))
         });
         match saved {
             // An earlier proof already moved every saved copy: nothing new.
-            Ok(0) => KeyProof::Current {
+            Ok(Some(0)) => KeyProof::Current {
                 key: current,
                 control_url,
             },
-            Ok(_) => {
+            Ok(Some(_)) => {
                 self.hub.activity(
                     Level::Info,
                     format!(
@@ -162,6 +192,7 @@ impl Core {
                     control_url,
                 }
             }
+            Ok(None) => KeyProof::Unknown,
             Err(error) => {
                 self.hub.activity(
                     Level::Warning,

@@ -31,10 +31,15 @@ async fn b609_ended_launch_adopts_other_handle_owed_work_and_keeps_unreadable_st
         )
         .await;
         let invocation = "b609-held-launch";
-        let (origin, held_token) = h.core.store.read(|s| {
+        let (origin, stored_token) = h.core.store.read(|s| {
             let (r, t) = s.credential_named("codex-api").unwrap();
             (r.base_url, t)
         });
+        let held_token = crate::relay::workspace::Secret::new("rg_distinct_volatile_launch_only");
+        assert!(
+            held_token != stored_token,
+            "wire deletion must distinguish launch from stored credential"
+        );
         h.core
             .store
             .update_current(|s| {

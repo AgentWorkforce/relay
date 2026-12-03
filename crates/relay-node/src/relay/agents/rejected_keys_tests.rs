@@ -2142,3 +2142,407 @@ async fn ordinary_removal_requires_explicit_unit_confirmation_and_keeps_status_c
     }
     removal_scope_child_complete();
 }
+
+#[tokio::test]
+async fn b66_integration_key_proof_carries_only_verified_credential_progress_to_removal() {
+    use crate::relay::store::StoreHandle;
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "b66_integration_key_proof_carries_only_verified_credential_progress_to_removal"
+    )) {
+        return;
+    }
+    for phase in [
+        "verified",
+        "replacement-during-proof",
+        "target-during-proof",
+        "unproved-control-after-integration",
+    ] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let boundary: Arc<Mutex<Option<&'static str>>> = Arc::default();
+        let observed = boundary.clone();
+        let subscriptions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscription_hits = subscriptions.clone();
+        let at_proof = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let proof_boundary = at_proof.clone();
+        let (base, seen, _server) = relaycast(move |method, path, key| {
+            if method == "DELETE" && path.ends_with("/webhooks/rf_sub_0") && key == RELAYFILE {
+                subscription_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if key == OLD {
+                return rejected();
+            }
+            if method == "GET" && path == "/v1/agents/gone" && key == CURRENT {
+                if matches!(phase, "replacement-during-proof" | "target-during-proof") {
+                    // Capture actual completed/entered subscription attempts
+                    // BEFORE the independently changed proof scope.
+                    proof_boundary.store(
+                        subscription_hits.load(std::sync::atomic::Ordering::SeqCst),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    *observed.lock().unwrap() = Some("current-key-proof-GET");
+                    effect
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("exact one proof boundary")();
+                }
+                return agent("agent-gone", "gone");
+            }
+            if method == "DELETE"
+                && path.ends_with("/webhooks/rf_sub_0")
+                && key == RELAYFILE
+                && phase == "unproved-control-after-integration"
+            {
+                *observed.lock().unwrap() = Some("relayfile-subscription-DELETE");
+                effect
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("exact one subscription boundary")();
+            }
+            match (method, key) {
+                ("GET", RELAYFILE) => (200, r#"{"subscriptions":[]}"#.into()),
+                ("GET", CURRENT) => empty_list(),
+                _ => (204, String::new()),
+            }
+        });
+        let (core, _home) = core_with_relayfile(&base);
+        integrated(&core, &base, OLD, &["acme/api#1"]);
+        core.workspace.lock().unwrap().as_mut().unwrap().control_url =
+            Some("https://verified-control.invalid".into());
+        core.store
+            .update_current(|s| {
+                s.registrations[0].control_url = Some("https://original-control.invalid".into())
+            })
+            .unwrap();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let changed_state: Arc<Mutex<Option<(Registration, Option<Secret>)>>> = Arc::default();
+        let mutation_snapshot = changed_state.clone();
+        if phase != "verified" {
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                other
+                    .update_current(|s| match phase {
+                        "replacement-during-proof" => {
+                            s.registrations[0].agent_id = "replacement-agent".into()
+                        }
+                        "target-during-proof" => {
+                            s.registrations[0].target.id =
+                                "00000000-0000-4000-8000-000000000099".into()
+                        }
+                        "unproved-control-after-integration" => {
+                            s.registrations[0].control_url =
+                                Some("https://unproved-control.invalid".into())
+                        }
+                        _ => unreachable!(),
+                    })
+                    .unwrap();
+                *mutation_snapshot.lock().unwrap() = Some(
+                    other.read(|s| (s.registrations[0].clone(), s.tokens.get("gone").cloned())),
+                );
+            }));
+        }
+        let result = core.unregister_archived("gone").await;
+        let calls = seen.lock().unwrap().clone();
+        let canonical = calls
+            .iter()
+            .filter(|(m, p, k)| m == "DELETE" && p == "/v1/agents/gone" && k == CURRENT)
+            .count();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "GET" && p == "/v1/agents/gone" && k == CURRENT)
+                .count(),
+            1,
+            "{phase}: actual immutable-agent key proof ran"
+        );
+        let subscription_total = calls
+            .iter()
+            .filter(|(m, p, k)| {
+                m == "DELETE" && p.ends_with("/webhooks/rf_sub_0") && k == RELAYFILE
+            })
+            .count();
+        assert_eq!(
+            subscription_total,
+            subscriptions.load(std::sync::atomic::Ordering::SeqCst),
+            "raw completed-request log and actual responder agree"
+        );
+        if matches!(phase, "replacement-during-proof" | "target-during-proof") {
+            let prior = at_proof.load(std::sync::atomic::Ordering::SeqCst);
+            assert_ne!(prior, usize::MAX, "actual proof boundary must be observed");
+            assert_eq!(subscription_total, prior,
+                "{phase}: no integration DELETE may begin after the captured owner/target changed; pre-proof={prior}, total={subscription_total}");
+        } else {
+            assert_eq!(
+                subscription_total, 1,
+                "{phase}: actual positive integration progress"
+            );
+        }
+        if phase == "verified" {
+            result.unwrap();
+            assert_eq!(canonical, 1);
+            assert!(names(&core).is_empty());
+        } else {
+            assert_eq!(result.unwrap_err().data.kind, ErrorKind::Busy);
+            assert_eq!(canonical, 0, "{phase}: independent scope is never adopted");
+            assert!(hook.lock().unwrap().is_none());
+            assert_eq!(
+                *boundary.lock().unwrap(),
+                Some(if phase == "unproved-control-after-integration" {
+                    "relayfile-subscription-DELETE"
+                } else {
+                    "current-key-proof-GET"
+                })
+            );
+            let (expected_row, expected_token) = changed_state
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("actual mutation captured its complete durable successor");
+            let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            assert_eq!(
+                reopened.read(|s| s.registration_named("gone").cloned()),
+                Some(expected_row.clone()),
+                "{phase}: complete current disk row is not overwritten by cached proof/cleanup"
+            );
+            assert_eq!(
+                reopened.read(|s| s.tokens.get("gone").cloned()),
+                expected_token,
+                "{phase}: current disk credential is preserved"
+            );
+            let current = core.store.read(|s| s.registrations[0].clone());
+            assert_eq!(
+                current, expected_row,
+                "{phase}: handle and reopened disk agree on exact changed subject"
+            );
+            match phase {
+                "replacement-during-proof" => assert_eq!(current.agent_id, "replacement-agent"),
+                "target-during-proof" => assert!(current.target.id.ends_with("99")),
+                _ => assert_eq!(
+                    current.control_url.as_deref(),
+                    Some("https://unproved-control.invalid")
+                ),
+            };
+        }
+        core.stop().await;
+    }
+    removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn b66_fresh_rotation_preserves_concurrent_metadata_and_accepts_prior_same_subject_proof() {
+    use crate::relay::store::StoreHandle;
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "b66_fresh_rotation_preserves_concurrent_metadata_and_accepts_prior_same_subject_proof"
+    )) {
+        return;
+    }
+    for already_rotated in [false, true] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let (base, seen, _server) = relaycast(move |method, path, key| {
+            assert_eq!((method, path, key), ("GET", "/v1/agents/gone", CURRENT));
+            effect
+                .lock()
+                .unwrap()
+                .take()
+                .expect("actual proof GET hook")();
+            agent("agent-gone", "gone")
+        });
+        let (core, _home) = core(&base);
+        stranded(&core, &base);
+        core.workspace.lock().unwrap().as_mut().unwrap().control_url =
+            Some("https://verified-control.invalid".into());
+        let captured = core
+            .store
+            .read(|s| s.registration_named("gone").unwrap().clone());
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let rotate_base = base.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            other
+                .update_current(|s| {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.name == "gone")
+                        .unwrap()
+                        .title = "fresh concurrent title".into();
+                    if already_rotated {
+                        s.rotate_workspace_key(
+                            &rotate_base,
+                            &Secret::new(OLD),
+                            &Secret::new(CURRENT),
+                            Some("https://verified-control.invalid"),
+                        );
+                    }
+                })
+                .unwrap();
+        }));
+        assert_eq!(
+            core.prove_rejected_saved_key(&captured, &Secret::new(OLD))
+                .await,
+            super::KeyProof::Current {
+                key: Secret::new(CURRENT),
+                control_url: Some("https://verified-control.invalid".into())
+            }
+        );
+        assert!(hook.lock().unwrap().is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        reopened.read(|s| {
+            let row = s.registration_named("gone").unwrap();
+            assert_eq!(row.title, "fresh concurrent title");
+            assert_eq!(row.agent_id, captured.agent_id);
+            assert_eq!(row.target, captured.target);
+            assert_eq!(row.workspace_key, Some(Secret::new(CURRENT)));
+            assert_eq!(
+                row.control_url.as_deref(),
+                Some("https://verified-control.invalid")
+            );
+            assert_eq!(
+                s.registration_named("kept").unwrap().workspace_key,
+                Some(Secret::new(CURRENT)),
+                "same-workspace saved copies still rotate"
+            );
+        });
+        core.stop().await;
+    }
+    removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn b66_absent_integration_metadata_is_only_a_leaving_noop_and_related_target_stays_closed() {
+    use crate::relay::store::{GateEnrolment, LaunchGate, StoreHandle};
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "b66_absent_integration_metadata_is_only_a_leaving_noop_and_related_target_stays_closed"
+    )) {
+        return;
+    }
+    for related in [false, true] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let (base, seen, _server) = relaycast(move |method, path, key| {
+            if method == "DELETE" && path.ends_with("/webhooks/rf_sub_0") && key == RELAYFILE {
+                effect
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("actual subscription DELETE boundary")();
+            }
+            match (method, key) {
+                ("GET", RELAYFILE) => (200, r#"{"subscriptions":[]}"#.into()),
+                ("GET", _) => empty_list(),
+                _ => (204, String::new()),
+            }
+        });
+        let (template, home) = core_with_relayfile(&base);
+        let spawner = Arc::new(AbsentSpawnProbe::default());
+        let (core, _) = Core::with_plugins(
+            template.config.clone(),
+            crate::relay::daemon::Plugins {
+                cloud: Arc::new(RelayfileCloud { base: base.clone() }),
+                spawner: spawner.clone(),
+                ..Default::default()
+            },
+        );
+        *core.workspace.lock().unwrap() = template.workspace();
+        drop(template);
+        integrated(&core, &base, CURRENT, &["acme/api#1"]);
+        core.store.update_current(|s|{
+            // Match the established archived-launch removal fixture. Missing
+            // alone cannot remove a spawned session with no seen-ended proof.
+            s.registrations[0].archived_at=Some("2026-12-02T00:00:00Z".into());
+            s.registrations[0].spawn=Some(serde_json::from_value(serde_json::json!({"nodeID":"node","nodeName":"desk","invocationID":"old-absent","harness":"codex","gateLaunch":true})).unwrap());
+            assert!(crate::relay::agents::roster_publication::current_removal_due(
+                s, &s.registrations[0], &std::collections::HashSet::new(), chrono::Utc::now()
+            ), "actual archived-removal eligibility is established before this journey");
+            assert!(!s.has_pending_refusal_for(&s.registrations[0]));
+        }).unwrap();
+        core.store.launch_gates(|g| {
+            g.0.insert(
+                "gone".into(),
+                LaunchGate {
+                    invocation_id: "old-absent".into(),
+                    gate_url: base.clone(),
+                    agent_id: "old-launch-agent".into(),
+                    token: Secret::new("rg_old_absent_fixture"),
+                    gate: GateEnrolment {
+                        recovery: None,
+                        expires_at: "2099-01-01T00:00:00Z".into(),
+                        renew_at: "2098-01-01T00:00:00Z".into(),
+                    },
+                },
+            );
+        });
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let changed: Arc<Mutex<Option<Registration>>> = Arc::default();
+        let mutation = changed.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            other
+                .update_current(|s| {
+                    let mut old = s.registration_named("gone").unwrap().clone();
+                    s.remove("gone");
+                    if related {
+                        old.name = "new-related".into();
+                        old.agent_id = "new-related-id".into();
+                        old.spawn.as_mut().unwrap().invocation_id = "new-invocation".into();
+                        s.add(old, Secret::new("at_new_related_fixture"));
+                    }
+                })
+                .unwrap();
+            *mutation.lock().unwrap() =
+                other.read(|s| s.registration_named("new-related").cloned());
+        }));
+        let result = core.unregister_archived("gone").await;
+        assert!(hook.lock().unwrap().is_none(),
+            "related={related}: eligible cleanup must reach actual subscription DELETE; error_kind={:?}",
+            result.as_ref().err().map(|error| &error.data.kind));
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "DELETE"
+                    && p.ends_with("/webhooks/rf_sub_0")
+                    && k == RELAYFILE)
+                .count(),
+            1
+        );
+        let released = calls
+            .iter()
+            .filter(|(m, p, k)| m == "DELETE" && p == "/v1/agent" && k == "rg_old_absent_fixture")
+            .count();
+        let stopped = spawner.0.lock().unwrap().len();
+        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        if related {
+            assert_eq!(result.unwrap_err().data.kind, ErrorKind::Busy);
+            assert_eq!(released, 0);
+            assert_eq!(stopped, 0);
+            assert_eq!(
+                reopened.read(|s| s.registration_named("new-related").cloned()),
+                *changed.lock().unwrap(),
+                "related current row is not replaced or cleared"
+            );
+            assert!(
+                core.store.launch_gates(|g| g.0.contains_key("gone")),
+                "absence is not inferred over a related current target"
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(released, 1);
+            assert_eq!(stopped, 1, "ordinary exact old teardown remains reachable");
+            assert!(reopened.read(|s| s.registrations.is_empty()));
+            assert!(!core.store.launch_gates(|g| g.0.contains_key("gone")));
+        }
+        core.stop().await;
+        drop(home);
+    }
+    removal_scope_child_complete();
+}

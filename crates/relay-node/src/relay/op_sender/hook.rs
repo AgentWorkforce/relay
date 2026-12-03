@@ -428,6 +428,14 @@ fn bind_locked(
     if state.approved_enrollment_ref.is_none() || state.incarnation.is_none() {
         return Ok(());
     }
+    if state.approved_enrollment_ref.as_deref()
+        != state
+            .incarnation
+            .as_ref()
+            .map(|issued| issued.approved_enrollment_ref.as_str())
+    {
+        return Err(SendError::Unconfigured);
+    }
     match &state.pending {
         None if state.bound_bearer_sha256 == client.bearer_sha256() => return Ok(()),
         None => {}
@@ -1483,5 +1491,70 @@ mod tests {
             1
         );
         assert!(!calls.iter().any(|r| r.path == "/v1/dm"));
+    }
+
+    #[test]
+    fn automatic_binding_never_changes_the_issued_approval_but_cached_own_receipts_survive() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, states, keys, client) = enrolled(&url);
+        let cached = prepare_with(
+            admit(folder.path(), "local-1", Some("ref-cached")).unwrap(),
+            client,
+            &Target::Name("worker"),
+            "hi",
+            "ref-cached",
+            false,
+        )
+        .unwrap()
+        .dispatch()
+        .unwrap();
+        let issued = states.load("local-1").unwrap().incarnation.unwrap();
+        states
+            .set_approved_ref("local-1", Some("new-configured-approval"))
+            .unwrap();
+        let frozen = states.load("local-1").unwrap();
+        let before = seen.lock().unwrap().len();
+        assert!(matches!(
+            prepare_with(
+                admit(folder.path(), "local-1", Some("ref-new")).unwrap(),
+                Client::loopback_for_tests(&url, "at_changed"),
+                &Target::Name("worker"),
+                "hi",
+                "ref-new",
+                true
+            ),
+            Err(SendError::Unconfigured)
+        ));
+        assert_eq!(states.load("local-1").unwrap(), frozen);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "no automatic challenge, renewal, or send"
+        );
+        let recovered = prepare_with(
+            admit(folder.path(), "local-1", Some("ref-cached")).unwrap(),
+            Client::loopback_for_tests(&url, "at_changed"),
+            &Target::Name("worker"),
+            "hi",
+            "ref-cached",
+            true,
+        )
+        .unwrap()
+        .dispatch()
+        .unwrap();
+        assert_eq!(recovered, cached);
+        assert_eq!(seen.lock().unwrap().len(), before);
+        // The explicit lifecycle API can still renew under the new operator input.
+        let renewed = super::super::enrollment::run(
+            &states,
+            &keys,
+            "local-1",
+            super::super::Operation::Renew,
+            &Client::loopback_for_tests(&url, "at_changed"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(renewed.id, issued.id);
+        assert_eq!(renewed.approved_enrollment_ref, "new-configured-approval");
     }
 }

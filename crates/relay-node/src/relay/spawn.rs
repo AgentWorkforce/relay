@@ -197,9 +197,20 @@ impl Core {
             })
     }
 
+    /// Nonwaiting counterpart of lock_spawn_action. Cleanup must take it
+    /// before delivery guards, and keep it through stop + ledger forgetting.
+    pub(crate) fn try_lock_spawn_action(&self, name: &str) -> Option<impl Drop> {
+        self.ledger()
+            .actions
+            .get(format!("agent/{name}"))
+            .try_lock_owned()
+            .ok()
+    }
+
     /// Teardown for a captured spawn whose registration was already removed.
     /// Never stop/forget a later local invocation merely because it reused a
-    /// name. This is a fresh local decision, not cross-process atomic stop.
+    /// name. The removal caller holds agent/<name> through this check,
+    /// harness stop and ledger forget. No cross-process atomic stop is claimed.
     pub(crate) fn stop_absent_spawned(
         &self,
         registration: &Registration,
@@ -326,6 +337,13 @@ mod tests {
     struct FakeSpawner {
         launched: Mutex<Vec<Launch>>,
         stopped: Mutex<Vec<Target>>,
+        /// Actual stop boundary held by one lifecycle regression only.
+        stop_pause: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
         /// Every `available` call announces itself when set.
         available_calls: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         /// The first `available` call waits for this receiver when set.
@@ -468,6 +486,12 @@ mod tests {
 
         fn stop(&self, target: &Target, _: Option<&SpawnedProcess>) {
             self.stopped.lock().unwrap().push(target.clone());
+            if let Some((entered, release)) = self.stop_pause.lock().unwrap().take() {
+                let _ = entered.send(());
+                release
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("explicit test stop release before safety bound");
+            }
         }
 
         fn release(&self, target: &Target, process: Option<&SpawnedProcess>) -> Result<(), String> {
@@ -2577,5 +2601,161 @@ mod tests {
         assert!(ended_line("w1", false, Some(1)).ends_with(" 1 message to it was not taken."));
         assert!(ended_line("w1", true, Some(3))
             .ends_with(" It ended in the middle of a turn, with 3 messages not taken."));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn already_absent_teardown_owns_the_name_until_real_stop_and_new_spawn_waits() {
+        const CHILD: &str = "RELAY_ABSENT_SPAWN_FENCE_TLS_CHILD";
+        const WITNESS: &str = "RELAY_ABSENT_SPAWN_FENCE_WITNESS";
+        if std::env::var(CHILD).as_deref() != Ok("1")
+            && ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        {
+            let proof = tempfile::tempdir().unwrap();
+            let witness = proof.path().join("complete");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["relay::spawn::tests::already_absent_teardown_owns_the_name_until_real_stop_and_new_spawn_waits", "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").env(WITNESS, &witness)
+                .env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR").spawn().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("owned exact spawn fence child exceeded60s");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(status.success());
+            assert_eq!(std::fs::read(witness).unwrap(), b"completed");
+            return;
+        }
+        use crate::relay::op_sender::http::tests::fake_engine;
+        use crate::relay::store::{GateEnrolment, StoreHandle};
+        struct ReleaseStop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseStop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+        observed(&core);
+        spawn(&core, "w1").await;
+        core.observe_spawned().await;
+        let old = named(&core, "w1");
+        let old_invocation = old.spawn.as_ref().unwrap().invocation_id.clone();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let erased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let did_erase = erased.clone();
+        let (base, seen) = fake_engine(Box::new(move |request| {
+            assert_eq!(request.path, "/v1/agent");
+            other.update_current(|s| s.remove("w1")).unwrap();
+            did_erase.store(true, std::sync::atomic::Ordering::Release);
+            Some((204, String::new()))
+        }));
+        core.store
+            .update_current(|s| {
+                let row = s.registrations.iter_mut().find(|r| r.name == "w1").unwrap();
+                row.base_url = base.clone();
+                row.archived_at = Some("2026-12-03T00:00:00Z".into());
+                row.gate = Some(GateEnrolment {
+                    recovery: None,
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    renew_at: "2098-01-01T00:00:00Z".into(),
+                });
+            })
+            .unwrap();
+        // A currently-owned launch action is refused before any HTTP or
+        // delivery locking, instead of waiting delivery -> action.
+        let changing = core.lock_spawn_action("w1").await;
+        let busy = core.unregister_archived_for_spawn_fence_test("w1").await;
+        let no_request = seen.lock().unwrap().is_empty();
+        drop(changing);
+        assert_eq!(
+            busy.unwrap_err().data.kind,
+            crate::relay::protocol::ErrorKind::Busy
+        );
+        assert!(no_request);
+        assert_eq!(
+            named(&core, "w1").spawn.as_ref().unwrap().invocation_id,
+            old_invocation
+        );
+        assert!(core.ledger().lock().agents.contains_key("w1"));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = ReleaseStop(Some(release_tx));
+        *spawner.stop_pause.lock().unwrap() = Some((entered_tx, release_rx));
+        let removing = {
+            let running = core.clone();
+            tokio::spawn(
+                async move { running.unregister_archived_for_spawn_fence_test("w1").await },
+            )
+        };
+        let entered = tokio::time::timeout(Duration::from_secs(5), entered_rx).await;
+        let action_owned = core.try_lock_spawn_action("w1").is_none();
+        let (link, mut sent) = NodeLink::detached(node());
+        let mut next = request("w1");
+        next.invocation_id = "inv_replacement_after_old_stop".into();
+        let newer = core.clone().answer_spawn(link.clone(), next);
+        tokio::pin!(newer);
+        let new_pending = matches!(futures_util::poll!(&mut newer), std::task::Poll::Pending);
+        let premature = sent.try_recv().ok();
+        let no_new_launch = spawner.launched.lock().unwrap().len() == 1;
+        drop(release);
+        let removed = tokio::time::timeout(Duration::from_secs(10), removing).await;
+        // If the action fence is removed as a mutation, register may already
+        // be queued. Answer it so failure cleanup still completes normally.
+        if let Some(frame) = &premature {
+            if frame["type"] == "agent.register" {
+                link.answer(&json!({"v":1,"id":frame["id"],"type":"reply","ok":true,"data":{"agent_id":"agent_w1","name":"w1","token":"at_live_w1"}}));
+            }
+        }
+        let frames = relaycast(link, sent);
+        let replacement = tokio::time::timeout(Duration::from_secs(10), &mut newer).await;
+        let frames = frames.await.unwrap();
+        core.observe_spawned().await;
+        let current = named(&core, "w1");
+        let retained = core.ledger().lock().agents.contains_key("w1");
+        let stopped = spawner.stopped.lock().unwrap().clone();
+        core.stop().await;
+        assert!(
+            matches!(entered, Ok(Ok(()))),
+            "actual provider stop boundary was reached"
+        );
+        assert!(action_owned&&new_pending&&premature.is_none()&&no_new_launch,"same-name actual spawn must wait before registration/launch while old stop owns the name");
+        assert!(matches!(removed, Ok(Ok(Ok(())))));
+        assert!(erased.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(stopped, vec![old.target.clone()]);
+        assert!(
+            matches!(replacement,Ok(ref result) if result.get("error").is_none()),
+            "new spawn resumes after exact old teardown"
+        );
+        assert_eq!(
+            current.spawn.as_ref().unwrap().invocation_id,
+            "inv_replacement_after_old_stop"
+        );
+        assert_ne!(current.target, old.target);
+        assert!(retained, "newer ledger survives old name cleanup");
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["type"] == "agent.register")
+                .count(),
+            1
+        );
+        assert_eq!(spawner.launched.lock().unwrap().len(), 2);
+        if let Some(witness) = std::env::var_os(WITNESS) {
+            std::fs::write(witness, b"completed").unwrap();
+        }
     }
 }

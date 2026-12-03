@@ -9,6 +9,11 @@ pub(super) struct CapturedSender {
     sender_agent_id: String,
     invocation_id: Option<String>,
 }
+impl CapturedSender {
+    pub(super) fn identity(&self) -> (String, Option<String>) {
+        (self.sender_agent_id.clone(), self.invocation_id.clone())
+    }
+}
 
 pub(super) fn sender_scope(
     store: &Store,
@@ -128,6 +133,38 @@ fn reserve(
     })
 }
 
+// A cached classification is not delete authority for a queued answer.
+pub(super) fn discard_integration_reply(
+    store: &crate::relay::store::StoreHandle,
+    reply: &Reply,
+    registration: &Registration,
+    captured: &CapturedSender,
+) -> Result<bool, crate::relay::store::StoreError> {
+    store.update_current(|s| {
+        let Some((current, sender)) = sender_scope(s, &reply.agent_id, &registration.target) else {
+            return false;
+        };
+        if current != *registration
+            || sender != *captured
+            || !reply.targets_integration(&current)
+            || s.reply_claims
+                .iter()
+                .flatten()
+                .any(|c| c.agent_id == reply.agent_id && c.message_id == reply.message_id)
+            || !s.replies.iter().flatten().any(|r| r == reply)
+        {
+            return false;
+        }
+        if let Some(rows) = s.replies.as_mut() {
+            rows.retain(|r| r != reply);
+            if rows.is_empty() {
+                s.replies = None;
+            }
+        }
+        true
+    })
+}
+
 impl Core {
     pub(super) fn automatic_reply_lock(&self, reply: &Reply) -> Option<std::fs::File> {
         self.automatic_owner_lock(&reply.agent_id)
@@ -208,34 +245,43 @@ impl Core {
         attempt: &AutomaticReplyAttempt,
         registration: &Registration,
     ) -> bool {
-        let changed = self.store.update_current(|s| {
-            if !current_scope(s, registration, attempt)
-                || s.reply_claims
-                    .iter()
+        let changed =
+            self.store.update_current(|s| {
+                if !current_scope(s, registration, attempt)
+                    || s.reply_claims.iter().flatten().any(|c| {
+                        c.agent_id == attempt.agent_id && c.message_id == attempt.message_id
+                    })
+                {
+                    return false;
+                }
+                if !s.replies.iter().flatten().any(|r| {
+                    r.agent_id == attempt.agent_id
+                        && r.message_id == attempt.message_id
+                        && r.claimed == Some(true)
+                        && r.destination == attempt.destination
+                }) {
+                    return false;
+                }
+                if attempt.may_have_sent {
+                    return false;
+                }
+                let mut candidates = s.automatic_reply_attempts.iter().flatten().filter(|a| {
+                    a.agent_id == attempt.agent_id && a.message_id == attempt.message_id
+                });
+                if candidates.next() != Some(attempt) || candidates.next().is_some() {
+                    return false;
+                }
+                let Some(current) = s
+                    .automatic_reply_attempts
+                    .iter_mut()
                     .flatten()
-                    .any(|c| c.agent_id == attempt.agent_id && c.message_id == attempt.message_id)
-            {
-                return false;
-            }
-            if !s.replies.iter().flatten().any(|r| {
-                r.agent_id == attempt.agent_id
-                    && r.message_id == attempt.message_id
-                    && r.claimed == Some(true)
-                    && r.destination == attempt.destination
-            }) {
-                return false;
-            }
-            let Some(current) = s.automatic_reply_attempts.iter_mut().flatten().find(|a| {
-                a.agent_id == attempt.agent_id
-                    && a.message_id == attempt.message_id
-                    && a.nonce == attempt.nonce
-                    && !a.may_have_sent
-            }) else {
-                return false;
-            };
-            current.may_have_sent = true;
-            true
-        });
+                    .find(|a| *a == attempt)
+                else {
+                    return false;
+                };
+                current.may_have_sent = true;
+                true
+            });
         if !matches!(changed, Ok(true)) {
             return false;
         }
@@ -289,7 +335,7 @@ impl Core {
                     {
                         return Some(false);
                     }
-                    let Some((mut effective, _)) =
+                    let Some((mut effective, sender)) =
                         sender_identity_scope(s, &reply.agent_id, &expected.registration.target)
                     else {
                         return None; // missing credentials are unknown, not replacement
@@ -300,6 +346,7 @@ impl Core {
                     effective.reply_with_final_answer =
                         expected.registration.reply_with_final_answer;
                     if effective != expected.registration
+                        || sender.identity() != expected.sender_identity
                         || !s.replies.iter().flatten().any(|r| r == &expected.reply)
                     {
                         return Some(false);
@@ -487,6 +534,7 @@ impl Core {
         &self,
         reply: &Reply,
         registration: &Registration,
+        captured_sender: &(String, Option<String>),
         observed: Option<&AutomaticReplyAttempt>,
     ) -> bool {
         if observed.is_some_and(|a| {
@@ -502,7 +550,7 @@ impl Core {
         let mut possible_dispatch = false;
         let mut decided = false;
         let changed = self.store.update_current(|s| {
-            let Some((mut effective, _)) =
+            let Some((mut effective, sender)) =
                 sender_identity_scope(s, &reply.agent_id, &registration.target)
             else {
                 return false;
@@ -511,6 +559,7 @@ impl Core {
             // Includes the captured requester/launcher, route, alias and launch
             // invocation, not a fresh relabel of the old lookup's meaning.
             if &effective != registration
+                || &sender.identity() != captured_sender
                 || s.reply_claims
                     .iter()
                     .flatten()
@@ -565,6 +614,7 @@ impl Core {
                                 Box::new(crate::relay::store::AutomaticReplyCancellation {
                                     reply: reply.clone(),
                                     registration: registration.clone(),
+                                    sender_identity: (*captured_sender).clone(),
                                 }),
                             ),
                         });
@@ -1136,8 +1186,12 @@ mod tests {
             if phase.starts_with("settle-failure") {
                 super::super::claim_save_failures::arm_settle(&path, true);
             }
-            let possible_dispatch =
-                core.cancel_requester_reply(&reply, &registration, Some(&observed));
+            let possible_dispatch = core.cancel_requester_reply(
+                &reply,
+                &registration,
+                &captured.identity(),
+                Some(&observed),
+            );
             assert_eq!(possible_dispatch, matches!(phase, "true-observed" | "true-after-capture"),
                 "only the exact observed possible-dispatch tuple warrants uncertainty guidance: {phase}");
             if phase.starts_with("save-failure") {
@@ -1167,6 +1221,7 @@ mod tests {
                             crate::relay::store::AutomaticReplyCancellation {
                                 reply: reply.clone(),
                                 registration: registration.clone(),
+                                sender_identity: captured.identity(),
                             }
                         ))
                     );
@@ -1497,6 +1552,312 @@ mod tests {
                     assert_eq!(kept.nonce == "foreign", phase == "nonce");
                     assert_eq!(kept.text == "different", phase == "body");
                 });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn b66_cas_fixture() -> (std::sync::Arc<Core>, tempfile::TempDir, Registration, Reply) {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                .unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("app-data"),
+            env: Default::default(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let (core, _) = Core::new(config);
+        let owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","baseURL":"https://fixture.invalid","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},"registeredAt":"2026-12-03T00:00:00Z","replyWithFinalAnswer":true})).unwrap();
+        let reply = Reply {
+            agent_id: owner.agent_id.clone(),
+            message_id: "parent".into(),
+            destination: crate::relay::store::Destination::thread("parent"),
+            claimed: None,
+            sender_name: Some("alice".into()),
+            sender_address: None,
+            channel_id: None,
+            routing_version: Some(1),
+        };
+        core.store
+            .update_current(|s| {
+                s.add(owner.clone(), Secret::new("at_fixture"));
+                s.replies = Some(vec![reply.clone()]);
+            })
+            .unwrap();
+        core.store.update_current(|_| ()).unwrap();
+        (core, home, owner, reply)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b66_integration_retirement_decides_exact_current_scope_and_row_inside_the_cas() {
+        use crate::relay::store::{ReplyClaim, StoreHandle};
+        for phase in [
+            "matching",
+            "retargeted",
+            "row-changed",
+            "origin-changed",
+            "credential-missing",
+            "protected",
+        ] {
+            let (core, _home, owner, mut reply) = b66_cas_fixture();
+            reply.channel_id = Some("integration-C".into());
+            core.store
+                .update_current(|s| {
+                    s.registrations[0].integration_channel_id = Some("integration-C".into());
+                    s.replies = Some(vec![reply.clone()]);
+                })
+                .unwrap();
+            let (registration, captured) = core
+                .store
+                .read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            assert!(
+                reply.targets_integration(&registration),
+                "actual stale-pass classification"
+            );
+            let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            other
+                .update_current(|s| match phase {
+                    "retargeted" => {
+                        s.registrations[0].integration_channel_id = Some("integration-D".into())
+                    }
+                    "row-changed" => {
+                        s.replies.as_mut().unwrap()[0].sender_address =
+                            Some("different@desk".into())
+                    }
+                    "origin-changed" => {
+                        s.registrations[0].base_url = "https://other.invalid".into()
+                    }
+                    "credential-missing" => {
+                        s.tokens.remove("worker");
+                    }
+                    "protected" => {
+                        s.reply_claims = Some(vec![ReplyClaim {
+                            agent_id: owner.agent_id.clone(),
+                            message_id: "parent".into(),
+                            owner: "protected-key".into(),
+                            journal_actor_id: Some("protected-actor".into()),
+                        }])
+                    }
+                    _ => {}
+                })
+                .unwrap();
+            // The prior callback added a protected claim after its merge;
+            // one actual fresh merge canonicalizes its redundant claimed bit.
+            // Capture the durable baseline only after that normalization.
+            other.update_current(|_| ()).unwrap();
+            let before = other.snapshot();
+            let decision_reply = if phase == "protected" {
+                let row = before.replies.as_ref().unwrap()[0].clone();
+                assert_eq!(row.claimed, Some(true));
+                assert!(row.targets_integration(&registration));
+                assert_eq!(
+                    before.reply_claims.as_ref().unwrap()[0].owner,
+                    "protected-key"
+                );
+                row // exact current row: only the protected-owner veto rejects it
+            } else {
+                reply.clone()
+            };
+            let removed =
+                discard_integration_reply(&core.store, &decision_reply, &registration, &captured)
+                    .unwrap();
+            assert_eq!(
+                removed,
+                phase == "matching",
+                "{phase}: fresh classification and exact row required"
+            );
+            let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            if phase == "matching" {
+                assert!(reopened.read(|s| s.replies.is_none()));
+            } else {
+                assert_eq!(
+                    reopened.read(|s| s.replies.clone()),
+                    before.replies,
+                    "{phase}: current queued work preserved"
+                );
+                assert_eq!(
+                    reopened.read(|s| s.reply_claims.clone()),
+                    before.reply_claims
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b66_automatic_admission_never_marks_a_changed_or_duplicate_frozen_tuple() {
+        use crate::relay::store::StoreHandle;
+        for phase in [
+            "exact",
+            "body",
+            "key",
+            "nonce",
+            "destination",
+            "sender",
+            "invocation",
+            "already-possible",
+            "duplicate",
+        ] {
+            let (core, _home, owner, reply) = b66_cas_fixture();
+            let (registration, captured) = core
+                .store
+                .read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            let _guard = core.automatic_reply_lock(&reply).unwrap();
+            let attempt = reserve(&core.store, &reply, &registration, "frozen body", &captured)
+                .unwrap()
+                .unwrap();
+            let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            other
+                .update_current(|s| {
+                    let a = &mut s.automatic_reply_attempts.as_mut().unwrap()[0];
+                    match phase {
+                        "body" => a.text = "changed without changing nonce".into(),
+                        "key" => a.request_key = "different-key".into(),
+                        "nonce" => a.nonce = "different-nonce".into(),
+                        "destination" => {
+                            a.destination =
+                                crate::relay::store::Destination::thread("different-parent")
+                        }
+                        "sender" => a.sender_agent_id = "different-sender".into(),
+                        "invocation" => a.invocation_id = Some("different-invocation".into()),
+                        "already-possible" => a.may_have_sent = true,
+                        _ => {}
+                    }
+                    if phase == "duplicate" {
+                        s.automatic_reply_attempts
+                            .as_mut()
+                            .unwrap()
+                            .push(attempt.clone());
+                    }
+                })
+                .unwrap();
+            let before = other.snapshot();
+            let admitted = core.admit_automatic_reply(&attempt, &registration);
+            assert_eq!(
+                admitted,
+                phase == "exact",
+                "{phase}: complete unique false tuple before mayHaveSent"
+            );
+            let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            if phase == "exact" {
+                let mut expected = attempt.clone();
+                expected.may_have_sent = true;
+                assert_eq!(
+                    reopened.read(|s| s.automatic_reply_attempts.clone()),
+                    Some(vec![expected])
+                );
+            } else {
+                assert_eq!(
+                    reopened.read(|s| s.automatic_reply_attempts.clone()),
+                    before.automatic_reply_attempts,
+                    "{phase}: altered/duplicate evidence not flipped or relabelled"
+                );
+                assert!(
+                    core.store.read(|s| s.automatic_reply_releases.0.is_empty()),
+                    "no invented rollback memo for an unadmitted tuple"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b66_requester_cancellation_and_deferred_retry_keep_the_actual_launched_actor() {
+        use crate::relay::store::{GateEnrolment, LaunchGate, StoreHandle};
+        for phase in [
+            "same-actor",
+            "changed-actor",
+            "no-attempt-changed-actor",
+            "deferred-changed-actor",
+            "deferred-same-actor",
+        ] {
+            let (core, _home, owner, reply) = b66_cas_fixture();
+            core.store.update_current(|s|s.registrations[0].spawn=Some(serde_json::from_value(serde_json::json!({"nodeID":"node","nodeName":"desk","invocationID":"launch-one","harness":"codex","gateLaunch":true})).unwrap())).unwrap();
+            core.store.launch_gates(|g| {
+                g.0.insert(
+                    "worker".into(),
+                    LaunchGate {
+                        invocation_id: "launch-one".into(),
+                        gate_url: "https://gate.invalid".into(),
+                        agent_id: "actor-A".into(),
+                        token: Secret::new("rg_actor_A_fixture"),
+                        gate: GateEnrolment {
+                            recovery: None,
+                            expires_at: "2099-01-01T00:00:00Z".into(),
+                            renew_at: "2098-01-01T00:00:00Z".into(),
+                        },
+                    },
+                );
+            });
+            let (registration, captured) = core
+                .store
+                .read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            let identity = captured.identity();
+            assert_eq!(identity.0, "actor-A");
+            let _guard = core.automatic_reply_lock(&reply).unwrap();
+            let observed = if phase == "no-attempt-changed-actor" {
+                None
+            } else {
+                Some(
+                    reserve(&core.store, &reply, &registration, "frozen", &captured)
+                        .unwrap()
+                        .unwrap(),
+                )
+            };
+            let current_reply = core.store.read(|s| s.replies.as_ref().unwrap()[0].clone());
+            let deferred = phase.starts_with("deferred");
+            if deferred {
+                core.store.fail_writes(true);
+                let guidance = core.cancel_requester_reply(
+                    &current_reply,
+                    &registration,
+                    &identity,
+                    observed.as_ref(),
+                );
+                assert!(!guidance);
+                core.store.fail_writes(false);
+                assert_eq!(core.store.read(|s| s.automatic_reply_releases.0.len()), 1);
+            }
+            core.store.launch_gates(|g| {
+                let gate = g.0.get_mut("worker").unwrap();
+                gate.token = Secret::new("rg_rotated_fixture");
+                if phase.contains("changed-actor") {
+                    gate.agent_id = "actor-B".into();
+                }
+            });
+            let before = core.store.snapshot();
+            if deferred {
+                assert!(core.cleanup_automatic_release(&current_reply));
+            } else {
+                assert!(!core.cancel_requester_reply(
+                    &current_reply,
+                    &registration,
+                    &identity,
+                    observed.as_ref()
+                ));
+            }
+            let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            if phase.contains("changed-actor") {
+                assert_eq!(
+                    reopened.read(|s| s.replies.clone()),
+                    before.replies,
+                    "{phase}: changed actual actor cannot inherit old cancellation"
+                );
+                assert_eq!(
+                    reopened.read(|s| s.automatic_reply_attempts.clone()),
+                    before.automatic_reply_attempts
+                );
+            } else {
+                assert!(
+                    reopened.read(|s| s.replies.is_none() && s.automatic_reply_attempts.is_none()),
+                    "same actor with rotated bearer remains eligible for exact cancellation"
+                );
             }
         }
     }

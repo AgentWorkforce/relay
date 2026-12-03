@@ -1441,8 +1441,9 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
     assert!(!unknown.message.contains("nothing was sent"));
     assert_eq!(dms(), 0);
 
-    // A positively fresh operation (no journal entry for its key) refused
-    // before any network: here its runtime key is missing.
+    // This protected admission has no OP journal entry and is refused before
+    // any network because its runtime key is missing. The response still
+    // cannot rule out earlier ordinary use of the caller's key.
     let keys = private.join("op-sender-keys");
     let key_file = std::fs::read_dir(&keys)
         .unwrap()
@@ -1459,11 +1460,16 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
         (refused.status, refused.code.as_str()),
         (409, "sender_proof_unconfigured")
     );
-    assert!(
-        refused.message.contains("nothing was sent"),
-        "{}",
-        refused.message
-    );
+    assert!(refused.message.contains("This protected admission"));
+    assert!(refused.message.contains("did not send"));
+    assert!(refused
+        .message
+        .contains("Prior use of this Idempotency-Key may have delivered"));
+    assert!(refused.message.contains("same key"));
+    assert!(!refused
+        .message
+        .to_ascii_lowercase()
+        .contains("nothing was sent"));
     assert_eq!(dms(), 0, "nothing was sent");
 
     // After acceptance: the receipt cannot be recorded.
@@ -3314,6 +3320,10 @@ async fn a_timed_out_send_keeps_the_renewal_lock_until_its_dispatch_ends() {
         .expect_err("timed out");
     assert_eq!(doubt.code, "send_in_doubt");
     assert!(hold.arrived(Duration::ZERO), "its dispatch is running");
+    assert!(
+        hold.holding(),
+        "the actual fake request remains held, not safety-expired"
+    );
     let lock = h.core.gate_locks.get("codex-api");
     assert!(lock.try_lock().is_err(), "held by the running dispatch");
     hold.release();
@@ -5218,7 +5228,17 @@ async fn a_claim_that_cannot_be_made_durable_sends_nothing() {
         (unsaved.status, unsaved.code.as_str()),
         (503, "save_failed")
     );
-    assert!(unsaved.message.contains("same Idempotency-Key"));
+    assert!(unsaved
+        .message
+        .contains("This protected admission did not send"));
+    assert!(unsaved
+        .message
+        .contains("Prior use of this Idempotency-Key may have delivered"));
+    assert!(unsaved.message.contains("same key"));
+    assert!(!unsaved
+        .message
+        .to_ascii_lowercase()
+        .contains("nothing was sent"));
     assert_eq!(dms(), 0, "nothing sent on an unsettled claim");
     let saved = crate::relay::store::StoreHandle::open(store.clone(), "test");
     assert!(saved.read(|s| s
@@ -8968,4 +8988,149 @@ async fn fixture_timeout_preserves_late_writer_storage_for_restart_and_stop() {
         !root.exists(),
         "healthy actual runner still permits normal TempDir cleanup"
     );
+}
+
+#[tokio::test]
+async fn fixture_restart_caught_failed_join_stays_failed_on_same_harness_retry() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::Ordering;
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "fixture_restart_caught_failed_join_stays_failed_on_same_harness_retry"
+    )) {
+        return;
+    }
+    for panics in [false, true] {
+        let mut h = Harness::start_gate().await;
+        h.core.request_shutdown();
+        h.settle_runner().await; // original actual daemon proven settled
+        h.task = Some(tokio::spawn(async move {
+            if panics {
+                panic!("fixed synthetic runner failure");
+            }
+            anyhow::bail!("fixed synthetic runner error");
+        }));
+        let edits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = edits.clone();
+        let failure = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
+            first.fetch_add(1, Ordering::SeqCst);
+        }))
+        .catch_unwind()
+        .await;
+        let second = edits.clone();
+        let retry = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
+            second.fetch_add(1, Ordering::SeqCst);
+        }))
+        .catch_unwind()
+        .await;
+        // Also settle any incorrectly admitted replacement before asserting
+        // the negative oracle. A regressed fixture must not leak a live runner.
+        h.core.request_shutdown();
+        let unexpected_replacement_settled = match h.task.take() {
+            Some(mut task) => matches!(
+                crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(15), &mut task)
+                    .await,
+                Ok(Ok(Ok(())))
+            ),
+            None => true,
+        };
+        if !unexpected_replacement_settled {
+            h._temp.disable_cleanup(true);
+            panic!("unexpected replacement did not settle; backing state retained");
+        }
+        // The actual daemon and injected terminal runner have joined.
+        h._temp.disable_cleanup(false);
+        assert!(failure.is_err() && retry.is_err());
+        assert!(h.runner_failed && h.task.is_none());
+        assert_eq!(edits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn fixture_restart_cancelled_or_timed_out_wait_retains_join_before_same_harness_retry() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::Ordering;
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "fixture_restart_cancelled_or_timed_out_wait_retains_join_before_same_harness_retry"
+    )) {
+        return;
+    }
+    for timeout in [false, true] {
+        let mut h = Harness::start_gate().await;
+        h.core.request_shutdown();
+        h.settle_runner().await;
+        let (release, held) = tokio::sync::oneshot::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        h.task = Some(tokio::spawn(async move {
+            let _ = held.await;
+            let _ = finished.send(());
+            Ok(())
+        }));
+        let edits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = edits.clone();
+        let first_result = {
+            let mut attempt = Box::pin(
+                std::panic::AssertUnwindSafe(h.restart_after(move |_| {
+                    first.fetch_add(1, Ordering::SeqCst);
+                }))
+                .catch_unwind(),
+            );
+            let first_poll = futures_util::poll!(&mut attempt); // actual inner timer is constructed
+            let pending = first_poll.is_pending();
+            if !pending {
+                false
+            } else if timeout {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(16)).await;
+                tokio::time::resume();
+                let ended = crate::relay::daemon::lifecycle_probe::within(
+                    Duration::from_secs(5),
+                    &mut attempt,
+                )
+                .await;
+                pending && matches!(ended, Ok(Err(_)))
+            } else {
+                pending
+            } // dropping only the waiting future must retain self.task
+        };
+        let retained = h.task.as_ref().is_some_and(|task| !task.is_finished());
+        let unedited = edits.load(Ordering::SeqCst) == 0;
+        let second = edits.clone();
+        let retry = {
+            let mut attempt = Box::pin(
+                std::panic::AssertUnwindSafe(h.restart_after(move |_| {
+                    second.fetch_add(1, Ordering::SeqCst);
+                }))
+                .catch_unwind(),
+            );
+            let polled = futures_util::poll!(&mut attempt);
+            let pending = polled.is_pending();
+            let _ = release.send(()); // release even if the earlier witness failed
+            let result = match polled {
+                std::task::Poll::Ready(result) => Ok(result),
+                std::task::Poll::Pending => {
+                    crate::relay::daemon::lifecycle_probe::within(
+                        Duration::from_secs(15),
+                        &mut attempt,
+                    )
+                    .await
+                }
+            };
+            pending && matches!(result, Ok(Ok(())))
+        };
+        let old_finished = matches!(
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), done).await,
+            Ok(Ok(()))
+        );
+        h.stop().await; // actual replacement must also settle
+        assert!(first_result && retained && unedited && retry && old_finished);
+        assert_eq!(
+            edits.load(Ordering::SeqCst),
+            1,
+            "exactly one edit, only after retained old runner success"
+        );
+    }
 }

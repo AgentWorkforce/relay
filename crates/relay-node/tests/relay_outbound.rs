@@ -7138,3 +7138,113 @@ async fn registered_pi_and_omp_sessions_read_whoami_and_agents_and_send() {
     assert_ne!(names[0], names[1]);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn gate_reply_uses_the_authenticated_actor_when_registration_id_is_distinct() {
+    if gate_identity_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "gate_reply_uses_the_authenticated_actor_when_registration_id_is_distinct"
+    )) {
+        return;
+    }
+    let h = Harness::start_gate().await;
+    h.fake
+        .set_gate_registration_id(Some("gate_registration_row_only"));
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    let actor = h.fake.agent("codex-api").unwrap();
+    assert_ne!(actor.id, "gate_registration_row_only");
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let before = h.fake.calls("GET", "/v1/agent").len();
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to":"alice","text":"Actor-checked answer.","reply_to":parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    let self_lookups = h.fake.calls("GET", "/v1/agent");
+    assert!(
+        self_lookups.len() > before,
+        "current authenticated self endpoint is actually consulted"
+    );
+    assert_eq!(
+        self_lookups.last().unwrap().authorization,
+        gate_bearer(&actor.token)
+    );
+    let conversations = h.fake.calls("GET", "/v1/dm/conversations");
+    assert_eq!(
+        conversations.last().unwrap().authorization,
+        gate_bearer(&actor.token)
+    );
+    assert_eq!(
+        h.fake
+            .calls("POST", &format!("/v1/messages/{parent}/replies"))
+            .len(),
+        1
+    );
+    h.stop().await;
+}
+
+fn gate_identity_clean_roots(full_name: &str) -> bool {
+    if !["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
+    let selector = full_name
+        .strip_prefix("relay_outbound::")
+        .expect("integration module includes the crate prefix");
+    let output = tempfile::tempfile().unwrap();
+    struct Owned(std::process::Child);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Owned(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", selector, "--nocapture", "--test-threads=1"])
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .stdout(std::process::Stdio::from(output.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(output.try_clone().unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Gate identity child exceeded bound"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    use std::io::{Read as _, Seek as _};
+    let mut output = output;
+    output.rewind().unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert!(status.success(), "exact Gate identity fixture child failed");
+    assert!(
+        text.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "exact Gate identity child must really execute"
+    );
+    true
+}
