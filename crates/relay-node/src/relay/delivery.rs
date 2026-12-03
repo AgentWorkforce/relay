@@ -655,7 +655,8 @@ impl Core {
         }
         let mut saved = delivery.clone();
         let source = files::RelaycastFiles::new(base_url, token);
-        files::save_delivery_attachments(
+        files::save_delivery_attachments_owned(
+            self,
             &source,
             &self.config.app_data_dir.join(files::ATTACHMENTS_DIR),
             &mut saved,
@@ -1476,7 +1477,7 @@ impl Core {
             return Err(TargetClaimError::NotSaved);
         }
         // Decided against the store as it is on disk now, under its lock.
-        let claim = self
+        let (claim, claim_agent) = self
             .store
             .update_current(|store| {
                 let agent = store.reply_owner(&registration).agent_id.clone();
@@ -1495,7 +1496,7 @@ impl Core {
                 if store.automatic_reply_reserved_for_parent(&agent, reserved_parent) {
                     return Err(TargetClaimError::Reserved);
                 }
-                Ok(store.claim_socket_reply_target(
+                let claim = store.claim_socket_reply_target(
                     &agent,
                     endpoint,
                     reply_to,
@@ -1503,7 +1504,8 @@ impl Core {
                     owner,
                     pre_queue,
                     journal_actor,
-                ))
+                );
+                Ok((claim, agent))
             })
             .map_err(|_| TargetClaimError::NotSaved)??;
         match claim {
@@ -1515,9 +1517,16 @@ impl Core {
                 if claim_save_failures::settle_armed(&self.store.path()) {
                     return Err(TargetClaimError::NotSaved);
                 }
-                self.store
-                    .settle_durable()
-                    .map_err(|_| TargetClaimError::NotSaved)
+                match self.store.settle_protected_reply_claim(
+                    &claim_agent,
+                    target.ok_or(TargetClaimError::Gone)?,
+                    owner,
+                    journal_actor,
+                ) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(TargetClaimError::Gone),
+                    Err(_) => Err(TargetClaimError::NotSaved),
+                }
             }
         }
     }
@@ -2657,9 +2666,15 @@ impl Core {
                 self.cleanup_automatic_release(&reply);
             }
         }
-        let pending: Vec<Reply> = self.store.read(|s| {
+        let pending: Vec<(Reply, bool)> = self.store.read(|s| {
             // Index once: possibly-sent retained attempts never grant an
             // automatic send right, even when many claimed rows are owed.
+            let attempts: std::collections::HashSet<_> = s
+                .automatic_reply_attempts
+                .iter()
+                .flatten()
+                .map(|a| (a.agent_id.as_str(), a.message_id.as_str()))
+                .collect();
             let known_unsent: std::collections::HashSet<_> = s
                 .automatic_reply_attempts
                 .iter()
@@ -2675,21 +2690,28 @@ impl Core {
                         && (r.claimed != Some(true)
                             || known_unsent.contains(&(r.agent_id.as_str(), r.message_id.as_str())))
                 })
-                .cloned()
+                .map(|reply| {
+                    (
+                        reply.clone(),
+                        attempts.contains(&(reply.agent_id.as_str(), reply.message_id.as_str())),
+                    )
+                })
                 .collect()
         });
-        for reply in pending {
-            self.check_reply(&reply).await;
+        for (reply, had_attempt) in pending {
+            self.check_reply(&reply, had_attempt).await;
         }
         let _ = self.store.update(|store| store.prune_replies());
     }
 
-    async fn check_reply(self: &Arc<Core>, reply: &Reply) {
+    async fn check_reply(self: &Arc<Core>, reply: &Reply, had_attempt: bool) {
         let Some(_automatic_guard) = self.automatic_reply_lock(reply) else {
             return;
         };
 
-        if self.cleanup_automatic_release(reply) || self.retire_obsolete_automatic(reply) {
+        if self.cleanup_automatic_release(reply)
+            || (had_attempt && self.retire_obsolete_automatic(reply))
+        {
             return;
         }
 

@@ -179,6 +179,14 @@ async fn ordinary_watch_rings_and_socket_stop_alone_closes_it_and_frees_listener
         ring.contains("queued"),
         "ordinary watch still rings before stop"
     );
+    assert!(
+        quiet(&mut door).await,
+        "watch must remain open and quiet after its ring"
+    );
+    assert!(
+        core.mobile_claude_plugins.listening(&target),
+        "listener must still be installed before the independent socket stop"
+    );
     let mut stopping = tokio::spawn(socket.stop());
     let peer_closed_without_client_drop = server_eof_while_client_stays_open(&mut door).await;
     let listener_freed_before_client_drop = !core.mobile_claude_plugins.listening(&target);

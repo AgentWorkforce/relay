@@ -113,7 +113,7 @@ impl Core {
         // A saved key rejected since a rotation is replaced, as for writes.
         if let Some(Err(error)) = &lookup {
             match self.prove_rejected_key(&registration, &key, error).await {
-                KeyProof::Current(current) => {
+                KeyProof::Current { key: current, .. } => {
                     key = current;
                     lookup = self.read_record(&registration, &key).await;
                 }

@@ -254,6 +254,13 @@ pub fn fail(status: u16, code: &str) -> Option<(u16, String)> {
 /// The enrollment routes, like the Engine: the issued record echoes the
 /// request's key and ref.
 pub fn enrollment(request: &Seen) -> Option<(u16, String)> {
+    if matches!(
+        request.path.as_str(),
+        "/v1/agent/sender-incarnation/challenge" | "/v1/agent/sender-incarnation/enroll"
+    ) && request.method != "POST"
+    {
+        return fail(405, "method_not_allowed");
+    }
     let body: serde_json::Value = serde_json::from_slice(&request.body).ok()?;
     match request.path.as_str() {
         "/v1/agent/sender-incarnation/challenge" => ok(serde_json::json!({
@@ -421,7 +428,9 @@ pub struct GateState {
 /// releases its answer.
 #[derive(Default)]
 pub struct SendHold {
-    state: Mutex<(bool, bool)>,
+    // Arrived, explicitly released, and actual wait returned (including the
+    // unchanged safety timeout). Historical arrival alone is not holding.
+    state: Mutex<(bool, bool, bool)>,
     changed: std::sync::Condvar,
 }
 
@@ -434,10 +443,25 @@ impl SendHold {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.0 = true;
+        g.2 = false;
         self.changed.notify_all();
-        let _ = self
+        let (mut g, _) = self
             .changed
-            .wait_timeout_while(g, std::time::Duration::from_secs(30), |g| !g.1);
+            .wait_timeout_while(g, std::time::Duration::from_secs(30), |g| !g.1)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Observe the REAL wait return, not a test's predicted completion.
+        // This also marks the safety-expiry path when nobody released it.
+        g.2 = true;
+    }
+
+    /// Snapshot: the actual entered wait has neither been released nor
+    /// returned through its safety timeout. This is not acceptance proof.
+    pub fn holding(&self) -> bool {
+        let g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.0 && !g.1 && !g.2
     }
 
     /// Whether a send has arrived, waiting at most `within`.
@@ -825,6 +849,36 @@ mod contract_tests {
             );
         }
         (model, pair)
+    }
+
+    #[test]
+    fn standalone_enrollment_responder_requires_post_on_both_lifecycle_routes() {
+        for path in [
+            "/v1/agent/sender-incarnation/challenge",
+            "/v1/agent/sender-incarnation/enroll",
+        ] {
+            for method in ["GET", "PUT", "PATCH", "DELETE"] {
+                assert_eq!(
+                    enrollment(&request(method, path, serde_json::json!({})))
+                        .unwrap()
+                        .0,
+                    405
+                );
+            }
+            let answer = enrollment(&request(
+                "POST",
+                path,
+                serde_json::json!({
+                    "approved_enrollment_ref":"test-ref", "runtime_public_key":"public-test-key",
+                }),
+            ))
+            .unwrap();
+            assert_eq!(answer.0, 200);
+            assert_eq!(
+                serde_json::from_str::<Value>(&answer.1).unwrap()["ok"],
+                true
+            );
+        }
     }
 
     #[test]

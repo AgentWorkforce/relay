@@ -256,6 +256,11 @@ async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
     seed_unclaimed(&h, &actor, parent);
     let body = json!({"to":"alice","reply_to":parent,"text":"reserved after preparation"});
     let (entered, release) = super::super::hook::test_hold::arm(&private);
+    let parent_path = format!("/v1/messages/{parent}/replies");
+    let parent_posts_before = requests(&seen, &parent_path, None)
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count();
     let sending = socket_send(&h, body.clone(), "runtime5-reserved");
     let competing = async {
         let reached = tokio::task::spawn_blocking(move || {
@@ -318,6 +323,14 @@ async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
     assert!(error.message.contains("same Idempotency-Key"));
     let path = format!("/v1/messages/{parent}/replies");
     assert!(requests(&seen, &path, Some("runtime5-reserved")).is_empty());
+    assert_eq!(
+        requests(&seen, &path, None)
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count(),
+        parent_posts_before,
+        "the blocked request never replies to this parent under another key"
+    );
     let pending = super::super::journal::Outbox::new(&private)
         .pending_plan(&actor, "runtime5-reserved")
         .unwrap()

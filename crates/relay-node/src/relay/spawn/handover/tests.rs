@@ -725,6 +725,29 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
         *claude.stop_hold.lock().unwrap() = Some(gate.clone());
         let release = NativeStopRelease(gate.clone());
         let (core, _turns, signals) = native_core_with_signals(&home, claude.clone());
+        let persisted_at_real_exit = Arc::new(AtomicBool::new(false));
+        let exit_flag = persisted_at_real_exit.clone();
+        let exit_gate = gate.clone();
+        let exit_claude = claude.clone();
+        let _exit_probe =
+            daemon::exit_probe::ExitProbe::new(&core.store.path(), move |core, success| {
+                let durable = StoreHandle::open(core.store.path(), "test-desk").read(|s| {
+                    s.registrations
+                        .iter()
+                        .find(|r| r.name == "c1")
+                        .and_then(|r| r.spawn.as_ref())
+                        .is_some_and(|spawn| {
+                            spawn.taken_over_at.is_some() && spawn.process.is_none()
+                        })
+                });
+                exit_flag.store(
+                    success
+                        && durable
+                        && exit_gate.finished.load(Ordering::SeqCst)
+                        && !exit_claude.headless.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+            });
         let _stop_on_early_panic = NativeDaemonStop(core.clone());
         spawned(&core, "c1", SessionKind::ClaudeTerminal, claude::ID);
         // No provider traffic: any optional background queue/socket attempts
@@ -803,6 +826,7 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
                 .await
                 .ok(),
         };
+        let persisted_at_exit = persisted_at_real_exit.load(Ordering::SeqCst);
         let worker_finished = tokio::time::timeout(Duration::from_secs(5), async {
             while !gate.finished.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -827,6 +851,10 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
                 pending_before_release && running_before_release && not_finished_before_release
             );
         }
+        assert!(
+            persisted_at_exit,
+            "takeover stop and persisted handoff must precede observed daemon success"
+        );
         assert!(worker_finished);
         assert!(
             matches!(exit, Some(Ok(Ok(())))),

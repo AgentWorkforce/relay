@@ -1,0 +1,329 @@
+//! Actual built-in watcher write ownership; explicit outer-lock composition,
+//! not a claim to exercise the full serve_with command/runtime wrapper.
+use super::*;
+use crate::relay::{
+    daemon::{
+        watcher_write_probe::{Probe, RetainedHome},
+        Config, InstanceLock, Plugins,
+    },
+    paths::CorePaths,
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn core(home: &Path) -> Arc<Core> {
+    let config = Config {
+        paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+        home: home.into(),
+        app_data_dir: home.join("app-data"),
+        env: Default::default(),
+        version: "test".into(),
+        host_name: "Fixture".into(),
+        rediscover_every: Duration::from_secs(3600),
+        push_timing: Default::default(),
+        delivery_timing: Default::default(),
+    };
+    Core::with_plugins(config, Plugins::default()).0
+}
+async fn until(ready: impl FnMut() -> bool) {
+    until_stage("actual watcher stage", ready).await;
+}
+async fn until_stage(stage: &str, mut ready: impl FnMut() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < limit, "{stage} was not reached");
+        tokio::task::yield_now().await;
+    }
+}
+fn insert(db: &rusqlite::Connection, id: &str, payload: &str, created: i64) {
+    db.execute(
+        "insert into queued_items values (?1,'thread',?2,?3)",
+        (id, payload, created),
+    )
+    .unwrap();
+}
+fn queue_fixture(home: &Path) -> std::path::PathBuf {
+    let directory = home.join(".codex");
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = rusqlite::Connection::open(directory.join("queue_1.sqlite")).unwrap();
+    db.execute_batch("create table queued_items (id text,thread_id text,payload_json text,created_at_ms integer)").unwrap();
+    let relay = "[via Agent Relay — from @alice · ref abcdef123456]";
+    insert(&db, "old-relay", relay, 1);
+    insert(&db, "old-user", "person's own queued prompt", 1);
+    insert(&db, "fresh-relay", relay, crate::relay::state::now_ms());
+    directory
+}
+fn ids(directory: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(directory.join("queue_1.sqlite")).unwrap();
+    let mut select = db
+        .prepare("select id from queued_items order by id")
+        .unwrap();
+    select
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+fn fixture(home: &Path, core: &Core) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = core.config().app_data_dir.join("attachments");
+    let file = root.join("kept/file.txt");
+    crate::relay::files::store::save(&root, &file, None, b"kept-real-file").unwrap();
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    (root, queue_fixture(home))
+}
+fn completed(root: &Path, codex: &Path, kind: &str) -> bool {
+    if kind == "attachments-sweep" {
+        !root.join("empty").exists()
+            && std::fs::read(root.join("kept/file.txt")).ok().as_deref()
+                == Some(b"kept-real-file".as_slice())
+    } else {
+        ids(codex) == vec!["fresh-relay".to_string(), "old-user".to_string()]
+    }
+}
+async fn held_actual_write(kind: &'static str) {
+    let home = RetainedHome::new();
+    let core = core(home.path());
+    let (root, codex) = fixture(home.path(), &core);
+    let path = match kind {
+        "attachments-sweep" => root.clone(),
+        "codex-cleanup" => codex.clone(),
+        "codex-producer" => core.store.path(),
+        _ => unreachable!(),
+    };
+    let probe = Probe::new(home.clone(), &path, kind, true);
+    // In the nested case, first hold the ASYNC producer mid-poll, then
+    // independently hold the actual SQL closure after that producer drops.
+    let cleanup_after_producer =
+        (kind == "codex-producer").then(|| Probe::new(home.clone(), &codex, "codex-cleanup", true));
+    let watchers = start(&core);
+    until(|| probe.started() > 0).await; // the actual write or producer poll is held
+    let outer = InstanceLock::acquire(&core.config().paths).unwrap();
+    core.request_shutdown();
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+    let owned = core.clone();
+    let root_at_exit = root.clone();
+    let codex_at_exit = codex.clone();
+    let mut owner = tokio::spawn(async move {
+        watchers.stop().await;
+        let _ = stopped_tx.send(());
+        owned.blocking_write_producers_stopped().await;
+        owned.blocking_writes_stopped().await;
+        let written_before_unlock = completed(&root_at_exit, &codex_at_exit, kind);
+        drop(outer);
+        written_before_unlock
+    });
+    // Joining the TOP supervisors is not enough for a child held mid-poll.
+    // The producer/queued-write permit must still fence the real outer lock.
+    let top_stopped = tokio::time::timeout(Duration::from_secs(5), stopped_rx).await;
+    let top_joined = matches!(top_stopped, Ok(Ok(())));
+    let observed = tokio::time::timeout(Duration::from_millis(50), &mut owner).await;
+    let mut finished = match observed {
+        Ok(result) => Some(result),
+        Err(_) => None,
+    };
+    let pending = finished.is_none();
+    let lock_held = InstanceLock::acquire(&core.config().paths).is_err();
+    let effect_before_release = completed(&root, &codex, kind);
+    probe.release(); // explicit release even when the ownership assertion failed
+    let mut second_handoff = true;
+    if let Some(cleanup) = &cleanup_after_producer {
+        until(|| cleanup.started() > 0).await;
+        // Nested JoinSet cancellation must now have DROPPED the producer
+        // future. Only the actual queued/running SQL writer remains held.
+        let producer_gone = tokio::time::timeout(
+            Duration::from_secs(5),
+            core.blocking_write_producers_stopped(),
+        )
+        .await
+        .is_ok();
+        if finished.is_none() {
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(50), &mut owner).await {
+                finished = Some(result);
+            }
+        }
+        second_handoff = producer_gone
+            && finished.is_none()
+            && InstanceLock::acquire(&core.config().paths).is_err()
+            && !completed(&root, &codex, kind);
+        cleanup.release();
+        until(|| cleanup.finished() > 0).await;
+    }
+    if finished.is_none() {
+        finished = tokio::time::timeout(Duration::from_secs(5), &mut owner)
+            .await
+            .ok();
+    }
+    // A regression returning too early must not delete fixture state under a
+    // worker. Retain the temp home and independently wait its actual callback.
+    if kind == "codex-producer" {
+        until(|| completed(&root, &codex, kind)).await;
+    } else {
+        until(|| probe.finished() > 0).await;
+    }
+    assert!(
+        top_joined && pending && lock_held && !effect_before_release,
+        "top={top_joined} pending={pending} held={lock_held} early={effect_before_release}"
+    );
+    assert!(second_handoff,"actual writer must retain the lock AFTER producer cancellation, until its SQL effect finishes");
+    assert!(
+        matches!(finished, Some(Ok(true))),
+        "real persisted effect must precede outer unlock: {finished:?}"
+    );
+    assert!(InstanceLock::acquire(&core.config().paths).is_ok());
+    home.finish();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_real_attachment_sweep_outlives_watcher_stop_and_keeps_outer_lock() {
+    held_actual_write("attachments-sweep").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_real_codex_sqlite_cleanup_outlives_watcher_stop_and_keeps_outer_lock() {
+    held_actual_write("codex-cleanup").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_discovery_producer_cannot_enqueue_a_write_after_the_zero_fence() {
+    held_actual_write("codex-producer").await;
+}
+#[tokio::test(start_paused = true)]
+async fn real_watcher_cadences_preserve_files_and_stop_before_later_mutation() {
+    let home = RetainedHome::new();
+    let core = core(home.path());
+    let (root, codex) = fixture(home.path(), &core);
+    let sweep = Probe::new(home.clone(), &root, "attachments-sweep", false);
+    let cleanup = Probe::new(home.clone(), &codex, "codex-cleanup", false);
+    let watchers = start(&core);
+    until_stage("initial real sweep and queue cleanup", || {
+        sweep.finished() >= 1 && cleanup.finished() >= 1
+    })
+    .await;
+    assert!(completed(&root, &codex, "attachments-sweep"));
+    assert!(completed(&root, &codex, "codex-cleanup"));
+    // The standalone socket uses only the actual-writer fence. A live
+    // discovery producer lease is not itself an outstanding writer and must
+    // not deadlock that narrower drain while this Core keeps serving.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), core.blocking_writes_stopped())
+            .await
+            .is_ok()
+    );
+    // The five-second maintenance cadence still runs actual SQLite cleanup.
+    let cleanup_before = cleanup.finished();
+    {
+        let db = rusqlite::Connection::open(codex.join("queue_1.sqlite")).unwrap();
+        insert(
+            &db,
+            "next-old-relay",
+            "[via Agent Relay — from @alice · ref abcdef123456]",
+            1,
+        );
+    }
+    // A probe can finish before its supervisor resumes and arms its next
+    // timer. Let paused-clock auto-advance process ready work/ticks in order;
+    // a direct jump followed by a busy yield loop can freeze before that tick.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    until_stage("next five-second real queue cleanup", || {
+        cleanup.finished() > cleanup_before && !ids(&codex).iter().any(|id| id == "next-old-relay")
+    })
+    .await;
+    // The next hourly sweep still removes only empty/expired attachment dirs.
+    std::fs::create_dir_all(root.join("next-empty")).unwrap();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    until_stage("next hourly real attachment sweep", || {
+        sweep.finished() >= 2 && !root.join("next-empty").exists()
+    })
+    .await;
+    core.request_shutdown();
+    watchers.stop().await;
+    core.blocking_write_producers_stopped().await;
+    core.blocking_writes_stopped().await;
+    let counts = (sweep.started(), cleanup.started());
+    std::fs::create_dir_all(root.join("after-stop-empty")).unwrap();
+    {
+        let db = rusqlite::Connection::open(codex.join("queue_1.sqlite")).unwrap();
+        insert(
+            &db,
+            "after-stop-relay",
+            "[via Agent Relay — from @alice · ref abcdef123456]",
+            1,
+        );
+    }
+    tokio::time::advance(Duration::from_secs(3601)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        (sweep.started(), cleanup.started()),
+        counts,
+        "no actual write may be scheduled after stop"
+    );
+    assert!(root.join("after-stop-empty").is_dir());
+    assert!(ids(&codex).iter().any(|id| id == "after-stop-relay"));
+    assert_eq!(
+        std::fs::read(root.join("kept/file.txt")).unwrap(),
+        b"kept-real-file"
+    );
+    home.finish();
+}
+
+struct NoDirect;
+impl crate::relay::setup::DirectDelivery for NoDirect {
+    fn delivers_directly(&self) -> bool {
+        false
+    }
+    fn managed_value(&self) -> Option<String> {
+        None
+    }
+    fn user_choice(&self) -> Option<String> {
+        None
+    }
+    fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+        panic!("fixture never changes direct-delivery settings")
+    }
+}
+#[tokio::test]
+async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_stays_live() {
+    let home = RetainedHome::new();
+    let core = core(home.path());
+    let (_root, codex) = fixture(home.path(), &core);
+    let cleanup = Probe::new(home.clone(), &codex, "codex-cleanup", false);
+    let watchers = start(&core);
+    until(|| cleanup.finished() >= 1).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            core.blocking_write_producers_stopped()
+        )
+        .await
+        .is_err(),
+        "actual maintenance producer is still live"
+    );
+    let socket_path = home.path().join("r.sock");
+    let pointer = home.path().join("pointer");
+    let outbound = Arc::new(crate::relay::outbound::Outbound::new(
+        core.clone(),
+        Arc::new(NoDirect),
+    ));
+    let socket = crate::relay::outbound::RelaySocket::start(
+        outbound,
+        &socket_path,
+        &pointer,
+        Default::default(),
+    )
+    .unwrap();
+    assert!(crate::relay::transport::is_served(&socket_path) && !core.stopping());
+    let stopped = tokio::time::timeout(Duration::from_secs(3), socket.stop()).await;
+    let socket_done = matches!(stopped, Ok(true));
+    let core_kept_serving = !core.stopping();
+    let listener_freed = !crate::relay::transport::is_served(&socket_path) && !pointer.exists();
+    core.request_shutdown();
+    watchers.stop().await;
+    core.blocking_write_producers_stopped().await;
+    core.blocking_writes_stopped().await;
+    assert!(
+        socket_done && core_kept_serving && listener_freed,
+        "socket drain must exclude live daemon-maintenance leases"
+    );
+    home.finish();
+}

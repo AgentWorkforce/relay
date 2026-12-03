@@ -391,10 +391,29 @@ impl SenderStates {
     /// the incarnation). Returns the dropped operation, if any.
     pub fn abandon_pending(&self, agent: &str) -> Result<Option<Operation>, EnrollError> {
         let owner = self.lock(agent)?;
+        self.abandon_pending_locked(agent, None, &owner)
+    }
+
+    pub(crate) fn abandon_pending_locked(
+        &self,
+        agent: &str,
+        expected_request_id: Option<&str>,
+        owner: &super::ActorLock,
+    ) -> Result<Option<Operation>, EnrollError> {
+        if owner.actor() != agent {
+            return Err(EnrollError::Unconfigured);
+        }
         self.settle()?;
         let mut state = self.load(agent)?;
         match &state.pending {
             None => Ok(None),
+            Some(pending)
+                if expected_request_id.is_some_and(|id| id != pending.enrollment_request_id) =>
+            {
+                Err(EnrollError::Mismatch(
+                    "the pending enrollment operation changed",
+                ))
+            }
             Some(pending)
                 if pending.operation == Operation::Retire
                     || (!pending.terminal && pending.signature.is_some()) =>
@@ -404,7 +423,7 @@ impl SenderStates {
             Some(pending) => {
                 let operation = pending.operation;
                 state.pending = None;
-                self.save(agent, &state, &owner)?;
+                self.save(agent, &state, owner)?;
                 Ok(Some(operation))
             }
         }

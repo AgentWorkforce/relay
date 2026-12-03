@@ -241,6 +241,44 @@ impl Core {
                     .iter()
                     .flatten()
                     .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id);
+                if let crate::relay::store::AutomaticReplyRecovery::CancelRequester(expected) =
+                    &memo.recovery
+                {
+                    // Unsaved cancellation may be retried only for the same
+                    // requester/launcher/alias/route/invocation and full row.
+                    // Visible cancellation skips this CAS and only settles.
+                    if current != Some(&memo.attempt)
+                        || memo.attempt.may_have_sent
+                        || s.reply_claims.iter().flatten().any(|c| {
+                            c.agent_id == reply.agent_id && c.message_id == reply.message_id
+                        })
+                    {
+                        return Some(false);
+                    }
+                    let Some((effective, _)) =
+                        sender_scope(s, &reply.agent_id, &expected.registration.target)
+                    else {
+                        return None; // missing credentials are unknown, not replacement
+                    };
+                    if effective != expected.registration
+                        || !s.replies.iter().flatten().any(|r| r == &expected.reply)
+                    {
+                        return Some(false);
+                    }
+                    if let Some(rows) = s.replies.as_mut() {
+                        rows.retain(|r| r != &expected.reply);
+                        if rows.is_empty() {
+                            s.replies = None;
+                        }
+                    }
+                    if let Some(attempts) = s.automatic_reply_attempts.as_mut() {
+                        attempts.retain(|a| a != &memo.attempt);
+                        if attempts.is_empty() {
+                            s.automatic_reply_attempts = None;
+                        }
+                    }
+                    return Some(true);
+                }
                 if memo.recovery == crate::relay::store::AutomaticReplyRecovery::FinishTerminal {
                     // No new send/requeue authority: only this process knows
                     // its producer finished. Keep rows and foreign ownership.
@@ -326,17 +364,9 @@ impl Core {
     /// without credentials; missing credentials alone and possible HTTP stay closed.
     pub(super) fn retire_obsolete_automatic(&self, reply: &Reply) -> bool {
         use crate::relay::store::AutomaticAttemptScope;
-        // check_replies adopted the file at the start of this pass. An
-        // ordinary unanswered row needs no additional obsolete-attempt read.
-        // Reserve/admit still make their own fresh decisions before HTTP.
-        if !self.store.read(|s| {
-            s.automatic_reply_attempts
-                .iter()
-                .flatten()
-                .any(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
-        }) {
-            return false;
-        }
+        // Called only for a pass-index candidate or a just-reserved attempt.
+        // The index skips negative cached scans; this decision still adopts
+        // and validates current authoritative state before any retirement.
         let changed = self.store.update_current(|s| {
             let Some(old) = s
                 .automatic_reply_attempts
@@ -480,7 +510,12 @@ impl Core {
                         r.0.push(crate::relay::store::AutomaticReplyRelease {
                             attempt: attempt.clone(),
                             visible: matches!(changed, Ok(true)),
-                            recovery: crate::relay::store::AutomaticReplyRecovery::FinishTerminal,
+                            recovery: crate::relay::store::AutomaticReplyRecovery::CancelRequester(
+                                Box::new(crate::relay::store::AutomaticReplyCancellation {
+                                    reply: reply.clone(),
+                                    registration: registration.clone(),
+                                }),
+                            ),
                         });
                     }
                 });
@@ -892,6 +927,15 @@ mod tests {
             "same-nonce-tuple",
             "save-failure",
             "settle-failure",
+            "save-failure-row",
+            "save-failure-requester",
+            "save-failure-invocation",
+            "save-failure-origin",
+            "save-failure-unknown",
+            "save-failure-true",
+            "save-failure-protected",
+            "save-failure-nonce",
+            "settle-failure-restored",
         ] {
             let home = tempfile::tempdir().unwrap();
             let config = crate::relay::daemon::Config {
@@ -995,17 +1039,17 @@ mod tests {
             core.store.update_current(|_| ()).unwrap();
             let before = core.store.snapshot();
             let path = core.store.path();
-            if phase == "save-failure" {
+            if phase.starts_with("save-failure") {
                 core.store.fail_writes(true);
             }
-            if phase == "settle-failure" {
+            if phase.starts_with("settle-failure") {
                 super::super::claim_save_failures::arm_settle(&path, true);
             }
             core.cancel_requester_reply(&reply, &registration, Some(&observed));
-            if phase == "save-failure" {
+            if phase.starts_with("save-failure") {
                 core.store.fail_writes(false);
             }
-            if phase == "settle-failure" {
+            if phase.starts_with("settle-failure") {
                 super::super::claim_save_failures::arm_settle(&path, false);
             }
             if phase == "cancel" {
@@ -1017,38 +1061,124 @@ mod tests {
                 let reopened = StoreHandle::open(path, "test");
                 reopened
                     .read(|s| assert!(s.replies.is_none() && s.automatic_reply_attempts.is_none()));
-            } else if phase == "save-failure" || phase == "settle-failure" {
+            } else if phase.starts_with("save-failure") || phase.starts_with("settle-failure") {
                 core.store.read(|s| {
                     assert_eq!(s.automatic_reply_releases.0.len(), 1);
                     let m = &s.automatic_reply_releases.0[0];
-                    assert_eq!(
-                        m.attempt, attempt,
-                        "memo must retain false; never relabel post-HTTP"
-                    );
-                    assert_eq!(m.visible, phase == "settle-failure");
+                    assert_eq!(m.attempt, attempt, "memo retains the actual false witness");
+                    assert_eq!(m.visible, phase.starts_with("settle-failure"));
                     assert_eq!(
                         m.recovery,
-                        crate::relay::store::AutomaticReplyRecovery::FinishTerminal
+                        crate::relay::store::AutomaticReplyRecovery::CancelRequester(Box::new(
+                            crate::relay::store::AutomaticReplyCancellation {
+                                reply: reply.clone(),
+                                registration: registration.clone(),
+                            }
+                        ))
                     );
-                    if phase == "save-failure" {
+                    if phase.starts_with("save-failure") {
                         assert_eq!(s.replies, before.replies);
                         assert_eq!(s.automatic_reply_attempts, before.automatic_reply_attempts);
                     } else {
                         assert!(s.replies.is_none() && s.automatic_reply_attempts.is_none());
                     }
                 });
+                // Another writer intervenes only AFTER the failed initial
+                // save/sync, while the local cancellation memo is pending.
+                other
+                    .update_current(|s| match phase {
+                        "save-failure-row" => {
+                            s.replies.as_mut().unwrap()[0].sender_address =
+                                Some("new-requester@desk".into())
+                        }
+                        "save-failure-requester" => {
+                            s.registrations[0].spawn.as_mut().unwrap().requester =
+                                Some(crate::relay::store::SpawnRequester {
+                                    name: "bob".into(),
+                                    agent_id: "new-requester".into(),
+                                })
+                        }
+                        "save-failure-invocation" => {
+                            s.registrations[0].spawn.as_mut().unwrap().invocation_id =
+                                "new-invocation".into()
+                        }
+                        "save-failure-origin" => {
+                            s.registrations[0].base_url = "https://replacement.invalid".into()
+                        }
+                        "save-failure-unknown" => {
+                            s.tokens.remove("worker");
+                        }
+                        "save-failure-true" => {
+                            s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true
+                        }
+                        "save-failure-protected" => {
+                            s.reply_claims = Some(vec![ReplyClaim {
+                                agent_id: owner.agent_id.clone(),
+                                message_id: "42".into(),
+                                owner: "later-protected-owner".into(),
+                                journal_actor_id: Some("later-actor".into()),
+                            }])
+                        }
+                        "save-failure-nonce" => {
+                            s.automatic_reply_attempts.as_mut().unwrap()[0].nonce =
+                                "later-nonce".into();
+                        }
+                        "settle-failure-restored" => {
+                            // Even exact old bytes restored by a different writer
+                            // are not authority to apply a visible cancellation twice.
+                            s.replies = Some(vec![reply.clone()]);
+                            s.automatic_reply_attempts = Some(vec![attempt.clone()]);
+                        }
+                        _ => {}
+                    })
+                    .unwrap();
+                let late = other.snapshot();
                 assert!(core.cleanup_automatic_release(&reply));
-                core.store.read(|s| {
-                    assert!(s.automatic_reply_attempts.is_none());
-                    assert!(s.automatic_reply_releases.0.is_empty());
-                    if phase == "save-failure" {
+                if phase == "save-failure" || phase == "settle-failure" {
+                    core.store.read(|s| {
+                        assert!(s.automatic_reply_attempts.is_none() && s.replies.is_none());
+                        assert!(s.automatic_reply_releases.0.is_empty());
+                    });
+                } else {
+                    let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+                    reopened.read(|s| {
                         assert_eq!(
-                            s.replies.as_ref().unwrap()[0].claimed,
-                            Some(true),
-                            "failed initial row removal does not become unclaimed/replayable"
+                            s.replies, late.replies,
+                            "{phase}: current row must not be cancelled"
                         );
+                        assert_eq!(
+                            s.automatic_reply_attempts, late.automatic_reply_attempts,
+                            "{phase}: keep exact current tuple"
+                        );
+                        assert_eq!(
+                            s.reply_claims, late.reply_claims,
+                            "{phase}: protected owner stays current"
+                        );
+                        assert_eq!(
+                            s.registrations, late.registrations,
+                            "{phase}: scope never relabelled"
+                        );
+                    });
+                    if phase == "save-failure-unknown" {
+                        assert_eq!(
+                            core.store.read(|s| s.automatic_reply_releases.0.len()),
+                            1,
+                            "missing credential keeps the cancellation decision unknown"
+                        );
+                        other
+                            .update_current(|s| {
+                                s.tokens.insert("worker".into(), Secret::new("at_fixture"));
+                            })
+                            .unwrap();
+                        assert!(core.cleanup_automatic_release(&reply));
+                        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+                        reopened.read(|s| {
+                            assert!(s.replies.is_none() && s.automatic_reply_attempts.is_none())
+                        });
+                    } else {
+                        assert!(core.store.read(|s| s.automatic_reply_releases.0.is_empty()));
                     }
-                });
+                }
             } else {
                 core.store.read(|s| {
                     assert_eq!(s.replies, before.replies, "{phase}: row unchanged");

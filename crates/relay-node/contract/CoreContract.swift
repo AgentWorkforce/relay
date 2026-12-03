@@ -32,6 +32,8 @@ public enum CoreMethod {
     public static let spawnStatus = "spawn.status"
     public static let spawnRelease = "spawn.release"
     public static let spawnClaimRetry = "spawn.claim.retry"
+    public static let senderProofStatus = "sender_proof.status"
+    public static let senderProofAbandonPending = "sender_proof.abandon_pending"
     public static let agentsList = "agents.list"
     public static let agentsRegister = "agents.register"
     public static let agentsUnregister = "agents.unregister"
@@ -3949,6 +3951,146 @@ public struct SendParams: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct SenderProofAbandonParams: Codable, Equatable, Hashable, Sendable {
+    public let expectedEnrollmentRequestId: String
+    public let expectedLocalAgentId: String
+    public let name: String
+
+    public init(expectedEnrollmentRequestId: String, expectedLocalAgentId: String, name: String) {
+        self.expectedEnrollmentRequestId = expectedEnrollmentRequestId
+        self.expectedLocalAgentId = expectedLocalAgentId
+        self.name = name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case expectedEnrollmentRequestId = "expected_enrollment_request_id"
+        case expectedLocalAgentId = "expected_local_agent_id"
+        case name
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.expectedEnrollmentRequestId = try c.decode(String.self, forKey: .expectedEnrollmentRequestId)
+        self.expectedLocalAgentId = try c.decode(String.self, forKey: .expectedLocalAgentId)
+        self.name = try c.decode(String.self, forKey: .name)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.expectedEnrollmentRequestId, forKey: .expectedEnrollmentRequestId)
+        try c.encode(self.expectedLocalAgentId, forKey: .expectedLocalAgentId)
+        try c.encode(self.name, forKey: .name)
+    }
+}
+
+public struct SenderProofAbandoned: Codable, Equatable, Hashable, Sendable {
+    public let abandonedOperation: String?
+    public let localAgentId: String
+
+    public init(abandonedOperation: String? = nil, localAgentId: String) {
+        self.abandonedOperation = abandonedOperation
+        self.localAgentId = localAgentId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case abandonedOperation = "abandoned_operation"
+        case localAgentId = "local_agent_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.abandonedOperation = try c.decodeIfPresent(String.self, forKey: .abandonedOperation)
+        self.localAgentId = try c.decode(String.self, forKey: .localAgentId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.abandonedOperation, forKey: .abandonedOperation)
+        try c.encode(self.localAgentId, forKey: .localAgentId)
+    }
+}
+
+public struct SenderProofPendingStatus: Codable, Equatable, Hashable, Sendable {
+    public let abandonable: Bool
+    public let enrollmentRequestId: String
+    public let operation: String
+
+    public init(abandonable: Bool, enrollmentRequestId: String, operation: String) {
+        self.abandonable = abandonable
+        self.enrollmentRequestId = enrollmentRequestId
+        self.operation = operation
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case abandonable
+        case enrollmentRequestId = "enrollment_request_id"
+        case operation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.abandonable = try c.decode(Bool.self, forKey: .abandonable)
+        self.enrollmentRequestId = try c.decode(String.self, forKey: .enrollmentRequestId)
+        self.operation = try c.decode(String.self, forKey: .operation)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.abandonable, forKey: .abandonable)
+        try c.encode(self.enrollmentRequestId, forKey: .enrollmentRequestId)
+        try c.encode(self.operation, forKey: .operation)
+    }
+}
+
+public struct SenderProofStatus: Codable, Equatable, Hashable, Sendable {
+    public let localAgentId: String
+    public let pending: SenderProofPendingStatus?
+
+    public init(localAgentId: String, pending: SenderProofPendingStatus? = nil) {
+        self.localAgentId = localAgentId
+        self.pending = pending
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case localAgentId = "local_agent_id"
+        case pending
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.localAgentId = try c.decode(String.self, forKey: .localAgentId)
+        self.pending = try c.decodeIfPresent(SenderProofPendingStatus.self, forKey: .pending)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.localAgentId, forKey: .localAgentId)
+        try c.encode(self.pending, forKey: .pending)
+    }
+}
+
+public struct SenderProofStatusParams: Codable, Equatable, Hashable, Sendable {
+    public let name: String
+
+    public init(name: String) {
+        self.name = name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.name, forKey: .name)
+    }
+}
+
 public struct SentMessage: Codable, Equatable, Hashable, Sendable {
     public let conversationId: String?
     public let messageId: String?
@@ -7036,6 +7178,18 @@ extension CoreClient {
     @discardableResult
     public func spawnClaimRetry() async throws -> Done {
         try await call(CoreMethod.spawnClaimRetry, NoParams())
+    }
+
+    /// `sender_proof.status`.
+    @discardableResult
+    public func senderProofStatus(_ params: SenderProofStatusParams) async throws -> SenderProofStatus {
+        try await call(CoreMethod.senderProofStatus, params)
+    }
+
+    /// `sender_proof.abandon_pending`.
+    @discardableResult
+    public func senderProofAbandonPending(_ params: SenderProofAbandonParams) async throws -> SenderProofAbandoned {
+        try await call(CoreMethod.senderProofAbandonPending, params)
     }
 
     /// `agents.list`.

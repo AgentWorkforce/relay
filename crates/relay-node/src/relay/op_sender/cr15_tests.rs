@@ -193,6 +193,13 @@ async fn unusable_key_directories_allow_cached_and_pending_receipts_but_no_new_d
                 "no registration or binding"
             );
             let fresh_key = format!("cr15-fresh-{damage}-{phase}");
+            let dm_before = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+                .count();
+            let other_origin_dm_before = h.fake.calls("POST", "/v1/dm").len();
             let fresh =
                 socket_send(&h, json!({"to":"alice","text":"must not sign"}), &fresh_key).await;
             assert!(
@@ -200,6 +207,20 @@ async fn unusable_key_directories_allow_cached_and_pending_receipts_but_no_new_d
                 "a fresh send still needs usable settled keys"
             );
             assert!(requests(&seen, "/v1/dm", Some(&fresh_key)).is_empty());
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+                    .count(),
+                dm_before,
+                "unusable keys cannot cause a same-origin DM under any key or proof mode"
+            );
+            assert_eq!(
+                h.fake.calls("POST", "/v1/dm").len(),
+                other_origin_dm_before,
+                "no accidental DM to the separate original fixture"
+            );
             assert!(!model
                 .state
                 .lock()

@@ -368,7 +368,9 @@ async fn new18_post_callback_reload_preserves_nested_terminal_and_possible_dispa
             )
             .unwrap();
         let journal_path = match &outer {
-            super::super::journal::Prepared::Ready { file, .. } => file.clone(),
+            super::super::journal::Prepared::Ready(
+                crate::relay::op_sender::journal::ReadyState { file, .. },
+            ) => file.clone(),
             _ => panic!("new plain-DM operation must be Pending Ready"),
         };
         let mut inner = Some(
@@ -630,7 +632,9 @@ async fn new18_callback_dispatch_revision_resolves_original_without_second_post(
             };
             let first = prepare();
             let file = match &first {
-                super::super::journal::Prepared::Ready { file, .. } => file.clone(),
+                super::super::journal::Prepared::Ready(
+                    crate::relay::op_sender::journal::ReadyState { file, .. },
+                ) => file.clone(),
                 _ => panic!("fresh operation must be Pending Ready"),
             };
             if initial != "fresh" {
@@ -842,7 +846,9 @@ async fn new18_dispatch_revision_failure_never_reposts_an_uncertain_operation() 
         };
         let first = prepare().unwrap();
         let file = match &first {
-            Prepared::Ready { file, .. } => file.clone(),
+            Prepared::Ready(crate::relay::op_sender::journal::ReadyState { file, .. }) => {
+                file.clone()
+            }
             _ => panic!("fresh ready"),
         };
         model.state.lock().unwrap().forbid.insert(key.clone());
@@ -862,6 +868,23 @@ async fn new18_dispatch_revision_failure_never_reposts_an_uncertain_operation() 
         }
         std::fs::write(&file, serde_json::to_vec(&persisted).unwrap()).unwrap();
         let disk_before = std::fs::read(&file).unwrap();
+        let frozen_intent: super::super::Intent =
+            serde_json::from_value(persisted["intent"].clone()).unwrap();
+        assert_eq!(
+            frozen_intent,
+            super::super::Intent::new(
+                &frozen_intent.workspace_id,
+                &frozen_intent.agent_id,
+                &frozen_intent.incarnation_id,
+                &key,
+                "/v1/dm",
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap(),
+            "outcome identity remains bound to the original alice DM bytes"
+        );
+        let state_before = states.load(&actor).unwrap();
+        let claims_before = h.core.store.read(|s| s.reply_claims.clone());
         model.state.lock().unwrap().forbid.remove(&key);
         let posts_before = requests(&seen, "/v1/dm", Some(&key)).len();
         let all_http_before = seen.lock().unwrap().len();
@@ -879,8 +902,12 @@ async fn new18_dispatch_revision_failure_never_reposts_an_uncertain_operation() 
                 Ok(())
             });
             assert!(matches!(result, Err(SendError::InDoubt)));
-            assert_eq!(callbacks, 1);
         }
+        assert_eq!(
+            callbacks,
+            usize::from(fault == "save"),
+            "exhausted/invalid revision never enters the before-send claim callback"
+        );
         if let Some(injected) = &injected {
             assert!(
                 injected.hits() > 0,
@@ -893,11 +920,36 @@ async fn new18_dispatch_revision_failure_never_reposts_an_uncertain_operation() 
             posts_before,
             "revision failure makes no new POST"
         );
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            all_http_before,
-            "no outcome, binding, signing HTTP on this pre-POST failure"
-        );
+        let after_http = seen.lock().unwrap()[all_http_before..].to_vec();
+        if fault == "overflow" {
+            // Exhaustion is outcome-only: it must not claim, increment/wrap,
+            // bind, renew or POST the operation, but can recover its original.
+            assert_eq!(after_http.len(), 1, "only one exact-original lookup");
+            let lookup = &after_http[0];
+            assert_eq!(lookup.method, "POST");
+            assert_eq!(lookup.path, "/v1/agent/sender-incarnation/outcome");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&lookup.body).unwrap(),
+                json!({
+                    "request_key": key,
+                    "incarnation_id": frozen_intent.incarnation_id,
+                    "original_proof_sha256": frozen_intent.digest(),
+                }),
+                "no other key, incarnation, target or immutable body may be looked up"
+            );
+            let unresolved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(unresolved["status"], "pending");
+            assert_eq!(unresolved["may_have_sent"], true);
+            assert_eq!(unresolved["dispatch_revision"].as_u64(), Some(u64::MAX));
+        } else {
+            assert!(
+                after_http.is_empty(),
+                "save/invalid pre-POST failure makes no outcome, binding, signing or send HTTP"
+            );
+        }
+        assert_eq!(h.core.store.read(|s| s.reply_claims.clone()), claims_before);
+        assert_eq!(states.load(&actor).unwrap(), state_before);
+        assert!(!model.state.lock().unwrap().accepted.contains_key(&key));
         assert_eq!(
             std::fs::read(&file).unwrap(),
             disk_before,

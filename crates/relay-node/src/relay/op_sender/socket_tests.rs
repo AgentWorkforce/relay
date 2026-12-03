@@ -4035,6 +4035,40 @@ async fn actual_gate_engine_external_bridge() {
         code(socket_send(&h, pending.clone(), "bridge-pend").await),
         (504, "send_in_doubt".into())
     );
+    let pending_events = control.events().await;
+    assert!(
+        sends_for(&pending_events, "bridge-pend")
+            .iter()
+            .any(|e| e["method"] == "POST"),
+        "bridge-pend actually crossed dispatch before retirement"
+    );
+    let pending_path = private.join("op-sender-outbox").join(format!(
+        "{}-{}.json",
+        agent,
+        &super::sha256_hex(b"bridge-pend")[..32]
+    ));
+    let pending_entry: Value = {
+        let pending_states = SenderStates::new(&private);
+        let _actor = pending_states
+            .lock(&agent)
+            .expect("bridge-pend dispatch has relinquished its actor guard");
+        pending_states.settle().unwrap();
+        super::settle_dir(&private.join("op-sender-outbox"), super::sync_dir).unwrap();
+        serde_json::from_slice(&std::fs::read(&pending_path).expect("bridge-pend journal exists"))
+            .unwrap()
+    };
+    assert_eq!(pending_entry["status"], "pending");
+    assert_eq!(pending_entry["may_have_sent"], true);
+    let pending_intent: super::Intent =
+        serde_json::from_value(pending_entry["intent"].clone()).unwrap();
+    assert_eq!(pending_intent.request_key, "bridge-pend");
+    let pending_lookup_hash = super::sha256_hex(
+        &serde_json::to_vec(&json!({
+            "request_key":"bridge-pend", "incarnation_id":pending_entry["incarnation_id"],
+            "original_proof_sha256":pending_intent.digest(),
+        }))
+        .unwrap(),
+    );
     control
         .call("authority", Some(json!({"active": true})))
         .await;
@@ -4098,6 +4132,23 @@ async fn actual_gate_engine_external_bridge() {
         sends_for(&after, "bridge-pend").len(),
         sends_for(&before, "bridge-pend").len(),
         "nothing resent"
+    );
+    let recovery_events = &after[before.len()..];
+    let outcome_at = recovery_events
+        .iter()
+        .position(|e| {
+            e["method"] == "POST"
+                && e["path"] == "/v1/agent/sender-incarnation/outcome"
+                && e["body_sha256"] == pending_lookup_hash
+        })
+        .expect("exact bridge-pend original lookup");
+    let register_at = recovery_events
+        .iter()
+        .position(|e| e["method"] == "POST" && e["path"] == "/v1/register")
+        .expect("actual registration request");
+    assert!(
+        outcome_at < register_at,
+        "the exact original is queried before registration is attempted"
     );
     let attempted: Vec<&Value> = after[before.len()..]
         .iter()
@@ -4883,7 +4934,7 @@ async fn a_lost_reply_with_legacy_owner_omission_recovers_without_a_second_send(
 }
 
 #[tokio::test]
-async fn a_pruned_pending_reply_recovers_after_a_legitimate_followup_claims_its_parent() {
+async fn a_retained_protected_reply_recovers_after_explicit_legacy_authority_erasure() {
     use crate::relay::store::{Destination, Reply};
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     h.core
@@ -4900,12 +4951,12 @@ async fn a_pruned_pending_reply_recovers_after_a_legitimate_followup_claims_its_
     seed_unclaimed(&h, &agent, "900");
     {
         let mut g = model.state.lock().unwrap();
-        g.drop_answer.insert("before-prune".into());
+        g.drop_answer.insert("retained-original".into());
         g.outcome_down = true;
     }
     let first = json!({"to":"alice","text":"original pending reply","reply_to":"900"});
     assert_eq!(
-        code(socket_send(&h, first.clone(), "before-prune").await),
+        code(socket_send(&h, first.clone(), "retained-original").await),
         (504, "send_in_doubt".into())
     );
     let original = model
@@ -4913,13 +4964,44 @@ async fn a_pruned_pending_reply_recovers_after_a_legitimate_followup_claims_its_
         .lock()
         .unwrap()
         .accepted
-        .get("before-prune")
+        .get("retained-original")
         .cloned()
         .unwrap();
+    let original_posts = requests(&seen, "/v1/messages/900/replies", Some("retained-original"))
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count();
+    assert!(
+        original_posts > 0,
+        "original uncertainty follows an actual POST"
+    );
+    let protected = h.core.store.read(|s| {
+        (
+            s.replies
+                .iter()
+                .flatten()
+                .filter(|r| r.agent_id == agent && r.message_id == "900")
+                .cloned()
+                .collect::<Vec<_>>(),
+            s.reply_claims
+                .iter()
+                .flatten()
+                .filter(|c| c.agent_id == agent && c.message_id == "900")
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(protected.0.len(), 1);
+    assert_eq!(protected.0[0].claimed, Some(true));
+    assert_eq!(protected.1.len(), 1);
+    assert_eq!(protected.1[0].owner, "retained-original");
+    assert!(protected.1[0].journal_actor_id.is_some());
     h.core
         .store
         .update(|s| {
-            for n in 0..crate::relay::store::REMEMBERED_REPLIES {
+            // Overflow the ordinary completed-history cap. Protected ownership
+            // is retained until explicit authorized answer-row retirement.
+            for n in 0..=crate::relay::store::REMEMBERED_REPLIES {
                 s.replies.get_or_insert_with(Vec::new).push(Reply {
                     agent_id: agent.clone(),
                     message_id: format!("retained-{n}"),
@@ -4934,46 +5016,173 @@ async fn a_pruned_pending_reply_recovers_after_a_legitimate_followup_claims_its_
             s.prune_replies();
         })
         .unwrap();
-    assert!(h
-        .core
+    let after_cap = h.core.store.read(|s| {
+        (
+            s.replies
+                .iter()
+                .flatten()
+                .filter(|r| r.agent_id == agent && r.message_id == "900")
+                .cloned()
+                .collect::<Vec<_>>(),
+            s.reply_claims
+                .iter()
+                .flatten()
+                .filter(|c| c.agent_id == agent && c.message_id == "900")
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(
+        after_cap, protected,
+        "cap preserves the exact row and protected owner/actor"
+    );
+    assert!(
+        h.core.store.read(|s| s
+            .replies
+            .iter()
+            .flatten()
+            .all(|r| r.message_id != "retained-0")),
+        "ordinary history actually exceeded and exercised the cap"
+    );
+    let retained_followup = socket_send(
+        &h,
+        json!({"to":"alice","text":"manual followup with original owner retained","reply_to":"900"}),
+        "while-owner-retained",
+    ).await.unwrap();
+    assert_ne!(retained_followup["message_id"], original.as_str());
+    assert_eq!(
+        h.core.store.read(|s| {
+            (
+                s.replies
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.agent_id == agent && r.message_id == "900")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                s.reply_claims
+                    .iter()
+                    .flatten()
+                    .filter(|c| c.agent_id == agent && c.message_id == "900")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        }),
+        protected,
+        "fresh explicit-parent followup claims nothing and cannot steal the retained owner"
+    );
+
+    assert_eq!(
+        requests(&seen, "/v1/messages/900/replies", Some("retained-original"))
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count(),
+        original_posts,
+        "retained followup did not replay the original operation"
+    );
+
+    // Compatibility fixture ONLY: an exact legacy/mixed-writer authority
+    // erasure, not ordinary pruning, a supported operator action or inferred
+    // completion. Remove this parent row and its claim explicitly, leaving
+    // its journal, delivered route and all unrelated Store state intact.
+    h.core
         .store
-        .read(|s| s.replies.iter().flatten().all(|r| r.message_id != "900")));
-    assert!(h.core.store.read(|s| s
+        .update(|s| {
+            if let Some(rows) = &mut s.replies {
+                rows.retain(|r| r.agent_id != agent || r.message_id != "900");
+            }
+            if let Some(claims) = &mut s.reply_claims {
+                claims.retain(|c| c.agent_id != agent || c.message_id != "900");
+            }
+        })
+        .unwrap();
+    let reopened = crate::relay::store::StoreHandle::open(h.core.store.path(), "test");
+    assert!(reopened.read(|s| s
+        .replies
+        .iter()
+        .flatten()
+        .all(|r| r.agent_id != agent || r.message_id != "900")));
+    assert!(reopened.read(|s| s
         .reply_claims
         .iter()
         .flatten()
-        .all(|c| c.message_id != "900")));
+        .all(|c| c.agent_id != agent || c.message_id != "900")));
+    assert!(
+        reopened.read(|s| s.reply_route(&agent, "900").is_some()),
+        "the delivered parent route survives exact authority erasure"
+    );
+    // With no row and requester-final-answer policy still on, this NEW key
+    // creates a pre-queue target for the explicit parent and may claim it.
     let followup = socket_send(
         &h,
-        json!({"to":"alice","text":"legitimate manual followup","reply_to":"900"}),
-        "after-prune",
+        json!({"to":"alice","text":"manual followup after exact authority erasure","reply_to":"900"}),
+        "after-authority-erasure",
     )
     .await
     .unwrap();
     assert_ne!(
         followup["message_id"],
         original.as_str(),
-        "manual followup remains permitted"
+        "fresh manual followup after exact legacy erasure remains permitted"
     );
     assert!(h.core.store.read(|s| s
         .reply_claims
         .iter()
         .flatten()
-        .any(|c| c.message_id == "900" && c.owner == "after-prune")));
-    let before = requests(&seen, "/v1/messages/900/replies", Some("before-prune")).len();
+        .any(|c| c.message_id == "900" && c.owner == "after-authority-erasure")));
+    assert_eq!(
+        requests(&seen, "/v1/messages/900/replies", Some("retained-original"))
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count(),
+        original_posts,
+        "foreign-owner followup did not replay the original operation"
+    );
     // A current foreign owner must not turn unavailable original outcome
     // into a terminal claim that the original never sent.
     assert_eq!(
-        code(socket_send(&h, first.clone(), "before-prune").await),
+        code(socket_send(&h, first.clone(), "retained-original").await),
         (504, "send_in_doubt".into())
     );
     model.state.lock().unwrap().outcome_down = false;
-    let recovered = socket_send(&h, first, "before-prune").await.unwrap();
+    let recovered = socket_send(&h, first, "retained-original").await.unwrap();
     assert_eq!(recovered["message_id"], original.as_str());
     assert_eq!(
-        requests(&seen, "/v1/messages/900/replies", Some("before-prune")).len(),
-        before,
+        requests(&seen, "/v1/messages/900/replies", Some("retained-original"))
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count(),
+        original_posts,
         "original A is never POSTed again"
+    );
+    assert!(
+        h.core.store.read(
+            |s| s.reply_claims.iter().flatten().any(|c| c.agent_id == agent
+                && c.message_id == "900"
+                && c.owner == "after-authority-erasure")
+        ),
+        "original outcome-only recovery cannot replace the current foreign owner"
+    );
+    assert_eq!(
+        requests(
+            &seen,
+            "/v1/messages/900/replies",
+            Some("while-owner-retained")
+        )
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count(),
+        1
+    );
+    assert_eq!(
+        requests(
+            &seen,
+            "/v1/messages/900/replies",
+            Some("after-authority-erasure")
+        )
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count(),
+        1
     );
     h.stop().await;
 }
@@ -4981,11 +5190,11 @@ async fn a_pruned_pending_reply_recovers_after_a_legitimate_followup_claims_its_
 // MARK: Independent review 6142834858 (CORED3 at d3a17f6)
 
 // CORED3-1: an operation whose fixed answer the automatic reply gave is
-// recorded as answered: retried after that answer's record is pruned by
-// normal retention, it still sends nothing. An operation that claimed its
+// recorded as answered: after explicit test-controlled answer-row retirement,
+// it still sends nothing. Normal cap pruning retains protected owners. An operation that claimed its
 // own answer (and may have sent) is recovered, never told it is unsent.
 #[tokio::test]
-async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
+async fn an_answer_given_elsewhere_stays_answered_after_explicit_authority_erasure() {
     use crate::relay::delivery::claim_save_failures;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let own_posts = Arc::new(AtomicUsize::new(0));
@@ -5096,7 +5305,8 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
     let original_before_prune = original.lock().unwrap().clone().expect("accepted original");
     assert_eq!(original_before_prune.message_id, "500000000000000075");
     assert_eq!(original_before_prune.request_key, "own-4302");
-    // Normal retention forgets both answers (and their claim owners).
+    // Explicit test-controlled authority erasure, not normal cap pruning:
+    // protected owners remain retained until authorized row retirement.
     let agent = agent_id.clone();
     h.core
         .store
@@ -5114,6 +5324,19 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
                     routing_version: Some(1),
                 });
             }
+            replies.push(crate::relay::store::Reply {
+                agent_id: "unrelated-owner".into(),
+                message_id: "4302".into(),
+                destination: crate::relay::store::Destination::thread("x"),
+                claimed: Some(true),
+                sender_name: Some("bob".into()),
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            });
+            replies.retain(|r| {
+                !(r.agent_id == agent && matches!(r.message_id.as_str(), "4301" | "4302"))
+            });
             s.prune_replies();
         })
         .unwrap();
@@ -5121,7 +5344,15 @@ async fn an_answer_given_elsewhere_stays_answered_after_retention_prunes_it() {
         .replies
         .iter()
         .flatten()
-        .all(|r| r.message_id != "4301" && r.message_id != "4302")));
+        .all(|r| r.agent_id != agent_id || (r.message_id != "4301" && r.message_id != "4302"))));
+    assert!(
+        h.core.store.read(|s| s
+            .replies
+            .iter()
+            .flatten()
+            .any(|r| r.agent_id == "unrelated-owner" && r.message_id == "4302")),
+        "explicit authority erasure never removes another owner's same-parent row"
+    );
     let dms = requests(&seen, "/v1/dm", Some("given")).len();
     assert_eq!(
         code(socket_send(&h, body, "given").await),
@@ -7877,3 +8108,6 @@ async fn a_failed_sender_register_spends_the_budget_even_when_another_identity_r
     assert_eq!(requests(&seen, "/v1/messages/9824/replies", None).len(), 1);
     h.stop().await;
 }
+
+#[path = "operator_recovery_tests.rs"]
+mod operator_recovery_tests;

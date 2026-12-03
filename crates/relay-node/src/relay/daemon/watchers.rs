@@ -8,11 +8,26 @@ pub(super) struct Watchers(Vec<JoinHandle<()>>);
 pub(super) fn start(core: &Arc<Core>) -> Watchers {
     Watchers(vec![
         tokio::spawn(crate::relay::local_methods::watch(core.clone())),
-        tokio::spawn(crate::relay::files::store::sweeper(
-            core.config.app_data_dir.clone(),
-        )),
+        tokio::spawn(crate::relay::files::store::sweeper_owned(core.clone())),
     ])
 }
+
+impl Watchers {
+    /// Stop top-level producers before observing the Core writer count.
+    /// Discovery's nested producer has its own pre-spawn lease: aborting the
+    /// top wrapper cannot hide a child still polling toward a blocking write.
+    pub(super) async fn stop(mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+        for task in self.0.drain(..) {
+            let _ = task.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 impl Drop for Watchers {
     fn drop(&mut self) {

@@ -3,6 +3,24 @@ use super::*;
 use futures_util::FutureExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+struct KeepDeliveryHome(Option<tempfile::TempDir>);
+impl Drop for KeepDeliveryHome {
+    fn drop(&mut self) {
+        if let Some(home) = self.0.take() {
+            eprintln!(
+                "retained delivery lifetime fixture: {}",
+                home.keep().display()
+            );
+        }
+    }
+}
+struct StopDeliveryCore(Arc<Core>);
+impl Drop for StopDeliveryCore {
+    fn drop(&mut self) {
+        self.0.request_shutdown();
+    }
+}
+
 struct InjectionRelease(Arc<FakeInjector>);
 impl Drop for InjectionRelease {
     fn drop(&mut self) {
@@ -55,27 +73,57 @@ async fn drain_actual_pump(core: &Core) -> bool {
 }
 
 #[tokio::test]
-async fn real_daemon_settlement_timeout_refuses_restart_until_held_pump_is_released() {
-    let (mut h, exits) = actual_daemon_with_recorded_exit().await;
-    // Keep the ORIGINAL backing directory outside a caught restart panic. The
-    // replacement TempDir is unused; production paths continue to name original.
-    let retained_home = std::mem::replace(&mut h._temp, tempfile::tempdir().unwrap());
+async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping_finishes() {
+    use crate::relay::protocol::Topic;
+    let expected = Arc::new(Mutex::new(None::<String>));
+    let exit_saved = Arc::new(AtomicBool::new(false));
+    let expected_for_runner = expected.clone();
+    let saved_for_runner = exit_saved.clone();
+    let mut h = Harness::start_inner_using(
+        true,
+        false,
+        false,
+        false,
+        true,
+        move |core, bound, signals| {
+            let expected = expected_for_runner.clone();
+            let saved = saved_for_runner.clone();
+            async move {
+                // Explicit run-level outer lock composition, not serve_with.
+                let outer = daemon::InstanceLock::acquire(&core.config.paths).unwrap();
+                let result = daemon::run_with_manual_replies(core.clone(), bound, signals).await;
+                saved.store(
+                    expected.lock().unwrap().as_ref().is_some_and(|id| {
+                        core.store.read(|s| s.injected_delivery_ids.contains(id))
+                    }),
+                    Ordering::SeqCst,
+                );
+                drop(outer);
+                result
+            }
+        },
+    )
+    .await;
+    let mut retained_home = KeepDeliveryHome(Some(std::mem::replace(
+        &mut h._temp,
+        tempfile::tempdir().unwrap(),
+    )));
+    let _stop = StopDeliveryCore(h.core.clone());
     h.register(IN_CODEX, json!({"name":"codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
-    let old_core = h.core.clone();
+    let core = h.core.clone();
     h.injector.hold.store(true, Ordering::SeqCst);
     let release = InjectionRelease(h.injector.clone());
     let (delivery, _) = h
         .fake
         .send_dm("alice", "codex-api", "hold actual settlement");
-    h.core.request_drain("codex-api");
+    *expected.lock().unwrap() = Some(delivery.clone());
+    core.request_drain("codex-api");
     let entered = wait_actual_injection(&h.injector).await;
-    let edited = Arc::new(AtomicBool::new(false));
-    let edit_witness = edited.clone();
-    let settlement = daemon::settlement_probe::SettlementProbe::new(&old_core.store.path());
-    old_core.request_shutdown();
-    // Drive the shutdown prelude without consuming either virtual budget. The
-    // probe is emitted only after constructing the real ten-second timeout.
+    let settlement = daemon::settlement_probe::SettlementProbe::new(&core.store.path());
+    let mut events = core.hub.subscribe();
+    let mut runner = h.task.take().unwrap();
+    core.request_shutdown();
     let armed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(deadline) = settlement.deadline() {
@@ -90,24 +138,25 @@ async fn real_daemon_settlement_timeout_refuses_restart_until_held_pump_is_relea
     if paused {
         tokio::time::pause();
     }
-    let shutdown_started = armed
-        .map(|d| d - Duration::from_secs(10))
-        .unwrap_or_else(tokio::time::Instant::now);
-    // restart_after's independent fifteen-second guard starts below, after
-    // observing the daemon timer. A harness timeout cannot masquerade as Err.
-    let harness_started = tokio::time::Instant::now();
-    let result = {
-        let attempted = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
-            edit_witness.store(true, Ordering::SeqCst);
-        }))
-        .catch_unwind();
-        tokio::pin!(attempted);
-        let mut completed = None;
-        // Poll the real restart after the daemon timer is known to exist.
-        // Stop before the independent fifteen-second harness deadline.
+    let mut early = None;
+    let mut warned = false;
+    {
+        let waiting = async {
+            loop {
+                tokio::select! {
+                    result = &mut runner => { early = Some(result); return false; }
+                    event = events.recv() => match event {
+                        Ok(event) if event.topic == Topic::Activity && event.data["message"] == "Stopped before background work settled; state must not be reused yet." => return true,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                        _ => {},
+                    }
+                }
+            }
+        };
+        tokio::pin!(waiting);
         for _ in 0..14 {
-            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut attempted) {
-                completed = Some(result);
+            if let std::task::Poll::Ready(seen) = futures_util::poll!(&mut waiting) {
+                warned = seen;
                 break;
             }
             tokio::task::yield_now().await;
@@ -117,100 +166,50 @@ async fn real_daemon_settlement_timeout_refuses_restart_until_held_pump_is_relea
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-        // The final advance can itself finish the runner. Observe that
-        // completion without advancing into the harness's fifteen-second limit.
-        if completed.is_none() {
-            tokio::task::yield_now().await;
-            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut attempted) {
-                completed = Some(result);
-            }
-        }
-        completed
-    };
-    let shutdown_elapsed = shutdown_started.elapsed();
-    let harness_elapsed = harness_started.elapsed();
+    }
     if paused {
+        // Cross even the former two-second runtime grace while writer held.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
         tokio::time::resume();
     }
-    let held_at_result = h.injector.holding.load(Ordering::SeqCst);
-    let old_exit = exits.lock().unwrap().first().cloned();
-    let edited_before_release = edited.load(Ordering::SeqCst);
-    // No assertion can strand the held blocking operation. Keep FakeRelaycast
-    // alive until its post-injection ack and Store bookkeeping have drained.
-    drop(release);
-    let drained = drain_actual_pump(&old_core).await;
-    // If a regressed restart incorrectly started another daemon, stop it too.
-    h.core.request_shutdown();
-    let replacement_exit = match h.task.take() {
-        Some(task) => Some(tokio::time::timeout(Duration::from_secs(15), task).await),
-        None => None,
+    let pending_while_held = early.is_none() && !runner.is_finished();
+    let lock_held = daemon::InstanceLock::acquire(&core.config.paths).is_err();
+    let not_saved_while_held = !exit_saved.load(Ordering::SeqCst)
+        && !core
+            .store
+            .read(|s| s.injected_delivery_ids.contains(&delivery));
+    drop(release); // no assertion strands an actual blocking injector
+    let result = match early {
+        Some(result) => Some(result),
+        None => tokio::time::timeout(Duration::from_secs(15), &mut runner)
+            .await
+            .ok(),
     };
-    // A bounded driver failure may have dropped the old JoinHandle. Require
-    // its independently recorded real runner completion too before deleting.
-    let old_runner_finished = tokio::time::timeout(Duration::from_secs(5), async {
-        while exits.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .is_ok();
-    let replacement_settled = replacement_exit
-        .as_ref()
-        .is_none_or(|r| matches!(r, Ok(Ok(Ok(())))));
-    if !drained || !old_runner_finished || !replacement_settled {
-        let preserved = retained_home.keep();
+    let drained = drain_actual_pump(&core).await;
+    if result.is_none() || !drained {
         panic!(
-            "old/replacement work did not settle; retained fixture state at {}",
-            preserved.display()
+            "undrained actual pump retained at {}",
+            retained_home.0.as_ref().unwrap().path().display()
         );
     }
+    assert!(entered && armed.is_some() && warned);
     assert!(
-        result.is_some(),
-        "bounded clock driver exhausted fourteen seconds before observing restart completion"
-    );
-    assert!(entered, "actual delivery pump reached blocking injector");
-    assert!(
-        armed.is_some(),
-        "observed actual daemon settlement deadline while work was held"
+        pending_while_held && lock_held && not_saved_while_held,
+        "failed grace is not permission to return/release outer lock before actual bookkeeping"
     );
     assert!(
-        harness_elapsed < Duration::from_secs(15),
-        "independent harness deadline was not consumed: {harness_elapsed:?}"
+        matches!(result, Some(Ok(Err(ref error))) if error.to_string().contains("background work did not settle")),
+        "missed grace remains Err AFTER real work completes: {result:?}"
     );
     assert!(
-        held_at_result,
-        "deadline outcome was observed BEFORE releasing real work"
+        exit_saved.load(Ordering::SeqCst),
+        "injection recorded before explicit outer lock release"
     );
-    assert!(
-        shutdown_elapsed >= Duration::from_secs(10) && shutdown_elapsed < Duration::from_secs(15),
-        "actual daemon drain deadline precedes the harness timeout: {shutdown_elapsed:?}"
-    );
-    assert!(
-        matches!(old_exit, Some(Err(ref e)) if e.contains("background work did not settle")),
-        "actual daemon must report settlement failure, not just harness timeout: {old_exit:?}"
-    );
-    assert!(
-        matches!(result, Some(Err(_))),
-        "harness must reject the actual daemon failure"
-    );
-    assert!(
-        !edited_before_release && !edited.load(Ordering::SeqCst),
-        "failed settlement never reaches edit closure"
-    );
-    assert!(
-        replacement_exit.is_none(),
-        "failure must not start a replacement daemon"
-    );
-    assert_eq!(
-        h.fake.delivery_state(&delivery).unwrap().state,
-        "acked",
-        "release drains actual injection bookkeeping"
-    );
-    assert!(old_core
-        .store
-        .read(|s| s.injected_delivery_ids.contains(&delivery)));
+    assert_eq!(h.fake.delivery_state(&delivery).unwrap().state, "acked");
+    assert!(daemon::InstanceLock::acquire(&core.config.paths).is_ok());
     drop(h);
-    drop(retained_home);
+    drop(retained_home.0.take().unwrap());
 }
 
 #[tokio::test]
@@ -336,4 +335,122 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
     );
     drop(h);
     drop(retained_home);
+}
+
+struct StartupSyncRelease(tokio::sync::watch::Sender<bool>);
+impl Drop for StartupSyncRelease {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_during_real_startup_sync_waits_for_already_running_injection() {
+    use crate::relay::push::{PushSignal, PushState};
+    let blocked = Arc::new(AtomicBool::new(false));
+    let gate = blocked.clone();
+    let (release_sync, _) = tokio::sync::watch::channel(false);
+    let sync_for_runner = release_sync.clone();
+    let mut h = Harness::start_inner_using(
+        false,
+        false,
+        false,
+        false,
+        true,
+        move |core, bound, signals| {
+            let blocked = gate.load(Ordering::SeqCst);
+            let mut released = sync_for_runner.subscribe();
+            async move {
+                if !blocked {
+                    return daemon::run_with_manual_replies(core, bound, signals).await;
+                }
+                // Real startup reaches sync_spawn_node after creating its push
+                // pump; the test holds that actual reconciliation mutex.
+                let sync = core.spawn_node.lock().await;
+                let (tx, supplied) = tokio::sync::mpsc::unbounded_channel();
+                drop(signals); // this fixture supplies a pump phase sentinel
+                tx.send(PushSignal::State {
+                    agent: "startup-polled".into(),
+                    state: PushState::Live,
+                })
+                .unwrap();
+                let running = core.clone();
+                let task = tokio::spawn(daemon::run_with_manual_replies(running, bound, supplied));
+                while !*released.borrow() {
+                    if released.changed().await.is_err() {
+                        break;
+                    }
+                }
+                drop(sync);
+                task.await.expect("actual startup runner")
+            }
+        },
+    )
+    .await;
+    let mut retained = KeepDeliveryHome(Some(std::mem::replace(
+        &mut h._temp,
+        tempfile::tempdir().unwrap(),
+    )));
+    let _old_stop = StopDeliveryCore(h.core.clone());
+    let sync_release = StartupSyncRelease(release_sync);
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    tokio::time::timeout(Duration::from_secs(5), h.core.deliveries_stopped())
+        .await
+        .expect("initial setup delivery lines settle");
+    h.restart_after(move |_| {
+        blocked.store(true, Ordering::SeqCst);
+    })
+    .await;
+    let _new_stop = StopDeliveryCore(h.core.clone());
+    let startup_polled = tokio::time::timeout(Duration::from_secs(5), async {
+        while h.core.hub.snapshot().push.get("startup-polled") != Some(&PushState::Live) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    h.injector.hold.store(true, Ordering::SeqCst);
+    let release = InjectionRelease(h.injector.clone());
+    let (delivery, _) = h
+        .fake
+        .send_dm("alice", "codex-api", "already running during startup");
+    h.core.request_drain("codex-api");
+    let entered = wait_actual_injection(&h.injector).await;
+    let drain = crate::relay::delivery::drain_probe::DeliveryDrainProbe::new(&h.core.store.path());
+    let mut events = h.core.hub.subscribe();
+    h.core.request_shutdown();
+    drop(sync_release);
+    let actual_drain_seen = tokio::time::timeout(Duration::from_secs(5), async {
+        while !drain.observed_pending() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let pending_before_release = !h.task.as_ref().unwrap().is_finished();
+    drop(release);
+    let mut task = h.task.take().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+    if result.is_err() {
+        panic!(
+            "undrained startup fixture retained at {}",
+            retained.0.as_ref().unwrap().path().display()
+        );
+    }
+    let no_successful_start = std::iter::from_fn(|| events.try_recv().ok())
+        .all(|event| event.data["message"] != "Agent Relay core started.");
+    assert!(startup_polled && entered && actual_drain_seen && pending_before_release);
+    assert!(
+        matches!(result, Ok(Ok(Ok(())))),
+        "healthy actual startup injection settles: {result:?}"
+    );
+    assert!(no_successful_start);
+    assert!(h
+        .core
+        .store
+        .read(|s| s.injected_delivery_ids.contains(&delivery)));
+    assert_eq!(h.fake.delivery_state(&delivery).unwrap().state, "acked");
+    drop(h);
+    drop(retained.0.take().unwrap());
 }

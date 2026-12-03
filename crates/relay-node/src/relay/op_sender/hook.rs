@@ -67,12 +67,20 @@ enum AdmissionLock {
 
 /// One `/send`'s admission: its mode and the actor lock held for as long as
 /// this value lives (shared for ordinary sends, exclusive for protected).
+/// ```
+/// use agent_relay_node::relay::op_sender::hook::Admission;
+/// fn checked_presence(admission: &Admission) -> bool { admission.journaled() }
+/// ```
+/// ```compile_fail
+/// use agent_relay_node::relay::op_sender::hook::Admission;
+/// fn override_presence(admission: &mut Admission) { admission.journaled = false; }
+/// ```
 pub struct Admission {
     pub mode: Mode,
     /// The caller's key already names a journaled operation (decided under
     /// the lock): a failure from here on cannot promise that nothing of it
     /// was ever sent.
-    pub journaled: bool,
+    journaled: bool,
     /// The answer claim a new operation records (`Store::socket_reply_target`
     /// at this first attempt); an existing operation keeps its own.
     pub answer: Option<super::journal::AnswerPlan>,
@@ -83,6 +91,11 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// Journal presence was decided under the held actor guard and is immutable.
+    pub fn journaled(&self) -> bool {
+        self.journaled
+    }
+
     pub(crate) fn actor_lock(&self) -> Result<&ActorLock, SendError> {
         match &self.lock {
             AdmissionLock::Exclusive(lock) if self.mode == Mode::Protected => Ok(lock),
@@ -307,10 +320,10 @@ pub fn prepare_with(
         && admission.journaled
         && matches!(
             prepared,
-            Prepared::Ready {
+            Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                 still_bound: true,
                 ..
-            }
+            })
         )
     {
         let current = states
@@ -320,13 +333,21 @@ pub fn prepare_with(
             // A valid bearer can learn an immutable original even when the
             // local runtime key is gone. New binding is a resend condition,
             // not a prerequisite for recovering an accepted/deleted result.
-            if let Prepared::Ready { still_bound, .. } = &mut prepared {
+            if let Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
+                still_bound,
+                ..
+            }) = &mut prepared
+            {
                 *still_bound = false;
             }
             prepared = match outbox.dispatch(prepared, &client) {
-                Ok(receipt) => Prepared::Done(Ok(receipt)),
+                Ok(receipt) => {
+                    Prepared::Done(crate::relay::op_sender::journal::Completed(Ok(receipt)))
+                }
                 Err(SendError::OriginalUnavailable) => {
-                    Prepared::Done(Err(SendError::OriginalUnavailable))
+                    Prepared::Done(crate::relay::op_sender::journal::Completed(Err(
+                        SendError::OriginalUnavailable,
+                    )))
                 }
                 // Only the canonical missing outcome reaches binding. Any
                 // eventual POST still goes through current route/claim gates.
@@ -367,10 +388,10 @@ pub fn prepare_with(
     let outcome_only = !resumable
         && !matches!(
             prepared,
-            Prepared::Ready {
+            Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                 still_bound: true,
                 ..
-            }
+            })
         );
     Ok(ProtectedOp {
         outbox,
@@ -536,7 +557,10 @@ impl ProtectedOp {
         if !self.journaled {
             return None;
         }
-        if let Prepared::Ready { still_bound, .. } = &mut self.prepared {
+        if let Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
+            still_bound, ..
+        }) = &mut self.prepared
+        {
             *still_bound = false;
         }
         self.resumable = false;
@@ -565,15 +589,22 @@ impl ProtectedOp {
         if !self.awaits_renewal {
             return self;
         }
-        let prepared =
-            std::mem::replace(&mut self.prepared, Prepared::Done(Err(SendError::InDoubt)));
+        let prepared = std::mem::replace(
+            &mut self.prepared,
+            Prepared::Done(crate::relay::op_sender::journal::Completed(Err(
+                SendError::InDoubt,
+            ))),
+        );
         match self.outbox.dispatch(prepared, &self.client) {
             Ok(receipt) => {
-                self.prepared = Prepared::Done(Ok(receipt));
+                self.prepared =
+                    Prepared::Done(crate::relay::op_sender::journal::Completed(Ok(receipt)));
                 self.awaits_renewal = false;
             }
             Err(SendError::OriginalUnavailable) => {
-                self.prepared = Prepared::Done(Err(SendError::OriginalUnavailable));
+                self.prepared = Prepared::Done(crate::relay::op_sender::journal::Completed(Err(
+                    SendError::OriginalUnavailable,
+                )));
                 self.awaits_renewal = false;
             }
             Err(_) => {
@@ -597,7 +628,8 @@ impl ProtectedOp {
                     }
                     Ok(again) => self.prepared = again,
                     Err(error) => {
-                        self.prepared = Prepared::Done(Err(error));
+                        self.prepared =
+                            Prepared::Done(crate::relay::op_sender::journal::Completed(Err(error)));
                         self.awaits_renewal = false;
                     }
                 }
@@ -617,10 +649,10 @@ impl ProtectedOp {
             || !self.awaits_renewal
                 && !matches!(
                     self.prepared,
-                    Prepared::Ready {
+                    Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                         still_bound: true,
                         ..
-                    }
+                    })
                 )
     }
 
@@ -722,10 +754,10 @@ impl ProtectedOp {
                 )?;
                 if !matches!(
                     again,
-                    Prepared::Ready {
+                    Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                         still_bound: true,
                         ..
-                    }
+                    })
                 ) {
                     return Err(SendError::Unconfigured);
                 }

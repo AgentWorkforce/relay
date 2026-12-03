@@ -11,6 +11,7 @@
 //! Windows), `daemon.shutdown`, or — with `--exit-on-stdin-eof`, when a
 //! parent app hosts it — its stdin closing.
 
+mod blocking_writes;
 mod watchers;
 use crate::relay::agents::KeyedLocks;
 use crate::relay::backoff::{BackoffNotice, RelaycastBackoff, WorkspaceScope};
@@ -151,6 +152,12 @@ pub struct Core {
     discovery_problem: Mutex<Option<String>>,
     push: tokio::sync::Mutex<PushManager>,
     shutdown: watch::Sender<bool>,
+    // OP admission/dispatch and delivery attachment stores can outlive a cancelled request await.
+    // The actual closure owns a permit until all its local writes finish.
+    blocking_writes: Arc<blocking_writes::Tracker>,
+    // Nested maintenance producers are quiesced by the daemon, not by a
+    // standalone socket stop while unrelated Core watchers may remain live.
+    blocking_write_producers: Arc<blocking_writes::Tracker>,
     pub machine_prefix: String,
     #[doc(hidden)]
     pub store: StoreHandle,
@@ -321,6 +328,8 @@ impl Core {
             discovery_problem: Mutex::new(None),
             push: tokio::sync::Mutex::new(push),
             shutdown,
+            blocking_writes: Default::default(),
+            blocking_write_producers: Default::default(),
             machine_prefix,
             store,
             plugins,
@@ -610,6 +619,36 @@ impl Core {
     /// Whether shutdown was requested: no new work starts.
     pub(crate) fn stopping(&self) -> bool {
         *self.shutdown.borrow()
+    }
+
+    /// Tracked blocking writes remain owned even if its request deadline
+    /// drops the returned JoinHandle. Acquire before enqueueing the closure.
+    pub(crate) fn spawn_blocking_write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let permit = self.blocking_writes.start();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+    }
+
+    /// Keep a nested producer counted from before it is spawned until its
+    /// future is dropped. A cancelled outer JoinSet may not yet have polled
+    /// cancellation of an inner producer that is about to enqueue a writer.
+    pub(crate) fn blocking_write_producer(&self) -> impl Send + 'static {
+        self.blocking_write_producers.start()
+    }
+
+    /// Called only after top maintenance supervisors are stopped/joined.
+    /// Then no nested producer can enqueue a writer after the writer fence.
+    pub(crate) async fn blocking_write_producers_stopped(&self) {
+        self.blocking_write_producers.stopped().await;
+    }
+
+    pub(crate) async fn blocking_writes_stopped(&self) {
+        self.blocking_writes.stopped().await;
     }
 
     /// Stops every push channel and tells clients the daemon is going.
@@ -915,6 +954,26 @@ pub(crate) async fn run_with_manual_replies(
 
 async fn run_with_replies(
     core: Arc<Core>,
+    socket: BoundSocket,
+    signals: mpsc::UnboundedReceiver<PushSignal>,
+    stop_signals: Option<StopSignals>,
+    background_replies: bool,
+) -> Result<()> {
+    let result = run_owned_with_replies(
+        core.clone(),
+        socket,
+        signals,
+        stop_signals,
+        background_replies,
+    )
+    .await;
+    #[cfg(test)]
+    exit_probe::exiting(&core, result.is_ok());
+    result
+}
+
+async fn run_owned_with_replies(
+    core: Arc<Core>,
     mut socket: BoundSocket,
     signals: mpsc::UnboundedReceiver<PushSignal>,
     stop_signals: Option<StopSignals>,
@@ -924,7 +983,11 @@ async fn run_with_replies(
     // Do not start discovery, registration, networking or background tasks
     // once that request is already retained.
     if core.stopping() {
+        // A public in-process caller may already have used this Core before
+        // starting its runner. Do not release its owned writes on early stop.
         core.stop().await;
+        core.deliveries_stopped().await;
+        core.blocking_writes_stopped().await;
         return Ok(());
     }
     let waker = core.clone();
@@ -943,9 +1006,14 @@ async fn run_with_replies(
         }
         let mut delivery = None;
         let mut replies = None;
-        let settlement =
-            background_settlement(&core, &mut delivery, &mut replies, &mut refresher, async {})
-                .await;
+        let settlement = background_settlement(
+            &core,
+            &mut delivery,
+            &mut replies,
+            &mut refresher,
+            core.deliveries_stopped(),
+        )
+        .await;
         let settled = matches!(settlement, Ok(true));
         if !settled {
             core.hub.activity(
@@ -953,10 +1021,18 @@ async fn run_with_replies(
                 "Stopped before background work settled; state must not be reused yet.",
             );
         }
-        // A missed deadline is not cancellation of a blocking refresh pass.
-        if let Some(task) = refresher.take() {
-            let _ = task.await;
+        if !settled {
+            // Startup's push pump may already have started an injection. Keep
+            // its async save/ack owner AND every blocking pass alive to finish.
+            let _ = settle_background(
+                &mut delivery,
+                &mut replies,
+                &mut refresher,
+                core.deliveries_stopped(),
+            )
+            .await;
         }
+        core.blocking_writes_stopped().await;
         pump.abort();
         let _ = pump.await;
         core.stop().await;
@@ -995,7 +1071,8 @@ async fn run_with_replies(
     } else {
         true
     };
-    drop(watchers);
+    watchers.stop().await;
+    core.blocking_write_producers_stopped().await;
     if let Some(account) = account {
         account.abort();
     }
@@ -1020,22 +1097,18 @@ async fn run_with_replies(
             "Stopped before background work settled; state must not be reused yet.",
         );
     }
-    if settlement.is_err() {
-        // The deadline is a failed grace period, not cancellation proof.
-        // Delivery pumps have their own completion fence. Stop/join their
-        // supervisor wrappers, retaining the failed-shutdown result below.
-        for task in [&mut delivery, &mut replies] {
-            if let Some(task) = task.take() {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        // In particular, aborting refresh would detach its spawn_blocking
-        // Store/settings writer. Keep the real runner (and serve's instance
-        // lock) alive until that closure and its wrapper have actually exited.
-        if let Some(task) = refresher.take() {
-            let _ = task.await;
-        }
+    if !fully_settled {
+        // The missed grace remains an error, but is not cancellation proof.
+        // Retain the real supervisor/reply futures and delivery lines so a
+        // blocking effect still gets its async save/ack bookkeeping. This may
+        // outlive the grace; never release serve's instance lock around it.
+        let _ = settle_background(
+            &mut delivery,
+            &mut replies,
+            &mut refresher,
+            core.deliveries_stopped(),
+        )
+        .await;
     }
     // Publish the shutdown frame now, but keep runtime dependencies until
     // admitted socket calls have completed their durable bookkeeping.
@@ -1058,6 +1131,9 @@ async fn run_with_replies(
         }
     };
     let server_stopped = server_result.is_ok();
+    // Admitted calls can time out while their tracked blocking closure is
+    // still writing. No admitted producer remains after both server drains.
+    core.blocking_writes_stopped().await;
     core.stop_runtime().await;
     members.abort();
     let _ = members.await;
@@ -1071,7 +1147,11 @@ async fn run_with_replies(
 }
 
 #[cfg(test)]
+pub(crate) mod exit_probe;
+#[cfg(test)]
 pub(crate) mod settlement_probe;
+#[cfg(test)]
+pub(crate) mod watcher_write_probe;
 
 /// Construct the real grace deadline once. The test probe records this exact
 /// deadline, not a guessed number of scheduler yields before timer creation.

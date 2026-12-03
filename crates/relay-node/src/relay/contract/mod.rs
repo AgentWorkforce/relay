@@ -136,6 +136,8 @@ methods! {
     SpawnInvocation = "spawn.status", Always, spawn_control::SpawnInvocationParams => spawn_control::SpawnControlInvocation;
     SpawnRelease = "spawn.release", Always, spawn_control::SpawnReleaseParams => spawn_control::SpawnControlInvocation;
     SpawnClaimRetry = "spawn.claim.retry", Always, NoParams => Done;
+    SenderProofStatus = "sender_proof.status", Always, crate::relay::op_sender::operator::SenderProofStatusParams => crate::relay::op_sender::operator::SenderProofStatus;
+    SenderProofAbandonPending = "sender_proof.abandon_pending", Always, crate::relay::op_sender::operator::SenderProofAbandonParams => crate::relay::op_sender::operator::SenderProofAbandoned;
     AgentsList = "agents.list", Always, NoParams => Agents;
     AgentsRegister = "agents.register", Always, RegisterParams => crate::relay::agents::Registered;
     AgentsUnregister = "agents.unregister", Always, NameParams => Done;

@@ -266,6 +266,32 @@ pub async fn sweeper(app_data_dir: PathBuf) {
     }
 }
 
+/// Core-owned variant: the daemon stops this producer before its final
+/// writer fence. Public standalone sweeping keeps its independent API.
+pub(crate) async fn sweeper_owned(core: std::sync::Arc<crate::relay::daemon::Core>) {
+    let root = core.config().app_data_dir.join(super::ATTACHMENTS_DIR);
+    let mut stopping = core.shutdown_requested();
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+    loop {
+        tokio::select! {
+            _ = stopping.wait_for(|stop| *stop) => break,
+            _ = every.tick() => {},
+        }
+        if core.stopping() {
+            break;
+        }
+        let root = root.clone();
+        let _ = core
+            .spawn_blocking_write(move || {
+                #[cfg(test)]
+                let _write =
+                    crate::relay::daemon::watcher_write_probe::before(&root, "attachments-sweep");
+                sweep(&root, now_ms())
+            })
+            .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

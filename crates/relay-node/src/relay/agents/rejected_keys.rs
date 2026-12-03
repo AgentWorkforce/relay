@@ -21,7 +21,10 @@ use crate::relay::workspace::{Secret, Workspace};
 pub(crate) enum KeyProof {
     /// The current key's workspace holds this agent: the saved key was
     /// rotated, and the current key now stands in every saved copy.
-    Current(Secret),
+    Current {
+        key: Secret,
+        control_url: Option<String>,
+    },
     /// The current key's workspace holds no such agent: the saved key's
     /// workspace cannot be written to from here any more.
     Unreachable,
@@ -115,7 +118,7 @@ impl Core {
             return (result, false);
         };
         match self.prove_rejected_key(registration, key, error).await {
-            KeyProof::Current(current) => {
+            KeyProof::Current { key: current, .. } => {
                 let retried = write(current.clone()).await;
                 self.observe_relaycast_write_result(
                     &self.relaycast_scope(base, &current),
@@ -142,7 +145,10 @@ impl Core {
         });
         match saved {
             // An earlier proof already moved every saved copy: nothing new.
-            Ok(0) => KeyProof::Current(current),
+            Ok(0) => KeyProof::Current {
+                key: current,
+                control_url,
+            },
             Ok(_) => {
                 self.hub.activity(
                     Level::Info,
@@ -151,7 +157,10 @@ impl Core {
                         registration.name
                     ),
                 );
-                KeyProof::Current(current)
+                KeyProof::Current {
+                    key: current,
+                    control_url,
+                }
             }
             Err(error) => {
                 self.hub.activity(

@@ -622,7 +622,7 @@ fn op_send_error(
     }
     if dispatched {
         let (status, code, message) = match error {
-            SendError::LifecycleUnsigned => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator may explicitly abandon the unsigned enroll or renew before retrying; reuse the same Idempotency-Key to recover the original outcome."),
+            SendError::LifecycleUnsigned => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator can inspect sender_proof.status and explicitly abandon safe pending work with sender_proof.abandon_pending through agent-relay-node call; reuse the same Idempotency-Key to recover the original outcome."),
             SendError::LifecycleTerminal => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator must explicitly clear the definitively failed enroll or renew before resending; retry with the same Idempotency-Key to recover the original outcome."),
             SendError::AnswerTaken => ANSWERED,
             SendError::Refused(refusal)
@@ -649,9 +649,9 @@ fn op_send_error(
     let (status, code, message) = match error {
         SendError::Configuration(_) => unreachable!("handled above"),
         SendError::Unconfigured => (409, "sender_proof_unconfigured", "This agent is opted in to protected sending but has no usable enrollment, so nothing was sent."),
-        SendError::LifecycleUnsigned => (409, "sender_proof_pending", "An unsigned enroll or renew is pending; an operator may explicitly abandon it before retrying. Nothing was sent."),
+        SendError::LifecycleUnsigned => (409, "sender_proof_pending", "An unsigned enroll or renew is pending. Use agent-relay-node call sender_proof.status, then sender_proof.abandon_pending with the exact local actor and pending request IDs before retrying. Nothing was sent."),
         SendError::LifecyclePending => (409, "sender_proof_pending", "An enrollment operation for this agent is pending, so nothing was sent."),
-        SendError::LifecycleTerminal => (409, "sender_proof_pending", "An enrollment operation failed definitively; an operator must explicitly abandon that failed enroll or renew before retrying. Nothing was sent."),
+        SendError::LifecycleTerminal => (409, "sender_proof_pending", "An enrollment operation failed definitively. Inspect agent-relay-node call sender_proof.status and explicitly abandon the matching safe operation with sender_proof.abandon_pending before retrying. Nothing was sent."),
         SendError::Busy => (409, "sender_proof_busy", "Another protected send or enrollment change for this agent is running, so nothing was sent; try again."),
         SendError::Proof(_) => (400, "sender_proof_unsupported", "This message cannot be sent as a protected request, so nothing was sent."),
         SendError::Refused(_) => (409, "sender_proof_refused", "Relaycast refused the protected send."),
@@ -741,7 +741,7 @@ impl Outbound {
             endpoint.cloned(),
             reply_to.map(str::to_string),
         );
-        tokio::task::spawn_blocking(move || {
+        self.core.spawn_blocking_write(move || {
             let _renewals = renewals;
             // Until the lock-held lookup says otherwise, a keyed request may
             // be the retry of an operation already sent: no promise that
@@ -774,14 +774,14 @@ impl Outbound {
             // may send. A route pruned, replaced or rebound meanwhile permits
             // only the original operation's recovery, never a send.
             let mode = match (mode, &answer_parent) {
-                (Admit::New, Some(_)) if non_direct_reply && admission.journaled => Admit::Recover,
+                (Admit::New, Some(_)) if non_direct_reply && admission.journaled() => Admit::Recover,
                 (Admit::New, Some(parent)) => {
                     match core.reply_route_current(&route_registration, parent) {
                         Ok(current) if current.is_some() && current == verified_route => Admit::New,
                         Ok(_) => Admit::Recover,
                         // An unreadable current route cannot authorize a new
                         // dispatch, but must not hide an existing original.
-                        Err(_) if admission.journaled => Admit::Recover,
+                        Err(_) if admission.journaled() => Admit::Recover,
                         Err(_) => return Err(plain(op_send_error(SendError::Storage, false))),
                     }
                 }
@@ -791,7 +791,7 @@ impl Outbound {
             let gate = gate && mode == Admit::New;
             // A recovery or peek never prepares a fresh operation: without a
             // lock-held journal entry, nothing may be journaled from a hint.
-            if mode != Admit::New && !admission.journaled {
+            if mode != Admit::New && !admission.journaled() {
                 #[cfg(test)]
                 if mode == Admit::Peek {
                     if let Some((_, _, absent_peeks)) = FORCED_JOURNAL_HINTS.lock().unwrap().iter_mut().find(|(k, _, _)| Some(k.as_str()) == key.as_deref()) {
@@ -828,7 +828,7 @@ impl Outbound {
             };
             // Only a positively fresh operation may promise nothing was
             // sent; a journaled one keeps its uncertainty.
-            let journaled = admission.journaled;
+            let journaled = admission.journaled();
             // A new operation fixes the automatic answer it will claim.
             let mut admission = admission;
             if !journaled {
@@ -2414,15 +2414,16 @@ impl Outbound {
         let was_protected = protected_op.is_some();
         let attempted_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dispatch_recovery_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut first = match protected_op {
-            Some(op) => {
-                use crate::relay::op_sender::http::SendError;
-                use crate::relay::op_sender::Refusal;
-                // From here the request may have reached Relaycast: any
-                // failure that is not a definite answer is in doubt, and the
-                // same key recovers it.
-                let in_doubt = || op_send_error(SendError::InDoubt, true);
-                let dispatch =
+        let mut first =
+            match protected_op {
+                Some(op) => {
+                    use crate::relay::op_sender::http::SendError;
+                    use crate::relay::op_sender::Refusal;
+                    // From here the request may have reached Relaycast: any
+                    // failure that is not a definite answer is in doubt, and the
+                    // same key recovers it.
+                    let in_doubt = || op_send_error(SendError::InDoubt, true);
+                    let dispatch =
                     |op: crate::relay::op_sender::hook::ProtectedOp,
                      verified_route: Option<crate::relay::store::ReplyRoute>| {
                         let attempted_send = attempted_send.clone();
@@ -2439,7 +2440,7 @@ impl Outbound {
                             // This flag belongs to the attempt producing the
                             // result, not an earlier A attempt before renewal.
                             attempted_send.store(false, std::sync::atomic::Ordering::SeqCst);
-                            tokio::task::spawn_blocking(move || {
+                            self.core.spawn_blocking_write(move || {
                                 let _renewals = renewals;
                                 let plan = op.answer_plan();
                                 let journal_actor = op.journal_actor().to_string();
@@ -2508,132 +2509,133 @@ impl Outbound {
                             .map_err(|_| in_doubt())
                         }
                     };
-                let mut redispatched = false;
-                let mut result = dispatch(op, verified_route.clone()).await?;
-                recovery_only |= dispatch_recovery_only.load(std::sync::atomic::Ordering::SeqCst);
-                // relaygate refused the gate agent's bearer (401, on the send
-                // or the outcome lookup; not a 403). The journal entry stays
-                // pending. Renew the registration once (under the lock held
-                // above), bind the new token to the same runtime incarnation,
-                // and send the identical frozen request with it. If either
-                // step fails, the operation stays pending and in doubt.
-                if registration.gate.is_some()
-                    && !registration_renewed
-                    && matches!(
-                        result,
-                        Err(SendError::Refused(Refusal::Unauthorized)
-                            | SendError::OutcomeRefused(Refusal::Unauthorized))
-                    )
-                {
-                    if self
-                        .core
-                        .renew_gate_locked_counted(
-                            &registration.name,
-                            Some(&token),
-                            &mut registration_renewed,
-                        )
-                        .await
-                        != crate::relay::agents::Renewal::Renewed
-                    {
-                        return Err(in_doubt());
-                    }
-                    token = gate_token().map_err(|_| in_doubt())?;
-                    // This /send's one renewal is spent: no check below may
-                    // renew this sender again.
-                    // The first dispatch may have reached Relaycast: no
-                    // later failure of this request may report it unsent.
-                    redispatched = true;
-                    // A reply is resent only while its parent conversation
-                    // is still confirmed private to the recipient with the
-                    // renewed credential; otherwise it may only learn its
-                    // original outcome (a same-key retry runs every check).
-                    let verified = if recovery_only {
-                        // Outcome-only recovery has no destination authority
-                        // to acquire and must not depend on privacy lookup.
-                        None
-                    } else {
-                        self.reply_still_direct(
-                            registration,
-                            &mut token,
-                            &mut registration_renewed,
-                            &gate_token,
-                            reply_binding.as_ref(),
-                            endpoint.as_ref(),
-                        )
-                        .await
-                    };
-                    let still_direct = verified.is_some();
-                    // A recovery stays one: re-admitted as such, it can only
-                    // learn the original outcome, never send.
-                    let (again, _, _) = self
-                        .admit_op_sender_renewable(
-                            registration,
-                            &token,
-                            None,
-                            endpoint.as_ref(),
-                            reply_to.as_deref(),
-                            text,
-                            false,
-                            false,
-                            false,
-                            idempotency_key.as_deref(),
-                            if recovery_only || !still_direct {
-                                Admit::Recover
-                            } else {
-                                Admit::New
-                            },
-                            &renewals,
-                            false,
-                            verified.clone().flatten(),
-                        )
-                        .await
-                        .map_err(|(error, _)| op_recovery_error(error))?;
-                    let Some(again) = again else {
-                        return Err(in_doubt());
-                    };
-                    if again.outcome_only() {
-                        recovery_only = true;
-                    }
-                    // Admission and the final pre-POST claim must use the
-                    // same freshly verified route, including benign metadata.
-                    verified_route = verified.flatten();
-                    result = dispatch(again, verified_route.clone()).await?;
+                    let mut redispatched = false;
+                    let mut result = dispatch(op, verified_route.clone()).await?;
                     recovery_only |=
                         dispatch_recovery_only.load(std::sync::atomic::Ordering::SeqCst);
-                }
-                match result {
-                    Ok(receipt) => Ok(client::Sent {
-                        conversation_id: receipt
-                            .receipt
-                            .get("conversation_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        recipients: receipt
-                            .receipt
-                            .get("recipients")
-                            .filter(|v| v.is_array())
-                            .cloned(),
-                        delivery: receipt
-                            .receipt
-                            .get("delivery")
-                            .filter(|v| v.is_object())
-                            .cloned(),
-                        message_id: Some(receipt.message_id),
-                        to: None,
-                    }),
-                    // The first attempt's own claim could not be saved: it
-                    // sent nothing.
-                    Err(SendError::ClaimNotSaved) if !journaled && !redispatched => {
-                        return Err(op_send_error(SendError::ClaimNotSaved, false))
+                    // relaygate refused the gate agent's bearer (401, on the send
+                    // or the outcome lookup; not a 403). The journal entry stays
+                    // pending. Renew the registration once (under the lock held
+                    // above), bind the new token to the same runtime incarnation,
+                    // and send the identical frozen request with it. If either
+                    // step fails, the operation stays pending and in doubt.
+                    if registration.gate.is_some()
+                        && !registration_renewed
+                        && matches!(
+                            result,
+                            Err(SendError::Refused(Refusal::Unauthorized)
+                                | SendError::OutcomeRefused(Refusal::Unauthorized))
+                        )
+                    {
+                        if self
+                            .core
+                            .renew_gate_locked_counted(
+                                &registration.name,
+                                Some(&token),
+                                &mut registration_renewed,
+                            )
+                            .await
+                            != crate::relay::agents::Renewal::Renewed
+                        {
+                            return Err(in_doubt());
+                        }
+                        token = gate_token().map_err(|_| in_doubt())?;
+                        // This /send's one renewal is spent: no check below may
+                        // renew this sender again.
+                        // The first dispatch may have reached Relaycast: no
+                        // later failure of this request may report it unsent.
+                        redispatched = true;
+                        // A reply is resent only while its parent conversation
+                        // is still confirmed private to the recipient with the
+                        // renewed credential; otherwise it may only learn its
+                        // original outcome (a same-key retry runs every check).
+                        let verified = if recovery_only {
+                            // Outcome-only recovery has no destination authority
+                            // to acquire and must not depend on privacy lookup.
+                            None
+                        } else {
+                            self.reply_still_direct(
+                                registration,
+                                &mut token,
+                                &mut registration_renewed,
+                                &gate_token,
+                                reply_binding.as_ref(),
+                                endpoint.as_ref(),
+                            )
+                            .await
+                        };
+                        let still_direct = verified.is_some();
+                        // A recovery stays one: re-admitted as such, it can only
+                        // learn the original outcome, never send.
+                        let (again, _, _) = self
+                            .admit_op_sender_renewable(
+                                registration,
+                                &token,
+                                None,
+                                endpoint.as_ref(),
+                                reply_to.as_deref(),
+                                text,
+                                false,
+                                false,
+                                false,
+                                idempotency_key.as_deref(),
+                                if recovery_only || !still_direct {
+                                    Admit::Recover
+                                } else {
+                                    Admit::New
+                                },
+                                &renewals,
+                                false,
+                                verified.clone().flatten(),
+                            )
+                            .await
+                            .map_err(|(error, _)| op_recovery_error(error))?;
+                        let Some(again) = again else {
+                            return Err(in_doubt());
+                        };
+                        if again.outcome_only() {
+                            recovery_only = true;
+                        }
+                        // Admission and the final pre-POST claim must use the
+                        // same freshly verified route, including benign metadata.
+                        verified_route = verified.flatten();
+                        result = dispatch(again, verified_route.clone()).await?;
+                        recovery_only |=
+                            dispatch_recovery_only.load(std::sync::atomic::Ordering::SeqCst);
                     }
-                    Err(SendError::AnswerReserved) if !journaled && !redispatched => {
-                        return Err(op_send_error(SendError::AnswerReserved, false))
+                    match result {
+                        Ok(receipt) => Ok(client::Sent {
+                            conversation_id: receipt
+                                .receipt
+                                .get("conversation_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            recipients: receipt
+                                .receipt
+                                .get("recipients")
+                                .filter(|v| v.is_array())
+                                .cloned(),
+                            delivery: receipt
+                                .receipt
+                                .get("delivery")
+                                .filter(|v| v.is_object())
+                                .cloned(),
+                            message_id: Some(receipt.message_id),
+                            to: None,
+                        }),
+                        // The first attempt's own claim could not be saved: it
+                        // sent nothing.
+                        Err(SendError::ClaimNotSaved) if !journaled && !redispatched => {
+                            return Err(op_send_error(SendError::ClaimNotSaved, false))
+                        }
+                        Err(SendError::AnswerReserved) if !journaled && !redispatched => {
+                            return Err(op_send_error(SendError::AnswerReserved, false))
+                        }
+                        Err(error) => return Err(op_send_error(error, true)),
                     }
-                    Err(error) => return Err(op_send_error(error, true)),
                 }
-            }
-            None => send(idempotency_key.clone(), token.clone()).await,
-        };
+                None => send(idempotency_key.clone(), token.clone()).await,
+            };
         // relaygate refused the gate agent's token (it expired): nothing was
         // sent, so it registers again, once, under the lock held above, and
         // the send is repeated with the new token. A second refusal stands.
@@ -3294,8 +3296,14 @@ async fn write_response_after(
     retry_after_secs: Option<u64>,
 ) {
     let response = http_response(status, payload, retry_after_secs);
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    // The handler has already finished its durable bookkeeping. A caller
+    // that stops reading may lose this response, never hold the daemon open.
+    // Bound the actual write+shutdown future; do not cancel admitted effects.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await;
 }
 
 /// One complete HTTP/1.1 response; `Retry-After` only when the failure
@@ -3663,12 +3671,59 @@ async fn accept_loop(
             drain.await;
         }
     }
+    // A request deadline may have dropped a protected closure's await.
+    // Standalone socket.stop owns that write too, not just daemon shutdown.
+    outbound.core.blocking_writes_stopped().await;
     calls_finished
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_nonreading_peer_cannot_hold_a_completed_response_writer_forever() {
+        use tokio::io::AsyncReadExt;
+        let (mut writer, mut peer) = CoreStream::pair().await.unwrap();
+        let large = "x".repeat(16 * 1024 * 1024);
+        let payload = json!({"large_completed_listing":large});
+        let mut writing = tokio::spawn(async move {
+            // Post-handler boundary only. This never wraps/cancels an
+            // admitted handler; existing actual signed-send drain covers it.
+            write_response(&mut writer, 200, &payload).await;
+        });
+        let blocked = tokio::time::timeout(Duration::from_millis(50), &mut writing)
+            .await
+            .is_err();
+        let finished = tokio::time::timeout(Duration::from_secs(3), &mut writing).await;
+        let mut bytes = Vec::new();
+        let eof = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes)).await;
+        assert!(
+            blocked,
+            "real socket backpressure was reached before reading"
+        );
+        assert!(
+            matches!(finished, Ok(Ok(()))),
+            "actual write deadline ends the future"
+        );
+        assert!(matches!(eof, Ok(Ok(_))));
+        assert!(
+            bytes.len() < 16 * 1024 * 1024,
+            "response was not secretly consumed by another reader"
+        );
+
+        let (mut writer, mut peer) = CoreStream::pair().await.unwrap();
+        let writing = async {
+            write_response(&mut writer, 200, &json!({"ready":true})).await;
+        };
+        let reading = async {
+            let mut bytes = String::new();
+            peer.read_to_string(&mut bytes).await.unwrap();
+            bytes
+        };
+        let (_, response) = tokio::join!(writing, reading);
+        assert!(response.starts_with("HTTP/1.1 200 ") && response.contains("\"ready\":true"));
+    }
 
     #[test]
     fn local_tls_setup_guidance_is_distinct_and_preserves_same_key_uncertainty() {

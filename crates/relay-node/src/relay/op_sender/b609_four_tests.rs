@@ -493,10 +493,10 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
             let mut ready = prepare();
             assert!(matches!(
                 &ready,
-                Prepared::Ready {
+                Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                     still_bound: true,
                     ..
-                }
+                })
             ));
             let mut initial_callbacks = 0;
             if matches!(phase, "retire-accepted" | "retire-deleted") {
@@ -515,10 +515,10 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
                 ready = prepare();
                 assert!(matches!(
                     &ready,
-                    Prepared::Ready {
+                    Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                         still_bound: true,
                         ..
-                    }
+                    })
                 ));
             }
             if phase.starts_with("retire-") {
@@ -569,10 +569,10 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
                 ready = prepare();
                 assert!(matches!(
                     &ready,
-                    Prepared::Ready {
+                    Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                         still_bound: false,
                         ..
-                    }
+                    })
                 ));
                 save(&saved);
                 assert_eq!(
@@ -648,10 +648,10 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
                     let fresh = prepare();
                     assert!(matches!(
                         &fresh,
-                        Prepared::Ready {
+                        Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                             still_bound: true,
                             ..
-                        }
+                        })
                     ));
                     outbox
                         .dispatch_with(fresh, &client, &mut || {

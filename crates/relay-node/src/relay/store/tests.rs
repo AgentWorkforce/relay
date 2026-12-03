@@ -4240,7 +4240,7 @@ fn cr15_terminal_cleanup_is_not_owed_but_real_rollback_and_refusal_recovery_are(
                 .push(AutomaticReplyRelease {
                     attempt,
                     visible: false,
-                    recovery,
+                    recovery: recovery.clone(),
                 });
             assert_eq!(
                 store.owes_automatic_reply(&owner.agent_id),
@@ -5590,4 +5590,203 @@ fn cr4_a_real_failed_quarantine_preserves_presence_baseline_and_write_block() {
         !path.exists(),
         "failed-quarantine handle cannot reconstruct after repeated missing"
     );
+}
+
+#[test]
+fn a_protected_owner_survives_other_handle_cap_and_settlement_checks_the_current_file() {
+    let dir = Dir::new();
+    let first = StoreHandle::open(dir.path.clone(), PREFIX);
+    let mut owner = fresh("protected-cap");
+    owner.reply_with_final_answer = Some(true);
+    let actor = owner.agent_id.clone();
+    let endpoint = Endpoint::Name("alice".into());
+    first
+        .update_current(|s| {
+            s.add(owner.clone(), token("at_protected"));
+            s.replies = Some(vec![automatic_row(&owner, "42", false)]);
+        })
+        .unwrap();
+    assert_eq!(
+        first
+            .update_current(|s| s.claim_socket_reply_target(
+                &actor,
+                &endpoint,
+                None,
+                Some("42"),
+                "protected-key",
+                false,
+                &actor,
+            ))
+            .unwrap(),
+        TargetClaim::Claimed
+    );
+    let other = StoreHandle::open(dir.path.clone(), PREFIX);
+    other
+        .update_current(|s| {
+            let rows = s.replies.as_mut().unwrap();
+            for n in 0..REMEMBERED_REPLIES + 8 {
+                rows.push(automatic_row(&owner, &format!("done-{n}"), true));
+            }
+            s.prune_replies();
+        })
+        .unwrap();
+    let current = dir.on_disk();
+    assert!(current
+        .replies
+        .iter()
+        .flatten()
+        .any(|r| r.message_id == "42"));
+    assert_eq!(
+        current
+            .replies
+            .iter()
+            .flatten()
+            .filter(|r| r.message_id.starts_with("done-"))
+            .count(),
+        REMEMBERED_REPLIES,
+        "only completed history is capped, not protected ownership"
+    );
+    assert!(first
+        .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+        .unwrap());
+    assert!(!first
+        .settle_protected_reply_claim(&actor, "42", "protected-key", "other-actor")
+        .unwrap());
+    for claimed in [None, Some(false)] {
+        other
+            .update_current(|s| {
+                s.replies
+                    .as_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor && r.message_id == "42")
+                    .unwrap()
+                    .claimed = claimed;
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .reply_with_final_answer = Some(false);
+                s.prune_replies(); // projected bit/policy-off cannot retire a known protected owner
+            })
+            .unwrap();
+        let mut durable = dir.on_disk();
+        assert_eq!(
+            durable
+                .replies
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|r| r.agent_id == actor && r.message_id == "42")
+                .unwrap()
+                .claimed,
+            claimed,
+            "the real saved projection is unset, not normalized before this check"
+        );
+        assert_eq!(
+            durable.claim_socket_reply_target(
+                &actor,
+                &endpoint,
+                None,
+                Some("42"),
+                "protected-key",
+                false,
+                &actor
+            ),
+            TargetClaim::Owned,
+            "same known owner/actor keeps existing Owned semantics independent of bit"
+        );
+        assert_eq!(
+            durable.claim_socket_reply_target(
+                &actor,
+                &endpoint,
+                None,
+                Some("42"),
+                "other-key",
+                false,
+                &actor
+            ),
+            TargetClaim::Taken
+        );
+        assert_eq!(
+            durable.claim_socket_reply_target(
+                &actor,
+                &endpoint,
+                None,
+                Some("42"),
+                "protected-key",
+                false,
+                "other-actor"
+            ),
+            TargetClaim::Taken
+        );
+        assert!(
+            first
+                .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+                .unwrap(),
+            "strict durable settlement must not contradict successful exact Owned CAS"
+        );
+        assert!(!first
+            .settle_protected_reply_claim(&actor, "42", "other-key", &actor)
+            .unwrap());
+        assert!(!first
+            .settle_protected_reply_claim(&actor, "42", "protected-key", "other-actor")
+            .unwrap());
+    }
+    other.update_current(|s| s.reply_claims = None).unwrap();
+    assert!(
+        !first
+            .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+            .unwrap(),
+        "a claimed bit without its known durable owner cannot settle"
+    );
+    other
+        .update_current(|s| {
+            s.reply_claims = Some(vec![ReplyClaim {
+                agent_id: actor.clone(),
+                message_id: "42".into(),
+                owner: "protected-key".into(),
+                journal_actor_id: Some(actor.clone()),
+            }])
+        })
+        .unwrap();
+    assert!(first
+        .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+        .unwrap());
+    other
+        .update_current(|s| {
+            s.reply_claims.as_mut().unwrap().push(ReplyClaim {
+                agent_id: actor.clone(),
+                message_id: "42".into(),
+                owner: "foreign-key".into(),
+                journal_actor_id: Some("foreign-actor".into()),
+            })
+        })
+        .unwrap();
+    assert!(
+        !first
+            .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+            .unwrap(),
+        "old cached ownership cannot settle a conflicting durable claim"
+    );
+    other
+        .update_current(|s| {
+            s.replies.as_mut().unwrap().retain(|r| r.message_id != "42");
+            s.prune_replies();
+        })
+        .unwrap();
+    assert!(
+        !first
+            .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+            .unwrap(),
+        "explicit durable row retirement is Gone, not stale owned permission"
+    );
+    let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+    assert!(!reopened
+        .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+        .unwrap());
+    fs::write(&dir.path, b"corrupt current protected claim").unwrap();
+    assert!(first
+        .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
+        .is_err());
 }

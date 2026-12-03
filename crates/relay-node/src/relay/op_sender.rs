@@ -22,6 +22,7 @@ pub use enrollment::*;
 pub mod hook;
 pub mod http;
 pub mod journal;
+pub mod operator;
 // Protected sends through the socket need real directory sync: Unix only
 // (see the note on the protected test modules).
 #[cfg(all(test, unix))]

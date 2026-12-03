@@ -429,3 +429,65 @@ async fn actual_blocking_refresh_panic_is_failed_daemon_settlement() {
     drop(core);
     drop(retained.0.take().unwrap());
 }
+
+struct FailOnceRefresh(std::sync::atomic::AtomicUsize);
+impl SettingsExtension for FailOnceRefresh {
+    fn get(&self) -> Map<String, Value> {
+        Map::new()
+    }
+    fn set(&self, _: &str, _: &Value) -> Option<Result<(), String>> {
+        None
+    }
+    fn reclaim(&self) {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("fixture one failed refresh pass");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settlement() {
+    let mut home = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
+    let settings = Arc::new(FailOnceRefresh(std::sync::atomic::AtomicUsize::new(0)));
+    let (core, _signals) =
+        configured_core_with_settings(home.0.as_ref().unwrap().path(), settings.clone());
+    let _stop = StopOnDrop(core.clone());
+    let mut events = core.hub.subscribe();
+    let mut refresh = tokio::spawn(super::refresh::run(core.clone()));
+    let warned = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(event) = events.recv().await {
+                if event.data["message"]
+                    == "A periodic refresh pass failed; Agent Relay will retry on the next tick."
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok();
+    // Only the periodic timer is virtual; no held blocking callback remains.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3601)).await;
+    let retried = tokio::time::timeout(Duration::from_secs(2), async {
+        while settings.0.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    tokio::time::resume();
+    core.request_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), &mut refresh).await;
+    assert!(
+        warned && retried,
+        "one callback panic cannot disable all later refresh passes"
+    );
+    assert!(
+        matches!(result, Ok(Ok(Err(ref error))) if error.is_panic()),
+        "the first real blocking failure remains settlement evidence: {result:?}"
+    );
+    drop(core);
+    drop(home.0.take().unwrap());
+}

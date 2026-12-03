@@ -183,11 +183,14 @@ impl Core {
             .spawn
             .as_ref()
             .is_some_and(|spawn| spawn.gate_launch);
-        if registration.gate.is_some() {
+        let cleanup_scope = if registration.gate.is_some() {
             self.remove_at_gate(&registration, name).await?;
+            registration.clone()
         } else if !launched_at_gate {
-            self.remove_with_key(&registration, name).await?;
-        }
+            self.remove_with_key(&registration, name).await?
+        } else {
+            registration.clone()
+        };
         // A launched agent of a gate-only install has no workspace key: its
         // relaygate registration is ended with its own token once the
         // registration is dropped (`release_launch_gate`, below).
@@ -201,8 +204,8 @@ impl Core {
                 let Some(current) = store.registrations.iter().find(|r| r.name == name) else {
                     return RemovalCommit::AlreadyAbsent;
                 };
-                let same_owner = same_archived_removal_owner_scope(current, &registration);
-                let allowed = same_archived_removal_after_alias_cleanup(current, &registration)
+                let same_owner = same_archived_removal_owner_scope(current, &cleanup_scope);
+                let allowed = same_archived_removal_after_alias_cleanup(current, &cleanup_scope)
                     && !store.has_pending_refusal_for(current)
                     && super::roster_publication::current_removal_due(store, current, &ended, now);
                 if allowed {
@@ -223,6 +226,9 @@ impl Core {
         match commit {
             RemovalCommit::Removed => {}
             RemovalCommit::AlreadyAbsent => {
+                if let (None, Some(spawn)) = (&registration.gate, &registration.spawn) {
+                    self.release_launch_gate(name, &spawn.invocation_id).await;
+                }
                 self.sync_agents().await;
                 self.hub.invalidated(Listing::Agents);
                 return Ok(());
@@ -275,13 +281,21 @@ impl Core {
         &self,
         registration: &Registration,
         name: &str,
-    ) -> Result<(), RpcError> {
+    ) -> Result<Registration, RpcError> {
+        // Return only the same immutable identity/aliases plus credential
+        // scope actually proved by this removal, never a fresh arbitrary row.
+        let mut verified = registration.clone();
         let key = self.key_for(registration).ok_or_else(|| key_gone(name))?;
         let mut removed = self.remove_remotely(registration, name, &key).await;
         if let Err(error) = &removed {
             match self.prove_rejected_key(registration, &key, error).await {
-                KeyProof::Current(current) => {
-                    removed = self.remove_remotely(registration, name, &current).await;
+                KeyProof::Current {
+                    key: current,
+                    control_url,
+                } => {
+                    verified.workspace_key = Some(current.clone());
+                    verified.control_url = control_url;
+                    removed = self.remove_remotely(&verified, name, &current).await;
                 }
                 KeyProof::Unreachable => {
                     self.leave_unreachable(registration, name).await;
@@ -301,7 +315,8 @@ impl Core {
                     mapped.message,
                 );
                 mapped
-            })
+            })?;
+        Ok(verified)
     }
 
     /// Takes an agent whose saved key's workspace is out of reach off this
@@ -448,7 +463,7 @@ impl Core {
                         key_settled = true;
                         match self.settle_rejected_key(name).await {
                             // The saved copies now hold the current key.
-                            KeyProof::Current(_) => continue,
+                            KeyProof::Current { .. } => continue,
                             KeyProof::Unreachable => workspace_unreachable = true,
                             KeyProof::Unknown => {}
                         }

@@ -320,6 +320,8 @@ behind skips the backlog: if subscribed to `status`, it receives one fresh
 | `sessions.title.set`                                | `{"source","session_id","title"}`                                                                                                                                                              | `{"title"}` after the native provider acknowledges the metadata change; trims outer whitespace, accepts 1–200 characters without control characters, and applies provider-specific limits. Uses trusted discovery to resolve the catalog identity; accepts no client paths or endpoints. Publishes sessions/uploader invalidations on success. Available without an account. See native title support (relay-desktop `session-title-editing.md`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | native session titles                                                                                                                      |
 | `sessions.managed.launch`                           | `{"kind":"grok"\|"opencode","executable","directory","session_id"}`                                                                                                                            | `{"target","title","directory"}` after the default-off probe has launched/supervised the endpoint and verified OS identity plus provider readback; endpoint, pid, socket and credentials are never accepted                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | managed provider bridge                                                                                                                    |
 | `sessions.existing.register`                        | `{"kind":"grok-open","session_id","directory"}`                                                                                                                                                | `{"target","title","directory"}` after the default-off probe (`AGENT_RELAY_ENABLE_EXISTING_GROK=1`) has found exactly one marker-free Grok leader of this user from the kernel, proved its executable, argv and socket peer, and read back model/version from a `session/load` of that session in `directory`; a session or leader the managed registry holds is refused; process, socket, endpoint and credentials are never accepted                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | already-open Grok route                                                                                                                    |
+| `sender_proof.status` | `{"name"}` | `{"local_agent_id","pending":{"operation","enrollment_request_id","abandonable"}\|null}` | 2a |
+| `sender_proof.abandon_pending` | `{"name","expected_local_agent_id","expected_enrollment_request_id"}` | `{"local_agent_id","abandoned_operation"\|null}` | 2a |
 | `agents.list`                                       | —                                                                                                                                                                                              | `{"agents":[{"name","address","target","title","registered_at","added_by_session","reply_with_final_answer","webhook":{"id","url"}\|null,"integrations":[{"provider","resource","ready","event_types"?:[]}],"push","delivery_error"}]}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2a                                                                                                                                         |
 | `agents.register`                                   | `{"target":{"kind","id"},"name"?,"description"?}`                                                                                                                                              | `{"name","address","already_registered"}`; a session already registered answers `already_registered: true`; otherwise it must be one `sessions.list` finds live (`refused`); without `name`, its suggested name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | 2a                                                                                                                                         |
 | `agents.unregister`                                 | `{"name"}`                                                                                                                                                                                     | `{}`; waits for a delivery in flight; refused while integrations remain                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 2a                                                                                                                                         |
@@ -1826,7 +1828,13 @@ the completed-history cap. All durable unfinished attempts, including a
 possible-HTTP marker, stay outside that cap across store handles until an
 actual finish or safe retirement removes them. A crash or failed finish
 cleanup can retain an uncertain private body indefinitely; the 500-record
-limit describes completed history, not unfinished state. Only work in the current invocation holds its
+limit describes completed history, not unfinished state. Protected answer ownership
+also remains outside that cap until explicit authorized answer-row retirement:
+this Store has no authoritative protected-send terminal marker and cannot infer
+one from an absent journal or a process-local observation. Those protected
+owner rows can therefore remain indefinitely. Exact owner/actor/answer-row
+presence is reread and file/directory-synced under the Store file lock before a
+protected claim is admitted; this is not an atomic remote or after-return fence. Only work in the current invocation holds its
 launch; missing volatile credentials for that invocation are unknown.
 Same-session alias changes cancel only their exact never-sent nonce and
 requeue for fresh extraction on a later pass. Changed origin, target or
@@ -1876,3 +1884,33 @@ software settlement. Neither is a semantic response. Use the persisted linked
 `reply_message_id` to identify a recorded reply. The snapshot exposes engine
 evidence as received. Independent native acceptance, explicit consumption and
 trusted SLA enrollment require separately scoped ingress and settlement seams.
+
+
+### Explicit local sender recovery
+
+These two methods use the existing privileged bridge restricted to the machine's
+current UID, like settings and agent management. They are not SEND/MCP tools and
+do not prove that a process is a human operator. Same-user processes already
+inside this local owner boundary must be trusted. A remote agent bearer is not
+authority for either method.
+
+First read `agents.list` to choose the current exact name, then inspect that
+actor's pending operation and obtain its local actor ID (select the intended core socket
+with `--socket` when needed):
+
+```sh
+agent-relay-node call sender_proof.status --params '{"name":"codex-api"}' --json
+agent-relay-node call sender_proof.abandon_pending --params '{"name":"codex-api","expected_local_agent_id":"LOCAL_ID_FROM_STATUS","expected_enrollment_request_id":"EXACT_ID_FROM_STATUS"}' --json
+```
+
+Invoke the second method only for the operation you explicitly choose to
+abandon. The current name/actor pair and pending request ID are rechecked under
+the exclusive actor guard. A changed pending operation is refused. Only an
+unsigned enroll/renew or a definitively failed enroll/renew can be abandoned.
+Signed uncertain work and every retirement are retained; this interface cannot
+clear them. An already absent operation is an idempotent no-op. It resolves only persisted local actor metadata, so it also works without a
+current bearer or volatile launch credential. It never changes approval, runtime
+key, incarnation or an outgoing message journal, and sends
+nothing to Control, Gate, Engine or a credential provider. Unsettled local I/O
+is an error; inspect status again rather than editing private files. This is a
+local recovery tool, not authority to approve or replace enrollment.

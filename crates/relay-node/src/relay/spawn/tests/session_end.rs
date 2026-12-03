@@ -321,6 +321,9 @@ async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
         } else {
             None
         };
+        tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
+            .await
+            .expect("actual setup drain must finish before idle-removal hook");
         *holder.lock().unwrap() = Some(Arc::downgrade(&core));
         core.observe_spawned().await;
         assert!(

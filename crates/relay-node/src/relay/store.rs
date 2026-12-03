@@ -674,7 +674,7 @@ pub(crate) enum AutomaticAttemptScope {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AutomaticReplyRecovery {
     /// This execution never reached HTTP. Retain the exact frozen attempt.
     RestoreUnsent,
@@ -683,6 +683,15 @@ pub(crate) enum AutomaticReplyRecovery {
     /// This local producer finished. Forget its reservation only; never
     /// reopen the claimed answer, extract again or replay its HTTP.
     FinishTerminal,
+    /// A permanent requester rejection, scoped to the original row and
+    /// effective registration. Never inherited from disk or another handle.
+    CancelRequester(Box<AutomaticReplyCancellation>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AutomaticReplyCancellation {
+    pub reply: Reply,
+    pub registration: Registration,
 }
 
 /// A local observation, never serialized or inherited by another StoreHandle.
@@ -2452,6 +2461,17 @@ impl Store {
         {
             return false;
         }
+        // One scan per owed decision, then exact owner/parent candidates only.
+        let mut attempts: std::collections::HashMap<&str, Vec<&AutomaticReplyAttempt>> =
+            std::collections::HashMap::new();
+        for attempt in self.automatic_reply_attempts.iter().flatten() {
+            if attempt.agent_id == agent_id {
+                attempts
+                    .entry(attempt.message_id.as_str())
+                    .or_default()
+                    .push(attempt);
+            }
+        }
         self.replies.iter().flatten().any(|reply| {
             if reply.agent_id != agent_id {
                 return false;
@@ -2467,13 +2487,12 @@ impl Store {
             {
                 return false;
             }
-            self.automatic_reply_attempts
-                .iter()
+            attempts
+                .get(reply.message_id.as_str())
+                .into_iter()
                 .flatten()
-                .any(|attempt| {
-                    attempt.agent_id == agent_id
-                        && attempt.message_id == reply.message_id
-                        && attempt.destination == reply.destination
+                .any(|&attempt| {
+                    attempt.destination == reply.destination
                         && !self.automatic_reply_releases.0.iter().any(|r| {
                             r.attempt == *attempt
                                 && r.recovery == AutomaticReplyRecovery::FinishTerminal
@@ -2496,19 +2515,30 @@ impl Store {
     }
 
     /// Drops unclaimed work whose agent is gone or has answers off, and
-    /// bounds completed history. Durable unfinished attempts remain retained;
-    /// retention alone never grants replay or extends a launch lifetime.
+    /// bounds ownerless completed history. Durable unfinished attempts and
+    /// protected answer owners remain retained; retention alone never grants
+    /// replay, terminal authority or an extended launch lifetime.
     pub fn prune_replies(&mut self) {
         self.retire_pre_queue_intents();
         // A retained attempt is unfinished, including possible HTTP. Another
         // handle cannot know this process's definite401 cleanup fact, and the
         // true marker is also the durable witness before the first POST.
         // Only actual finish/safe retirement removes this exemption.
+        let protected: HashSet<_> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .map(|claim| (claim.agent_id.clone(), claim.message_id.clone()))
+            .collect();
         let unfinished: HashSet<_> = self
             .automatic_reply_attempts
             .iter()
             .flatten()
             .map(|attempt| (attempt.agent_id.clone(), attempt.message_id.clone()))
+            // A protected owner has no Store terminal attestation. Retain it
+            // until explicit answer-row retirement, never infer completion from
+            // an absent journal, another handle or a volatile observation.
+            .chain(protected.iter().cloned())
             .collect();
         if let Some(mut list) = self.replies.take() {
             let replying: HashSet<&str> = self
@@ -2517,7 +2547,11 @@ impl Store {
                 .filter(|r| r.final_answers_on())
                 .map(|r| r.agent_id.as_str())
                 .collect();
-            list.retain(|r| r.claimed == Some(true) || replying.contains(r.agent_id.as_str()));
+            list.retain(|r| {
+                r.claimed == Some(true)
+                    || replying.contains(r.agent_id.as_str())
+                    || protected.contains(&(r.agent_id.clone(), r.message_id.clone()))
+            });
             let sent: Vec<usize> = list
                 .iter()
                 .enumerate()
@@ -3352,6 +3386,78 @@ impl StoreHandle {
         file.write(true); // FlushFileBuffers requires write access; never truncate.
         file.open(&self.path)?.sync_all()?;
         crate::platform::fs::sync_dir(self.path.parent().unwrap_or(Path::new(".")))
+    }
+
+    /// Settles one protected answer only while the current durable file
+    /// still carries its exact known owner and actor. The sibling file lock
+    /// spans fresh validation and file/directory sync; no stale merge can
+    /// fabricate missing ownership. This is not a remote/after-return fence.
+    pub(crate) fn settle_protected_reply_claim(
+        &self,
+        agent_id: &str,
+        parent: &str,
+        owner: &str,
+        actor: &str,
+    ) -> Result<bool, StoreError> {
+        blocking(|| {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(blocked) = &state.file.blocked {
+                return Err(blocked.clone());
+            }
+            state.file.with_lock(|file| {
+                let current = match file.read() {
+                    Contents::Store(decoded) => decoded.store,
+                    Contents::Missing => return Ok(false),
+                    Contents::Undecodable => {
+                        return Err(StoreError::ChangedUnreadable {
+                            path: file.path.clone(),
+                        })
+                    }
+                    Contents::Unreadable(reason) => {
+                        return Err(StoreError::Unreadable {
+                            path: file.path.clone(),
+                            reason,
+                        })
+                    }
+                };
+                let mut owners = current
+                    .reply_claims
+                    .iter()
+                    .flatten()
+                    .filter(|claim| claim.agent_id == agent_id && claim.message_id == parent)
+                    .peekable();
+                // The known owner is authoritative even if a legacy writer
+                // omitted/reset the projection bit; mirror TargetClaim::Owned.
+                if owners.peek().is_none()
+                    || !owners.all(|claim| {
+                        claim.owner == owner && claim.journal_actor_id.as_deref() == Some(actor)
+                    })
+                    || !current
+                        .replies
+                        .iter()
+                        .flatten()
+                        .any(|row| row.agent_id == agent_id && row.message_id == parent)
+                {
+                    return Ok(false);
+                }
+                let failed = |error: std::io::Error| StoreError::Write {
+                    path: file.path.clone(),
+                    reason: error.kind().to_string(),
+                };
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true); // FlushFileBuffers needs write access, never truncate.
+                options
+                    .open(&file.path)
+                    .map_err(|e| failed(e))?
+                    .sync_all()
+                    .map_err(|e| failed(e))?;
+                crate::platform::fs::sync_dir(file.path.parent().unwrap_or(Path::new(".")))
+                    .map_err(|e| failed(e))?;
+                Ok(true)
+            })
+        })
     }
 
     /// Loads (and if need be migrates) the store at `path`.

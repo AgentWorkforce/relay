@@ -142,15 +142,20 @@ fn fixture_exchange(
         if let Some(value) = lower.strip_prefix("authorization: bearer ") {
             key = header[header.len() - value.len()..].to_string();
         }
-        if let Some(value) = lower.strip_prefix("content-length: ") {
-            if length.is_some() {
-                return Err(invalid());
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                if length.is_some() {
+                    return Err(invalid());
+                }
+                let n = value
+                    .trim_matches([' ', '\t'])
+                    .parse::<usize>()
+                    .map_err(|_| invalid())?;
+                if n > 64 * 1024 {
+                    return Err(invalid());
+                }
+                length = Some(n);
             }
-            let n = value.trim().parse::<usize>().map_err(|_| invalid())?;
-            if n > 64 * 1024 {
-                return Err(invalid());
-            }
-            length = Some(n);
         }
         if lower.starts_with("transfer-encoding:") {
             return Err(invalid());
@@ -232,7 +237,7 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
     const POSITIVE: &[u8] = b"GET /guard-positive HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer MiXeD_fixture\r\n\r\n";
-    fn positive(address: std::net::SocketAddr) {
+    fn positive(address: std::net::SocketAddr, request: &[u8]) {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -240,31 +245,45 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        stream.write_all(POSITIVE).unwrap();
+        stream.write_all(request).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 "));
         assert!(response.ends_with(r#"{"ok":true,"data":[]}"#));
     }
-    for phase in ["idle", "partial-header", "partial-body", "invalid-length"] {
+    for phase in [
+        "idle",
+        "partial-header",
+        "partial-body",
+        "partial-body-tight",
+        "invalid-length",
+        "duplicate-tight-length",
+    ] {
         let (base, seen, server) = relaycast(|method, path, key| {
-            assert_eq!(
-                (method, path, key),
-                ("GET", "/guard-positive", "MiXeD_fixture")
-            );
+            assert_eq!(key, "MiXeD_fixture");
+            assert!(matches!(
+                (method, path),
+                ("GET", "/guard-positive") | ("POST", "/guard-body")
+            ));
             (200, r#"{"ok":true,"data":[]}"#.into())
         });
         let address = base.strip_prefix("http://").unwrap().parse().unwrap();
         // Same server first proves actual response framing and request capture.
-        positive(address);
-        assert_eq!(seen.lock().unwrap().len(), 1, "phase={phase}");
+        positive(address, POSITIVE);
+        positive(address, b"POST /guard-body HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer MiXeD_fixture\r\nContent-Length:9\r\n\r\n123456789");
+        positive(address, b"POST /guard-body HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer MiXeD_fixture\r\ncOnTeNt-LeNgTh:\t9 \t\r\n\r\n123456789");
+        assert_eq!(seen.lock().unwrap().len(), 3, "phase={phase}");
         let finished = server.finished.clone();
         let mut held = None;
         if phase != "idle" {
             let bytes: &[u8] = match phase {
                 "partial-header" => b"POST /partial HTTP/1.1\r\nContent-Length: 9\r\n",
                 "partial-body" => b"POST /partial HTTP/1.1\r\nContent-Length: 9\r\n\r\nx",
+                "partial-body-tight" => b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx",
                 "invalid-length" => b"POST /partial HTTP/1.1\r\nContent-Length: 65537\r\n\r\n",
+                "duplicate-tight-length" => {
+                    b"POST /partial HTTP/1.1\r\nContent-Length:9\r\nContent-Length: 9\r\n\r\n"
+                }
                 _ => unreachable!(),
             };
             let before = server.received.load(Ordering::SeqCst);
@@ -287,18 +306,31 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
             // A real byte-read witness, not merely a connected client, proves
             // the worker reached the unfinished exchange before guard drop.
             assert!(!finished.load(Ordering::SeqCst), "phase={phase}");
-            if phase == "invalid-length" {
+            if matches!(phase, "invalid-length" | "duplicate-tight-length") {
                 match stream.read(&mut [0u8; 1]) {
-                    Ok(0) | Err(_) => {}
-                    other => panic!("invalid request unexpectedly received a response: {other:?}"),
+                    Ok(0) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::NotConnected
+                        ) => {}
+                    other => panic!("invalid request was not closed: {other:?}"),
                 }
-                positive(address); // one bad connection must not kill the server
+                positive(address, POSITIVE); // one bad connection must not kill the server
             }
             held = Some(stream);
         }
         assert_eq!(
             seen.lock().unwrap().len(),
-            if phase == "invalid-length" { 2 } else { 1 },
+            if matches!(phase, "invalid-length" | "duplicate-tight-length") {
+                4
+            } else {
+                3
+            },
             "phase={phase}"
         );
         assert!(!finished.load(Ordering::SeqCst), "phase={phase}");
@@ -1355,4 +1387,219 @@ async fn cr19_alias_cleanup_keeps_pre_effect_exact_and_final_local_pair_progress
         }
         core.stop().await;
     }
+}
+
+#[tokio::test]
+async fn scoped_rotation_and_already_absent_launch_cleanup_keep_exact_current_authority() {
+    use crate::relay::store::{AgentAlias, GateEnrolment, LaunchGate, StoreHandle};
+    const CHILD: &str = "RELAY_D7_REMOVAL_SCOPE_CHILD";
+    const WITNESS: &str = "RELAY_D7_REMOVAL_SCOPE_WITNESS";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let proof = tempfile::tempdir().unwrap();
+        let witness = proof.path().join("completed-five-removal-cases");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["relay::agents::roster_publication::rejected_keys::tests::scoped_rotation_and_already_absent_launch_cleanup_keep_exact_current_authority",
+                "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").env(WITNESS, &witness)
+            .env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true).spawn().unwrap();
+        let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+            Ok(status) => status.unwrap(),
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                panic!("exact removal child exceeded60s");
+            }
+        };
+        assert!(status.success(), "isolated removal child failed");
+        assert_eq!(std::fs::read(witness).unwrap(), b"completed:5");
+        return;
+    }
+    assert!(std::env::var_os("SSL_CERT_FILE").is_none());
+    assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+    type Hook = Box<dyn FnOnce() + Send>;
+    // Control URL is credential scope copied by an actual same-agent key proof,
+    // not permission to accept an arbitrary URL changed during a remote await.
+    for phase in ["verified-rotation", "unverified-control-change"] {
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let (base, seen, _server) = relaycast(move |method, path, key| match (method, key) {
+            (_, OLD) => rejected(),
+            ("GET", CURRENT) if path == "/v1/agents/gone" => agent("agent-gone", "gone"),
+            ("DELETE", CURRENT) => {
+                if path == "/v1/agents/alias-now" {
+                    if let Some(effect) = effect.lock().unwrap().take() {
+                        effect();
+                    }
+                }
+                (204, String::new())
+            }
+            _ => not_found(),
+        });
+        let (core, _home) = core(&base);
+        core.workspace.lock().unwrap().as_mut().unwrap().control_url =
+            Some("https://proved-control.invalid".into());
+        core.store
+            .update_current(|s| {
+                let mut r = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+                r.control_url = Some("https://old-control.invalid".into());
+                r.alias = Some(AgentAlias {
+                    name: "alias-now".into(),
+                    agent_id: "alias-id".into(),
+                    token: Secret::new("at_public_alias"),
+                    registered_at: "2026-12-03T00:00:00Z".into(),
+                    gate: None,
+                });
+                s.add(r, Secret::new("at_gone"));
+            })
+            .unwrap();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            if phase == "unverified-control-change" {
+                other
+                    .update_current(|s| {
+                        s.registrations[0].control_url =
+                            Some("https://unproved-control.invalid".into())
+                    })
+                    .unwrap();
+            }
+        }));
+        let outcome = core.unregister_archived("gone").await;
+        assert!(
+            hook.lock().unwrap().is_none(),
+            "{phase}: actual rotated alias DELETE hook must run"
+        );
+        core.stop().await;
+        let calls = seen.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "GET" && p == "/v1/agents/gone" && k == CURRENT)
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "DELETE" && p == "/v1/agents/alias-now" && k == CURRENT)
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "DELETE" && p == "/v1/agents/gone" && k == CURRENT)
+                .count(),
+            1
+        );
+        if phase == "verified-rotation" {
+            outcome.unwrap();
+            assert!(
+                names(&core).is_empty(),
+                "verified credential scope allows ordinary completed cleanup"
+            );
+        } else {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::Busy);
+            core.store.read(|s| {
+                assert_eq!(
+                    s.registrations[0].control_url.as_deref(),
+                    Some("https://unproved-control.invalid")
+                );
+                assert_eq!(
+                    s.registrations[0].alias.as_ref().unwrap().agent_id,
+                    "alias-id"
+                );
+            });
+        }
+    }
+    for phase in ["already-absent", "later-launch", "ordinary-present"] {
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let (base, seen, _server) = relaycast(move |method, path, key| {
+            if method == "DELETE" && path.ends_with("/webhooks/rf_sub_0") {
+                if let Some(effect) = effect.lock().unwrap().take() {
+                    effect();
+                }
+                return (204, String::new());
+            }
+            match (method, key) {
+                ("GET", RELAYFILE) => (200, r#"{"subscriptions":[]}"#.into()),
+                ("GET", _) => empty_list(),
+                _ => (204, String::new()),
+            }
+        });
+        let (core, _home) = core_with_relayfile(&base);
+        integrated(&core, &base, CURRENT, &["acme/api#1"]);
+        core.store.update_current(|s| {
+            s.registrations[0].archived_at = Some("2026-12-02T00:00:00Z".into());
+            s.registrations[0].spawn = Some(serde_json::from_value(serde_json::json!({
+                "nodeID":"node", "nodeName":"desk", "invocationID":"old-invocation", "harness":"codex", "gateLaunch":true
+            })).unwrap());
+        }).unwrap();
+        let held = LaunchGate {
+            invocation_id: "old-invocation".into(),
+            gate_url: base.clone(),
+            agent_id: "old-held-actor".into(),
+            token: Secret::new("rg_exact_old_launch"),
+            gate: GateEnrolment {
+                recovery: None,
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                renew_at: "2098-01-01T00:00:00Z".into(),
+            },
+        };
+        core.store.launch_gates(|g| {
+            g.0.insert("gone".into(), held.clone());
+        });
+        let weak = Arc::downgrade(&core);
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            if phase != "ordinary-present" {
+                other.update_current(|s| s.remove("gone")).unwrap();
+            }
+            if phase == "later-launch" {
+                let mut later = held.clone();
+                later.invocation_id = "later-invocation".into();
+                later.agent_id = "later-actor".into();
+                later.token = Secret::new("rg_later_launch");
+                weak.upgrade().unwrap().store.launch_gates(|g| {
+                    g.0.insert("gone".into(), later);
+                });
+            }
+        }));
+        let result = core.unregister_archived("gone").await;
+        assert!(
+            hook.lock().unwrap().is_none(),
+            "{phase}: integration DELETE must interleave after preparation"
+        );
+        result.unwrap();
+        core.stop().await;
+        assert!(names(&core).is_empty(), "{phase}");
+        let calls = seen.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, _)| m == "DELETE" && p.ends_with("/webhooks/rf_sub_0"))
+                .count(),
+            1
+        );
+        let releases: Vec<_> = calls
+            .iter()
+            .filter(|(m, p, _)| m == "DELETE" && p == "/v1/agent")
+            .collect();
+        if phase == "later-launch" {
+            assert!(releases.is_empty(), "never delete the newer invocation");
+            core.store
+                .read(|s| assert_eq!(s.launch_gates.0["gone"].invocation_id, "later-invocation"));
+        } else {
+            assert_eq!(
+                releases.len(),
+                1,
+                "{phase}: exact old launch must be released"
+            );
+            assert_eq!(releases[0].2, "rg_exact_old_launch");
+            assert!(core.store.read(|s| !s.launch_gates.0.contains_key("gone")));
+        }
+    }
+    std::fs::write(std::env::var_os(WITNESS).unwrap(), b"completed:5").unwrap();
 }

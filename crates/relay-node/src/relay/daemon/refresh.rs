@@ -7,6 +7,7 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task:
     // missed ticks to fire back to back.
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stopping = core.shutdown_requested();
+    let mut failed_pass = None;
     while !*stopping.borrow() {
         tokio::select! {
             _ = ticks.tick() => {},
@@ -22,7 +23,7 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task:
         // A tool installed since the last pass gets its integration default,
         // unless the relay CLI manages this core and chose the tools itself.
         let defaults = core.clone();
-        tokio::task::spawn_blocking(move || {
+        let pass = tokio::task::spawn_blocking(move || {
             defaults.reclaim_own_integrations();
             if defaults
                 .integration_defaults
@@ -38,9 +39,24 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task:
                 }
             }
         })
-        .await?;
+        .await;
+        if let Err(error) = pass {
+            // Do not print callback panic payloads or provider values. Retain
+            // the first failure for shutdown while allowing the next tick to
+            // recover normal refresh service.
+            core.hub.activity(
+                Level::Warning,
+                "A periodic refresh pass failed; Agent Relay will retry on the next tick.",
+            );
+            if failed_pass.is_none() {
+                failed_pass = Some(error);
+            }
+        }
     }
-    Ok(())
+    match failed_pass {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 impl Core {
