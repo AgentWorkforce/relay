@@ -1559,7 +1559,15 @@ impl Core {
                 // A retry owns its frozen answer, not a newer plain-DM
                 // opportunity. Explicit replies still arbitrate their parent,
                 // including follow-ups whose frozen target is None.
-                let reserved_parent = target.or(reply_to);
+                // A frozen None is not permission to bypass an automatic
+                // reservation that appeared since preparation. Select current
+                // work only to CHECK reservation, never to claim a new answer.
+                let current_parent = if target.is_none() && reply_to.is_none() {
+                    store.socket_reply_parent(&agent, endpoint, None)
+                } else {
+                    None
+                };
+                let reserved_parent = target.or(reply_to).or(current_parent.as_deref());
                 if store.automatic_reply_reserved_for_parent(&agent, reserved_parent) {
                     return Err(TargetClaimError::Reserved);
                 }

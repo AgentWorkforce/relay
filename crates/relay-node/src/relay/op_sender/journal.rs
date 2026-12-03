@@ -661,11 +661,13 @@ impl Outbox {
         if state.incarnation.as_ref().is_some_and(|i| {
             i.workspace_id != current.intent.workspace_id || i.agent_id != current.intent.agent_id
         }) {
-            return Err(if *revision_advanced {
-                SendError::InDoubt
-            } else {
-                SendError::Unconfigured
-            });
+            return Err(
+                if *revision_advanced && matches!(current.status, Status::Pending) {
+                    SendError::InDoubt
+                } else {
+                    SendError::Unconfigured
+                },
+            );
         }
         *entry = current;
         Ok(entry.terminal_result())
@@ -710,12 +712,14 @@ impl Outbox {
         // More than one Ready snapshot can exist under the same valid
         // caller-held guard. Use the latest durable witness/status, never
         // overwrite a dispatch recorded after this snapshot was prepared.
+        let prepared_revision = entry.dispatch_revision;
         self.settle().map_err(|_| SendError::Storage)?;
         let current = self.load(&file)?.ok_or(SendError::Storage)?;
         if !current.matches_frozen(&entry) {
             return Err(SendError::Storage);
         }
         entry = current;
+        let mut revision_advanced = entry.dispatch_revision != prepared_revision;
         let frozen = entry.frozen()?;
         // Recheck the transport at dispatch too: split callers cannot move
         // a prepared request to another origin between preparation and HTTP.
@@ -730,14 +734,19 @@ impl Outbox {
         if current_state.incarnation.as_ref().is_some_and(|i| {
             i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
         }) {
-            return Err(SendError::Unconfigured);
+            return Err(
+                if revision_advanced && matches!(entry.status, Status::Pending) {
+                    SendError::InDoubt
+                } else {
+                    SendError::Unconfigured
+                },
+            );
         }
         // A cached terminal result is still scoped to the current known
         // workspace/actor, but does not require a runtime key or callback.
         if let Some(result) = entry.terminal_result() {
             return result;
         }
-        let mut revision_advanced = false;
         let mut still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
         if !still_bound {
             if let Some(result) = self.observe_and_reload(
@@ -800,11 +809,13 @@ impl Outbox {
             if current_state.incarnation.as_ref().is_some_and(|i| {
                 i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
             }) {
-                return Err(if revision_advanced {
-                    SendError::InDoubt
-                } else {
-                    SendError::Unconfigured
-                });
+                return Err(
+                    if revision_advanced && matches!(entry.status, Status::Pending) {
+                        SendError::InDoubt
+                    } else {
+                        SendError::Unconfigured
+                    },
+                );
             }
             if let Some(result) = entry.terminal_result() {
                 return result;
@@ -1083,7 +1094,9 @@ pub(crate) mod test_save_failure {
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::enrollment::SenderStates;
-    use super::super::http::tests::{dm, enrolled, enrollment_answer, fail, fake_engine, Seen};
+    use super::super::http::tests::{
+        dm, enrolled, enrollment_answer, fail, fake_engine, OwnedEngineSeen, Seen,
+    };
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -1094,11 +1107,7 @@ mod tests {
     fn engine(
         drop: Arc<Mutex<bool>>,
         missing: bool,
-    ) -> (
-        String,
-        Arc<Mutex<Vec<Seen>>>,
-        Arc<Mutex<HashMap<String, String>>>,
-    ) {
+    ) -> (String, OwnedEngineSeen, Arc<Mutex<HashMap<String, String>>>) {
         let created: Arc<Mutex<HashMap<String, String>>> = Arc::default();
         let made = created.clone();
         let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
@@ -3080,6 +3089,278 @@ mod tests {
                     .unwrap();
                 assert!(matches!(kept.status, Status::Pending));
                 assert_eq!(kept.dispatch_revision, Some(if advance { 2 } else { 1 }));
+            }
+        }
+    }
+
+    #[test]
+    fn a_prior_split_dispatch_keeps_original_uncertainty_after_retirement() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        for outcome in ["missing", "unavailable", "accepted", "deleted"] {
+            let reveal = Arc::new(AtomicBool::new(false));
+            let visible = reveal.clone();
+            let (url, seen) = fake_engine(Box::new(move |r| {
+                match r.path.as_str() {
+                "/v1/dm" => None, // actual POST reached fake, response lost
+                "/v1/agent/sender-incarnation/outcome" if !visible.load(SeqCst) => None,
+                "/v1/agent/sender-incarnation/outcome" => match outcome {
+                    "missing" => Some((200, serde_json::json!({"ok":true,"data":{"status":"missing"}}).to_string())),
+                    "accepted" => Some((200, serde_json::json!({"ok":true,"data":{"status":"accepted","message_id":"700000000000000081","outcome":{"id":"700000000000000081"}}}).to_string())),
+                    "deleted" => fail(410, "sender_original_unavailable"),
+                    _ => None,
+                },
+                _ => enrollment_answer(r),
+            }
+            }));
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            let owner = states.lock("local-1").unwrap();
+            let prepare = || {
+                outbox
+                    .prepare_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        "prior-split",
+                        &client,
+                        &owner,
+                    )
+                    .unwrap()
+            };
+            let outer = prepare();
+            let inner = prepare();
+            assert!(outbox.dispatch(inner, &client).is_err());
+            // Inspect the actual prepared file instead of reconstructing its
+            // filename: the outer snapshot owns the original frozen identity.
+            let path = match &outer {
+                Prepared::Ready(ready) => ready.file.clone(),
+                _ => panic!("pending Ready"),
+            };
+            let pending = outbox.load(&path).unwrap().unwrap();
+            assert!(matches!(pending.status, Status::Pending));
+            assert_eq!(
+                (pending.may_have_sent, pending.dispatch_revision),
+                (Some(true), Some(1))
+            );
+            let original_lookup = serde_json::json!({
+                "request_key": pending.intent.request_key,
+                "incarnation_id": pending.intent.incarnation_id,
+                "original_proof_sha256": pending.intent.digest(),
+            });
+            assert!(super::super::run_locked(
+                &states,
+                &keys,
+                "local-1",
+                super::super::Operation::Retire,
+                &client,
+                &owner
+            )
+            .unwrap()
+            .is_none());
+            reveal.store(true, SeqCst);
+            let posts = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/v1/dm")
+                .count();
+            let before = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                .count();
+            let result = outbox.dispatch_with(outer, &client, &mut || {
+                panic!("retired original cannot claim or resend")
+            });
+            match outcome {
+                "missing" | "unavailable" => assert_eq!(result, Err(SendError::InDoubt)),
+                "accepted" => assert_eq!(result.unwrap().message_id, "700000000000000081"),
+                "deleted" => assert_eq!(result, Err(SendError::OriginalUnavailable)),
+                _ => unreachable!(),
+            }
+            let calls = seen.lock().unwrap();
+            assert_eq!(calls.iter().filter(|r| r.path == "/v1/dm").count(), posts);
+            assert_eq!(posts, 1);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                    .count(),
+                before + 1
+            );
+            let lookup = calls
+                .iter()
+                .rev()
+                .find(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                .unwrap();
+            assert!(
+                serde_json::from_slice::<Value>(&lookup.body).unwrap() == original_lookup,
+                "retired recovery queries exactly the original frozen request"
+            );
+            drop(calls);
+            if matches!(outcome, "missing" | "unavailable") {
+                let retained = outbox.load(&path).unwrap().unwrap();
+                assert!(matches!(retained.status, Status::Pending));
+                assert_eq!(
+                    (retained.may_have_sent, retained.dispatch_revision),
+                    (Some(true), Some(1))
+                );
+                assert!(retained.matches_frozen(&pending));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_terminal_replacement_stays_identity_refused_at_callback_and_observer_boundaries() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+        for observer in [false, true] {
+            for terminal in ["accepted", "deleted"] {
+                let replacement = Arc::new(AtomicBool::new(false));
+                let replaced = replacement.clone();
+                let completion = Arc::new(AtomicU8::new(0));
+                let finished = completion.clone();
+                let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+                    "/v1/dm" if finished.load(SeqCst) == 1 => Some((
+                        201,
+                        serde_json::json!({"ok":true,"data":{"id":"900000000000000083"}})
+                            .to_string(),
+                    )),
+                    "/v1/dm" => None,
+                    "/v1/agent/sender-incarnation/outcome" if finished.load(SeqCst) == 2 => {
+                        fail(410, "sender_original_unavailable")
+                    }
+                    "/v1/agent/sender-incarnation/outcome" => Some((
+                        200,
+                        serde_json::json!({"ok":true,"data":{"status":"missing"}}).to_string(),
+                    )),
+                    _ => enrollment_answer(r).map(|(status, body)| {
+                        if !replaced.load(SeqCst) {
+                            return (status, body);
+                        }
+                        let mut body: Value = serde_json::from_str(&body).unwrap();
+                        let record = if r.path.ends_with("/challenge") {
+                            &mut body["data"]
+                        } else {
+                            &mut body["data"]["sender_incarnation"]
+                        };
+                        record["workspace_id"] = serde_json::json!("4243");
+                        record["agent_id"] = serde_json::json!("300000000000000002");
+                        (status, body.to_string())
+                    }),
+                }));
+                let (folder, states, keys, client) = enrolled(&url);
+                let outbox = Outbox::new(folder.path());
+                let guard = states.lock("local-1").unwrap();
+                let prepare = || {
+                    outbox
+                        .prepare_locked(
+                            &states,
+                            &keys,
+                            "local-1",
+                            "/v1/dm",
+                            &dm(),
+                            "terminal-replacement",
+                            &client,
+                            &guard,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(
+                    outbox.dispatch(prepare(), &client),
+                    Err(SendError::NotAccepted)
+                );
+                let mut outer = prepare();
+                let mut inner = Some(prepare());
+                if observer {
+                    let Prepared::Ready(ready) = &mut outer else {
+                        panic!("pending Ready");
+                    };
+                    ready.still_bound = false;
+                }
+                let mut callbacks = 0;
+                let mut requests_at_replacement = None;
+                let mut act = || {
+                    callbacks += 1;
+                    completion.store(if terminal == "accepted" { 1 } else { 2 }, SeqCst);
+                    let nested =
+                        outbox.dispatch(inner.take().expect("one nested dispatch"), &client);
+                    if terminal == "accepted" {
+                        assert_eq!(nested.unwrap().message_id, "900000000000000083");
+                    } else {
+                        assert_eq!(nested, Err(SendError::OriginalUnavailable));
+                    }
+                    let durable = outbox
+                        .load(&outbox.path("local-1", "terminal-replacement").unwrap())
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        durable.terminal_result().is_some(),
+                        "real nested HTTP result is durably terminal before replacing identity"
+                    );
+                    assert_eq!(durable.dispatch_revision, Some(2));
+                    super::super::run_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        super::super::Operation::Retire,
+                        &client,
+                        &guard,
+                    )
+                    .unwrap();
+                    replacement.store(true, SeqCst);
+                    super::super::run_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        super::super::Operation::Enroll,
+                        &client,
+                        &guard,
+                    )
+                    .unwrap();
+                    let current = states.load("local-1").unwrap().incarnation.unwrap();
+                    assert_eq!(current.workspace_id, "4243");
+                    assert_eq!(current.agent_id, "300000000000000002");
+                    requests_at_replacement = Some(seen.lock().unwrap().len());
+                };
+                let result = if observer {
+                    outbox.dispatch_observed(
+                        outer,
+                        &client,
+                        Some(&mut || panic!("outcome-only snapshot cannot claim")),
+                        Some(&mut act),
+                    )
+                } else {
+                    outbox.dispatch_with(outer, &client, &mut || {
+                        act();
+                        Ok(())
+                    })
+                };
+                drop(act);
+                assert_eq!(callbacks, 1);
+                assert_eq!(result, Err(SendError::Unconfigured),
+                    "known replacement scope denies a durable terminal result instead of claiming unknown delivery");
+                assert_eq!(
+                    seen.lock().unwrap().len(),
+                    requests_at_replacement.unwrap(),
+                    "no cross-identity outcome lookup, outer POST, renewal or other HTTP"
+                );
+                assert_eq!(
+                    dm_requests(&seen).len(),
+                    2,
+                    "only initial and nested exact-key POSTs occurred"
+                );
+                let durable = outbox
+                    .load(&outbox.path("local-1", "terminal-replacement").unwrap())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(durable.dispatch_revision, Some(2));
+                assert!(
+                    durable.terminal_result().is_some(),
+                    "identity denial cannot overwrite the original terminal result"
+                );
             }
         }
     }

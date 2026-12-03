@@ -48,14 +48,13 @@ async fn explicit_operator_recovery_is_pinned_and_never_discards_uncertain_signe
         }
     }
     let (h, _model, private, _seen, agent, _fake) = gate_over_https_with_reply_driver(true).await;
-    // The warm session send associated this process with Codex. The CLI
-    // control uses the real peer PID, classified outside sessions here and
-    // explicitly registered inside a session in the refusal phase below.
-    h.sessions
-        .1
-        .lock()
-        .unwrap()
-        .remove(&(std::process::id() as i32));
+    // The warm session send associated this process with Codex. Capture its
+    // session before removing the real PID: that PID can equal IN_CODEX.
+    // The CLI control starts outside sessions and is explicitly registered
+    // inside a session in the refusal phase below.
+    let pid = std::process::id() as i32;
+    let registered_session = h.sessions.1.lock().unwrap().get(&IN_CODEX).unwrap().clone();
+    h.sessions.1.lock().unwrap().remove(&pid);
     let states = SenderStates::new(&private);
     let keys = KeyStore::new(&private);
     assert!(super::super::run(&states, &keys, &agent, Operation::Renew, &Unsigned).is_err());
@@ -96,8 +95,6 @@ async fn explicit_operator_recovery_is_pinned_and_never_discards_uncertain_signe
     .to_string();
     assert!(stale.contains("pending operation changed"));
     assert_eq!(states.load(&agent).unwrap(), original);
-    let pid = std::process::id() as i32;
-    let registered_session = h.sessions.1.lock().unwrap().get(&IN_CODEX).unwrap().clone();
     assert!(
         !h.sessions.1.lock().unwrap().contains_key(&pid),
         "actual CLI caller starts outside registered sessions"

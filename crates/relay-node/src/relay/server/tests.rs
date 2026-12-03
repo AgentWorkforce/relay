@@ -29,6 +29,13 @@ async fn a_stalled_writer_is_aborted_before_connection_cleanup() {
     .expect("a client that stopped reading must not hold cleanup open");
 }
 
+struct PanicCall;
+impl Method for PanicCall {
+    const NAME: &'static str = "test.actual-panic";
+    type Params = NoParams;
+    type Result = Done;
+}
+
 struct Ping;
 
 impl Method for Ping {
@@ -80,6 +87,7 @@ struct Probe {
     recorded: AtomicUsize,
     /// Times `test.ping` entered the extension.
     ping_calls: AtomicUsize,
+    panic_entered: AtomicBool,
 }
 
 /// Marks the probe's `slow_dropped` when a call is dropped before `finished`.
@@ -112,6 +120,7 @@ impl MethodExtension for Probe {
     fn specs(&self) -> Vec<MethodSpec> {
         vec![
             MethodSpec::of::<Ping>(Availability::Always),
+            MethodSpec::of::<PanicCall>(Availability::Always),
             MethodSpec::of::<Slow>(Availability::Always),
             MethodSpec::of::<Effect>(Availability::Always),
         ]
@@ -126,6 +135,10 @@ impl MethodExtension for Probe {
     ) -> BoxFuture<'a, Option<Result<Value, RpcError>>> {
         Box::pin(async move {
             match method {
+                PanicCall::NAME => {
+                    self.panic_entered.store(true, Ordering::SeqCst);
+                    panic!("fixed test-only admitted connection panic");
+                }
                 Ping::NAME => {
                     self.ping_calls.fetch_add(1, Ordering::SeqCst);
                     Some(Ok(json!({})))
@@ -675,4 +688,91 @@ async fn a_client_that_half_closes_still_gets_its_pending_answer() {
     let probe = served.finish().await;
     assert_eq!(probe.closed_count(), 1);
     drop(write);
+}
+
+#[tokio::test]
+async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_normal_flush() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    for panics in [true, false] {
+        let mut served = serve();
+        let tasks = super::task_probe::Probe::new(&served.core.store.path());
+        let (mut lines, mut write) = greeted(&served.socket).await;
+        send(&mut write, 2, "subscribe", json!({"topics":["activity"]})).await;
+        assert!(reply(&mut lines).await.get("error").is_none());
+        // Actual socket buffers must become full. The probe marks Pending
+        // from the real write_all future, clears it on completion, and owns
+        // both spawned-task counters before enqueue, including queued tasks.
+        let payload = "owned-nonreader-frame-".repeat(8192);
+        for _ in 0..128 {
+            if tasks.blocked() {
+                break;
+            }
+            served
+                .core
+                .hub()
+                .activity(crate::relay::state::Level::Info, payload.clone());
+            tokio::task::yield_now().await;
+        }
+        let blocked = within(Duration::from_secs(5), async {
+            while !tasks.blocked() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let held = tasks.active() == (1, 1) && tasks.blocked();
+        let targeted_panic_entered = if panics {
+            send(&mut write, 3, PanicCall::NAME, json!({})).await;
+            within(Duration::from_secs(5), async {
+                while !served.probe.panic_entered.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok()
+                && served.probe.panic_entered.load(Ordering::SeqCst)
+        } else {
+            false
+        };
+        served.core.request_shutdown();
+        served.stop.send_replace(true);
+        let started = Instant::now();
+        let result = within(Duration::from_secs(5), &mut served.server).await;
+        let active_at_return = tasks.active();
+        let elapsed = started.elapsed();
+        // Begin reading only AFTER the owner reported settled; a stuck
+        // writer cannot be rescued by this read and satisfy the ownership oracle.
+        let eof = within(Duration::from_secs(5), async {
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return true,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        drop(write);
+        drop(lines);
+        if result.is_err() {
+            let _ = within(Duration::from_secs(5), &mut served.server).await;
+        }
+        assert!(
+            blocked && held,
+            "real write_all was Pending with both tasks owned before failure/shutdown"
+        );
+        assert_eq!(targeted_panic_entered,panics,"the requested admitted extension panic, not an unrelated child failure, must be observed before shutdown");
+        assert!(
+            matches!(result,Ok(Ok(healthy)) if healthy==!panics),
+            "native child health retained: {result:?}"
+        );
+        assert_eq!(
+            active_at_return,
+            (0, 0),
+            "accept-loop return cannot precede actual writer/forwarder future destruction"
+        );
+        assert!(eof && elapsed < Duration::from_secs(3));
+        assert_eq!(served.probe.closed_count(), 1);
+    }
 }

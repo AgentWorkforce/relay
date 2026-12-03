@@ -110,11 +110,12 @@ impl Core {
         }
         let ended = self.spawned_seen_ended();
         let now = chrono::Utc::now();
+        let due_names: HashSet<&str> = due.iter().map(String::as_str).collect();
         let held: Result<HashSet<String>, _> = self.store.update_current(|store| {
             store
                 .registrations
                 .iter()
-                .filter(|r| r.archived_at.is_none())
+                .filter(|r| due_names.contains(r.name.as_str()) && r.archived_at.is_none())
                 .filter(|r| {
                     (r.spawn.is_some() && !ended.contains(&r.name)) || awaits_reply(store, r, now)
                 })

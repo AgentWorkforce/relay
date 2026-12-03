@@ -223,10 +223,16 @@ impl ConnectJoinClient for FakeJoin {
     }
 }
 
-type FixtureRunner = Arc<dyn Fn(
-    Arc<Core>, BoundSocket,
-    tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
+type FixtureRunner = Arc<
+    dyn Fn(
+            Arc<Core>,
+            BoundSocket,
+            tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
 
 struct Harness {
     fake: FakeRelaycast,
@@ -306,10 +312,13 @@ impl Harness {
     ) -> Harness
     where
         F: Fn(
-            Arc<Core>,
-            BoundSocket,
-            tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
-        ) -> Fut + Send + Sync + 'static,
+                Arc<Core>,
+                BoundSocket,
+                tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
@@ -456,7 +465,8 @@ impl Harness {
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(config.clone(), plugins);
-        let runner: FixtureRunner = Arc::new(move |core, bound, signals| Box::pin(run(core, bound, signals)));
+        let runner: FixtureRunner =
+            Arc::new(move |core, bound, signals| Box::pin(run(core, bound, signals)));
         let task = tokio::spawn(runner(core.clone(), bound, signals));
         let clock = Clock::new();
         let ticking = clock.clone();
@@ -610,8 +620,14 @@ impl Harness {
 
     async fn restart_after(&mut self, edit_stopped_state: impl FnOnce(&Path)) {
         self.core.request_shutdown();
-        if let Some(task) = self.task.take() {
-            tokio::time::timeout(Duration::from_secs(15), task).await
+        if let Some(mut task) = self.task.take() {
+            let joined = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+            if !matches!(&joined, Ok(Ok(Ok(())))) {
+                // A deadline/panic is not evidence that detached writers have
+                // stopped. Preserve their actual backing directory on unwind.
+                self._temp.disable_cleanup(true);
+            }
+            joined
                 .expect("old daemon must finish before editing its state")
                 .expect("old daemon task must not panic")
                 .expect("old daemon must settle its work before restart");
@@ -659,8 +675,12 @@ impl Harness {
 
     async fn stop(mut self) {
         self.core.request_shutdown();
-        if let Some(task) = self.task.take() {
-            tokio::time::timeout(Duration::from_secs(15), task).await
+        if let Some(mut task) = self.task.take() {
+            let joined = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+            if !matches!(&joined, Ok(Ok(Ok(())))) {
+                self._temp.disable_cleanup(true);
+            }
+            joined
                 .expect("daemon must finish before fixture cleanup")
                 .expect("daemon task must not panic")
                 .expect("daemon work must settle before fixture cleanup");

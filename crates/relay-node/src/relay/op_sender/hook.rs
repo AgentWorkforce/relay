@@ -566,6 +566,7 @@ impl ProtectedOp {
             *still_bound = false;
         }
         self.resumable = false;
+        self.awaits_renewal = false;
         self.outcome_only = true;
         Some(self)
     }
@@ -700,17 +701,14 @@ impl ProtectedOp {
     fn dispatch_inner(
         mut self,
         before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
-        mut on_outcome_only: Option<&mut dyn FnMut()>,
+        on_outcome_only: Option<&mut dyn FnMut()>,
     ) -> Result<Receipt, SendError> {
         if self.resumable && !self.prepared.own_renewal_allowed_now()? {
             self.resumable = false;
             self.outcome_only = true;
         }
-        if self.outcome_only {
-            if let Some(observe) = on_outcome_only.as_mut() {
-                observe();
-            }
-        }
+        // Pending downgrades are observed by the journal immediately before
+        // its reload/outcome lookup. Cached results need no callback at all.
         if !self.resumable {
             let result = self.outbox.dispatch_observed(
                 self.prepared,
@@ -1425,5 +1423,65 @@ mod tests {
                 .count(),
             before
         );
+    }
+
+    #[test]
+    fn explicit_recovery_clears_renewal_and_notifies_once_before_original_lookup() {
+        let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+            "/v1/agent/sender-incarnation/outcome" => Some((
+                200,
+                json!({"ok":true,"data":{"status":"missing"}}).to_string(),
+            )),
+            "/v1/dm" => panic!("recovery cannot POST"),
+            _ => enrollment_answer(r),
+        }));
+        let (folder, _states, _keys, _) = enrolled(&url);
+        let prepare = || {
+            prepare_with(
+                admit(folder.path(), "local-1", Some("recovery-once")).unwrap(),
+                Client::loopback_for_tests(&url, "at_test"),
+                &Target::Name("worker"),
+                "hi",
+                "recovery-once",
+                false,
+            )
+            .unwrap()
+        };
+        // The first admitted operation is journaled but has never dispatched.
+        drop(prepare());
+        let mut pending = prepare();
+        assert!(pending.journaled());
+        // Control the flags of a same-family renewal without manufacturing
+        // a successful renewal or bypassing any journal/transport check.
+        pending.awaits_renewal = true;
+        pending.resumable = true;
+        assert!(!pending.answers_without_sending());
+        let recovery = pending.recovery_only().unwrap();
+        assert!(recovery.answers_without_sending());
+        assert!(recovery.outcome_only());
+        let mut claims = 0;
+        let mut notifications = 0;
+        assert_eq!(
+            recovery.dispatch_with_recovery_observer(
+                &mut || {
+                    claims += 1;
+                    Ok(())
+                },
+                &mut || {
+                    notifications += 1;
+                },
+            ),
+            Err(SendError::Unconfigured)
+        );
+        assert_eq!((claims, notifications), (0, 1));
+        let calls = seen.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                .count(),
+            1
+        );
+        assert!(!calls.iter().any(|r| r.path == "/v1/dm"));
     }
 }

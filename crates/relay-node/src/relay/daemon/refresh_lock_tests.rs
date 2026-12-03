@@ -571,3 +571,83 @@ async fn actual_refresh_safety_expiry_fails_before_any_marker_write() {
     );
     drop(retained.0.take().unwrap());
 }
+
+#[tokio::test]
+async fn actual_greeted_bridge_observes_shutdown_before_held_refresh_finishes() {
+    use crate::relay::transport::CoreStream;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut retained = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
+    let home = retained.0.as_ref().unwrap().path().to_path_buf();
+    let marker = home.join("bridge-shutdown-held-refresh");
+    let gate = Arc::new(RefreshGate::default());
+    let release = ReleaseRefresh(gate.clone());
+    let (core, signals) = configured_refresh_core(&home, gate.clone(), marker.clone());
+    let _stop = StopOnDrop(core.clone());
+    let outer = InstanceLock::acquire(&core.config.paths).unwrap();
+    let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    let socket = core.config.paths.socket.clone();
+    let written_at_exit = Arc::new(AtomicBool::new(false));
+    let exit = written_at_exit.clone();
+    let exiting_gate = gate.clone();
+    let exiting_marker = marker.clone();
+    let running = core.clone();
+    let mut owner = tokio::spawn(async move {
+        let result = run_with(running, bound, signals, None).await;
+        exit.store(
+            exiting_gate.finished.load(Ordering::SeqCst)
+                && std::fs::read(exiting_marker).ok().as_deref()
+                    == Some(b"refresh-write-finished".as_slice())
+                && result.is_ok(),
+            Ordering::SeqCst,
+        );
+        drop(outer);
+        result
+    });
+    let stream = CoreStream::connect(&socket).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    write.write_all(format!("{}\n",serde_json::json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"bridge_version":crate::relay::protocol::BRIDGE_VERSION}})).as_bytes()).await.unwrap();
+    let hello = super::lifecycle_probe::within(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let greeted = serde_json::from_str::<Value>(&hello).unwrap()["id"] == 1;
+    let entered = super::lifecycle_probe::within(Duration::from_secs(5), async {
+        while !gate.entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    core.request_shutdown();
+    let observed = super::lifecycle_probe::within(Duration::from_secs(3), async {
+        let mut shutdown = false;
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    shutdown |= value["params"]["topic"] == "shutdown";
+                }
+                Ok(None) => return (shutdown, true),
+                Err(_) => return (shutdown, false),
+            }
+        }
+    })
+    .await;
+    let held = !owner.is_finished()
+        && InstanceLock::acquire(&core.config.paths).is_err()
+        && !gate.finished.load(Ordering::SeqCst)
+        && !marker.exists();
+    drop(release);
+    drop(write);
+    drop(lines);
+    let result = super::lifecycle_probe::within(Duration::from_secs(15), &mut owner).await;
+    assert!(greeted && entered && held);
+    assert!(matches!(observed,Ok((true,true))),"actual idle greeted client gets shutdown then EOF while refresh remains held: {observed:?}");
+    assert!(matches!(result, Ok(Ok(Ok(())))));
+    assert!(written_at_exit.load(Ordering::SeqCst));
+    assert!(InstanceLock::acquire(&core.config.paths).is_ok());
+    assert!(!socket.exists());
+    drop(retained.0.take().unwrap());
+}

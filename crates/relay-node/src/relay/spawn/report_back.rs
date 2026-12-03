@@ -323,11 +323,21 @@ fn owed_for(registration: &Registration) -> Option<Reply> {
     })
 }
 
-/// Whether `name` still belongs to the agent `agent_id` on Relaycast,
-/// asked with the workspace key; `None` when that cannot be read.
-pub async fn still_named(registration: &Registration, name: &str, agent_id: &str) -> Option<bool> {
+#[derive(Clone, Copy)]
+enum RequesterName {
+    Same,
+    Missing,
+    Different,
+    Unverified,
+}
+
+async fn requester_name_status(
+    registration: &Registration,
+    name: &str,
+    agent_id: &str,
+) -> Option<RequesterName> {
     let Some(key) = registration.workspace_key.as_ref() else {
-        return Some(false);
+        return Some(RequesterName::Unverified);
     };
     let route = crate::relay::workspace::workspace_route(
         &registration.base_url,
@@ -336,10 +346,23 @@ pub async fn still_named(registration: &Registration, name: &str, agent_id: &str
     );
     let http = sdk_gaps::route_http(&route).ok()?;
     match sdk_gaps::get_agent(&http, name).await {
-        Ok(Some(agent)) => Some(agent["id"].as_str() == Some(agent_id)),
-        Ok(None) => Some(false),
+        Ok(Some(agent)) => Some(match agent["id"].as_str() {
+            Some(id) if id == agent_id => RequesterName::Same,
+            Some(_) => RequesterName::Different,
+            None => RequesterName::Unverified,
+        }),
+        Ok(None) => Some(RequesterName::Missing),
         Err(_) => None,
     }
+}
+
+/// Whether `name` still belongs to the agent `agent_id` on Relaycast,
+/// asked with the workspace key; `None` when that cannot be read.
+/// Preserves the existing no-key false result without inferring another holder.
+pub async fn still_named(registration: &Registration, name: &str, agent_id: &str) -> Option<bool> {
+    requester_name_status(registration, name, agent_id)
+        .await
+        .map(|status| matches!(status, RequesterName::Same))
 }
 
 /// Whether an owed answer to `name` may go out: when `registration` was
@@ -437,17 +460,33 @@ impl Core {
                 .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
                 .cloned()
         });
-        match still_named(registration, &name.value, agent_id).await {
-            Some(true) => true,
-            Some(false) => {
-                self.cancel_requester_reply(reply, registration, observed.as_ref());
-                self.hub.activity(
-                    Level::Warning,
-                    format!(
-                        "@{} cannot send its final answer to the current holder of @{}: that name no longer belongs to the agent that asked for it. Earlier delivery may remain uncertain.",
-                        registration.name, name.value
+        match requester_name_status(registration, &name.value, agent_id).await {
+            Some(RequesterName::Same) => true,
+            Some(status) => {
+                let possible_dispatch =
+                    self.cancel_requester_reply(reply, registration, observed.as_ref());
+                let detail = match status {
+                    RequesterName::Missing => {
+                        format!("the requester lookup found no agent named @{}.", name.value)
+                    }
+                    RequesterName::Different => format!(
+                        "the requester lookup for @{} returned a different agent.",
+                        name.value
                     ),
+                    RequesterName::Unverified => format!(
+                        "the requester identity for @{} could not be verified.",
+                        name.value
+                    ),
+                    RequesterName::Same => unreachable!("matched above"),
+                };
+                let mut message = format!(
+                    "@{} cannot send its final answer: {}",
+                    registration.name, detail
                 );
+                if possible_dispatch {
+                    message.push_str(" Earlier delivery may remain uncertain.");
+                }
+                self.hub.activity(Level::Warning, message);
                 false
             }
             None => false,

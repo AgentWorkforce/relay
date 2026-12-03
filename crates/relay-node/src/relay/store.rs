@@ -2506,9 +2506,8 @@ impl Store {
             if reply.agent_id != agent_id {
                 return false;
             }
-            if reply.claimed != Some(true) {
-                return true;
-            }
+            // Protected ownership vetoes the automatic producer even when a
+            // mixed writer omitted the redundant claimed bit on its row.
             if self
                 .reply_claims
                 .iter()
@@ -2516,6 +2515,9 @@ impl Store {
                 .any(|c| c.agent_id == agent_id && c.message_id == reply.message_id)
             {
                 return false;
+            }
+            if reply.claimed != Some(true) {
+                return true;
             }
             attempts
                 .get(reply.message_id.as_str())
@@ -3509,8 +3511,9 @@ impl StoreHandle {
             if let Some(blocked) = &state.file.blocked {
                 return Err(blocked.clone());
             }
+            let launch_gates = state.store.launch_gates.clone();
             state.file.with_lock(|file| {
-                let current = match file.read() {
+                let mut current = match file.read() {
                     Contents::Store(decoded) => decoded.store,
                     Contents::Missing => return Ok(false),
                     Contents::Undecodable => {
@@ -3525,6 +3528,18 @@ impl StoreHandle {
                         })
                     }
                 };
+                // Same-handle volatile authority only, held under this handle's
+                // mutex through current-file validation and sync. Never restore
+                // a launch token/binding from disk or from another StoreHandle.
+                current.launch_gates = launch_gates;
+                if !current
+                    .registrations
+                    .iter()
+                    .any(|owner| owner.agent_id == expected.agent_id && owner.final_answers_on())
+                    || current.automatic_attempt_scope(expected) != AutomaticAttemptScope::Current
+                {
+                    return Ok(false);
+                }
                 let mut attempts = current
                     .automatic_reply_attempts
                     .iter()

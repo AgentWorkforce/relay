@@ -197,6 +197,47 @@ impl Core {
             })
     }
 
+    /// Teardown for a captured spawn whose registration was already removed.
+    /// Never stop/forget a later local invocation merely because it reused a
+    /// name. This is a fresh local decision, not cross-process atomic stop.
+    pub(crate) fn stop_absent_spawned(
+        &self,
+        registration: &Registration,
+    ) -> Result<bool, crate::relay::store::StoreError> {
+        let Some(spawn) = &registration.spawn else {
+            return Ok(true);
+        };
+        let absent = self.store.update_current(|s| {
+            s.registration_named(&registration.name).is_none()
+                && s.launch_gates
+                    .0
+                    .get(&registration.name)
+                    .is_none_or(|gate| gate.invocation_id == spawn.invocation_id)
+        })?;
+        if !absent {
+            return Ok(false);
+        }
+        let newer = {
+            let ledger = self.ledger();
+            let state = ledger.lock();
+            state.starting.values().any(|(_, agent)| {
+                agent.name == registration.name && agent.invocation_id != spawn.invocation_id
+            }) || state.unsaved.values().any(|entry| {
+                entry.listed.1.name == registration.name
+                    && entry.listed.1.invocation_id != spawn.invocation_id
+            }) || state.releasing.values().any(|entry| {
+                entry.listed.1.name == registration.name
+                    && entry.listed.1.invocation_id != spawn.invocation_id
+            })
+        };
+        if newer {
+            return Ok(false);
+        }
+        // No Store/ledger mutex is held across a possibly blocking harness stop.
+        self.stop_spawned(registration);
+        Ok(true)
+    }
+
     /// Ends a spawned agent's process when it is taken off the relay here.
     /// One taken over runs in the person's own client, which is left alone.
     pub(crate) fn stop_spawned(&self, registration: &Registration) {
@@ -2143,7 +2184,10 @@ mod tests {
         // be written, with no reconnection.
         std::fs::remove_file(&store_file).unwrap();
         assert_eq!(listed(&host), w1());
-        assert!(!store_file.exists(), "missing authority does not reconstruct cached state");
+        assert!(
+            !store_file.exists(),
+            "missing authority does not reconstruct cached state"
+        );
         assert!(!intents::load(&dir).is_empty());
         assert_eq!(core.spawn_slots().held, 1);
         assert!(spawner.stopped.lock().unwrap().is_empty());

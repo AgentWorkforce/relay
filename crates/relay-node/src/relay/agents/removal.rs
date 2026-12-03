@@ -30,6 +30,21 @@ enum RemovalMode {
 
 // Result of only the final local decision. A retained registration is not
 // evidence that remote cleanup was rolled back or that its identity is healthy.
+enum RemovalFailure {
+    Local(RpcError),
+    Remote(relaycast::RelayError),
+}
+impl From<RpcError> for RemovalFailure {
+    fn from(error: RpcError) -> Self {
+        Self::Local(error)
+    }
+}
+impl From<relaycast::RelayError> for RemovalFailure {
+    fn from(error: relaycast::RelayError) -> Self {
+        Self::Remote(error)
+    }
+}
+
 enum RemovalCommit {
     Removed,
     AlreadyAbsent,
@@ -184,10 +199,12 @@ impl Core {
             .as_ref()
             .is_some_and(|spawn| spawn.gate_launch);
         let cleanup_scope = if registration.gate.is_some() {
-            self.remove_at_gate(&registration, name).await?;
+            self.remove_at_gate(&registration, name, mode == RemovalMode::Archived)
+                .await?;
             registration.clone()
         } else if !launched_at_gate {
-            self.remove_with_key(&registration, name).await?
+            self.remove_with_key(&registration, name, mode == RemovalMode::Archived)
+                .await?
         } else {
             registration.clone()
         };
@@ -230,11 +247,26 @@ impl Core {
         match commit {
             RemovalCommit::Removed => {}
             RemovalCommit::AlreadyAbsent => {
+                if registration.gate.is_some() {
+                    for alias in registration.alias.iter().chain(registration.retired()) {
+                        self.delete_gate_alias(&registration.base_url, alias).await;
+                    }
+                }
+                let stopped = self.stop_absent_spawned(&registration).map_err(|_| {
+                    RpcError::new(
+                        ErrorKind::StoreFailed,
+                        "The already absent spawn could not be checked safely before teardown.",
+                    )
+                })?;
                 if let (None, Some(spawn)) = (&registration.gate, &registration.spawn) {
                     self.release_launch_gate(name, &spawn.invocation_id).await;
                 }
                 self.sync_agents().await;
                 self.hub.invalidated(Listing::Agents);
+                if !stopped {
+                    return Err(RpcError::new(ErrorKind::Busy,
+                        "Remote resources may already be removed, but a newer local launch or registration was kept; old teardown was not applied by name."));
+                }
                 return Ok(());
             }
             RemovalCommit::Kept { same_owner } => {
@@ -285,13 +317,16 @@ impl Core {
         &self,
         registration: &Registration,
         name: &str,
+        archived: bool,
     ) -> Result<Registration, RpcError> {
         // Return only the same immutable identity/aliases plus credential
         // scope actually proved by this removal, never a fresh arbitrary row.
         let mut verified = registration.clone();
         let key = self.key_for(registration).ok_or_else(|| key_gone(name))?;
-        let mut removed = self.remove_remotely(registration, name, &key).await;
-        if let Err(error) = &removed {
+        let mut removed = self
+            .remove_remotely(&mut verified, name, &key, archived)
+            .await;
+        if let Err(RemovalFailure::Remote(error)) = &removed {
             match self.prove_rejected_key(registration, &key, error).await {
                 KeyProof::Current {
                     key: current,
@@ -299,7 +334,9 @@ impl Core {
                 } => {
                     verified.workspace_key = Some(current.clone());
                     verified.control_url = control_url;
-                    removed = self.remove_remotely(&verified, name, &current).await;
+                    removed = self
+                        .remove_remotely(&mut verified, name, &current, archived)
+                        .await;
                 }
                 KeyProof::Unreachable => {
                     self.leave_unreachable(registration, name).await;
@@ -308,7 +345,11 @@ impl Core {
                 KeyProof::Unknown => {}
             }
         }
-        removed.map_err(|error| {
+        removed.map_err(|failure| {
+                let error = match failure {
+                    RemovalFailure::Local(error) => return error,
+                    RemovalFailure::Remote(error) => error,
+                };
                 let mut mapped = RpcError::from_relaycast(&error);
                 let status = match &error {
                     relaycast::RelayError::Api { status, .. } => format!(" (HTTP {status})"),
@@ -374,48 +415,144 @@ impl Core {
         );
     }
 
-    /// Removes `registration`'s webhook and integration channel with `key`.
+    /// A fresh local decision before each remote request. This cannot bind
+    /// Relaycast's by-name DELETE atomically against later remote/local writers.
+    pub(super) fn removal_current<T>(
+        &self,
+        expected: &Registration,
+        archived: bool,
+        read: impl FnOnce(&crate::relay::store::Store) -> T,
+    ) -> Result<T, RpcError> {
+        let ended = self.spawned_seen_ended();
+        let now = chrono::Utc::now();
+        self.store.update_current(|store| {
+            let valid = store.registration_named(&expected.name).is_some_and(|current|
+                same_archived_removal_identity(current, expected)
+                    && (!archived || (!store.has_pending_refusal_for(current)
+                        && super::roster_publication::current_removal_due(store, current, &ended, now))));
+            if valid { Ok(read(store)) } else {
+                Err(RpcError::new(ErrorKind::Busy,
+                    "Removal identity or alias roles changed before the next DELETE. Remote resources may already be removed; the current identity was kept."))
+            }
+        }).map_err(|_| RpcError::new(ErrorKind::StoreFailed,
+            "The current removal identity could not be loaded safely; no next DELETE was attempted."))?
+    }
+
+    pub(super) fn removal_preflight(
+        &self,
+        expected: &Registration,
+        archived: bool,
+    ) -> Result<(), RpcError> {
+        self.removal_current(expected, archived, |_| ())
+    }
+
+    async fn remove_one_checked(
+        &self,
+        registration: &Registration,
+        key: &Secret,
+        path: String,
+        archived: bool,
+    ) -> Result<(), RemovalFailure> {
+        self.removal_preflight(registration, archived)?;
+        let result = delete_once(&registration.base_url, key, &path).await;
+        self.observe_relaycast_write_result(
+            &self.relaycast_scope(&registration.base_url, key),
+            &result,
+        );
+        result.map_err(RemovalFailure::Remote)
+    }
+
     async fn remove_resources(
         &self,
         registration: &Registration,
         key: &Secret,
-    ) -> relaycast::Result<()> {
-        let base = &registration.base_url;
+        archived: bool,
+    ) -> Result<(), RemovalFailure> {
         if let Some(webhook) = &registration.webhook {
-            client::delete_webhook(base, key, &webhook.id).await?;
-            client::delete_channel(base, key, &webhook.channel_name).await?;
+            self.remove_one_checked(
+                registration,
+                key,
+                format!(
+                    "/v1/webhooks/{}",
+                    crate::relay::sdk_gaps::segment(&webhook.id)
+                ),
+                archived,
+            )
+            .await?;
+            self.remove_one_checked(
+                registration,
+                key,
+                format!(
+                    "/v1/channels/{}",
+                    crate::relay::sdk_gaps::segment(&webhook.channel_name)
+                ),
+                archived,
+            )
+            .await?;
         }
         if let Some(channel) = &registration.integration_channel_name {
-            client::delete_channel(base, key, channel).await?;
+            self.remove_one_checked(
+                registration,
+                key,
+                format!("/v1/channels/{}", crate::relay::sdk_gaps::segment(channel)),
+                archived,
+            )
+            .await?;
         }
         Ok(())
     }
 
-    /// Removes `registration`'s webhook, integration channel and every
-    /// name from Relaycast with `key`.
     async fn remove_remotely(
         &self,
-        registration: &Registration,
+        remaining: &mut Registration,
         name: &str,
         key: &Secret,
-    ) -> relaycast::Result<()> {
-        let base = &registration.base_url;
-        let removed = async {
-            self.remove_resources(registration, key).await?;
-            // Every name is released together. Aliases go first, each
-            // forgotten as soon as it is gone, so a failure removing the
-            // registered name never leaves a stale alias.
-            for alias in registration.alias.iter().chain(registration.retired()) {
-                client::delete_agent(base, key, &alias.name).await?;
-                // A same-name new ID written while DELETE awaited remains
-                // current evidence for the final local replacement fence.
-                self.forget_removed_alias(registration, &alias.name, &alias.agent_id);
+        archived: bool,
+    ) -> Result<(), RemovalFailure> {
+        self.remove_resources(remaining, key, archived).await?;
+        let aliases: Vec<_> = remaining
+            .alias
+            .iter()
+            .chain(remaining.retired())
+            .cloned()
+            .collect();
+        for alias in aliases {
+            self.remove_one_checked(
+                remaining,
+                key,
+                format!(
+                    "/v1/agents/{}",
+                    crate::relay::sdk_gaps::segment(&alias.name)
+                ),
+                archived,
+            )
+            .await?;
+            self.forget_removed_alias(remaining, &alias.name, &alias.agent_id);
+            // Advance only our own successful exact-role removal. The next
+            // fresh decision must see this expected remaining snapshot, so
+            // a failed local save or independent add/remap cannot be hidden.
+            if remaining
+                .alias
+                .as_ref()
+                .is_some_and(|a| a.name == alias.name && a.agent_id == alias.agent_id)
+            {
+                remaining.alias = None;
             }
-            client::delete_agent(base, key, name).await
+            if let Some(retired) = remaining.retired_aliases.as_mut() {
+                retired
+                    .retain(|r| r.alias.name != alias.name || r.alias.agent_id != alias.agent_id);
+                if retired.is_empty() {
+                    remaining.retired_aliases = None;
+                }
+            }
         }
-        .await;
-        self.observe_relaycast_write_result(&self.relaycast_scope(base, key), &removed);
-        removed
+        self.remove_one_checked(
+            remaining,
+            key,
+            format!("/v1/agents/{}", crate::relay::sdk_gaps::segment(name)),
+            archived,
+        )
+        .await
     }
 
     /// Unsubscribes every integration `registration` holds before its
@@ -782,4 +919,78 @@ mod cr19_removal_identity_tests {
             &rotated, &expected
         ));
     }
+}
+
+// Pinned SDKa7433eb retries DELETE internally without a before-attempt hook.
+// Removal by mutable name needs a fresh local decision for each attempt, so
+// this private gap makes exactly one guarded transport request. It changes no
+// upstream route, conditional header, node scope or TLS/redirect policy.
+async fn delete_once(base: &str, key: &Secret, path: &str) -> relaycast::Result<()> {
+    use serde_json::Value;
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    crate::relay::request_log::observe("DELETE", &url, Value::Null, key.expose(), async {
+        let options = relaycast::ClientOptions::new(key.expose())
+            .with_base_url(base)
+            .with_origin("relay-desktop", crate::VERSION);
+        let transport = crate::relay::sdk_http::guarded_transport(&options)?;
+        let mut response = transport
+            .delete(&url)
+            .bearer_auth(key.expose())
+            .header("X-Relaycast-Origin-Client", "relay-desktop")
+            .header("X-Relaycast-Origin-Version", crate::VERSION)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if status == 204 || status == 404 {
+            return Ok(());
+        }
+        let retry_after_ms = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.checked_mul(1000));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > 65536 {
+                return Err(relaycast::RelayError::InvalidResponse(
+                    "Deletion response exceeds bounded envelope".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let data: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            relaycast::RelayError::api(
+                "invalid_response_body",
+                "Deletion endpoint returned an unreadable response",
+                status,
+            )
+        })?;
+        if (200..300).contains(&status) && data.get("ok") == Some(&Value::Bool(true)) {
+            // Match pinned SDK delete::<()>: a present null is the unit
+            // confirmation; absent or non-unit data is not deletion evidence.
+            if data.get("data") != Some(&Value::Null) {
+                return Err(relaycast::RelayError::InvalidResponse(
+                    "Deletion response requires an explicit null data field".into(),
+                ));
+            }
+            return Ok(());
+        }
+        Err(relaycast::RelayError::Api {
+            code: data["error"]["code"]
+                .as_str()
+                .unwrap_or("delete_refused")
+                .to_string(),
+            message: data["error"]["message"]
+                .as_str()
+                .unwrap_or("Deletion was not confirmed")
+                .to_string(),
+            status,
+            request_id: None,
+            attempts: 1,
+            retry_after_ms,
+            details: None,
+        })
+    })
+    .await
 }

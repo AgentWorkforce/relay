@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
 async fn present_corrupt_sender_state_never_becomes_an_unsigned_socket_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "present_corrupt_sender_state_never_becomes_an_unsigned_socket_send"
+    )) {
+        return;
+    }
     for damage in ["dangling-link", "directory", "malformed"] {
         let (h, _model, private, seen, agent, _fake) = gate_over_https().await;
         let path = private
@@ -74,6 +81,13 @@ async fn present_corrupt_sender_state_never_becomes_an_unsigned_socket_send() {
 
 #[tokio::test]
 async fn a_binding_401_cannot_downgrade_this_protected_send_after_operator_opt_out() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_binding_401_cannot_downgrade_this_protected_send_after_operator_opt_out"
+    )) {
+        return;
+    }
     struct DefiniteRefusal;
     impl super::super::EnrollmentTransport for DefiniteRefusal {
         fn challenge(
@@ -204,6 +218,13 @@ async fn a_binding_401_cannot_downgrade_this_protected_send_after_operator_opt_o
 
 #[tokio::test]
 async fn each_renewed_attempt_uses_its_own_verified_route_in_the_final_callback() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "each_renewed_attempt_uses_its_own_verified_route_in_the_final_callback"
+    )) {
+        return;
+    }
     for phase in ["binding401", "send401"] {
         for restore_old in [false, true] {
             let (h, model, _private, seen, agent, _fake) = gate_over_https().await;
@@ -317,6 +338,13 @@ async fn each_renewed_attempt_uses_its_own_verified_route_in_the_final_callback(
 
 #[tokio::test]
 async fn a_final_callback_route_refusal_stays_outcome_only_through_401_and_restore() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_final_callback_route_refusal_stays_outcome_only_through_401_and_restore"
+    )) {
+        return;
+    }
     let (h, model, _private, seen, agent, _fake) = gate_over_https().await;
     let parent = "4821";
     let key = "callback-recovery-latch";
@@ -364,6 +392,44 @@ async fn a_final_callback_route_refusal_stays_outcome_only_through_401_and_resto
         "no same-request reupgrade after callback route loss"
     );
     assert_eq!(model.state.lock().unwrap().registers, 1);
+    {
+        let renewed = format!("Bearer {}", gate_token_of(&h));
+        let calls = seen.lock().unwrap();
+        let registration = calls
+            .iter()
+            .rposition(|r| r.method == "POST" && r.path == "/v1/register")
+            .expect("actual renewal registration");
+        let original_lookup = calls[..registration]
+            .iter()
+            .find(|r| {
+                r.path == "/v1/agent/sender-incarnation/outcome"
+                    && serde_json::from_slice::<Value>(&r.body)
+                        .ok()
+                        .is_some_and(|b| b["request_key"] == key)
+            })
+            .expect("original lookup before renewal");
+        let recovered = calls[registration + 1..]
+            .iter()
+            .find(|r| {
+                r.method == "POST"
+                    && r.path == "/v1/agent/sender-incarnation/outcome"
+                    && serde_json::from_slice::<Value>(&r.body)
+                        .ok()
+                        .is_some_and(|b| b["request_key"] == key)
+            })
+            .expect("renewed bearer must query the exact original after registration");
+        assert!(
+            recovered.header("Authorization") == Some(renewed.as_str()),
+            "outcome uses current renewed bearer"
+        );
+        assert!(
+            recovered.body == original_lookup.body,
+            "renewal preserves exact original lookup body"
+        );
+        let lookup: Value = serde_json::from_slice(&recovered.body).unwrap();
+        assert_eq!(lookup.as_object().unwrap().len(), 3);
+        assert_eq!(lookup["original_proof_sha256"].as_str().unwrap().len(), 64);
+    }
     let queries = requests(&seen, "/v1/dm/conversations", None);
     assert_eq!(
         queries.len(),
@@ -382,6 +448,13 @@ async fn a_final_callback_route_refusal_stays_outcome_only_through_401_and_resto
 
 #[tokio::test]
 async fn only_explicit_policy_off_retires_a_known_unsent_attempt_without_credentials() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "only_explicit_policy_off_retires_a_known_unsent_attempt_without_credentials"
+    )) {
+        return;
+    }
     use crate::relay::store::AutomaticReplyAttempt;
     for (policy_off, may_have_sent) in [(false, false), (true, false), (true, true)] {
         let (h, _model, _private, seen, agent, _fake) =
@@ -452,6 +525,13 @@ async fn only_explicit_policy_off_retires_a_known_unsent_attempt_without_credent
 
 #[tokio::test]
 async fn a_reply_pass_adopts_another_handles_unsent_witness_before_selecting_rows() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_reply_pass_adopts_another_handles_unsent_witness_before_selecting_rows"
+    )) {
+        return;
+    }
     use crate::relay::store::AutomaticReplyAttempt;
     use support::op_sender_tls as tls;
     let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -524,6 +604,13 @@ async fn a_reply_pass_adopts_another_handles_unsent_witness_before_selecting_row
 
 #[tokio::test]
 async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_automatic_work() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "terminal_cleanup_recovers_without_reopening_or_replaying_finished_automatic_work"
+    )) {
+        return;
+    }
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     use crate::relay::store::ReplyClaim;
     use support::op_sender_tls as tls;
@@ -652,6 +739,13 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
 
 #[tokio::test]
 async fn ordinary_unanswered_rows_do_not_each_reload_the_whole_store() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "ordinary_unanswered_rows_do_not_each_reload_the_whole_store"
+    )) {
+        return;
+    }
     let (h, _, _, _, agent, _fake) = gate_over_https_with_reply_driver(true).await;
     h.core.sync_push(Vec::new()).await;
     h.core
@@ -684,6 +778,13 @@ async fn ordinary_unanswered_rows_do_not_each_reload_the_whole_store() {
 
 #[tokio::test]
 async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservation() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservation"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     use crate::relay::store::AutomaticReplyAttempt;
     let (h, _model, private, seen, agent, _fake) = gate_over_https_with_reply_driver(true).await;
@@ -782,4 +883,141 @@ async fn a_frozen_plain_dm_answer_is_not_blocked_by_a_newer_automatic_reservatio
         .flatten()
         .any(|c| c.message_id == "4826")));
     h.stop().await;
+}
+
+#[tokio::test]
+async fn frozen_none_checks_new_automatic_reservations_without_claiming_new_answers() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "frozen_none_checks_new_automatic_reservations_without_claiming_new_answers"
+    )) {
+        return;
+    }
+    use crate::relay::store::{AutomaticReplyAttempt, StoreHandle};
+    for phase in ["none", "unsent", "possible"] {
+        let (h, model, private, seen, agent, _fake) = gate_over_https_with_reply_driver(true).await;
+        let _automatic_owner = h.core.automatic_owner_lock(&agent).unwrap();
+        let key = "none-reservation-fence";
+        let body = json!({"to":"alice", "text":"frozen without an answer"});
+        // Public real preparation creates Pending under its actor lock, but
+        // dropping this operation does not dispatch. A fresh Gate binding is
+        // earlier than first journaling, so do not pretend its callback can
+        // witness a journal that the fresh-key path has not created yet.
+        let (url, bearer) = h.core.store.read(|s| {
+            let (registration, token) = s.credential_named("codex-api").unwrap();
+            (registration.base_url, token)
+        });
+        let admission = super::super::hook::admit(&private, &agent, Some(key)).unwrap();
+        let pending = super::super::hook::prepare(
+            admission,
+            &url,
+            bearer.expose(),
+            &super::super::hook::Target::Name("alice"),
+            "frozen without an answer",
+            key,
+            true,
+        )
+        .unwrap();
+        drop(pending);
+        assert!(
+            requests(&seen, "/v1/dm", Some(key)).is_empty(),
+            "public prepare did not dispatch"
+        );
+        swap_in_unbound_token(&h, &model, "rg_none_reservation_fixture");
+        let other = StoreHandle::open(h.core.store.path(), "test");
+        let actor = agent.clone();
+        let journal = private.join("op-sender-outbox");
+        let hit = Arc::new(AtomicBool::new(false));
+        let observed = hit.clone();
+        let reserved: Arc<Mutex<Option<AutomaticReplyAttempt>>> = Arc::default();
+        let expected = reserved.clone();
+        model.state.lock().unwrap().on_next_binding = Some(Box::new(move || {
+            // The real preparation preceded this actual binding HTTP callback.
+            let entries: Vec<Value> = std::fs::read_dir(&journal)
+                .unwrap()
+                .map(|entry| {
+                    serde_json::from_slice::<Value>(&std::fs::read(entry.unwrap().path()).unwrap())
+                        .unwrap()
+                })
+                .filter(|entry| entry["intent"]["request_key"] == key)
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["status"], "pending");
+            assert!(
+                entries[0]["answer"]["target"].is_null(),
+                "actual journal froze no answer target"
+            );
+            other
+                .update_current(|s| {
+                    assert!(s.replies.iter().flatten().all(|r| r.agent_id != actor));
+                    if phase != "none" {
+                        let owner = s
+                            .registrations
+                            .iter_mut()
+                            .find(|r| r.agent_id == actor)
+                            .unwrap();
+                        owner.reply_with_final_answer = Some(true);
+                        let mut row =
+                            crate::relay::spawn::report_back::owed(&actor, "4842", "alice");
+                        row.claimed = Some(true);
+                        let attempt = AutomaticReplyAttempt {
+                            agent_id: actor.clone(),
+                            sender_agent_id: actor.clone(),
+                            message_id: "4842".into(),
+                            nonce: "appeared-during-binding".into(),
+                            invocation_id: None,
+                            base_url: owner.base_url.clone(),
+                            target: owner.target.clone(),
+                            destination: row.destination.clone(),
+                            text: "owned automatic answer".into(),
+                            request_key: format!("desktop-reply-{actor}-4842"),
+                            may_have_sent: phase == "possible",
+                        };
+                        s.replies = Some(vec![row]);
+                        s.automatic_reply_attempts = Some(vec![attempt.clone()]);
+                        *expected.lock().unwrap() = Some(attempt);
+                    }
+                })
+                .unwrap();
+            observed.store(true, Ordering::SeqCst);
+        }));
+        let result = socket_send(&h, body, key).await;
+        assert!(
+            hit.load(Ordering::SeqCst),
+            "actual binding callback must see frozen None before row arrival"
+        );
+        assert!(model.state.lock().unwrap().on_next_binding.is_none());
+        if phase == "none" {
+            result.unwrap();
+            assert_eq!(
+                requests(&seen, "/v1/dm", Some(key)).len(),
+                1,
+                "unchanged no-reservation positive"
+            );
+        } else {
+            assert_eq!(
+                code(result),
+                (504, "send_in_doubt".into()),
+                "an already journaled operation retains uncertainty on final reservation refusal"
+            );
+            assert!(
+                requests(&seen, "/v1/dm", Some(key)).is_empty(),
+                "no protected POST competes with the appeared automatic owner"
+            );
+            let reopened = StoreHandle::open(h.core.store.path(), "test");
+            reopened.read(|s| {
+                assert_eq!(
+                    s.automatic_reply_attempts.as_ref().unwrap(),
+                    &vec![reserved.lock().unwrap().clone().unwrap()]
+                );
+                assert_eq!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
+                assert!(
+                    s.reply_claims.is_none(),
+                    "frozen None must not claim the new answer"
+                );
+            });
+        }
+        h.stop().await;
+    }
 }

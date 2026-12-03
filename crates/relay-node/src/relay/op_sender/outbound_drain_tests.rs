@@ -443,6 +443,10 @@ async fn actual_orphaned_writer(panic_after_accept: bool) {
         "actual /send deadline answered while its blocking POST remained held"
     );
     assert_eq!(answer["ok"], false);
+    assert_eq!(
+        answer["error"]["code"], "send_in_doubt",
+        "backend was reached; neither writer cell may claim definite non-send"
+    );
     if panic_after_accept {
         assert!(
             matches!(exit, Ok(Ok(Ok(Err(_))))),

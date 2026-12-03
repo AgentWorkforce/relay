@@ -20,6 +20,7 @@ use crate::relay::protocol::{
 };
 use crate::relay::transport::{CoreListener, CoreStream};
 use crate::relay::{local_methods, methods};
+use futures_util::FutureExt;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 mod closed;
 mod frames;
+#[cfg(test)]
+mod task_probe;
 
 use closed::Closed;
 use frames::{Frame, Frames, HungUp};
@@ -113,10 +116,34 @@ async fn connection(
 ) {
     let (read, mut write) = stream.into_split();
     let (lines, mut outgoing) = mpsc::channel::<String>(OUTGOING_LINES);
+    #[cfg(test)]
+    let writer_probe = task_probe::running(&core.store.path(), "writer");
     let writer = tokio::spawn(async move {
+        #[cfg(test)]
+        let writer_probe = writer_probe;
         while let Some(mut line) = outgoing.recv().await {
             line.push('\n');
-            if write.write_all(line.as_bytes()).await.is_err() {
+            let written = {
+                let writing = write.write_all(line.as_bytes());
+                tokio::pin!(writing);
+                #[cfg(test)]
+                {
+                    match futures_util::poll!(&mut writing) {
+                        std::task::Poll::Ready(result) => result,
+                        std::task::Poll::Pending => {
+                            writer_probe.blocked();
+                            writing.await
+                        }
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    writing.await
+                }
+            };
+            #[cfg(test)]
+            writer_probe.ready();
+            if written.is_err() {
                 break;
             }
         }
@@ -133,125 +160,153 @@ async fn connection(
     // reply can be missed; the topic set filters what is forwarded.
     let events = core.hub().subscribe();
     let (greeted_tx, greeted_rx) = watch::channel(false);
-    let forwarder = tokio::spawn(forward_events(
-        core.clone(),
-        events,
-        session.topics.clone(),
-        greeted_rx,
-        lines.clone(),
-    ));
+    #[cfg(test)]
+    let forwarder_probe = task_probe::running(&core.store.path(), "forwarder");
+    let forwarded_core = core.clone();
+    let forwarded_topics = session.topics.clone();
+    let forwarded_lines = lines.clone();
+    let forwarder = tokio::spawn(async move {
+        #[cfg(test)]
+        let _forwarder_probe = forwarder_probe;
+        forward_events(
+            forwarded_core,
+            events,
+            forwarded_topics,
+            greeted_rx,
+            forwarded_lines,
+        )
+        .await;
+    });
 
     let mut frames = Frames::new(read, MAX_FRAME_BYTES);
     let mut closed = Closed::new(core.clone(), context);
     let mut session = session;
-    loop {
-        let frame = tokio::select! {
-            frame = frames.next() => frame,
-            _ = stop.wait_for(|stop| *stop) => break,
-            // The writer ends only when a write failed: the client is gone.
-            () = lines.closed() => break,
-        };
-        let line = match frame {
-            Frame::Line(line) => line,
-            Frame::End => break,
-            Frame::TooLarge => {
-                let _ = lines.try_send(too_large());
-                break;
-            }
-        };
-        // Requests stay one at a time: lines that arrive meanwhile are only
-        // read ahead, to see the connection end while the call is in flight.
-        let (response, ending) = {
-            let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
-            let ending = tokio::select! {
-                biased;
-                response = &mut handling => Ok(response),
-                reason = frames.hung_up() => Err(Ending::Read(reason)),
-                () = lines.closed() => Err(Ending::Gone),
-                _ = stop.wait_for(|stop| *stop) => Err(Ending::Stopping),
+    // Keep both I/O task owners outside the admitted-handler unwind scope.
+    // A failed handler must not detach a writer that still holds its socket.
+    let outcome = std::panic::AssertUnwindSafe(async {
+        loop {
+            let frame = tokio::select! {
+                frame = frames.next() => frame,
+                _ = stop.wait_for(|stop| *stop) => break,
+                // The writer ends only when a write failed: the client is gone.
+                () = lines.closed() => break,
             };
-            match ending {
-                Ok(response) => (response, None),
-                Err(ending) => {
-                    // Extensions hear now rather than when the call returns
-                    // (a long poll waits up to its timeout), and may use
-                    // that to wake it. The call is never cancelled, so an
-                    // effect it admitted is still recorded.
-                    closed.fire();
-                    (handling.await, Some(ending))
+            let line = match frame {
+                Frame::Line(line) => line,
+                Frame::End => break,
+                Frame::TooLarge => {
+                    let _ = lines.try_send(too_large());
+                    break;
                 }
-            }
-        };
-        if session.greeted {
-            let _ = greeted_tx.send(true);
-        }
-        if ending.is_some() {
-            session.closed = true;
-        }
-        // With the writer gone the answer has nowhere to go. A read EOF is
-        // not that: a client may close only its sending side and still read.
-        if matches!(ending, Some(Ending::Gone)) || lines.is_closed() {
-            break;
-        }
-        if !answer_line(&lines, &mut stop, response).await {
-            break;
-        }
-        let Some(ending) = ending else {
-            continue;
-        };
-        // The connection ends: what was read ahead is still answered, in
-        // order, while the client can read; extension methods among it fail
-        // without running, as their extension was told the connection closed.
-        while let Some(line) = frames.take_queued() {
-            let response = {
+            };
+            // Requests stay one at a time: lines that arrive meanwhile are only
+            // read ahead, to see the connection end while the call is in flight.
+            let (response, ending) = {
                 let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
-                tokio::select! {
+                let ending = tokio::select! {
                     biased;
-                    response = &mut handling => Some(response),
-                    () = lines.closed() => {
-                        let _ = handling.await;
-                        None
+                    response = &mut handling => Ok(response),
+                    reason = frames.hung_up() => Err(Ending::Read(reason)),
+                    () = lines.closed() => Err(Ending::Gone),
+                    _ = stop.wait_for(|stop| *stop) => Err(Ending::Stopping),
+                };
+                match ending {
+                    Ok(response) => (response, None),
+                    Err(ending) => {
+                        // Extensions hear now rather than when the call returns
+                        // (a long poll waits up to its timeout), and may use
+                        // that to wake it. The call is never cancelled, so an
+                        // effect it admitted is still recorded.
+                        closed.fire();
+                        (handling.await, Some(ending))
                     }
                 }
             };
-            let Some(response) = response else {
+            if session.greeted {
+                let _ = greeted_tx.send(true);
+            }
+            if ending.is_some() {
+                session.closed = true;
+            }
+            // With the writer gone the answer has nowhere to go. A read EOF is
+            // not that: a client may close only its sending side and still read.
+            if matches!(ending, Some(Ending::Gone)) || lines.is_closed() {
                 break;
-            };
+            }
             if !answer_line(&lines, &mut stop, response).await {
                 break;
             }
+            let Some(ending) = ending else {
+                continue;
+            };
+            // The connection ends: what was read ahead is still answered, in
+            // order, while the client can read; extension methods among it fail
+            // without running, as their extension was told the connection closed.
+            while let Some(line) = frames.take_queued() {
+                let response = {
+                    let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
+                    tokio::select! {
+                        biased;
+                        response = &mut handling => Some(response),
+                        () = lines.closed() => {
+                            let _ = handling.await;
+                            None
+                        }
+                    }
+                };
+                let Some(response) = response else {
+                    break;
+                };
+                if !answer_line(&lines, &mut stop, response).await {
+                    break;
+                }
+            }
+            let error = match ending {
+                Ending::Read(HungUp::Overflow) => Some(Response::err(
+                    Value::Null,
+                    RpcError::new(
+                        ErrorKind::InvalidRequest,
+                        "Too many requests were sent before the previous one was answered.",
+                    ),
+                )),
+                Ending::Read(HungUp::TooLarge) => Some(Response::err(
+                    Value::Null,
+                    RpcError::new(ErrorKind::InvalidRequest, TOO_LARGE),
+                )),
+                Ending::Read(HungUp::Eof) | Ending::Stopping | Ending::Gone => None,
+            };
+            let _ = answer_line(&lines, &mut stop, error).await;
+            break;
         }
-        let error = match ending {
-            Ending::Read(HungUp::Overflow) => Some(Response::err(
-                Value::Null,
-                RpcError::new(
-                    ErrorKind::InvalidRequest,
-                    "Too many requests were sent before the previous one was answered.",
-                ),
-            )),
-            Ending::Read(HungUp::TooLarge) => Some(Response::err(
-                Value::Null,
-                RpcError::new(ErrorKind::InvalidRequest, TOO_LARGE),
-            )),
-            Ending::Read(HungUp::Eof) | Ending::Stopping | Ending::Gone => None,
-        };
-        let _ = answer_line(&lines, &mut stop, error).await;
-        break;
-    }
+    })
+    .catch_unwind()
+    .await;
+    // Hooks may also panic. Their once-only guard is retained, and neither
+    // panic may bypass actual I/O task settlement.
+    let closing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
+    let failed = outcome.is_err() || closing.is_err();
     let stopping = *stop.borrow();
-    // After shutdown, the forwarder delivers the shutdown event and ends; a
-    // client that is not reading gets no longer than the flush allows.
+    // On normal shutdown allow the existing bounded event flush. On failure
+    // there is no handler left to service; abort AND JOIN the forwarder.
     let mut forwarder = forwarder;
-    if !stopping
+    if failed
+        || !stopping
         || tokio::time::timeout(CLOSE_FLUSH, &mut forwarder)
             .await
             .is_err()
     {
         forwarder.abort();
+        let _ = forwarder.await;
     }
     drop(lines);
     finish_writer(writer, CLOSE_FLUSH).await;
-    closed.fire();
+    // Preserve the original child JoinError/daemon failure after cleanup.
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+    if let Err(payload) = closing {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 /// What ended a connection while one of its calls was in flight.

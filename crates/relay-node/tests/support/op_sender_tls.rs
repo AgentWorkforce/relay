@@ -62,7 +62,22 @@ const MAX_REQUEST_HEADERS: usize = 16 * 1024;
 
 // A single accepted connection has one wall-clock budget, including TLS and
 // dribbling headers/body. Short kernel waits let guard drop interrupt it.
+#[derive(Clone)]
+enum FixtureClock {
+    Wall,
+    Controlled(Arc<Mutex<Instant>>),
+}
+impl FixtureClock {
+    fn now(&self) -> Instant {
+        match self {
+            Self::Wall => Instant::now(),
+            Self::Controlled(now) => *now.lock().unwrap(),
+        }
+    }
+}
 struct FixtureIo {
+    clock: FixtureClock,
+    progress: Arc<std::sync::atomic::AtomicUsize>,
     tcp: std::net::TcpStream,
     stop: Arc<AtomicBool>,
     deadline: Instant,
@@ -72,7 +87,7 @@ impl FixtureIo {
     fn check(&self) -> std::io::Result<()> {
         let kind = if self.stop.load(Ordering::SeqCst) {
             Some(std::io::ErrorKind::ConnectionAborted)
-        } else if Instant::now() >= self.deadline {
+        } else if self.clock.now() >= self.deadline {
             Some(std::io::ErrorKind::TimedOut)
         } else {
             None
@@ -90,6 +105,7 @@ impl std::io::Read for FixtureIo {
             self.check()?;
             match self.tcp.read(bytes) {
                 Ok(n) => {
+                    self.progress.fetch_add(n, Ordering::SeqCst);
                     self.check()?;
                     return Ok(n);
                 }
@@ -242,6 +258,7 @@ pub struct Fake {
     pub seen: Arc<Mutex<Vec<Seen>>>,
     stop: Arc<AtomicBool>,
     request_progress: Arc<std::sync::atomic::AtomicUsize>,
+    transport_progress: Arc<std::sync::atomic::AtomicUsize>,
     io_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     _trust: Option<test_tls::Registration>,
@@ -289,6 +306,23 @@ fn start_configured(
     retry_after: Option<u64>,
     request_budget: Duration,
 ) -> Fake {
+    start_configured_clock(
+        identity,
+        trusted,
+        responder,
+        retry_after,
+        request_budget,
+        FixtureClock::Wall,
+    )
+}
+fn start_configured_clock(
+    identity: &Identity,
+    trusted: Option<&[u8]>,
+    responder: Responder,
+    retry_after: Option<u64>,
+    request_budget: Duration,
+    clock: FixtureClock,
+) -> Fake {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -310,6 +344,8 @@ fn start_configured(
     let seen = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport_progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport_observed = transport_progress.clone();
     let io_error = Arc::new(Mutex::new(None));
     let (log, stopping, request_progress, error) = (
         seen.clone(),
@@ -328,9 +364,11 @@ fn start_configured(
             tcp.set_write_timeout(Some(Duration::from_millis(25)))
                 .unwrap();
             let io = FixtureIo {
+                clock: clock.clone(),
+                progress: transport_observed.clone(),
                 tcp,
                 stop: stopping.clone(),
-                deadline: Instant::now() + request_budget,
+                deadline: clock.now() + request_budget,
                 error: error.clone(),
             };
             let Ok(conn) = rustls::ServerConnection::new(config.clone()) else {
@@ -348,7 +386,7 @@ fn start_configured(
             if let Some((status, json)) = responder(&request) {
                 // A complete request may deliberately hold its response while a
                 // test observes admission. Only actual response I/O is bounded.
-                tls.sock.deadline = Instant::now() + Duration::from_secs(5);
+                tls.sock.deadline = tls.sock.clock.now() + Duration::from_secs(5);
                 let retry = if status == 503 {
                     retry_after
                         .map(|s| format!("Retry-After: {s}\r\n"))
@@ -372,6 +410,7 @@ fn start_configured(
         seen,
         stop,
         request_progress: progress,
+        transport_progress,
         io_error,
         thread: Some(thread),
         _trust: trust,
@@ -731,6 +770,10 @@ impl GateModel {
                 }
                 let renew = body["operation"] == "renew";
                 let public_key = body["runtime_public_key"].as_str().map(str::to_string);
+                if body["operation"] == "enroll" && public_key.as_deref().is_none_or(str::is_empty)
+                {
+                    return fail(400, "sender_enrollment_invalid");
+                }
                 if renew
                     && (g.epoch.is_none()
                         || g.runtime_key.is_none()
@@ -1054,31 +1097,33 @@ mod contract_tests {
     }
     #[test]
     fn fixture_total_request_deadline_expires_while_header_bytes_keep_arriving() {
-        // A byte arrives every20ms, below the25ms kernel wait, but cannot renew
-        // the accepted connection's absolute budget.
-        let fake = start_configured(
+        let epoch = Instant::now();
+        let controlled = Arc::new(Mutex::new(epoch));
+        let fake = start_configured_clock(
             &A,
             Some(A.ca),
             Box::new(|_| panic!("partial request admitted")),
             None,
             Duration::from_millis(400),
+            FixtureClock::Controlled(controlled.clone()),
         );
         let mut client = tls_client(&fake.url);
         client.write_all(b"GET / HTTP/1.1\r\nX-Dribble: ").unwrap();
         client.flush().unwrap();
         wait_until(|| fake.request_progress.load(Ordering::SeqCst) > 0);
-        let started = Instant::now();
-        let mut writes = 0;
-        while fake.io_error.lock().unwrap().is_none() && started.elapsed() < Duration::from_secs(2)
-        {
-            if client.write_all(b"x").and_then(|_| client.flush()).is_err() {
-                break;
-            }
-            writes += 1;
-            std::thread::sleep(Duration::from_millis(20));
+        for milliseconds in [100, 200, 390] {
+            *controlled.lock().unwrap() = epoch + Duration::from_millis(milliseconds);
+            let before = fake.transport_progress.load(Ordering::SeqCst);
+            client.write_all(b"x").unwrap();
+            client.flush().unwrap();
+            // Actual server transport read, not a successful client write.
+            wait_until(|| fake.transport_progress.load(Ordering::SeqCst) > before);
+            assert_eq!(*fake.io_error.lock().unwrap(), None);
         }
+        // Only11ms since the witnessed final read, but401ms since acceptance.
+        // An idle/restarted400ms budget cannot expire; the absolute one must.
+        *controlled.lock().unwrap() = epoch + Duration::from_millis(401);
         wait_until(|| fake.io_error.lock().unwrap().is_some());
-        assert!(writes >= 2, "no dribbling bytes exercised");
         assert_eq!(
             *fake.io_error.lock().unwrap(),
             Some(std::io::ErrorKind::TimedOut)
@@ -1140,6 +1185,59 @@ mod contract_tests {
             );
         }
         (model, pair)
+    }
+
+    #[test]
+    fn incomplete_enrollment_preserves_binding_and_signed_sends() {
+        let (model, pair) = gate_with_signing_key();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit = hits.clone();
+        model.state.lock().unwrap().on_next_binding = Some(Box::new(move || {
+            hit.fetch_add(1, Ordering::SeqCst);
+        }));
+        let original = {
+            let g = model.state.lock().unwrap();
+            (g.bindings.clone(), g.epoch.clone(), g.runtime_key.clone())
+        };
+        for key in [None, Some("")] {
+            let mut body =
+                serde_json::json!({"operation":"enroll", "approved_enrollment_ref":"test-ref"});
+            if let Some(key) = key {
+                body["runtime_public_key"] = key.into();
+            }
+            assert_eq!(
+                model
+                    .answer(&request(
+                        "POST",
+                        "/v1/agent/sender-incarnation/enroll",
+                        body
+                    ))
+                    .unwrap()
+                    .0,
+                400
+            );
+            let g = model.state.lock().unwrap();
+            assert_eq!(
+                (g.bindings.clone(), g.epoch.clone(), g.runtime_key.clone()),
+                original
+            );
+            assert!(g.on_next_binding.is_some());
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
+        let (signed, _) = signed_gate_request(
+            &pair,
+            "after-incomplete-enroll",
+            "si_fixture",
+            "still bound",
+        );
+        assert_eq!(model.answer(&signed).unwrap().0, 201);
+        let key = original.2.as_ref().unwrap();
+        for operation in ["enroll", "renew"] {
+            assert_eq!(model.answer(&request("POST", "/v1/agent/sender-incarnation/enroll", serde_json::json!({
+                "operation":operation, "expected_current_id":"si_fixture", "runtime_public_key":key, "approved_enrollment_ref":"test-ref"
+            }))).unwrap().0, 200);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

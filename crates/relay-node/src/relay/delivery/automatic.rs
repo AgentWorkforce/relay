@@ -481,20 +481,25 @@ impl Core {
     /// A requester lookup permanently rejected this captured reply. The caller
     /// owns the automatic owner OS guard and froze `observed` before that await.
     /// Cancel only exact current known-unsent work; this grants no replay right.
+    /// Returns whether the captured tuple or its exact current successor was
+    /// observed with a possible-dispatch witness, for truthful guidance only.
     pub(crate) fn cancel_requester_reply(
         &self,
         reply: &Reply,
         registration: &Registration,
         observed: Option<&AutomaticReplyAttempt>,
-    ) {
+    ) -> bool {
         if observed.is_some_and(|a| {
-            a.may_have_sent
-                || a.agent_id != reply.agent_id
+            a.agent_id != reply.agent_id
                 || a.message_id != reply.message_id
                 || a.destination != reply.destination
         }) {
-            return;
+            return false;
         }
+        if observed.is_some_and(|a| a.may_have_sent) {
+            return true;
+        }
+        let mut possible_dispatch = false;
         let mut decided = false;
         let changed = self.store.update_current(|s| {
             let Some((mut effective, _)) =
@@ -518,6 +523,11 @@ impl Core {
                 .iter()
                 .flatten()
                 .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id);
+            possible_dispatch = current.zip(observed).is_some_and(|(current, prior)| {
+                let mut possible = prior.clone();
+                possible.may_have_sent = true;
+                current == &possible
+            });
             if current != observed
                 || current.is_some_and(|a| a.may_have_sent)
                 || (observed.is_none() && reply.claimed == Some(true))
@@ -565,6 +575,7 @@ impl Core {
                 self.cleanup_automatic_release(reply);
             }
         }
+        possible_dispatch
     }
 
     /// Called only after actual HTTP, under the owner/Gate guards. A definite
@@ -1125,7 +1136,10 @@ mod tests {
             if phase.starts_with("settle-failure") {
                 super::super::claim_save_failures::arm_settle(&path, true);
             }
-            core.cancel_requester_reply(&reply, &registration, Some(&observed));
+            let possible_dispatch =
+                core.cancel_requester_reply(&reply, &registration, Some(&observed));
+            assert_eq!(possible_dispatch, matches!(phase, "true-observed" | "true-after-capture"),
+                "only the exact observed possible-dispatch tuple warrants uncertainty guidance: {phase}");
             if phase.starts_with("save-failure") {
                 core.store.fail_writes(false);
             }
@@ -1304,6 +1318,15 @@ mod tests {
             "row",
             "unreadable",
             "missing",
+            "policy",
+            "integration",
+            "origin",
+            "target",
+            "invocation",
+            "launch-current",
+            "launch-missing",
+            "launch-other-only",
+            "launch-new-sender",
         ] {
             let home = tempfile::tempdir().unwrap();
             let config = crate::relay::daemon::Config {
@@ -1319,17 +1342,46 @@ mod tests {
                 delivery_timing: Default::default(),
             };
             let (core, _signals) = Core::new(config);
-            let owner: Registration = serde_json::from_value(serde_json::json!({
+            let mut owner: Registration = serde_json::from_value(serde_json::json!({
                 "name":"worker","agentID":"owner","baseURL":"https://fixture.invalid",
                 "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
                 "registeredAt":"2026-12-02T00:00:00Z","replyWithFinalAnswer":true
             }))
             .unwrap();
-            let reply = crate::relay::spawn::report_back::owed(&owner.agent_id, "42", "alice");
+            if phase.starts_with("launch-") {
+                owner.spawn = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "nodeID":"node", "nodeName":"desk", "invocationID":"launch-one",
+                        "harness":"codex", "gateLaunch":true
+                    }))
+                    .unwrap(),
+                );
+            }
+            let mut reply = crate::relay::spawn::report_back::owed(&owner.agent_id, "42", "alice");
+            if phase == "integration" {
+                reply.destination = crate::relay::store::Destination::thread("42");
+                reply.channel_id = Some("provider-channel".into());
+            }
             core.store
                 .update_current(|s| {
                     s.add(owner.clone(), Secret::new("at_fixture"));
                     s.replies = Some(vec![reply.clone()]);
+                    if phase.starts_with("launch-") {
+                        s.launch_gates.0.insert(
+                            "worker".into(),
+                            LaunchGate {
+                                invocation_id: "launch-one".into(),
+                                gate_url: "https://gate.example".into(),
+                                agent_id: "actual-launched-sender".into(),
+                                token: Secret::new("rg_launch_fixture"),
+                                gate: GateEnrolment {
+                                    recovery: None,
+                                    expires_at: "2099-01-01T00:00:00Z".into(),
+                                    renew_at: "2098-01-01T00:00:00Z".into(),
+                                },
+                            },
+                        );
+                    }
                 })
                 .unwrap();
             core.store.update_current(|_| ()).unwrap();
@@ -1346,6 +1398,7 @@ mod tests {
             let hit = Arc::new(AtomicUsize::new(0));
             let called = hit.clone();
             let expected = attempt.clone();
+            let local = core.clone();
             let _probe = admission_settlement_probe::once(
                 &path,
                 Box::new(move || {
@@ -1362,9 +1415,16 @@ mod tests {
                     match phase {
                         "unreadable" => std::fs::write(&effect_path, b"not json").unwrap(),
                         "missing" => std::fs::remove_file(&effect_path).unwrap(),
+                        "launch-missing" | "launch-other-only" => {
+                            let held = local.store.launch_gates(|g| g.0.remove("worker").unwrap());
+                            if phase == "launch-other-only" {
+                                other.launch_gates(|g| {g.0.insert("worker".into(), held);});
+                            }
+                        },
+                        "launch-new-sender" => {local.store.launch_gates(|g| g.0.get_mut("worker").unwrap().agent_id = "replacement-sender".into());},
                         _ => other
                             .update_current(|s| match phase {
-                                "current" => {}
+                                "current" | "launch-current" => {}
                                 "omitted" => s.automatic_reply_attempts = None,
                                 "false" => {
                                     s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent =
@@ -1387,6 +1447,13 @@ mod tests {
                                     }])
                                 }
                                 "row" => s.replies = None,
+                                "policy" => s.registrations[0].reply_with_final_answer = Some(false),
+                                "integration" => s.registrations[0].integration_channel_id = Some("provider-channel".into()),
+                                "origin" => s.registrations[0].base_url = "https://replacement.invalid".into(),
+                                "target" => s.registrations[0].target.id = "replacement-target".into(),
+                                "invocation" => s.registrations[0].spawn = Some(serde_json::from_value(serde_json::json!({
+                                    "nodeID":"node", "nodeName":"desk", "invocationID":"replacement", "harness":"codex"
+                                })).unwrap()),
                                 _ => unreachable!(),
                             })
                             .unwrap(),
@@ -1395,15 +1462,15 @@ mod tests {
             );
             assert_eq!(
                 core.admit_automatic_reply(&attempt, &registration),
-                phase == "current",
-                "{phase}: only the exact durable witness may authorize caller HTTP"
+                phase == "current" || phase == "launch-current",
+                "{phase}: only exact current policy/sender/channel and durable witness may authorize caller HTTP"
             );
             assert_eq!(
                 hit.load(Ordering::SeqCst),
                 1,
                 "{phase}: actual CAS-to-settle seam hit"
             );
-            if phase == "current" {
+            if phase == "current" || phase == "launch-current" {
                 let reopened = StoreHandle::open(path.clone(), "test");
                 reopened.read(|s| {
                     let mut possible = attempt.clone();

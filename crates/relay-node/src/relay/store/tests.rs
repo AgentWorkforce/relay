@@ -4125,7 +4125,20 @@ fn strict_store_settlement_flushes_without_truncating_persisted_attempts() {
     // Opening may perform a normal metadata migration. Compare the exact
     // settled input bytes around the flush itself, not around construction.
     let before = fs::read(&dir.path).unwrap();
+    #[cfg(unix)]
+    let original = fs::File::open(&dir.path).unwrap();
     handle.settle_durable().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = original.metadata().unwrap();
+        let current = fs::metadata(&dir.path).unwrap();
+        assert_eq!(
+            (current.dev(), current.ino()),
+            (held.dev(), held.ino()),
+            "strict settlement flushes the original inode rather than replacing identical JSON"
+        );
+    }
     assert_eq!(
         fs::read(&dir.path).unwrap(),
         before,
@@ -5843,5 +5856,51 @@ fn owed_scope_index_keeps_exact_parent_integration_exclusion_and_other_owners_se
                 _ => AutomaticAttemptScope::Current,
             }
         );
+    }
+}
+
+#[test]
+fn cr_current_protected_owner_vetoes_owed_work_without_a_claimed_bit() {
+    for claimed in [None, Some(false)] {
+        for claim_kind in ["none", "other-owner", "exact"] {
+            let mut owner = fresh("owed-owner");
+            owner.reply_with_final_answer = Some(true);
+            let mut s = Store::default();
+            s.add(owner.clone(), token("at_fixture"));
+            let mut row = crate::relay::spawn::report_back::owed(&owner.agent_id, "42", "alice");
+            row.claimed = claimed;
+            s.replies = Some(vec![row]);
+            if claim_kind != "none" {
+                s.reply_claims = Some(vec![ReplyClaim {
+                    agent_id: if claim_kind == "exact" {
+                        owner.agent_id.clone()
+                    } else {
+                        "unrelated-owner".into()
+                    },
+                    message_id: "42".into(),
+                    owner: "protected-operation".into(),
+                    journal_actor_id: Some(owner.agent_id.clone()),
+                }]);
+            }
+            // Actual deserialize: do not first normalize the redundant row bit.
+            let decoded: Store = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert_eq!(decoded.replies.as_ref().unwrap()[0].claimed, claimed);
+            assert_eq!(
+                decoded.owes_automatic_reply(&owner.agent_id),
+                claim_kind != "exact"
+            );
+            let dir = Dir::new();
+            dir.write(&decoded);
+            let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+            assert_eq!(
+                handle.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+                claim_kind != "exact"
+            );
+            handle.update_current(|_| ()).unwrap();
+            assert_eq!(
+                handle.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+                claim_kind != "exact"
+            );
+        }
     }
 }

@@ -572,62 +572,270 @@ pub(crate) mod tests {
 
     pub(crate) type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
 
-    /// A fake Engine speaking the real `{"ok", "data"}` / `{"ok": false,
-    /// "error": {"code", "message"}}` envelopes. `None` drops the connection
-    /// without answering (a lost response).
-    pub(crate) fn fake_engine(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
-                    continue;
-                }
-                let path = line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_string();
-                let mut headers = Vec::new();
-                loop {
-                    let mut h = String::new();
-                    reader.read_line(&mut h).unwrap();
-                    let h = h.trim_end();
-                    if h.is_empty() {
-                        break;
+    /// Owning log handle. Clones keep the listener alive; the last handle
+    /// stops and joins its worker, including an unfinished socket exchange.
+    #[derive(Clone)]
+    pub(crate) struct OwnedEngineSeen {
+        log: Arc<Mutex<Vec<Seen>>>,
+        server: Arc<OwnedEngineServer>,
+    }
+    impl std::ops::Deref for OwnedEngineSeen {
+        type Target = Arc<Mutex<Vec<Seen>>>;
+        fn deref(&self) -> &Self::Target {
+            &self.log
+        }
+    }
+    struct OwnedEngineServer {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    }
+    impl Drop for OwnedEngineServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                worker.thread().unpark();
+                let result = worker.join();
+                if !std::thread::panicking() {
+                    match result {
+                        Ok(result) => result.expect("owned fake Engine failed"),
+                        Err(panic) => std::panic::resume_unwind(panic),
                     }
-                    if let Some((n, v)) = h.split_once(':') {
-                        headers.push((n.trim().to_string(), v.trim().to_string()));
-                    }
-                }
-                let length = headers
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.parse().ok())
-                    .unwrap_or(0);
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let request = Seen {
-                    path,
-                    headers,
-                    body,
-                };
-                log.lock().unwrap().push(request.clone());
-                if let Some((status, json)) = responder(&request) {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-                        json.len()
-                    );
                 }
             }
+        }
+    }
+    struct EngineIo {
+        tcp: std::net::TcpStream,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        deadline: std::time::Instant,
+    }
+    impl EngineIo {
+        fn check(&self) -> std::io::Result<()> {
+            if self.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            if std::time::Instant::now() >= self.deadline {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        }
+    }
+    impl std::io::Read for EngineIo {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                self.check()?;
+                match self.tcp.read(bytes) {
+                    Ok(n) => {
+                        self.received
+                            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(n);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(5))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    impl std::io::Write for EngineIo {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            loop {
+                self.check()?;
+                match self.tcp.write(bytes) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(5))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.check()
+        }
+    }
+    fn engine_exchange(
+        io: EngineIo,
+        log: &Mutex<Vec<Seen>>,
+        responder: &Responder,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(io);
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        let mut remaining = 16 * 1024;
+        let mut read_line = |reader: &mut BufReader<EngineIo>| -> std::io::Result<String> {
+            let mut line = String::new();
+            let count = reader
+                .by_ref()
+                .take(remaining as u64)
+                .read_line(&mut line)?;
+            remaining -= count;
+            if count == 0 || !line.ends_with("\r\n") {
+                return Err(invalid());
+            }
+            Ok(line)
+        };
+        let line = read_line(&mut reader)?;
+        let path = line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(invalid)?
+            .to_string();
+        let mut headers = Vec::new();
+        loop {
+            let header = read_line(&mut reader)?;
+            if header == "\r\n" {
+                break;
+            }
+            let (name, value) = header
+                .trim_end_matches("\r\n")
+                .split_once(':')
+                .ok_or_else(invalid)?;
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+        let length = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map(|(_, value)| value.parse::<usize>().map_err(|_| invalid()))
+            .transpose()?
+            .unwrap_or(0);
+        if length > 1_000_000 {
+            return Err(invalid());
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        reader.get_ref().check()?;
+        let request = Seen {
+            path,
+            headers,
+            body,
+        };
+        log.lock().unwrap().push(request.clone());
+        if let Some((status, json)) = responder(&request) {
+            reader.get_mut().deadline = std::time::Instant::now() + Duration::from_secs(2);
+            write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len())?;
+        }
+        Ok(())
+    }
+
+    /// A fake Engine with real envelopes and an owned listener/worker.
+    /// None drops one connection, simulating a lost answer.
+    pub(crate) fn fake_engine(responder: Responder) -> (String, OwnedEngineSeen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress = received.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
+        let worker = std::thread::spawn(move || {
+            let result = (|| -> std::io::Result<()> {
+                while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((tcp, _)) => {
+                            tcp.set_nonblocking(true)?;
+                            let io = EngineIo {
+                                tcp,
+                                stop: stopping.clone(),
+                                received: progress.clone(),
+                                deadline: std::time::Instant::now() + Duration::from_secs(2),
+                            };
+                            // A malformed, closed, timed-out or interrupted exchange
+                            // drops only its socket. Callback panics still fail the test.
+                            let _ = engine_exchange(io, &log, &responder);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(Duration::from_millis(10))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            result
         });
-        (url, seen)
+        (
+            url,
+            OwnedEngineSeen {
+                log: seen,
+                server: Arc::new(OwnedEngineServer {
+                    stop,
+                    received,
+                    finished,
+                    worker: Some(worker),
+                }),
+            },
+        )
+    }
+
+    #[test]
+    fn fake_engine_log_owns_and_joins_idle_and_partial_exchanges() {
+        use std::sync::atomic::Ordering;
+        for partial in [
+            None,
+            Some(b"POST /partial HTTP/1.1\r\nX-Held: ".as_slice()),
+            Some(b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx".as_slice()),
+        ] {
+            let (url, seen) = fake_engine(Box::new(|_| ok(serde_json::json!({"owned":true}))));
+            let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+            let mut complete =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            complete
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            complete
+                .write_all(b"GET /positive HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            complete.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.contains("\"owned\":true"));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            let finished = seen.server.finished.clone();
+            let progress = seen.server.received.clone();
+            let log = seen.log.clone();
+            let retained = seen.clone();
+            drop(seen);
+            let mut held = None;
+            if let Some(bytes) = partial {
+                let before = progress.load(Ordering::SeqCst);
+                let mut socket =
+                    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+                socket.write_all(bytes).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while progress.load(Ordering::SeqCst) < before + bytes.len() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "worker did not read incomplete request"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                held = Some(socket);
+            }
+            assert!(!finished.load(Ordering::SeqCst));
+            drop(retained); // Last owning log: stop, wake and join before fixture storage drops.
+            assert!(finished.load(Ordering::SeqCst));
+            assert_eq!(
+                log.lock().unwrap().len(),
+                1,
+                "partial request was never recorded"
+            );
+            assert!(
+                std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err()
+            );
+            drop(held);
+        }
     }
 
     pub(crate) fn ok(data: Value) -> Option<(u16, String)> {

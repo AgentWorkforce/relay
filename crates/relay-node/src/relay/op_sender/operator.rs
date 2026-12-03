@@ -57,6 +57,7 @@ fn operation_name(operation: Operation) -> String {
 }
 fn recovery_error(error: EnrollError) -> RpcError {
     match error {
+        EnrollError::RecoveryUncertain => RpcError::new(ErrorKind::Internal, "Sender recovery may already have changed the pending operation but could not be made durable. Inspect status before retrying."),
         EnrollError::Busy => RpcError::new(ErrorKind::Busy, "The sender is busy; inspect status and retry recovery later."),
         EnrollError::OtherOperationPending(_) => RpcError::new(ErrorKind::Conflict, "This signed uncertain operation or retirement cannot be abandoned. Its original operation must be retained; no recovery change was made."),
         EnrollError::Mismatch(_) => RpcError::new(ErrorKind::Conflict, "The pending operation changed; inspect status again before abandoning it."),
@@ -125,10 +126,11 @@ impl Core {
                     )
                 })?;
             let states = SenderStates::new(private);
-            let _actor = states.lock(&local_agent_id).map_err(recovery_error)?;
+            let actor = states.lock(&local_agent_id).map_err(recovery_error)?;
             core.check_sender_recovery_identity(&request.name, &local_agent_id)?;
-            states.settle().map_err(recovery_error)?;
-            let state = states.load(&local_agent_id).map_err(recovery_error)?;
+            let state = states
+                .status_locked(&local_agent_id, &actor)
+                .map_err(recovery_error)?;
             Ok(SenderProofStatus {
                 local_agent_id,
                 pending: state.pending.map(|p| SenderProofPendingStatus {
@@ -197,5 +199,84 @@ impl Core {
                 "Local sender recovery did not complete; inspect status before retrying.",
             )
         })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovery_after_replacement_is_not_typed_as_an_unchanged_store_failure() {
+        assert_eq!(
+            recovery_error(EnrollError::RecoveryUncertain).data.kind,
+            ErrorKind::Internal
+        );
+        assert_eq!(
+            recovery_error(EnrollError::State("OP sender state could not be saved"))
+                .data
+                .kind,
+            ErrorKind::StoreFailed
+        );
+        assert_eq!(
+            recovery_error(EnrollError::State(
+                "OP sender state could not be made durable"
+            ))
+            .data
+            .kind,
+            ErrorKind::StoreFailed,
+            "pre-operation settlement refusal made no recovery change"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_sender_status_needs_no_runtime_key_or_state_directory_settlement() {
+        use crate::relay::daemon::{lifecycle_probe, Plugins};
+        use crate::relay::store::Registration;
+        use crate::relay::workspace::Secret;
+        let folder = tempfile::tempdir().unwrap();
+        let (core, _signals) = lifecycle_probe::core(folder.path(), Plugins::default());
+        let registration: Registration = serde_json::from_value(serde_json::json!({
+            "name":"ordinary-status", "agentID":"ordinary-status", "target":{"kind":"codex","id":"status-session"},
+            "title":"fixture", "baseURL":"http://127.0.0.1:9", "registeredAt":"2026-12-01T00:00:00Z"
+        })).unwrap();
+        core.store
+            .update_current(|s| s.add(registration, Secret::new("at_public_status_fixture")))
+            .unwrap();
+        let request = || SenderProofStatusParams {
+            name: "ordinary-status".into(),
+        };
+        let status = core.sender_proof_status(request()).await.unwrap();
+        assert_eq!(status.local_agent_id, "ordinary-status");
+        assert!(status.pending.is_none());
+        let private = core.store.path().parent().unwrap().to_path_buf();
+        let path = private.join("op-sender-state/ordinary-status.json");
+        assert!(std::fs::symlink_metadata(&path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        assert!(!private.join("op-sender-keys").exists());
+        let ordinary = serde_json::to_vec(&super::super::SenderState::default()).unwrap();
+        std::fs::write(&path, &ordinary).unwrap();
+        let existing = core.sender_proof_status(request()).await;
+        #[cfg(unix)]
+        assert!(existing.unwrap().pending.is_none());
+        #[cfg(not(unix))]
+        assert_eq!(
+            existing.unwrap_err().data.kind,
+            ErrorKind::StoreFailed,
+            "present state still requires real supported directory settlement"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), ordinary);
+        std::fs::write(&path, b"not JSON").unwrap();
+        assert_eq!(
+            core.sender_proof_status(request())
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::StoreFailed
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"not JSON");
+        assert!(!private.join("op-sender-keys").exists());
+        core.request_shutdown();
+        assert!(core.blocking_writes_stopped().await);
     }
 }

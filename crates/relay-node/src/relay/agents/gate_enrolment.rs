@@ -402,25 +402,31 @@ impl Core {
         &self,
         registration: &Registration,
         name: &str,
+        archived: bool,
     ) -> Result<(), RpcError> {
-        let token = || self.store.read(|s| s.tokens.get(name).cloned());
-        let Some(mut current) = token() else {
-            return Ok(());
-        };
+        if name != registration.name {
+            return Err(RpcError::new(
+                ErrorKind::Busy,
+                "Gate removal name no longer matches its captured identity.",
+            ));
+        }
+        let token =
+            || self.removal_current(registration, archived, |s| s.tokens.get(name).cloned());
         let mut renewed = false;
         loop {
+            // Token and exact identity come from the SAME fresh file decision.
+            let Some(current) = token()? else {
+                return Ok(());
+            };
             match gate_delete_self(&registration.base_url, &current).await {
                 Ok(()) => return Ok(()),
                 Err(GateError::Unauthenticated) if !renewed => {
                     renewed = true;
+                    // Recheck after the401 await, before renewal can reuse a
+                    // different saved token. This remains a local preflight.
+                    let _ = token()?;
                     match self.renew_gate_locked(name, Some(&current)).await {
-                        Renewal::Renewed => match token() {
-                            Some(next) => {
-                                current = next;
-                                continue;
-                            }
-                            None => return Ok(()),
-                        },
+                        Renewal::Renewed => continue,
                         Renewal::Stopped => {
                             self.gate_left_behind(name, &GateError::Unauthenticated);
                             return Ok(());

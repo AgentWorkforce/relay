@@ -161,6 +161,37 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         assert!(!requests(&seen, "/v1/agents/alice", None).is_empty());
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
         assert!(requests(&seen, "/v1/dm", None).is_empty());
+        let guidance: Vec<_> = std::iter::from_fn(|| warnings.try_recv().ok())
+            .filter_map(|event| event.data["message"].as_str().map(str::to_string))
+            .filter(|message| message.starts_with("@worker cannot send its final answer:"))
+            .collect();
+        if phase == "transient" {
+            assert!(
+                guidance.is_empty(),
+                "an unavailable lookup is not a permanent-name rejection"
+            );
+        } else {
+            assert_eq!(
+                guidance.len(),
+                1,
+                "one actual requester rejection warning: {phase}"
+            );
+            let warning = &guidance[0];
+            assert!(warning.contains(if phase == "missing" {
+                "no agent named @alice"
+            } else {
+                "returned a different agent"
+            }));
+            assert!(
+                !warning.contains("current holder"),
+                "missing or observed replacement never invents a current route"
+            );
+            assert_eq!(
+                warning.contains("Earlier delivery may remain uncertain"),
+                phase == "raced-dispatch-witness"
+            );
+            assert!(!warning.contains("was not sent"));
+        }
         if phase == "mismatch" || phase == "missing" {
             core.store.read(|s| {
                 assert!(s.replies.is_none());
@@ -235,12 +266,6 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
             });
         }
         if phase == "raced-dispatch-witness" {
-            let warning = std::iter::from_fn(|| warnings.try_recv().ok())
-                .filter_map(|event| event.data["message"].as_str().map(str::to_string))
-                .find(|message| message.contains("current holder of @alice"))
-                .expect("actual requester rejection publishes accurate guidance");
-            assert!(warning.contains("Earlier delivery may remain uncertain"));
-            assert!(!warning.contains("was not sent"));
             let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
             reopened.read(|s| {
                 let mut possibly_sent = attempt.clone();

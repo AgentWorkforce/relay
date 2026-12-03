@@ -183,6 +183,9 @@ pub enum EnrollError {
     Mismatch(&'static str),
     Proof(ProofError),
     State(&'static str),
+    /// Explicit recovery replaced the state but could not settle its directory.
+    /// The visible pending record may already be gone; inspect status first.
+    RecoveryUncertain,
     /// Another call (in this or another process) is working on this actor.
     /// Nothing was read, minted or sent; try again later.
     Busy,
@@ -341,6 +344,29 @@ impl SenderStates {
         serde_json::from_slice(&bytes).map_err(|_| unreadable())
     }
 
+    /// Read-only status under the actor lock. Confirmed absence needs no
+    /// directory settlement (ordinary mode works on platforms without it).
+    /// Existing, linked or unreadable state never takes this absence path.
+    pub(crate) fn status_locked(
+        &self,
+        agent: &str,
+        owner: &ActorLock,
+    ) -> Result<SenderState, EnrollError> {
+        if owner.actor() != agent {
+            return Err(EnrollError::Unconfigured);
+        }
+        match std::fs::symlink_metadata(self.path(agent)?) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(SenderState::default())
+            }
+            Err(_) => Err(EnrollError::State("OP sender state is unreadable")),
+            Ok(_) => {
+                self.settle()?;
+                self.load(agent)
+            }
+        }
+    }
+
     /// Durably replaces the actor's state: write and fsync a temporary file,
     /// rename it over the state, then fsync the directory. Only after all of
     /// that succeeds may the caller go on to a network call.
@@ -423,7 +449,15 @@ impl SenderStates {
             Some(pending) => {
                 let operation = pending.operation;
                 state.pending = None;
-                self.save(agent, &state, owner)?;
+                self.save(agent, &state, owner)
+                    .map_err(|error| match error {
+                        // save reports this category only after the final rename;
+                        // pre-replacement failures remain an unchanged StoreFailed.
+                        EnrollError::State("OP sender state could not be made durable") => {
+                            EnrollError::RecoveryUncertain
+                        }
+                        other => other,
+                    })?;
                 Ok(Some(operation))
             }
         }
@@ -1407,5 +1441,116 @@ mod tests {
             run(&states, &keys, AGENT, Operation::Renew, &engine),
             Err(EnrollError::OtherOperationPending(Operation::Retire))
         );
+    }
+
+    thread_local! {
+        static FAIL_VISIBLE_ABANDON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static VISIBLE_ABANDON_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn abandon_sync(dir: &Path) -> std::io::Result<()> {
+        if FAIL_VISIBLE_ABANDON.with(std::cell::Cell::get)
+            && dir
+                .file_name()
+                .is_some_and(|name| name == "op-sender-state")
+            && std::fs::read(dir.join(format!("{AGENT}.json")))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<SenderState>(&bytes).ok())
+                .is_some_and(|state| state.pending.is_none())
+        {
+            VISIBLE_ABANDON_HITS.with(|hits| hits.set(hits.get() + 1));
+            return Err(std::io::Error::other(
+                "test-only post-replacement recovery sync failure",
+            ));
+        }
+        crate::relay::op_sender::sync_dir(dir)
+    }
+    #[test]
+    fn explicit_abandon_distinguishes_before_replace_from_visible_uncertain_clear() {
+        let (folder, _states, keys, engine) = enrolled();
+        let states = SenderStates::with_sync(folder.path(), abandon_sync);
+        *engine.fail_challenge.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        let original = states.load(AGENT).unwrap();
+        assert!(original.pending.as_ref().unwrap().signature.is_none());
+        let public = keys.load(AGENT).unwrap().unwrap().public_key();
+        // A pre-replacement filesystem refusal leaves the exact state intact.
+        let actor = states.lock(AGENT).unwrap();
+        let blocked = SenderStates::with_sync(folder.path(), |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "test-only unavailable directory settlement",
+            ))
+        });
+        let before = std::fs::read(states.path(AGENT).unwrap()).unwrap();
+        assert!(matches!(
+            blocked.abandon_pending_locked(AGENT, None, &actor),
+            Err(EnrollError::State(_))
+        ));
+        assert_eq!(std::fs::read(states.path(AGENT).unwrap()).unwrap(), before);
+        drop(actor);
+        VISIBLE_ABANDON_HITS.with(|hits| hits.set(0));
+        FAIL_VISIBLE_ABANDON.with(|fail| fail.set(true));
+        let result = states.abandon_pending(AGENT);
+        FAIL_VISIBLE_ABANDON.with(|fail| fail.set(false));
+        assert_eq!(result, Err(EnrollError::RecoveryUncertain));
+        assert_eq!(
+            VISIBLE_ABANDON_HITS.with(std::cell::Cell::get),
+            1,
+            "fault hit only after actual pending clear became visible"
+        );
+        let visible = states.load(AGENT).unwrap();
+        assert!(visible.pending.is_none());
+        assert_eq!(visible.incarnation, original.incarnation);
+        assert_eq!(
+            visible.approved_enrollment_ref,
+            original.approved_enrollment_ref
+        );
+        assert_eq!(keys.load(AGENT).unwrap().unwrap().public_key(), public);
+        states.settle().unwrap();
+        assert_eq!(states.abandon_pending(AGENT), Ok(None));
+    }
+}
+
+#[cfg(test)]
+mod ordinary_status_tests {
+    use super::*;
+    fn unsupported(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "fixture directory sync unavailable",
+        ))
+    }
+    #[test]
+    fn status_confirms_absence_without_sync_but_existing_state_fails_closed() {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), unsupported);
+        let actor = states.lock("ordinary-status").unwrap();
+        assert_eq!(
+            states.status_locked("ordinary-status", &actor),
+            Ok(SenderState::default())
+        );
+        let path = states.path("ordinary-status").unwrap();
+        assert!(!path.exists());
+        assert!(!folder.path().join("op-sender-keys").exists());
+        let bytes = serde_json::to_vec(&SenderState::default()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            states.status_locked("ordinary-status", &actor),
+            Err(EnrollError::State(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(states.status_locked("ordinary-status", &actor).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(path.with_extension("missing"), &path).unwrap();
+            assert!(states.status_locked("ordinary-status", &actor).is_err());
+            assert!(std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
     }
 }

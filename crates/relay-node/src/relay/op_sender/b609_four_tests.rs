@@ -639,6 +639,10 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
                 );
                 if phase == "retire-accepted" {
                     assert_eq!(result.unwrap().message_id, "500000000000000164");
+                    let recovery_network = seen.lock().unwrap().len();
+                    let recovery_outcomes =
+                        requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+                    let recovery_posts = requests(&seen, "/v1/dm", None).len();
                     let cached = prepare();
                     assert_eq!(
                         outbox
@@ -653,6 +657,16 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
                     assert_eq!(
                         callbacks, 0,
                         "cached result remains independent of removed key"
+                    );
+                    assert_eq!(
+                        requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
+                        recovery_outcomes
+                    );
+                    assert_eq!(requests(&seen, "/v1/dm", None).len(), recovery_posts);
+                    assert_eq!(
+                        seen.lock().unwrap().len(),
+                        recovery_network,
+                        "cached dispatch makes no HTTP request under any key"
                     );
                 } else if phase == "retire-deleted" {
                     assert!(matches!(

@@ -448,8 +448,7 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
             retained.0.as_ref().unwrap().path().display()
         );
     }
-    let no_successful_start = std::iter::from_fn(|| events.try_recv().ok())
-        .all(|event| event.data["message"] != "Agent Relay core started.");
+    let no_successful_start = observed_no_successful_start(&mut events);
     assert!(startup_polled && entered && actual_drain_seen && pending_before_release);
     assert!(
         matches!(result, Ok(Ok(Ok(())))),
@@ -463,4 +462,51 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
     assert_eq!(h.fake.delivery_state(&delivery).unwrap().state, "acked");
     drop(h);
     drop(retained.0.take().unwrap());
+}
+
+// Only a fully inspected queue ending in Empty proves absence. A lost or
+// closed observation must fail this negative startup witness.
+fn observed_no_successful_start(
+    events: &mut tokio::sync::broadcast::Receiver<crate::relay::protocol::Event>,
+) -> bool {
+    loop {
+        match events.try_recv() {
+            Ok(event) if event.data["message"] == "Agent Relay core started." => return false,
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return true,
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Lagged(_)
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => return false,
+        }
+    }
+}
+#[test]
+fn absent_startup_requires_empty_not_lagged_or_present_event() {
+    use crate::relay::protocol::{Event, Topic};
+    let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+    assert!(observed_no_successful_start(&mut rx));
+    let event = |seq, message: &str| Event {
+        seq,
+        topic: Topic::Activity,
+        data: json!({"message":message}),
+    };
+    tx.send(event(1, "other event")).unwrap();
+    assert!(observed_no_successful_start(&mut rx));
+    tx.send(event(2, "Agent Relay core started.")).unwrap();
+    assert!(!observed_no_successful_start(&mut rx));
+    for seq in 3..7 {
+        tx.send(event(seq, "nonstartup but lost observation"))
+            .unwrap();
+    }
+    assert!(
+        !observed_no_successful_start(&mut rx),
+        "lagging is not proof of absence"
+    );
+    while rx.try_recv().is_ok() {}
+    drop(tx);
+    assert!(
+        !observed_no_successful_start(&mut rx),
+        "closed is not an Empty observation"
+    );
 }

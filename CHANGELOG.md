@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: shutdown drains admitted built-in work before reporting worker failures, including failures after a request timed out. Slow maintenance waits a full interval before its next pass.
+- `daemon.shutdown`: in-flight sends and storage writes finish before the daemon exits, and worker failures remain visible after a request timeout. Maintenance waits a full interval after each pass finishes.
 - `agent-relay-node`: pending automatic answers survive pre-send storage failures and completed-history pruning. A definitely expired Gate token can recover its answer after cleanup; an uncertain answer is not replayed, and a renamed session extracts a fresh answer instead of reusing the old body. Ordinary and protected manual sends are refused while an unfinished automatic attempt still owns that answer; fresh admission returns `reply_answer_pending` (409) until it settles, then the request can be retried, while an already journaled operation can remain in doubt; a failed pre-HTTP rollback can recover its frozen body within the original process.
 - `agent-relay-node`: protected replies recheck their recorded destination after a binding wait, and unreadable journal entries or unsettled opt-outs never authorize unsigned fallback. Operators can explicitly abandon an enrollment that has not reached its signed enrollment step.
 - `agent-relay-node`: idle-session cleanup keeps a taken-over Grok session registered.

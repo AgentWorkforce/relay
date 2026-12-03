@@ -412,7 +412,9 @@ fn credit_broker(
 
 #[tokio::test]
 async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_proof() {
-    for foreign in [false, true] {
+    for phase in ["owned", "foreign", "unowned"] {
+        let foreign = phase == "foreign";
+        let already_owned = phase != "unowned";
         let old = credit_broker(|_, _, _| {
             (
                 401,
@@ -427,11 +429,17 @@ async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_p
             (
                 200,
                 json!({"ok":true,"data":{"id":if foreign {"foreign-agent"} else {"agent_w1"},"name":"w1","type":"agent","status":"offline",
-                "metadata":{"owner_hash":owner_hash}}}),
+                "metadata":if already_owned {json!({"owner_hash":owner_hash})} else {json!({})}}}),
             )
         });
         let home = tempfile::tempdir().unwrap();
-        let cast = "http://127.0.0.1:9"; // a node credential must never go here
+        let cast_server = credit_broker(|_, _, _| {
+            (
+                500,
+                json!({"ok":false,"error":{"code":"unexpected_direct_route","message":"node credential must not arrive here"}}),
+            )
+        });
+        let cast = cast_server.url.as_str();
         let core = core_signed_in(
             home.path(),
             Arc::new(FakeSpawner::default()),
@@ -490,6 +498,11 @@ async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_p
                     .is_some_and(|key| key.expose() == "sh_wk_old_fixture"),
             "credit fixture: exact saved origin/key/broker scope is installed"
         );
+        let log_before: std::collections::HashSet<_> = crate::relay::request_log::snapshot()
+            .entries
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             core.credit_spawned("w1", "agent_w1"),
@@ -498,13 +511,13 @@ async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_p
         .unwrap();
         let old_calls = old.seen.lock().unwrap().clone();
         let new_calls = current.seen.lock().unwrap().clone();
-        assert_eq!(result, if foreign {Credit::Left} else {Credit::Credited},
+        assert_eq!(result, if foreign {Credit::Left} else if already_owned {Credit::Credited} else {Credit::Later},
             "credit fixture phase: foreign={foreign}, old_requests={}, current_requests={}, node_owner_available={}, current_scope_unchanged={}",
             old_calls.len(), new_calls.len(), core.node_owner("node_desktop_1").is_some(),
             core.workspace().is_some_and(|w| w.base_url == workspace.base_url && w.key == workspace.key && w.control_url == workspace.control_url));
         assert_eq!(
             core.store.read(|s| s.agent_owners.contains_key("agent_w1")),
-            !foreign
+            !foreign && already_owned
         );
         assert!(!old_calls.is_empty(), "actual saved broker was refused");
         assert!(
@@ -522,8 +535,37 @@ async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_p
         );
         assert!(
             new_calls.iter().all(|(method, _, _)| method == "GET"),
-            "already-owned credit needs no publication authority or PATCH"
+            "node read reconciliation or unavailable metadata write sends no PATCH"
         );
+        assert!(
+            cast_server.seen.lock().unwrap().is_empty(),
+            "no node bearer reaches Relaycast directly"
+        );
+        assert!(crate::relay::request_log::snapshot().entries.into_iter().all(|entry| {
+            let origin = url::Url::parse(&entry.endpoint).ok().map(|url| url.origin().ascii_serialization());
+            log_before.contains(&entry.id) || entry.method != "SDK: update_agent_metadata"
+                || origin.as_deref().is_none_or(|origin|
+                    ![cast, old.url.as_str(), current.url.as_str()].contains(&origin))
+        }), "this fixture's unsupported node write is refused before metadata publication; unrelated test origins do not count");
+        core.store.read(|s| {
+            let kept = s.registration_named("w1").unwrap();
+            assert_eq!(
+                kept.workspace_key.as_ref().unwrap().expose(),
+                if foreign {
+                    "sh_wk_old_fixture"
+                } else {
+                    "sh_wk_current_fixture"
+                }
+            );
+            assert_eq!(
+                kept.control_url.as_deref(),
+                Some(if foreign {
+                    old.url.as_str()
+                } else {
+                    current.url.as_str()
+                })
+            );
+        });
         core.stop().await;
         drop(core);
         drop(current);

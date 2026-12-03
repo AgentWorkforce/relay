@@ -19,7 +19,10 @@
 //!
 //! An owner is never transferred: a record that already names one is left
 //! as it is, and an agent credited here keeps its binding
-//! (`Store::agent_owners`) whoever signs in later. Nothing is written while
+//! (`Store::agent_owners`) whoever signs in later. A node credential can read
+//! and reconcile an existing owner, but Control does not broker agent metadata
+//! PATCH: first-time credit remains unavailable with that credential.
+//! Nothing is written while
 //! the claim is unanswered or another account's; the spawned agents are
 //! looked at again on every lifecycle pass, so an agent spawned before this
 //! (or before the claim settled) is credited once it can be.
@@ -140,6 +143,12 @@ impl Core {
             // Never transferred.
             Some(_) => return Credit::Left,
             None => {}
+        }
+        // Control brokers agent lookup for node credentials, not metadata PATCH.
+        // The verified lookup may reconcile an existing owner above; naming one
+        // for the first time stays unavailable, with no invented write route.
+        if workspace::is_node_key(key.expose()) {
+            return Credit::Later;
         }
         let workspace = self.relaycast_scope(&registration.base_url, &key);
         if !self.relaycast_write_allowed(&workspace) {

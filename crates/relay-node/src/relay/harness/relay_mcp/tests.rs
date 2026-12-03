@@ -232,7 +232,14 @@ fn the_tool_retries_a_504_with_the_same_fixed_key_and_body() {
                 .count(),
             1
         );
-        assert!(!request.contains("\r\nAuthorization:"));
+        assert!(request
+            .split("\r\n\r\n")
+            .next()
+            .unwrap()
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")));
         assert!(request.ends_with("\r\n\r\nhello"));
     }
     assert_eq!(

@@ -618,6 +618,8 @@ struct NativeStopGate {
     state: Mutex<(bool, bool)>, // entered, released
     changed: std::sync::Condvar,
     finished: AtomicBool,
+    wait_returned: AtomicBool,
+    backstop_expired: AtomicBool,
 }
 impl NativeStopGate {
     fn enter_and_wait(&self) {
@@ -625,12 +627,19 @@ impl NativeStopGate {
         state.0 = true;
         self.changed.notify_all();
         // Backstop only; normal completion uses explicit release below.
-        let _ = self
+        let (state, _) = self
             .changed
-            .wait_timeout_while(state, Duration::from_secs(20), |s| !s.1);
+            .wait_timeout_while(state, Duration::from_secs(20), |s| !s.1)
+            .unwrap();
+        self.backstop_expired.store(!state.1, Ordering::SeqCst);
+        self.wait_returned.store(true, Ordering::SeqCst);
     }
     fn entered(&self) -> bool {
         self.state.lock().unwrap().0
+    }
+    fn holding(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.0 && !state.1 && !self.wait_returned.load(Ordering::SeqCst)
     }
     fn release(&self) {
         self.state.lock().unwrap().1 = true;
@@ -792,6 +801,7 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
         } else {
             false
         };
+        let actively_held_before_release = gate.holding();
         let pending_before_release = !daemon.is_finished();
         let running_before_release = claude.headless.load(Ordering::SeqCst);
         let not_finished_before_release = !gate.finished.load(Ordering::SeqCst);
@@ -826,7 +836,10 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
                 "crossed actual one-second admitted-call grace, not a guessed sleep"
             );
             assert!(
-                pending_before_release && running_before_release && not_finished_before_release
+                actively_held_before_release
+                    && pending_before_release
+                    && running_before_release
+                    && not_finished_before_release
             );
         }
         assert!(
@@ -834,6 +847,10 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
             "takeover stop and persisted handoff must precede observed daemon success"
         );
         assert!(worker_finished);
+        assert!(
+            !gate.backstop_expired.load(Ordering::SeqCst),
+            "a backstop return cannot masquerade as held stop ownership"
+        );
         assert!(
             matches!(exit, Some(Ok(Ok(())))),
             "daemon must finish only after admitted bookkeeping: {exit:?}"

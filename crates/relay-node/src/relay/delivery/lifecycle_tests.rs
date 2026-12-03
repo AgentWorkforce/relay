@@ -131,14 +131,27 @@ async fn actual_native_input_panic_clears_only_dead_pump_and_waits_for_healthy_a
     .is_ok();
     let outer = InstanceLock::acquire(&core.config.paths).unwrap();
     core.request_shutdown();
+    let drain = crate::relay::delivery::drain_probe::DeliveryDrainProbe::new(&core.store.path());
     let running = core.clone();
     let mut owner = tokio::spawn(async move {
         let result = running.deliveries_stopped().await;
         drop(outer);
         result
     });
+    let actually_pending = within(Duration::from_secs(5), async {
+        while !drain.observed_pending() {
+            if owner.is_finished() {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
     let early = tokio::time::timeout(Duration::from_millis(50), &mut owner).await;
-    let retained = early.is_err()
+    let retained = actually_pending
+        && early.is_err()
         && InstanceLock::acquire(&core.config.paths).is_err()
         && !gate.finished.load(Ordering::Acquire);
     drop(release);
@@ -214,4 +227,172 @@ async fn old_completed_pump_owner_cannot_remove_a_new_same_name_line() {
         .await
         .unwrap());
     home.finish();
+}
+
+// Actual loopback push protocol fixture; no live Relaycast or installed core.
+#[path = "../../../tests/support/fake_relaycast.rs"]
+mod early_stop_relaycast;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects_and_retains_failure(
+) {
+    use crate::relay::push::{PushSignal, PushState, PushTarget};
+    use early_stop_relaycast::{Behaviour, FakeRelaycast};
+    // Both results retain actual callback/write ownership. A later writer
+    // panic remains Err, even though every effect really completed first.
+    for writer_panics in [false, true] {
+        let fake = FakeRelaycast::start(Behaviour::default()).await;
+        let home = crate::relay::daemon::watcher_write_probe::RetainedHome::new();
+        let native = Arc::new(NativeGate::default());
+        let native_release = Release(native.clone());
+        let writer_gate = Arc::new(NativeGate::default());
+        let writer_release = Release(writer_gate.clone());
+        let spawner = Arc::new(CallbackSpawner {
+            panicked: AtomicBool::new(false),
+            healthy: native.clone(),
+        });
+        let (core, mut signals) = fixture_core(
+            home.path(),
+            Plugins {
+                spawner,
+                ..Plugins::default()
+            },
+        );
+        let token = Secret::new("at_live_alice");
+        core.sync_push(vec![PushTarget {
+            agent: "alice".into(),
+            base_url: fake.base_url.clone(),
+            workspace: crate::relay::backoff::WorkspaceScope::credential(
+                &fake.base_url,
+                &token,
+                "test workspace",
+            ),
+            token,
+            machine_address: None,
+        }])
+        .await;
+        let live = within(Duration::from_secs(5), async {
+            while let Some(signal) = signals.recv().await {
+                if matches!(
+                    signal,
+                    PushSignal::State {
+                        state: PushState::Live,
+                        ..
+                    }
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        // The actual live push socket and an independently admitted healthy
+        // delivery are deliberately distinct witnesses. PushChannel emits
+        // wakes; it does not itself own the Core delivery line.
+        add(&core, "healthy-agent", "healthy-session");
+        core.enqueue(
+            "healthy-agent",
+            Some(message("early-stop-healthy-delivery")),
+        );
+        let marker = home.path().join("early-stop-actual-owned-write");
+        let write_path = marker.clone();
+        let waiting = writer_gate.clone();
+        drop(core.spawn_blocking_write(move || {
+            let released = waiting.released.lock().unwrap();
+            waiting.entered.store(true, Ordering::Release);
+            let (released, _) = waiting
+                .changed
+                .wait_timeout_while(released, Duration::from_secs(30), |done| !*done)
+                .unwrap();
+            let explicitly_released = *released;
+            drop(released);
+            assert!(
+                explicitly_released,
+                "early-stop owned writer safety expired before explicit release"
+            );
+            std::fs::write(write_path, b"actually completed before owner exit").unwrap();
+            waiting.finished.store(true, Ordering::Release);
+            if writer_panics {
+                panic!("test-only completed early-stop writer panic");
+            }
+        }));
+        let entered = within(Duration::from_secs(5), async {
+            while !native.entered.load(Ordering::Acquire)
+                || !writer_gate.entered.load(Ordering::Acquire)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let outer = InstanceLock::acquire(&core.config.paths).unwrap();
+        let bound = BoundSocket::bind(&core.config.paths).unwrap();
+        let socket = core.config.paths.socket.clone();
+        core.request_shutdown();
+        let actual_exit = Arc::new(AtomicBool::new(false));
+        let exit = actual_exit.clone();
+        let running = core.clone();
+        let native_at_exit = native.clone();
+        let writer_at_exit = writer_gate.clone();
+        let marker_at_exit = marker.clone();
+        let mut owner = tokio::spawn(async move {
+            // Explicit real-runner + outer InstanceLock composition, not the
+            // literal serve_with command/runtime.shutdown_timeout wrapper.
+            let result =
+                crate::relay::daemon::run_with_manual_replies(running, bound, signals).await;
+            exit.store(
+                native_at_exit.finished.load(Ordering::Acquire)
+                    && writer_at_exit.finished.load(Ordering::Acquire)
+                    && std::fs::read(marker_at_exit).ok().as_deref()
+                        == Some(b"actually completed before owner exit".as_slice())
+                    && result.is_ok() == !writer_panics,
+                Ordering::Release,
+            );
+            drop(outer);
+            result
+        });
+        // Old ordering waits on this live delivery BEFORE closing the actual
+        // push socket, so it deterministically misses this pre-release witness.
+        let push_closed_while_held = within(Duration::from_secs(3), async {
+            while fake.client_closes() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let held = !owner.is_finished()
+            && InstanceLock::acquire(&core.config.paths).is_err()
+            && !native.finished.load(Ordering::Acquire)
+            && !writer_gate.finished.load(Ordering::Acquire)
+            && !marker.exists();
+        // Always explicitly release both real callbacks before assertions.
+        drop(native_release);
+        drop(writer_release);
+        let result = within(Duration::from_secs(10), &mut owner).await;
+        let actual_finished =
+            native.finished.load(Ordering::Acquire) && writer_gate.finished.load(Ordering::Acquire);
+        let lock_available = InstanceLock::acquire(&core.config.paths).is_ok();
+        assert!(live&&entered&&push_closed_while_held&&held,
+            "live={live} entered={entered} push_closed_while_held={push_closed_while_held} held={held}");
+        assert!(
+            matches!(result,Ok(Ok(ref answer)) if answer.is_ok()==!writer_panics),
+            "actual early-stop health: {result:?}"
+        );
+        assert!(
+            actual_finished
+                && actual_exit.load(Ordering::Acquire)
+                && lock_available
+                && !socket.exists()
+        );
+        assert_eq!(
+            within(Duration::from_secs(5), core.blocking_writes_stopped())
+                .await
+                .unwrap(),
+            !writer_panics,
+            "quiescing push must not erase a failed actual writer"
+        );
+        assert!(fake.client_closes() >= 1);
+        home.finish();
+    }
 }

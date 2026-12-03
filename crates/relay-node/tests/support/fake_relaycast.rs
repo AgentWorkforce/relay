@@ -274,6 +274,15 @@ impl Drop for FakeRelaycast {
     }
 }
 
+fn delivery_by_id(world: &World, id: &str) -> Option<QueuedDelivery> {
+    world
+        .deliveries
+        .values()
+        .flatten()
+        .find(|delivery| delivery.item["id"] == id)
+        .cloned()
+}
+
 impl FakeRelaycast {
     pub async fn start(behaviour: Behaviour) -> FakeRelaycast {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -605,23 +614,17 @@ impl FakeRelaycast {
     }
 
     pub fn delivery_state(&self, id: &str) -> Option<QueuedDelivery> {
-        let shared = self.shared.lock().unwrap();
-        shared
-            .world
-            .deliveries
-            .values()
-            .flatten()
-            .find(|d| d.item["id"] == id)
-            .cloned()
+        delivery_by_id(&self.shared.lock().unwrap().world, id)
     }
 
-    /// A passive snapshot reader that can be owned by a restart edit
-    /// callback without borrowing the fixture that owns its server task.
-    pub fn delivery_state_observer(&self, id: &str) -> impl Fn() -> Option<QueuedDelivery> + Send + Sync + 'static {
+    /// A passive snapshot reader owned by a restart edit callback.
+    pub fn delivery_state_observer(
+        &self,
+        id: &str,
+    ) -> impl Fn() -> Option<QueuedDelivery> + Send + Sync + 'static {
         let shared = self.shared.clone();
         let id = id.to_string();
-        move || shared.lock().unwrap().world.deliveries.values().flatten()
-            .find(|d| d.item["id"] == id).cloned()
+        move || delivery_by_id(&shared.lock().unwrap().world, &id)
     }
 
     /// Removes a delivery as Relaycast does after its queue lifetime ends.

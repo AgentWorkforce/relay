@@ -160,6 +160,13 @@ fn challenger() -> support::op_sender_tls::Responder {
 // configuration trusts neither; and a stopped fake's trust is withdrawn.
 #[tokio::test]
 async fn test_trust_is_per_origin_and_never_reaches_platform_clients() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "test_trust_is_per_origin_and_never_reaches_platform_clients"
+    )) {
+        return;
+    }
     use support::op_sender_tls::{start_with, A, B};
     let a = start_with(&A, Some(A.ca), challenger());
     let b = start_with(&B, Some(B.ca), challenger());
@@ -477,6 +484,13 @@ fn engine_sends() -> impl Fn(&support::op_sender_tls::Seen) -> Option<(u16, Stri
 
 #[tokio::test]
 async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_opted_in_agent_sends_protected_dms_and_replies_through_send"
+    )) {
+        return;
+    }
     // OP#106 positive path through the real Core socket /send.
     use agent_relay_node::relay::store::{Destination, Reply};
     use support::op_sender_tls as tls;
@@ -699,6 +713,13 @@ fn gate_token_of(h: &Harness) -> String {
 
 #[tokio::test]
 async fn a_protected_reply_uses_authenticated_self_in_the_conversation_id_domain() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_protected_reply_uses_authenticated_self_in_the_conversation_id_domain"
+    )) {
+        return;
+    }
     use support::op_sender_tls as tls;
     let (h, model, _, seen, local_id, _fake) = gate_over_https().await;
     let upstream_id = format!("agent:é{}", "x".repeat(129));
@@ -789,6 +810,13 @@ async fn a_protected_reply_uses_authenticated_self_in_the_conversation_id_domain
 
 #[tokio::test]
 async fn a_protected_reply_never_guesses_self_after_a_failed_or_malformed_lookup() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_protected_reply_never_guesses_self_after_a_failed_or_malformed_lookup"
+    )) {
+        return;
+    }
     use support::op_sender_tls as tls;
     let (h, model, _, seen, local_id, _fake) = gate_over_https().await;
     h.core
@@ -872,6 +900,13 @@ async fn a_protected_reply_never_guesses_self_after_a_failed_or_malformed_lookup
 
 #[tokio::test]
 async fn a_protected_reply_completes_both_authenticated_reads_before_sending() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_protected_reply_completes_both_authenticated_reads_before_sending"
+    )) {
+        return;
+    }
     // The timeout/reset-deadline negatives are deterministic paused-clock
     // tests of the production pair_reads helper (pair_budget_tests). This
     // socket positive proves both authenticated reads precede the POST.
@@ -982,6 +1017,13 @@ fn sha256_hex(text: &str) -> String {
 // runtime key, and sends the identical frozen request: one message.
 #[tokio::test]
 async fn a_gate_agent_binds_each_token_by_renewal_and_resends_the_frozen_request_once() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_gate_agent_binds_each_token_by_renewal_and_resends_the_frozen_request_once"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     let before = sender_state(&private, &agent);
     let first = gate_token_of(&h);
@@ -1060,6 +1102,13 @@ async fn a_gate_agent_binds_each_token_by_renewal_and_resends_the_frozen_request
 // the valid bearer learns the immutable original without rebinding or POST.
 #[tokio::test]
 async fn a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal"
+    )) {
+        return;
+    }
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
     {
         let mut g = model.state.lock().unwrap();
@@ -1106,6 +1155,13 @@ async fn a_lost_acceptance_with_a_refused_outcome_is_recovered_after_renewal() {
 // original once the bearer works again.
 #[tokio::test]
 async fn a_lost_acceptance_whose_renewal_fails_stays_in_doubt_and_recovers() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_lost_acceptance_whose_renewal_fails_stays_in_doubt_and_recovers"
+    )) {
+        return;
+    }
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
     let token = gate_token_of(&h);
     {
@@ -1147,6 +1203,13 @@ async fn a_lost_acceptance_whose_renewal_fails_stays_in_doubt_and_recovers() {
 // on the same key's retry, which then sends once.
 #[tokio::test]
 async fn a_renewed_token_that_cannot_be_bound_is_never_used_to_resend() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_renewed_token_that_cannot_be_bound_is_never_used_to_resend"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     let first = gate_token_of(&h);
     {
@@ -1213,6 +1276,13 @@ async fn a_renewed_token_that_cannot_be_bound_is_never_used_to_resend() {
 // nothing is resent under it.
 #[tokio::test]
 async fn a_renewal_that_changes_the_incarnation_is_never_adopted() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_renewal_that_changes_the_incarnation_is_never_adopted"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     let first = gate_token_of(&h);
     {
@@ -1236,6 +1306,13 @@ async fn a_renewal_that_changes_the_incarnation_is_never_adopted() {
 // and the same key recovers it once storage works: one message.
 #[tokio::test]
 async fn a_storage_fault_after_renewal_keeps_the_operation_in_doubt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_storage_fault_after_renewal_keeps_the_operation_in_doubt"
+    )) {
+        return;
+    }
     let (h, model, private, _, _, _fake) = gate_over_https().await;
     let dir = private.join("op-sender-outbox");
     let jammed = dir.clone();
@@ -1270,6 +1347,13 @@ async fn a_storage_fault_after_renewal_keeps_the_operation_in_doubt() {
 // stays pending (in doubt), and the same key sends it later.
 #[tokio::test]
 async fn a_forbidden_protected_send_does_not_renew_and_stays_recoverable() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_forbidden_protected_send_does_not_renew_and_stays_recoverable"
+    )) {
+        return;
+    }
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
     model
         .state
@@ -1299,6 +1383,13 @@ async fn a_forbidden_protected_send_does_not_renew_and_stays_recoverable() {
 // have been accepted", and the same key recovers the original receipt.
 #[tokio::test]
 async fn an_opted_in_agent_reports_storage_faults_by_phase() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_opted_in_agent_reports_storage_faults_by_phase"
+    )) {
+        return;
+    }
     use support::op_sender_tls as tls;
     // The journal directory replaced by a file: nothing can be saved in it.
     fn jam(dir: &std::path::Path) {
@@ -1495,6 +1586,13 @@ fn foreground_request_count_keeps_identity_reads_but_excludes_queried_queue_poll
 // unavailable Control renew nothing and make no request at all.
 #[tokio::test]
 async fn cached_answers_take_no_renewal_and_make_no_request() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "cached_answers_take_no_renewal_and_make_no_request"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     model.state.lock().unwrap().stale.insert("refused".into());
     let accepted = socket_send(&h, json!({"to": "alice", "text": "a"}), "accepted")
@@ -1539,6 +1637,13 @@ async fn cached_answers_take_no_renewal_and_make_no_request() {
 // lifecycle change; it stays in doubt.
 #[tokio::test]
 async fn a_pending_operation_frozen_at_one_origin_makes_no_request_to_another() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_pending_operation_frozen_at_one_origin_makes_no_request_to_another"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     model.state.lock().unwrap().forbid.insert("pending".into());
     let body = json!({"to": "alice", "text": "p"});
@@ -1587,6 +1692,13 @@ async fn a_pending_operation_frozen_at_one_origin_makes_no_request_to_another() 
 // renewal under the changed approval, no resend, one message.
 #[tokio::test]
 async fn an_old_operation_after_a_ref_change_is_recovered_by_its_outcome_only() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_old_operation_after_a_ref_change_is_recovered_by_its_outcome_only"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     {
         let mut g = model.state.lock().unwrap();
@@ -1618,6 +1730,13 @@ async fn an_old_operation_after_a_ref_change_is_recovered_by_its_outcome_only() 
 // original outcome becomes readable it wins before any new binding.
 #[tokio::test]
 async fn a_retry_of_a_lost_acceptance_never_promises_nothing_was_sent() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_retry_of_a_lost_acceptance_never_promises_nothing_was_sent"
+    )) {
+        return;
+    }
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
     {
         let mut g = model.state.lock().unwrap();
@@ -1656,6 +1775,13 @@ async fn a_retry_of_a_lost_acceptance_never_promises_nothing_was_sent() {
 // original.
 #[tokio::test]
 async fn an_unreadable_journal_on_a_retry_stays_in_doubt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_unreadable_journal_on_a_retry_stays_in_doubt"
+    )) {
+        return;
+    }
     let (h, model, private, seen, _, _fake) = gate_over_https().await;
     let token = gate_token_of(&h);
     {
@@ -1692,6 +1818,13 @@ async fn an_unreadable_journal_on_a_retry_stays_in_doubt() {
 // Native unsupported-platform policy is checked separately on Windows.
 #[tokio::test]
 async fn an_ordinary_gate_agent_fails_closed_on_unexpected_unsupported_sync() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_ordinary_gate_agent_fails_closed_on_unexpected_unsupported_sync"
+    )) {
+        return;
+    }
     let h = Harness::start_gate().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
@@ -1745,6 +1878,13 @@ async fn an_ordinary_gate_agent_fails_closed_on_unexpected_unsupported_sync() {
 // refused with no request.
 #[tokio::test]
 async fn protected_and_journaled_sends_fail_closed_where_directory_sync_is_unsupported() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "protected_and_journaled_sends_fail_closed_where_directory_sync_is_unsupported"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     model.state.lock().unwrap().forbid.insert("pending".into());
     let body = json!({"to": "alice", "text": "p"});
@@ -1778,6 +1918,13 @@ async fn protected_and_journaled_sends_fail_closed_where_directory_sync_is_unsup
 // token bound, and the message sent; nothing went out on the refused one.
 #[tokio::test]
 async fn a_token_refused_while_binding_renews_the_registration_once() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_token_refused_while_binding_renews_the_registration_once"
+    )) {
+        return;
+    }
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
     // A token Core holds but relaygate no longer accepts, never bound.
     h.core
@@ -1803,6 +1950,13 @@ async fn a_token_refused_while_binding_renews_the_registration_once() {
 // lifecycle traffic for a send that could never be made.
 #[tokio::test]
 async fn an_invalid_request_never_renews_a_binding() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_invalid_request_never_renews_a_binding"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     swap_in_unbound_token(&h, &model, "rg_codex-api_background");
     let agent_id = agent.clone();
@@ -1834,6 +1988,13 @@ async fn an_invalid_request_never_renews_a_binding() {
 // again on the send itself. No second registration: in doubt.
 #[tokio::test]
 async fn one_send_renews_the_gate_registration_at_most_once() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "one_send_renews_the_gate_registration_at_most_once"
+    )) {
+        return;
+    }
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
     h.core
         .store
@@ -1866,6 +2027,13 @@ async fn one_send_renews_the_gate_registration_at_most_once() {
 // again, the retry claims exactly its own answer and then sends, once.
 #[tokio::test]
 async fn a_journaled_operation_that_never_claimed_claims_its_own_answer_before_sending() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_journaled_operation_that_never_claimed_claims_its_own_answer_before_sending"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     use support::op_sender_tls as tls;
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
@@ -1915,6 +2083,13 @@ async fn a_journaled_operation_that_never_claimed_claims_its_own_answer_before_s
 // never taken by the retry, which claims the original and sends once.
 #[tokio::test]
 async fn a_journaled_dm_claims_the_answer_it_fixed_not_a_newer_one() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_journaled_dm_claims_the_answer_it_fixed_not_a_newer_one"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
@@ -1951,6 +2126,13 @@ async fn a_journaled_dm_claims_the_answer_it_fixed_not_a_newer_one() {
 // no conversation lookup, no renewal, no second send and no claim.
 #[tokio::test]
 async fn an_accepted_reply_awaiting_renewal_is_recovered_before_destination_checks() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_accepted_reply_awaiting_renewal_is_recovered_before_destination_checks"
+    )) {
+        return;
+    }
     let (h, model, private, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -2035,6 +2217,13 @@ async fn an_accepted_reply_awaiting_renewal_is_recovered_before_destination_chec
 // the same key recovers the original message.
 #[tokio::test]
 async fn a_pending_retry_that_times_out_before_writing_stays_in_doubt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_pending_retry_that_times_out_before_writing_stays_in_doubt"
+    )) {
+        return;
+    }
     let (h, model, _, seen, _, _fake) = gate_over_https().await;
     let token = gate_token_of(&h);
     {
@@ -2095,6 +2284,13 @@ async fn a_pending_retry_that_times_out_before_writing_stays_in_doubt() {
 // first moment, so in doubt, never "nothing was sent".
 #[tokio::test]
 async fn a_pending_retry_that_times_out_while_identified_stays_in_doubt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_pending_retry_that_times_out_while_identified_stays_in_doubt"
+    )) {
+        return;
+    }
     let (h, model, _, _, _, _fake) = gate_over_https().await;
     let token = gate_token_of(&h);
     {
@@ -2153,6 +2349,13 @@ async fn a_pending_retry_that_times_out_while_identified_stays_in_doubt() {
 // retain original uncertainty; the current attempt itself never posts.
 #[tokio::test]
 async fn an_ordinary_keyed_retry_stalled_uploading_preserves_prior_uncertainty() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_ordinary_keyed_retry_stalled_uploading_preserves_prior_uncertainty"
+    )) {
+        return;
+    }
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
@@ -2208,6 +2411,13 @@ async fn an_ordinary_keyed_retry_stalled_uploading_preserves_prior_uncertainty()
 // unclaimed.
 #[tokio::test]
 async fn an_opted_in_reply_beneath_a_channel_thread_is_refused_before_any_claim() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_opted_in_reply_beneath_a_channel_thread_is_refused_before_any_claim"
+    )) {
+        return;
+    }
     use crate::relay::store::{Destination, Reply};
     use support::op_sender_tls as tls;
     let (h, agent_id, private, seen, _fake) = opted_in_over_https(
@@ -2279,6 +2489,13 @@ async fn an_opted_in_reply_beneath_a_channel_thread_is_refused_before_any_claim(
 // send itself. No second registration: in doubt.
 #[tokio::test]
 async fn reply_verification_shares_the_one_renewal_per_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "reply_verification_shares_the_one_renewal_per_send"
+    )) {
+        return;
+    }
     use crate::relay::store::{Destination, Reply};
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let first = gate_token_of(&h);
@@ -2352,6 +2569,13 @@ async fn reply_verification_shares_the_one_renewal_per_send() {
 // journaled operation still gets the original refusal.
 #[tokio::test]
 async fn a_journaled_reply_whose_parent_was_pruned_recovers_its_original() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_journaled_reply_whose_parent_was_pruned_recovers_its_original"
+    )) {
+        return;
+    }
     use crate::relay::store::{Destination, Reply};
     use support::op_sender_tls as tls;
     let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2548,6 +2772,13 @@ fn claim_of(h: &Harness, parent: &str) -> Option<bool> {
 // before any network destination check; a new send there is still refused.
 #[tokio::test]
 async fn a_recorded_reply_is_recovered_before_destination_checks() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_recorded_reply_is_recovered_before_destination_checks"
+    )) {
+        return;
+    }
     use support::op_sender_tls as tls;
     let shared = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sh = shared.clone();
@@ -2624,11 +2855,25 @@ async fn a_recorded_reply_is_recovered_before_destination_checks() {
 // with no second send and no claim. A new key there is still refused.
 #[tokio::test]
 async fn an_in_doubt_reply_whose_destination_now_refuses_recovers_its_original_outcome() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_in_doubt_reply_whose_destination_now_refuses_recovers_its_original_outcome"
+    )) {
+        return;
+    }
     check_changed_destination(false).await;
 }
 
 #[tokio::test]
 async fn a_journaled_reply_rebound_to_a_thread_recovers_its_receipt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_journaled_reply_rebound_to_a_thread_recovers_its_receipt"
+    )) {
+        return;
+    }
     check_changed_destination(true).await;
 }
 
@@ -2748,6 +2993,13 @@ async fn check_changed_destination(thread: bool) {
 // claims.
 #[tokio::test]
 async fn a_recovery_stays_one_across_a_gate_renewal() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_recovery_stays_one_across_a_gate_renewal"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let token = gate_token_of(&h);
     let route_agent = agent.clone();
@@ -2879,6 +3131,13 @@ fn the_fake_engine_refuses_a_proof_that_does_not_match() {
 // never held at outcome-only.
 #[tokio::test]
 async fn a_reply_awaiting_its_own_renewal_resumes_after_control_recovers() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_reply_awaiting_its_own_renewal_resumes_after_control_recovers"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -2919,6 +3178,13 @@ async fn a_reply_awaiting_its_own_renewal_resumes_after_control_recovers() {
 // The normal fresh admission then journals and sends the valid reply once.
 #[tokio::test]
 async fn a_stale_positive_hint_peeks_without_journaling_then_fresh_admission_sends() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_stale_positive_hint_peeks_without_journaling_then_fresh_admission_sends"
+    )) {
+        return;
+    }
     let (h, agent, private, seen, _fake) = opted_in_over_https(
         false,
         Box::new(|r| {
@@ -2967,6 +3233,13 @@ async fn a_stale_positive_hint_peeks_without_journaling_then_fresh_admission_sen
 #[cfg(unix)]
 #[tokio::test]
 async fn an_ordinary_send_does_not_depend_on_the_runtime_key_directory() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_ordinary_send_does_not_depend_on_the_runtime_key_directory"
+    )) {
+        return;
+    }
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
@@ -2991,6 +3264,13 @@ async fn an_ordinary_send_does_not_depend_on_the_runtime_key_directory() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_unkeyed_ordinary_send_does_not_depend_on_the_journal() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_unkeyed_ordinary_send_does_not_depend_on_the_journal"
+    )) {
+        return;
+    }
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
@@ -3014,6 +3294,13 @@ async fn an_unkeyed_ordinary_send_does_not_depend_on_the_journal() {
 // no renewal can replace the bearer under it.
 #[tokio::test]
 async fn a_timed_out_send_keeps_the_renewal_lock_until_its_dispatch_ends() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_timed_out_send_keeps_the_renewal_lock_until_its_dispatch_ends"
+    )) {
+        return;
+    }
     let (h, model, _, _, _, _fake) = gate_over_https().await;
     // The send is held at the fake (arrived, unanswered) until released, so
     // the request's deadline passes while its dispatch is surely running.
@@ -3046,6 +3333,13 @@ async fn a_timed_out_send_keeps_the_renewal_lock_until_its_dispatch_ends() {
 // as it is while the retry learns the original.
 #[tokio::test]
 async fn a_journaled_dm_retry_never_claims_a_newer_answer() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_journaled_dm_retry_never_claims_a_newer_answer"
+    )) {
+        return;
+    }
     use support::op_sender_tls as tls;
     let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let k = known.clone();
@@ -3551,7 +3845,7 @@ fn committed_send_audit_normalizes_ids_and_deduplicates_exact_successful_retries
 }
 
 /// Core (this successor) through the actual session socket against the
-/// actual relaygate 51a and Engine 252725bf3a9846cbde99dfb3259dbc41681210f6 apps behind an external loopback
+/// actual relaygate b784293731b3c546d46c74a0887449db86726af0 and Engine 252725bf3a9846cbde99dfb3259dbc41681210f6 apps behind an external loopback
 /// HTTPS sidecar, with FAKE canonical Control and device introspection.
 /// Manual only:
 ///
@@ -4290,6 +4584,13 @@ fn shared_listing(me: &str) -> Value {
 // Recovery of an accepted original precedes any second claim or POST.
 #[tokio::test]
 async fn an_original_receipt_after_gate_renewal_precedes_a_second_claim() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_original_receipt_after_gate_renewal_precedes_a_second_claim"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     seed_unclaimed(&h, &agent, "4101");
@@ -4327,6 +4628,13 @@ async fn an_original_receipt_after_gate_renewal_precedes_a_second_claim() {
 
 #[tokio::test]
 async fn a_proven_missing_original_hits_the_second_claim_fault_without_resending() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_proven_missing_original_hits_the_second_claim_fault_without_resending"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     seed_unclaimed(&h, &agent, "4101");
@@ -4375,6 +4683,13 @@ async fn a_proven_missing_original_hits_the_second_claim_fault_without_resending
 // original outcome is asked (none: in doubt with the same key).
 #[tokio::test]
 async fn a_reply_resent_after_a_gate_renewal_rechecks_its_destination() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_reply_resent_after_a_gate_renewal_rechecks_its_destination"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -4422,6 +4737,13 @@ async fn a_reply_resent_after_a_gate_renewal_rechecks_its_destination() {
 // key is still refused.
 #[tokio::test]
 async fn a_keyed_destination_refusal_rechecks_the_journal_under_the_lock() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_keyed_destination_refusal_rechecks_the_journal_under_the_lock"
+    )) {
+        return;
+    }
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use support::op_sender_tls as tls;
     let shared = Arc::new(AtomicBool::new(false));
@@ -4486,6 +4808,13 @@ async fn a_keyed_destination_refusal_rechecks_the_journal_under_the_lock() {
 // and leaves it unclaimed.
 #[tokio::test]
 async fn a_reply_with_no_eligible_answer_at_first_claims_none_on_retry() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_reply_with_no_eligible_answer_at_first_claims_none_on_retry"
+    )) {
+        return;
+    }
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use support::op_sender_tls as tls;
     let (sends, outcome) = (
@@ -4535,6 +4864,13 @@ async fn a_reply_with_no_eligible_answer_at_first_claims_none_on_retry() {
 // one read before the renewal.
 #[tokio::test]
 async fn a_gate_channel_thread_reply_uses_the_token_current_under_the_renewal_lock() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_gate_channel_thread_reply_uses_the_token_current_under_the_renewal_lock"
+    )) {
+        return;
+    }
     let h = Harness::start_gate().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
@@ -4629,6 +4965,13 @@ async fn a_gate_channel_thread_reply_uses_the_token_current_under_the_renewal_lo
 // claim state, so a claim store that cannot be saved never stops it.
 #[tokio::test]
 async fn a_send_with_no_answer_to_claim_needs_no_claim_save() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_send_with_no_answer_to_claim_needs_no_claim_save"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     let (h, _, _, seen, _fake) = opted_in_over_https(
         false,
@@ -4657,6 +5000,13 @@ async fn a_send_with_no_answer_to_claim_needs_no_claim_save() {
 // it as refused.
 #[tokio::test]
 async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_undocumented_refusal_after_a_lost_answer_recovers_the_original"
+    )) {
+        return;
+    }
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use support::op_sender_tls as tls;
     let (posts, outcome) = (
@@ -4729,6 +5079,13 @@ async fn an_undocumented_refusal_after_a_lost_answer_recovers_the_original() {
 // (none: in doubt), never a resend.
 #[tokio::test]
 async fn a_parent_pruned_during_a_gate_renewal_is_never_resent() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_parent_pruned_during_a_gate_renewal_is_never_resent"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -4771,6 +5128,13 @@ async fn a_parent_pruned_during_a_gate_renewal_is_never_resent() {
 // hooks. It returns the original id without a new send.
 #[tokio::test]
 async fn an_accepted_original_precedes_an_unnecessary_admission_renewal() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_accepted_original_precedes_an_unnecessary_admission_renewal"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -4824,6 +5188,13 @@ async fn an_accepted_original_precedes_an_unnecessary_admission_renewal() {
 // first (still failing: nothing sent); once it can, the send goes out.
 #[tokio::test]
 async fn a_claim_that_cannot_be_made_durable_sends_nothing() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_claim_that_cannot_be_made_durable_sends_nothing"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
@@ -4883,6 +5254,13 @@ async fn a_claim_that_cannot_be_made_durable_sends_nothing() {
 // contrast, lets its retry send.
 #[tokio::test]
 async fn an_answer_the_automatic_reply_took_is_never_answered_twice() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_answer_the_automatic_reply_took_is_never_answered_twice"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let dm_posts = Arc::new(AtomicUsize::new(0));
@@ -4956,6 +5334,13 @@ async fn an_answer_the_automatic_reply_took_is_never_answered_twice() {
 
 #[tokio::test]
 async fn a_lost_reply_with_legacy_owner_omission_recovers_without_a_second_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_lost_reply_with_legacy_owner_omission_recovers_without_a_second_send"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     h.core
         .store
@@ -5015,6 +5400,13 @@ async fn a_lost_reply_with_legacy_owner_omission_recovers_without_a_second_send(
 
 #[tokio::test]
 async fn a_retained_protected_reply_recovers_after_explicit_legacy_authority_erasure() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_retained_protected_reply_recovers_after_explicit_legacy_authority_erasure"
+    )) {
+        return;
+    }
     use crate::relay::store::{Destination, Reply};
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     h.core
@@ -5275,6 +5667,13 @@ async fn a_retained_protected_reply_recovers_after_explicit_legacy_authority_era
 // own answer (and may have sent) is recovered, never told it is unsent.
 #[tokio::test]
 async fn an_answer_given_elsewhere_stays_answered_after_explicit_authority_erasure() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_answer_given_elsewhere_stays_answered_after_explicit_authority_erasure"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let own_posts = Arc::new(AtomicUsize::new(0));
@@ -5465,6 +5864,13 @@ async fn an_answer_given_elsewhere_stays_answered_after_explicit_authority_erasu
 // on disk, under its lock: taken, nothing sent.
 #[tokio::test]
 async fn a_claim_is_decided_against_the_store_on_disk_not_a_stale_copy() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_claim_is_decided_against_the_store_on_disk_not_a_stale_copy"
+    )) {
+        return;
+    }
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(|r| match r.path.as_str() {
@@ -5568,6 +5974,13 @@ fn an_answer_has_one_claim_owner() {
 // outcome may answer (none: in doubt).
 #[tokio::test]
 async fn a_post_send_renewal_spends_the_one_renewal() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_post_send_renewal_spends_the_one_renewal"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -5632,6 +6045,13 @@ async fn a_post_send_renewal_spends_the_one_renewal() {
 // a resend.
 #[tokio::test]
 async fn a_parent_pruned_during_the_awaited_check_is_never_resent() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_parent_pruned_during_the_awaited_check_is_never_resent"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -5681,6 +6101,13 @@ async fn a_parent_pruned_during_the_awaited_check_is_never_resent() {
 // fresh manual follow-up beneath that parent is sent and claims nothing.
 #[tokio::test]
 async fn a_follow_up_beneath_an_already_answered_parent_is_sent() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_follow_up_beneath_an_already_answered_parent_is_sent"
+    )) {
+        return;
+    }
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(|r| match r.path.as_str() {
@@ -5775,6 +6202,13 @@ async fn replaced_during_the_check(
 // reply is not sent under the changed one.
 #[tokio::test]
 async fn a_route_rebound_to_another_conversation_during_the_check_is_never_sent() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_route_rebound_to_another_conversation_during_the_check_is_never_sent"
+    )) {
+        return;
+    }
     let (posts, result) = replaced_during_the_check("905", "rebound", "dm", "dmch_other").await;
     assert_eq!(code(result), (504, "send_in_doubt".into()));
     assert_eq!(posts, 1, "the refused send only");
@@ -5784,6 +6218,13 @@ async fn a_route_rebound_to_another_conversation_during_the_check_is_never_sent(
 // a thread route never inherits the direct verification.
 #[tokio::test]
 async fn a_route_replaced_by_a_thread_during_the_check_is_never_sent() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_route_replaced_by_a_thread_during_the_check_is_never_sent"
+    )) {
+        return;
+    }
     let (posts, result) =
         replaced_during_the_check("906", "threaded", "mention", "ch_general").await;
     assert_eq!(code(result), (504, "send_in_doubt".into()));
@@ -5796,6 +6237,13 @@ async fn a_route_replaced_by_a_thread_during_the_check_is_never_sent() {
 // the second POST is what shows it was admitted.)
 #[tokio::test]
 async fn an_unchanged_route_during_the_check_resends_the_reply() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_unchanged_route_during_the_check_resends_the_reply"
+    )) {
+        return;
+    }
     let channel: &'static str = Box::leak(format!("dmch_{PRIVATE_PAIR}").into_boxed_str());
     let (posts, result) = replaced_during_the_check("907", "unchanged", "dm", channel).await;
     assert_eq!(code(result), (504, "send_in_doubt".into()));
@@ -5807,6 +6255,13 @@ async fn an_unchanged_route_during_the_check_resends_the_reply() {
 // fences remain exercised by the unchanged-route/pruned-route resend tests.
 #[tokio::test]
 async fn original_recovery_precedes_unnecessary_binding_and_post_renewal_privacy_hooks() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "original_recovery_precedes_unnecessary_binding_and_post_renewal_privacy_hooks"
+    )) {
+        return;
+    }
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
     h.core
@@ -5875,16 +6330,37 @@ async fn original_recovery_precedes_unnecessary_binding_and_post_renewal_privacy
 // (none: in doubt), never send.
 #[tokio::test]
 async fn a_fixed_answer_pruned_before_any_retry_never_permits_a_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_fixed_answer_pruned_before_any_retry_never_permits_a_send"
+    )) {
+        return;
+    }
     check_pruned_answer(false, false).await;
 }
 
 #[tokio::test]
 async fn a_frozen_explicit_answer_requires_its_original_row() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_frozen_explicit_answer_requires_its_original_row"
+    )) {
+        return;
+    }
     check_pruned_answer(true, false).await;
 }
 
 #[tokio::test]
 async fn an_explicit_reply_can_claim_before_the_automatic_row_is_queued() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_explicit_reply_can_claim_before_the_automatic_row_is_queued"
+    )) {
+        return;
+    }
     let (h, agent, _, seen, _fake) = opted_in_over_https(false, Box::new(|r| {
         if r.path == "/v1/messages/4502/replies" {
             Some((201, json!({"ok":true,"data":{"id":"500000000000000079","message":{"id":"500000000000000079"}}}).to_string()))
@@ -5916,6 +6392,13 @@ async fn an_explicit_reply_can_claim_before_the_automatic_row_is_queued() {
 
 #[tokio::test]
 async fn a_pre_queue_answer_loses_eligibility_when_the_winner_is_pruned() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_pre_queue_answer_loses_eligibility_when_the_winner_is_pruned"
+    )) {
+        return;
+    }
     check_pruned_answer(true, true).await;
 }
 
@@ -6020,6 +6503,13 @@ async fn check_pruned_answer(explicit: bool, pre_queue: bool) {
 // stays Pending, and completes with the same key after the route is restored.
 #[tokio::test]
 async fn a_missing_parent_retry_never_refuses_an_operation_still_being_prepared() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_missing_parent_retry_never_refuses_an_operation_still_being_prepared"
+    )) {
+        return;
+    }
     let (h, agent_id, private, seen, _fake) = opted_in_over_https(
         false,
         Box::new(|r| match r.path.as_str() {
@@ -6097,6 +6587,13 @@ async fn a_missing_parent_retry_never_refuses_an_operation_still_being_prepared(
 // selected from the store on disk: that answer is fixed and claimed.
 #[tokio::test]
 async fn the_answer_is_selected_from_the_store_on_disk_not_a_stale_copy() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "the_answer_is_selected_from_the_store_on_disk_not_a_stale_copy"
+    )) {
+        return;
+    }
     let (h, agent_id, _, _, _fake) = opted_in_over_https(
         false,
         Box::new(|r| match r.path.as_str() {
@@ -6155,6 +6652,13 @@ async fn the_answer_is_selected_from_the_store_on_disk_not_a_stale_copy() {
 // budget is spent, it is 429 before the lookup's 403.
 #[tokio::test]
 async fn a_missing_parent_request_is_charged_before_any_lookup() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_missing_parent_request_is_charged_before_any_lookup"
+    )) {
+        return;
+    }
     let (h, _, _, _, _fake) =
         opted_in_over_https(false, Box::new(support::op_sender_tls::enrollment)).await;
     let missing = json!({"to": "alice", "text": "x", "reply_to": "999"});
@@ -6190,6 +6694,13 @@ async fn a_missing_parent_request_is_charged_before_any_lookup() {
 // send, only the original outcome (none: in doubt).
 #[tokio::test]
 async fn a_recovery_decided_under_the_lock_survives_a_gate_renewal() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_recovery_decided_under_the_lock_survives_a_gate_renewal"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     let (h, model, _, seen, agent, _fake) = gate_over_https().await;
     let route_agent = agent.clone();
@@ -6268,6 +6779,13 @@ async fn a_recovery_decided_under_the_lock_survives_a_gate_renewal() {
 // reservation. Actual journal-save faults have separate hit-witness coverage.
 #[tokio::test]
 async fn competing_pre_queue_requests_preserve_the_pending_original() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "competing_pre_queue_requests_preserve_the_pending_original"
+    )) {
+        return;
+    }
     for variant in 0..2 {
         use crate::relay::delivery::claim_save_failures;
         let (h, model, private, seen, agent, _fake) = gate_over_https().await;
@@ -6343,6 +6861,13 @@ async fn competing_pre_queue_requests_preserve_the_pending_original() {
 
 #[tokio::test]
 async fn an_unjournaled_pre_queue_reservation_can_be_reclaimed() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_unjournaled_pre_queue_reservation_can_be_reclaimed"
+    )) {
+        return;
+    }
     let (h, _, private, seen, agent, _fake) = gate_over_https().await;
     h.core
         .store
@@ -6389,6 +6914,13 @@ async fn an_unjournaled_pre_queue_reservation_can_be_reclaimed() {
 
 #[tokio::test]
 async fn a_binding_wait_rechecks_the_route_for_frozen_none_and_legacy_missing_plans() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_binding_wait_rechecks_the_route_for_frozen_none_and_legacy_missing_plans"
+    )) {
+        return;
+    }
     for legacy in [false, true] {
         for change in ["same", "prune", "rebind"] {
             let (h, model, private, seen, agent, _fake) = gate_over_https().await;
@@ -6505,6 +7037,13 @@ async fn a_binding_wait_rechecks_the_route_for_frozen_none_and_legacy_missing_pl
 
 #[tokio::test]
 async fn another_store_handle_pruning_during_privacy_check_prevents_a_pending_resend() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "another_store_handle_pruning_during_privacy_check_prevents_a_pending_resend"
+    )) {
+        return;
+    }
     for prune in [false, true] {
         let (h, model, _, seen, agent, _fake) = gate_over_https().await;
         // No automatic-answer row: the journal freezes target=None, so
@@ -6570,6 +7109,13 @@ async fn another_store_handle_pruning_during_privacy_check_prevents_a_pending_re
 
 #[tokio::test]
 async fn terminal_renewal_preserves_operator_guidance_and_original_recovery() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "terminal_renewal_preserves_operator_guidance_and_original_recovery"
+    )) {
+        return;
+    }
     for after_401 in [false, true] {
         let (h, model, private, seen, agent, _fake) = gate_over_https().await;
         let body = json!({"to":"alice", "text":"terminal renewal"});
@@ -6625,6 +7171,13 @@ async fn terminal_renewal_preserves_operator_guidance_and_original_recovery() {
 
 #[tokio::test]
 async fn a_pending_key_for_another_parent_does_not_keep_an_orphan_reservation() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_pending_key_for_another_parent_does_not_keep_an_orphan_reservation"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     let (h, _, private, _, agent, _fake) = gate_over_https().await;
     h.core
@@ -6707,6 +7260,13 @@ async fn a_pending_key_for_another_parent_does_not_keep_an_orphan_reservation() 
 
 #[tokio::test]
 async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock"
+    )) {
+        return;
+    }
     for pending in [false, true] {
         use crate::relay::delivery::claim_save_failures;
         let (h, _, private, _, actor_a, _fake) = gate_over_https().await;
@@ -6818,6 +7378,13 @@ async fn aliases_preserve_the_actual_journal_actor_and_its_prejournal_lock() {
 
 #[tokio::test]
 async fn a_real_automatic_401_with_failed_cleanup_reserves_until_the_protected_winner_claims() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_real_automatic_401_with_failed_cleanup_reserves_until_the_protected_winner_claims"
+    )) {
+        return;
+    }
     use crate::relay::delivery::policy::MessageRef;
     let weak: Arc<Mutex<Option<std::sync::Weak<crate::relay::daemon::Core>>>> = Arc::default();
     let fault_core = weak.clone();
@@ -6902,6 +7469,13 @@ async fn a_real_automatic_401_with_failed_cleanup_reserves_until_the_protected_w
 
 #[tokio::test]
 async fn a_failed_pre_http_rollback_recovers_only_the_live_frozen_attempt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_failed_pre_http_rollback_recovers_only_the_live_frozen_attempt"
+    )) {
+        return;
+    }
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     for restart in [false, true] {
         let (mut h, agent, _, seen, _fake) = opted_in_with_automatic(false, Box::new(|r| {
@@ -7008,6 +7582,13 @@ async fn a_failed_pre_http_rollback_recovers_only_the_live_frozen_attempt() {
 
 #[tokio::test]
 async fn an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_restart() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_restart"
+    )) {
+        return;
+    }
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     let accepted_automatic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let accepted_count = accepted_automatic.clone();
@@ -7233,6 +7814,13 @@ async fn an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_r
 }
 #[tokio::test]
 async fn an_ended_launch_keeps_its_gate_while_its_owned_automatic_answer_is_unsent() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_ended_launch_keeps_its_gate_while_its_owned_automatic_answer_is_unsent"
+    )) {
+        return;
+    }
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     use crate::relay::store::{GateEnrolment, LaunchGate, SpawnOrigin};
     let (h, agent, _, seen, _fake) = opted_in_over_https(
@@ -7329,6 +7917,13 @@ async fn an_ended_launch_keeps_its_gate_while_its_owned_automatic_answer_is_unse
 
 #[tokio::test]
 async fn a_valid_replacement_bearer_recovers_originals_without_recreating_a_missing_runtime_key() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_valid_replacement_bearer_recovers_originals_without_recreating_a_missing_runtime_key"
+    )) {
+        return;
+    }
     use crate::relay::delivery::claim_save_failures;
     for outcome in ["accepted", "deleted", "missing", "unavailable"] {
         let (h, model, private, seen, agent, _fake) = gate_over_https().await;
@@ -7430,6 +8025,13 @@ async fn a_valid_replacement_bearer_recovers_originals_without_recreating_a_miss
 
 #[tokio::test]
 async fn a_definite_automatic_401_retries_only_its_live_cleanup_and_settles_before_fresh_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_definite_automatic_401_retries_only_its_live_cleanup_and_settles_before_fresh_send"
+    )) {
+        return;
+    }
     use crate::relay::delivery::{claim_save_failures, policy::MessageRef};
     use support::op_sender_tls as tls;
     for phase in ["write", "settle", "foreign", "restart"] {
@@ -7678,6 +8280,13 @@ async fn fixture_renewal_is_refused(
 
 #[tokio::test]
 async fn obsolete_automatic_scope_retires_before_body_extraction_and_only_aliases_requeue() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "obsolete_automatic_scope_retires_before_body_extraction_and_only_aliases_requeue"
+    )) {
+        return;
+    }
     use crate::relay::delivery::policy::MessageRef;
     use crate::relay::store::{AgentAlias, AutomaticReplyAttempt, Destination, SpawnOrigin};
     use support::op_sender_tls as tls;
@@ -7828,6 +8437,13 @@ mod b609_four_regressions;
 
 #[tokio::test]
 async fn fixture_restart_refuses_failed_old_daemon_before_editing() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "fixture_restart_refuses_failed_old_daemon_before_editing"
+    )) {
+        return;
+    }
     for panic in [false, true] {
         let mut h = Harness::start_gate().await;
         h.core.request_shutdown();
@@ -7862,6 +8478,13 @@ async fn fixture_restart_refuses_failed_old_daemon_before_editing() {
 
 #[tokio::test]
 async fn fixture_restart_refuses_timeout_before_editing_and_releases_injected_task() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "fixture_restart_refuses_timeout_before_editing_and_releases_injected_task"
+    )) {
+        return;
+    }
     let mut h = Harness::start_gate().await;
     h.core.request_shutdown();
     tokio::time::timeout(Duration::from_secs(15), h.task.take().unwrap())
@@ -7916,6 +8539,13 @@ async fn fixture_restart_refuses_timeout_before_editing_and_releases_injected_ta
 
 #[tokio::test]
 async fn fixture_restart_waits_for_success_before_editing_and_keeps_selected_runner() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "fixture_restart_waits_for_success_before_editing_and_keeps_selected_runner"
+    )) {
+        return;
+    }
     let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let recorded = runs.clone();
     let mut h = Harness::start_inner_using(
@@ -7950,6 +8580,13 @@ async fn fixture_restart_waits_for_success_before_editing_and_keeps_selected_run
 // disk-read dependency while owing=Some gains an atomic fresh decision.
 #[tokio::test]
 async fn new18_unconditional_launch_cleanup_uses_held_token_even_when_store_is_unreadable() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "new18_unconditional_launch_cleanup_uses_held_token_even_when_store_is_unreadable"
+    )) {
+        return;
+    }
     use crate::relay::store::{GateEnrolment, LaunchGate};
     use support::op_sender_tls as tls;
     let (h, agent, _private, seen, _fake) = opted_in_with_reply_driver(
@@ -8049,6 +8686,13 @@ mod requester_cancellation_regressions;
 
 #[tokio::test]
 async fn a_failed_sender_register_spends_the_budget_even_when_another_identity_restores_privacy() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_failed_sender_register_spends_the_budget_even_when_another_identity_restores_privacy"
+    )) {
+        return;
+    }
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use support::op_sender_tls as tls;
     let model = Arc::new(tls::GateModel::default());
@@ -8231,3 +8875,97 @@ async fn a_failed_sender_register_spends_the_budget_even_when_another_identity_r
 
 #[path = "operator_recovery_tests.rs"]
 mod operator_recovery_tests;
+
+// The real daemon is first joined; only this test-owned synthetic old runner
+// remains while the harness deadline is exercised. It performs an actual late
+// filesystem write, so premature TempDir cleanup cannot pass accidentally.
+#[tokio::test]
+async fn fixture_timeout_preserves_late_writer_storage_for_restart_and_stop() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "fixture_timeout_preserves_late_writer_storage_for_restart_and_stop"
+    )) {
+        return;
+    }
+    for restarting in [true, false] {
+        let mut h = Harness::start_gate().await;
+        h.core.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(15), h.task.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let root = h._temp.path().to_path_buf();
+        let marker = h.config.app_data_dir.join("late-owned-fixture-write");
+        std::fs::create_dir_all(&h.config.app_data_dir).unwrap();
+        let writing = marker.clone();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        h.task = Some(tokio::spawn(async move {
+            let _ = held.await;
+            let written = std::fs::write(writing, b"late actual fixture write").is_ok();
+            let _ = finished.send(written);
+            Ok(())
+        }));
+        let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let edit = edited.clone();
+        tokio::time::pause();
+        let mut attempted = tokio::spawn(async move {
+            if restarting {
+                h.restart_after(move |_| {
+                    edit.store(true, std::sync::atomic::Ordering::Release);
+                })
+                .await;
+                h.stop().await;
+            } else {
+                h.stop().await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        let timed_out =
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(3), &mut attempted)
+                .await;
+        let retained_while_waiting = root.is_dir() && !marker.exists();
+        let _ = release.send(());
+        let written =
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), done).await;
+        let result = match timed_out {
+            Ok(result) => Some(result),
+            Err(_) => crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(15),
+                &mut attempted,
+            )
+            .await
+            .ok(),
+        };
+        // Capture every result, then cleanup only after actual writer completion.
+        let bytes = std::fs::read(&marker).ok();
+        let still_retained = root.is_dir();
+        if matches!(written, Ok(Ok(_))) {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert!(
+            retained_while_waiting && still_retained,
+            "unconfirmed runner must retain its original storage"
+        );
+        assert!(
+            matches!(result,Some(Err(error)) if error.is_panic()),
+            "harness timeout remains a failure"
+        );
+        assert!(matches!(written, Ok(Ok(true))));
+        assert_eq!(
+            bytes.as_deref(),
+            Some(b"late actual fixture write".as_slice())
+        );
+        assert!(!edited.load(std::sync::atomic::Ordering::Acquire));
+    }
+    let h = Harness::start_gate().await;
+    let root = h._temp.path().to_path_buf();
+    h.stop().await;
+    assert!(
+        !root.exists(),
+        "healthy actual runner still permits normal TempDir cleanup"
+    );
+}

@@ -988,7 +988,10 @@ async fn run_owned_with_replies(
     // once that request is already retained.
     if core.stopping() {
         // A public in-process caller may already have used this Core before
-        // starting its runner. Do not release its owned writes on early stop.
+        // starting its runner. Quiesce push producers before the final line
+        // fence, but retain the spawn runtime used by admitted effects until
+        // the actual delivery and writer owners have settled.
+        core.push.lock().await.stop().await;
         let pumps_settled = core.deliveries_stopped().await;
         let writers_settled = core.blocking_writes_stopped().await;
         core.stop().await;
@@ -1030,6 +1033,9 @@ async fn run_owned_with_replies(
         if let Some(account) = &core.plugins.account {
             account.shutdown().await;
         }
+        // Startup sync may have opened channels before observing the stop.
+        // Stop those producers without tearing down native effect dependencies.
+        core.push.lock().await.stop().await;
         let mut delivery = None;
         let mut replies = None;
         let settlement = background_settlement(
@@ -1093,6 +1099,9 @@ async fn run_owned_with_replies(
 
     let members = tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
     let _ = stopping.wait_for(|stop| *stop).await;
+    // Greeted bridge clients begin their bounded flush on this stop watch.
+    // Publish before any retained effect/refresh join can outlive that window.
+    core.hub.shutting_down();
 
     let outbound_settled = if let Some(relay_send) = relay_send {
         relay_send.stop().await
@@ -1142,9 +1151,8 @@ async fn run_owned_with_replies(
         )
         .await;
     }
-    // Publish the shutdown frame now, but keep runtime dependencies until
-    // admitted socket calls have completed their durable bookkeeping.
-    core.hub.shutting_down();
+    // Runtime dependencies remain until admitted calls complete bookkeeping;
+    // the bridge shutdown frame was already published before retained joins.
     signal_watch.abort();
     let _ = signal_watch.await;
     // Connections flush the shutdown event and close; give them a moment.
