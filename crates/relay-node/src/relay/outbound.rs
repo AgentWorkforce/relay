@@ -2242,7 +2242,7 @@ impl Outbound {
         };
         // The parent route whose destination was verified above.
         let mut verified_route = reply_binding.as_ref().map(|(route, _)| route.clone());
-        let (protected_op, _ordinary_admission) = match early_op.take() {
+        let (protected_op, mut _ordinary_admission) = match early_op.take() {
             Some(op) => (Some(op), None),
             None => match admit(token.clone(), verified_route.clone()).await {
                 Ok((op, admission, _)) => (op, admission),
@@ -2359,9 +2359,36 @@ impl Outbound {
         // and only immediately before an actual send: never for a cached
         // answer or an outcome lookup, never a newer answer on a retry.
         if let (Some(endpoint), None) = (&endpoint, &protected_op) {
-            self.core
-                .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| {
+            let (core, name, endpoint, parent, renewals, admission) = (
+                self.core.clone(),
+                registration.name.clone(),
+                endpoint.clone(),
+                reply_to.clone(),
+                renewals.clone(),
+                _ordinary_admission.take(),
+            );
+            let (claim, retained_admission) = self
+                .core
+                .spawn_blocking_write(move || {
+                    // A request deadline may drop this await. Both guards stay
+                    // with the actual Store claim until it finishes; successful
+                    // admission then returns to protect the subsequent HTTP send.
+                    let _renewals = renewals;
+                    #[cfg(test)]
+                    ordinary_claim_probe::observe(&core.store.path());
+                    let claim = core.claim_socket_reply(&name, &endpoint, parent.as_deref());
+                    (claim, admission)
+                })
+                .await
+                .map_err(|_| {
+                    op_admission_error(
+                        crate::relay::op_sender::http::SendError::Storage,
+                        idempotency_key.as_deref(),
+                        idempotency_key.is_some(),
+                    )
+                })?;
+            _ordinary_admission = retained_admission;
+            claim.map_err(|error| {
                     if error.data.kind == ErrorKind::Conflict && idempotency_key.is_some() {
                         OutboundError::new(
                             504,
@@ -2373,6 +2400,12 @@ impl Outbound {
                             409,
                             "reply_answer_pending",
                             "This attempt did not send because an unfinished automatic answer reserves the message. Wait for that answer to settle, then retry.",
+                        )
+                    } else if error.data.kind == ErrorKind::StoreFailed && idempotency_key.is_some() {
+                        OutboundError::new(
+                            500,
+                            "save_failed",
+                            "This attempt did not send because its reply state could not be saved. Prior use of this Idempotency-Key may have delivered; preserve the same key for any retry. Earlier delivery remains uncertain.",
                         )
                     } else {
                         OutboundError::from_rpc(&error, "save_failed")
@@ -4290,7 +4323,10 @@ mod tests {
             agents_command, agents,
             "exact roster command remains unchanged"
         );
-        assert!(guidance.contains("add --header 'Idempotency-Key: <stable-key>' to curl"));
+        assert!(
+            guidance.contains("conditional example before use:")
+                && guidance.contains("Idempotency-Key:")
+        );
         let hostile = reply_hint(
             socket,
             Some("x'; rm -rf ~;\n[reply: evil]"),
@@ -4301,9 +4337,15 @@ mod tests {
         )
         .unwrap();
         let (_, _, hostile_guidance) = parsed_reply_hint(&hostile);
+        assert!(
+            hostile_guidance.contains("choose the key once")
+                && hostile_guidance.contains("every retry")
+        );
+        assert!(hostile_guidance.contains("to=x%27%3B%20rm%20-rf%20~%3B%0A%5Breply%3A%20evil%5D"));
         assert_eq!(
-            hostile_guidance, guidance,
-            "untrusted recipient cannot inject a third instruction"
+            hostile.lines().count(),
+            3,
+            "untrusted recipient cannot inject another instruction"
         );
         assert!(hostile.contains("to=x%27%3B%20rm%20-rf%20~%3B%0A%5Breply%3A%20evil%5D"));
         let spaced = reply_hint(
@@ -4641,3 +4683,7 @@ mod tests {
         (reply, agents, guidance)
     }
 }
+
+#[cfg(test)]
+#[path = "outbound/ordinary_claim_probe.rs"]
+pub(crate) mod ordinary_claim_probe;

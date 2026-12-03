@@ -148,7 +148,7 @@ fn tls_child_failure_diagnostics(captured: &str) -> String {
             || !captured.as_bytes()[at - 1].is_ascii_alphanumeric()
                 && captured.as_bytes()[at - 1] != b'_';
         if boundary
-            && ["sh_at_", "rg_", "at_"]
+            && ["sh_at_", "rg_", "at_", "rk_"]
                 .iter()
                 .any(|prefix| rest.starts_with(prefix))
         {
@@ -171,12 +171,38 @@ fn tls_child_failure_diagnostics(captured: &str) -> String {
 
 #[test]
 fn tls_child_failure_diagnostics_keep_the_assertion_but_redact_test_bearers() {
-    let safe = tls_child_failure_diagnostics("panic file.rs:42 expected=7 got=9 Bearer rg_fake_value \"at_other_value\" sh_at_session_value");
+    let safe = tls_child_failure_diagnostics("panic file.rs:42 expected=7 got=9 Bearer rg_fake_value \"at_other_value\" sh_at_session_value rk_requester_fixture");
     assert!(safe.contains("file.rs:42 expected=7 got=9"));
-    for bearer in ["rg_fake_value", "at_other_value", "sh_at_session_value"] {
+    for bearer in [
+        "rg_fake_value",
+        "at_other_value",
+        "sh_at_session_value",
+        "rk_requester_fixture",
+    ] {
         assert!(!safe.contains(bearer));
     }
-    assert_eq!(safe.matches("[REDACTED_TEST_BEARER]").count(), 3);
+    assert_eq!(safe.matches("[REDACTED_TEST_BEARER]").count(), 4);
+    let boundaries = tls_child_failure_diagnostics("panic café.rs:4 expected=1 got=2; rk_requester_fixture, \"rk_quoted.fixture-1\" [rk_array_fixture] ::rk_scoped_fixture work_rk_identifier 1rk_identifier _rk_identifier");
+    assert!(boundaries.contains("café.rs:4 expected=1 got=2"));
+    for bearer in [
+        "rk_requester_fixture",
+        "rk_quoted.fixture-1",
+        "rk_array_fixture",
+        "rk_scoped_fixture",
+    ] {
+        assert!(!boundaries.contains(bearer));
+    }
+    assert_eq!(boundaries.matches("[REDACTED_TEST_BEARER]").count(), 4);
+    for diagnostic_identifier in ["work_rk_identifier", "1rk_identifier", "_rk_identifier"] {
+        assert!(
+            boundaries.contains(diagnostic_identifier),
+            "embedded ASCII identifier text is not a standalone bearer"
+        );
+    }
+    assert_eq!(
+        tls_child_failure_diagnostics("rk_start.fixture-1"),
+        "[REDACTED_TEST_BEARER]"
+    );
     assert_eq!(
         tls_child_failure_diagnostics(&"x".repeat(20_000))
             .chars()
@@ -3911,7 +3937,7 @@ fn committed_send_audit_normalizes_ids_and_deduplicates_exact_successful_retries
 /// Manual only:
 ///
 /// ```sh
-/// OP_ACTUAL_GATE_MANIFEST="/path/to/owned/connection.json" cargo test -p agent-relay-node --lib \
+/// env -u SSL_CERT_FILE -u SSL_CERT_DIR OP_ACTUAL_GATE_MANIFEST="/path/to/owned/connection.json" cargo test -p agent-relay-node --lib \
 ///   relay::op_sender::socket_tests::actual_gate_engine_external_bridge \
 ///   -- --ignored --exact --nocapture --test-threads=1
 /// ```
@@ -7187,6 +7213,34 @@ async fn terminal_renewal_preserves_operator_guidance_and_original_recovery() {
     )) {
         return;
     }
+    // A socket error is not an ownership-completion signal. Keep the next
+    // phase separate from queued/running Core writers, then observe the real
+    // actor lock become available. This never retries an HTTP operation.
+    async fn settled_actor(h: &Harness, private: &std::path::Path, agent: &str) {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), h.core.blocking_writes_stopped())
+                .await
+                .expect("previous Core writers completed"),
+            "previous Core writers remained healthy"
+        );
+        let states = super::SenderStates::new(private);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match states.lock(agent) {
+                    Ok(owner) => {
+                        drop(owner);
+                        break;
+                    }
+                    Err(super::EnrollError::Busy) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("actor readiness failed: {error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the actual previous actor owner released its lock");
+    }
     for after_401 in [false, true] {
         let (h, model, private, seen, agent, _fake) = gate_over_https().await;
         let body = json!({"to":"alice", "text":"terminal renewal"});
@@ -7207,6 +7261,7 @@ async fn terminal_renewal_preserves_operator_guidance_and_original_recovery() {
             (504, "send_in_doubt")
         );
         assert!(!initial.message.contains("nothing was sent"));
+        settled_actor(&h, &private, &agent).await;
         // Outcome-unavailable is not proof of a changed epoch. Establish a
         // real terminal renewal separately, then test its retained guidance.
         swap_in_unbound_token(&h, &model, "rg_terminal_explicit");
@@ -7220,6 +7275,14 @@ async fn terminal_renewal_preserves_operator_guidance_and_original_recovery() {
                 .clone()
         });
         assert!(fixture_renewal_is_refused(&private, &agent, &url, &gate_token_of(&h)).await);
+        let terminal = sender_state(&private, &agent)
+            .pending
+            .expect("real renewal persisted");
+        assert_eq!(terminal.operation, super::Operation::Renew);
+        assert!(
+            terminal.terminal,
+            "a Busy refusal cannot establish terminal renewal"
+        );
         let error = socket_send(&h, body.clone(), "terminal-guide")
             .await
             .expect_err("operator intervention");
@@ -7227,6 +7290,7 @@ async fn terminal_renewal_preserves_operator_guidance_and_original_recovery() {
         assert!(error.message.contains("operator"), "{}", error.message);
         assert!(error.message.contains("same Idempotency-Key"));
         assert!(!error.message.contains("nothing was sent"));
+        settled_actor(&h, &private, &agent).await;
         let original = model.state.lock().unwrap().accepted["terminal-guide"].clone();
         model.state.lock().unwrap().outcome_down = false;
         let posts = requests(&seen, "/v1/dm", Some("terminal-guide")).len();

@@ -609,19 +609,21 @@ impl Outbox {
     /// Once the request may have reached the Engine, a failure to record an
     /// acceptance is reported as in doubt, never as "nothing was sent".
     pub fn dispatch(&self, prepared: Prepared, client: &Client) -> Result<Receipt, SendError> {
-        self.dispatch_inner(prepared, client, None, None)
+        self.dispatch_inner(prepared, client, None, None, false)
     }
 
     /// [`Outbox::dispatch`], running `before_send` (the operation's answer
     /// claim) immediately before an actual send, never before a cached
-    /// answer or an outcome-only lookup. Its failure sends nothing.
+    /// answer or an outcome-only lookup. An error prevents this outer
+    /// dispatch's POST; a callback may itself dispatch the same key, whose
+    /// durable accepted/deleted result can still be returned by the outer call.
     pub fn dispatch_with(
         &self,
         prepared: Prepared,
         client: &Client,
         before_send: &mut dyn FnMut() -> Result<(), SendError>,
     ) -> Result<Receipt, SendError> {
-        self.dispatch_inner(prepared, client, Some(before_send), None)
+        self.dispatch_inner(prepared, client, Some(before_send), None, false)
     }
 
     pub(crate) fn dispatch_observed(
@@ -631,7 +633,24 @@ impl Outbox {
         before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
         on_outcome_only: Option<&mut dyn FnMut()>,
     ) -> Result<Receipt, SendError> {
-        self.dispatch_inner(prepared, client, before_send, on_outcome_only)
+        self.dispatch_inner(prepared, client, before_send, on_outcome_only, false)
+    }
+
+    /// Internal rebind probe: only a verified canonical missing original is
+    /// NotAccepted. Local origin/identity denials retain Unconfigured and
+    /// can never authorize lifecycle binding. Public dispatch keeps its
+    /// historical Unconfigured result for a missing outcome-only original.
+    pub(crate) fn dispatch_for_rebind(
+        &self,
+        mut prepared: Prepared,
+        client: &Client,
+    ) -> Result<Receipt, SendError> {
+        // This path can only observe the original. Do not rely on Hook's
+        // callers having already lowered their captured resend permission.
+        if let Prepared::Ready(ready) = &mut prepared {
+            ready.still_bound = false;
+        }
+        self.dispatch_inner(prepared, client, None, None, true)
     }
 
     fn observe_and_reload(
@@ -684,6 +703,7 @@ impl Outbox {
         client: &Client,
         before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
         on_outcome_only: Option<&mut dyn FnMut()>,
+        classify_missing: bool,
     ) -> Result<Receipt, SendError> {
         match prepared {
             Prepared::Done(done) => done.0,
@@ -691,7 +711,13 @@ impl Outbox {
                 // Split callers may invoke dispatch on another Outbox. The
                 // originating directory AND sync policy own every reload/save.
                 let owner = ready.outbox.clone();
-                owner.dispatch_owned(Prepared::Ready(ready), client, before_send, on_outcome_only)
+                owner.dispatch_owned(
+                    Prepared::Ready(ready),
+                    client,
+                    before_send,
+                    on_outcome_only,
+                    classify_missing,
+                )
             }
         }
     }
@@ -702,6 +728,7 @@ impl Outbox {
         client: &Client,
         mut before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
         mut on_outcome_only: Option<&mut dyn FnMut()>,
+        classify_missing: bool,
     ) -> Result<Receipt, SendError> {
         let (file, mut entry, still_bound, states, keys) = match prepared {
             Prepared::Done(crate::relay::op_sender::journal::Completed(result)) => return result,
@@ -841,6 +868,8 @@ impl Outbox {
                     Ok(receipt) => Ok(receipt),
                     Err(SendError::NotAccepted) => Err(if revision_advanced {
                         SendError::InDoubt
+                    } else if classify_missing {
+                        SendError::NotAccepted
                     } else {
                         SendError::Unconfigured
                     }),
@@ -926,6 +955,8 @@ impl Outbox {
                 Ok(receipt) => Ok(receipt),
                 Err(SendError::NotAccepted) => Err(if revision_advanced {
                     SendError::InDoubt
+                } else if classify_missing {
+                    SendError::NotAccepted
                 } else {
                     SendError::Unconfigured
                 }),
@@ -3425,6 +3456,101 @@ mod tests {
             seen.lock().unwrap().len(),
             before,
             "positive preparation has no transport either"
+        );
+    }
+    #[test]
+    fn rebind_probe_requires_a_canonical_missing_original_not_a_local_denial() {
+        let (url, seen, _) = engine(Arc::default(), true);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let prepare = || {
+            let mut p = outbox
+                .prepare_locked(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "rebind-probe",
+                    &client,
+                    &owner,
+                )
+                .unwrap();
+            if let Prepared::Ready(r) = &mut p {
+                r.still_bound = false;
+            } else {
+                panic!("real pending preparation");
+            }
+            p
+        };
+        let initial = prepare();
+        let (other_url, other_seen, _) = engine(Arc::default(), true);
+        let other = Client::loopback_for_tests(&other_url, "at_test");
+        assert_eq!(
+            outbox.dispatch_for_rebind(initial, &other),
+            Err(SendError::Unconfigured)
+        );
+        assert!(
+            other_seen.lock().unwrap().is_empty(),
+            "origin denial performs no HTTP"
+        );
+        let before = seen.lock().unwrap().len();
+        assert_eq!(
+            outbox.dispatch_for_rebind(prepare(), &client),
+            Err(SendError::NotAccepted)
+        );
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), before + 1);
+        assert_eq!(
+            requests.last().unwrap().path,
+            "/v1/agent/sender-incarnation/outcome"
+        );
+        drop(requests);
+        assert!(dm_requests(&seen).is_empty());
+        let direct = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "probe-bound",
+                &client,
+                &owner,
+            )
+            .unwrap();
+        assert!(matches!(&direct,Prepared::Ready(r) if r.still_bound));
+        assert_eq!(
+            outbox.dispatch_for_rebind(direct, &client),
+            Err(SendError::NotAccepted)
+        );
+        assert!(
+            dm_requests(&seen).is_empty(),
+            "even a bound preparation cannot POST through the probe"
+        );
+        assert_eq!(
+            outbox.dispatch(prepare(), &client),
+            Err(SendError::Unconfigured),
+            "public compatibility"
+        );
+        // A split API caller can change known identity under its own guard.
+        // This is a local denial, never canonical missing or rebind permission.
+        let prepared = prepare();
+        let state_path = folder.path().join("op-sender-state/local-1.json");
+        let mut current = states.load("local-1").unwrap();
+        current.incarnation.as_mut().unwrap().workspace_id = "replacement-workspace".into();
+        std::fs::write(&state_path, serde_json::to_vec(&current).unwrap()).unwrap();
+        sync_dir(state_path.parent().unwrap()).unwrap();
+        let before = seen.lock().unwrap().len();
+        assert_eq!(
+            outbox.dispatch_for_rebind(prepared, &client),
+            Err(SendError::Unconfigured)
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "known identity denial performs no outcome or send"
         );
     }
 }

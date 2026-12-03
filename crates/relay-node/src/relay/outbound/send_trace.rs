@@ -160,7 +160,7 @@ impl Trace {
                 504,
                 "send_in_doubt",
                 format!(
-                    "Agent Relay could not finish within {seconds} seconds. An earlier attempt with this Idempotency-Key may already have been sent: retry with the same key to recover it, never with a new one."
+                    "Agent Relay could not finish within {seconds} seconds. An earlier attempt with this Idempotency-Key may already have been sent. Preserve the same key for any retry; earlier delivery remains uncertain, and a protected receipt may not exist."
                 ),
             );
         }
@@ -390,6 +390,8 @@ mod tests {
         assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
         assert!(!error.message.contains("nothing was sent"));
         assert!(error.message.contains("same key"));
+        assert!(error.message.contains("earlier delivery remains uncertain"));
+        assert!(!error.message.contains("recover it"));
         let (during, _) = trace_at(&[(Stage::Uploading, 5), (Stage::Writing, 9)]);
         let error = during.timed_out(DEADLINE);
         assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));

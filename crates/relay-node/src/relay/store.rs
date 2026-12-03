@@ -853,6 +853,19 @@ impl Reply {
     }
 }
 
+/// Non-routable channel facts for an exact live owner/parent. A channel is
+/// classified against current settings on use; recording it grants no send,
+/// delivery/read, claim or lifetime permission.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReplyChannelEvidence {
+    #[serde(rename = "agentID")]
+    pub agent_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "channelID")]
+    pub channel_id: String,
+}
+
 /// A parent exposed in an injected reply command, which the session may
 /// answer through the relay-send socket. Kept apart from automatic-answer
 /// work so turning automatic answers on later cannot answer messages that
@@ -1251,6 +1264,14 @@ pub struct Store {
     pub test_senders: Option<BTreeMap<String, TestSender>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies: Option<Vec<Reply>>,
+    /// Additive, non-routing facts. Legacy omission is not deletion authority;
+    /// only retirement of the exact parent ends its retained channel history.
+    #[serde(
+        rename = "replyChannelEvidence",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_channel_evidence: Option<Vec<ReplyChannelEvidence>>,
     #[serde(
         rename = "replyRoutes",
         default,
@@ -2119,12 +2140,24 @@ impl Store {
                 if r.channel_id
                     .as_deref()
                     .is_some_and(|c| !c.starts_with("dmch_"))
+                    || self.reply_channel_evidence.iter().flatten().any(|e| {
+                        e.agent_id == agent_id
+                            && e.message_id == r.message_id
+                            && !e.channel_id.starts_with("dmch_")
+                    })
                 {
                     return false;
                 }
                 let Some(route) = self.reply_route(agent_id, &r.message_id) else {
                     return true;
                 };
+                if route
+                    .channel_id
+                    .as_deref()
+                    .is_some_and(|c| !c.starts_with("dmch_"))
+                {
+                    return false;
+                }
                 match route.kind.as_deref() {
                     Some("channel" | "mention" | "message") => false,
                     Some("thread-reply")
@@ -2337,6 +2370,11 @@ impl Store {
     /// and saving later is not a supported migration: a generic keyed
     /// merge cannot infer the semantics of an owner-identifier change.
     pub fn rekey_replies(&mut self, from: &str, to: &str) {
+        for fact in self.reply_channel_evidence.iter_mut().flatten() {
+            if fact.agent_id == from {
+                fact.agent_id = to.into();
+            }
+        }
         for reply in self.replies.iter_mut().flatten() {
             if reply.agent_id == from {
                 reply.agent_id = to.into();
@@ -2400,9 +2438,25 @@ impl Store {
         }
     }
 
-    /// A remembered automatic answer is still owed while unclaimed or
-    /// while its owned dispatch is known to be pre-HTTP. A possibly sent
-    /// attempt is terminal here, and an orphan record never holds a launch.
+    /// Historical channel facts only classify an exact live parent's current
+    /// integration veto. They never select a route or create work.
+    pub(crate) fn reply_parent_targets_integration(
+        &self,
+        owner: &Registration,
+        parent: &str,
+    ) -> bool {
+        let Some(channel) = owner.integration_channel_id.as_deref() else {
+            return false;
+        };
+        self.replies.iter().flatten().any(|r| {
+            r.agent_id == owner.agent_id
+                && r.message_id == parent
+                && r.channel_id.as_deref() == Some(channel)
+        }) || self.reply_channel_evidence.iter().flatten().any(|e| {
+            e.agent_id == owner.agent_id && e.message_id == parent && e.channel_id == channel
+        })
+    }
+
     pub(crate) fn automatic_attempt_scope(
         &self,
         attempt: &AutomaticReplyAttempt,
@@ -2419,11 +2473,7 @@ impl Store {
         {
             return AutomaticAttemptScope::Replaced;
         }
-        let targets_integration = self.replies.iter().flatten().any(|r| {
-            r.agent_id == attempt.agent_id
-                && r.message_id == attempt.message_id
-                && r.targets_integration(owner)
-        });
+        let targets_integration = self.reply_parent_targets_integration(owner, &attempt.message_id);
         self.automatic_attempt_scope_with_integration(attempt, targets_integration)
     }
 
@@ -2492,6 +2542,16 @@ impl Store {
             .flatten()
             .filter(|row| row.agent_id == agent_id && row.targets_integration(owner))
             .map(|row| row.message_id.as_str())
+            .chain(
+                self.reply_channel_evidence
+                    .iter()
+                    .flatten()
+                    .filter(|e| {
+                        e.agent_id == agent_id
+                            && owner.integration_channel_id.as_ref() == Some(&e.channel_id)
+                    })
+                    .map(|e| e.message_id.as_str()),
+            )
             .collect();
         // Retained claims include legacy owners as well as protected owners.
         // Index this owner's parents once instead of rescanning for every row.
@@ -2525,36 +2585,36 @@ impl Store {
             if integration_parents.contains(reply.message_id.as_str()) {
                 return false;
             }
-            if reply.claimed != Some(true) {
-                return true;
+            let Some(candidates) = attempts.get(reply.message_id.as_str()) else {
+                return reply.claimed != Some(true);
+            };
+            // Ambiguity is retained for arbitration, never resumable owed work.
+            if candidates.len() != 1 {
+                return false;
             }
-            attempts
-                .get(reply.message_id.as_str())
-                .into_iter()
-                .flatten()
-                .any(|&attempt| {
-                    attempt.destination == reply.destination
-                        && !self.automatic_reply_releases.0.iter().any(|r| {
+            candidates.iter().any(|&attempt| {
+                attempt.destination == reply.destination
+                    && !self.automatic_reply_releases.0.iter().any(|r| {
+                        r.attempt == *attempt
+                            && r.recovery == AutomaticReplyRecovery::FinishTerminal
+                    })
+                    && (!attempt.may_have_sent
+                        || self.automatic_reply_releases.0.iter().any(|r| {
                             r.attempt == *attempt
-                                && r.recovery == AutomaticReplyRecovery::FinishTerminal
-                        })
-                        && (!attempt.may_have_sent
-                            || self.automatic_reply_releases.0.iter().any(|r| {
-                                r.attempt == *attempt
-                                    && matches!(
-                                        r.recovery,
-                                        AutomaticReplyRecovery::RestoreUnsent
-                                            | AutomaticReplyRecovery::RequeueRefused
-                                    )
-                            }))
-                        && !matches!(
-                            self.automatic_attempt_scope_with_integration(
-                                attempt,
-                                integration_parents.contains(attempt.message_id.as_str()),
-                            ),
-                            AutomaticAttemptScope::Replaced
-                        )
-                })
+                                && matches!(
+                                    r.recovery,
+                                    AutomaticReplyRecovery::RestoreUnsent
+                                        | AutomaticReplyRecovery::RequeueRefused
+                                )
+                        }))
+                    && !matches!(
+                        self.automatic_attempt_scope_with_integration(
+                            attempt,
+                            integration_parents.contains(attempt.message_id.as_str()),
+                        ),
+                        AutomaticAttemptScope::Replaced
+                    )
+            })
         })
     }
 
@@ -2584,6 +2644,10 @@ impl Store {
             // an absent journal, another handle or a volatile observation.
             .chain(protected.iter().cloned())
             .collect();
+        self.remember_reply_channel_evidence(&[]);
+        // Preserve channel facts first, then classify lifecycle/cap only from
+        // the primary row. A secondary claimed bit is not completion evidence.
+        self.collapse_duplicate_reply_rows();
         if let Some(mut list) = self.replies.take() {
             let replying: HashSet<&str> = self
                 .registrations
@@ -2591,32 +2655,34 @@ impl Store {
                 .filter(|r| r.final_answers_on())
                 .map(|r| r.agent_id.as_str())
                 .collect();
-            list.retain(|r| {
-                r.claimed == Some(true)
-                    || replying.contains(r.agent_id.as_str())
-                    || protected.contains(&(r.agent_id.clone(), r.message_id.clone()))
-            });
-            let sent: Vec<usize> = list
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    r.claimed == Some(true)
-                        && !unfinished.contains(&(r.agent_id.clone(), r.message_id.clone()))
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if sent.len() > REMEMBERED_REPLIES {
-                let drop: HashSet<usize> = sent[..sent.len() - REMEMBERED_REPLIES]
-                    .iter()
-                    .copied()
-                    .collect();
-                list = list
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(index, _)| !drop.contains(index))
-                    .map(|(_, r)| r)
-                    .collect();
+            let mut keep = HashSet::new();
+            let mut sent = Vec::new();
+            let mut ordered = HashSet::new();
+            let mut completed = HashSet::new();
+            for row in &list {
+                let key = (row.agent_id.clone(), row.message_id.clone());
+                if row.claimed == Some(true)
+                    || replying.contains(row.agent_id.as_str())
+                    || unfinished.contains(&key)
+                {
+                    keep.insert(key.clone());
+                }
+                if row.claimed == Some(true) && !unfinished.contains(&key) {
+                    completed.insert(key);
+                }
             }
+            for row in &list {
+                let key = (row.agent_id.clone(), row.message_id.clone());
+                if completed.contains(&key) && ordered.insert(key.clone()) {
+                    sent.push(key);
+                }
+            }
+            if sent.len() > REMEMBERED_REPLIES {
+                for key in &sent[..sent.len() - REMEMBERED_REPLIES] {
+                    keep.remove(key);
+                }
+            }
+            list.retain(|row| keep.contains(&(row.agent_id.clone(), row.message_id.clone())));
             self.replies = (!list.is_empty()).then_some(list);
         }
         let retained: HashSet<_> = self
@@ -2633,6 +2699,8 @@ impl Store {
             attempts.retain(|a| retained.contains(&(a.agent_id.as_str(), a.message_id.as_str())));
             self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
         }
+        self.remember_reply_channel_evidence(&[]);
+        self.collapse_duplicate_reply_rows();
         self.prune_reply_routes();
     }
 
@@ -2712,7 +2780,11 @@ impl Store {
                 registration.machine_prefix = Some(machine_prefix.into());
             }
         }
+        integration::normalize_removal_ready(&mut store);
+        store.remember_reply_channel_evidence(&[]);
+        store.collapse_duplicate_reply_rows();
         store.drop_legacy_thread_replies();
+        store.remember_reply_channel_evidence(&[]);
         store.ensure_desktop_sync_source_id();
         crate::relay::settings_policy::keep_question_escalation_off(&mut store);
         if let Some(clears) = store.desktop_identity_clears_pending.as_mut() {
@@ -3443,6 +3515,20 @@ impl StoreHandle {
         owner: &str,
         actor: &str,
     ) -> Result<bool, StoreError> {
+        self.settle_protected_reply_claim_on_route(agent_id, parent, owner, actor, None)
+    }
+
+    /// The initial-send route and ownership are checked in the SAME current
+    /// locked file that is synced. Outcome-only recovery passes no route:
+    /// it cannot authorize another POST or fabricate a replacement claim.
+    pub(crate) fn settle_protected_reply_claim_on_route(
+        &self,
+        agent_id: &str,
+        parent: &str,
+        owner: &str,
+        actor: &str,
+        verified_route: Option<&ReplyRoute>,
+    ) -> Result<bool, StoreError> {
         blocking(|| {
             let mut state = self.inner.lock().unwrap();
             if let Some(blocked) = &state.file.blocked {
@@ -3472,7 +3558,11 @@ impl StoreHandle {
                     .peekable();
                 // The known owner is authoritative even if a legacy writer
                 // omitted/reset the projection bit; mirror TargetClaim::Owned.
-                if owners.peek().is_none()
+                if verified_route.is_some_and(|expected| {
+                    expected.agent_id != agent_id
+                        || expected.message_id != parent
+                        || current.reply_route(agent_id, parent).as_ref() != Some(expected)
+                }) || owners.peek().is_none()
                     || !owners.all(|claim| {
                         claim.owner == owner && claim.journal_actor_id.as_deref() == Some(actor)
                     })
@@ -3620,7 +3710,9 @@ impl StoreHandle {
     }
 
     pub fn read<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
-        read(&self.inner.lock().unwrap().store)
+        // A writer can hold this mutex while waiting for the Store flock.
+        // Yield a multi-threaded runtime worker before that same wait here.
+        blocking(|| read(&self.inner.lock().unwrap().store))
     }
 
     pub fn snapshot(&self) -> Store {

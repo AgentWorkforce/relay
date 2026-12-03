@@ -288,7 +288,14 @@ impl Core {
                 }
                 store.update(current);
             })
-            .map_err(|error| RpcError::store(&error))
+            .map_err(|error| {
+                let mut mapped = RpcError::store(&error);
+                mapped.message = format!(
+                    "Relaycast removed alias @{alias}, but saving the local registration failed. {}",
+                    mapped.message,
+                );
+                mapped
+            })
     }
 
     /// Registers `alias` on Relaycast as an agent of its own for the

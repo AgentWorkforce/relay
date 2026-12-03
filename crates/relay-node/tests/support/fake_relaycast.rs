@@ -227,8 +227,8 @@ struct Gate {
     /// Registers are carried out, then answered 503 as if the answer was
     /// lost on the way back.
     lose_register_replies: bool,
-    /// Optional Gate registration-row ID; authenticated/conversation actors keep Agent.id.
-    registration_agent_id: Option<String>,
+    /// Name-scoped Gate registration-row IDs; authenticated/conversation actors keep Agent.id.
+    registration_agent_ids: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -813,9 +813,21 @@ impl FakeRelaycast {
             Some(chrono::TimeDelta::from_std(ttl).unwrap());
     }
 
-    /// Opt in to distinct Gate registration and Relaycast conversation identities.
-    pub fn set_gate_registration_id(&self, id: Option<&str>) {
-        self.shared.lock().unwrap().world.gate.registration_agent_id = id.map(str::to_owned);
+    /// Opt one named agent in to distinct Gate registration and conversation identities.
+    pub fn set_gate_registration_id(&self, name: &str, id: Option<&str>) {
+        let mut shared = self.shared.lock().unwrap();
+        match id {
+            Some(id) => {
+                shared
+                    .world
+                    .gate
+                    .registration_agent_ids
+                    .insert(name.into(), id.into());
+            }
+            None => {
+                shared.world.gate.registration_agent_ids.remove(name);
+            }
+        }
     }
 
     /// Carries out each `POST /v1/register` but answers it 503, as if the
@@ -958,7 +970,7 @@ fn gate_register(world: &mut World, bearer: &str, body: &Value) -> (u16, Value) 
     (
         200,
         json!({
-            "agent_id": world.gate.registration_agent_id.as_deref().unwrap_or(&agent.id),
+            "agent_id": world.gate.registration_agent_ids.get(&name).unwrap_or(&agent.id),
             "gid": gid,
             "token": token,
             "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -1138,9 +1150,9 @@ fn queue(
         .get(recipient)
         .map(|a| a.id.clone())
         .unwrap_or_default();
-    // Default DMs carry their real conversation channel. Explicit overrides
-    // still model unknown, group and channel routes for negative fixtures.
-    let dm_channel = (reason == "dm")
+    // Default DMs and their replies carry the same real conversation channel.
+    // Explicit overrides still model unknown, group and channel routes.
+    let dm_channel = matches!(reason, "dm" | "thread-reply")
         .then(|| message.conversation.strip_prefix("dm_"))
         .flatten()
         .map(|id| format!("dmch_{id}"));
@@ -2152,5 +2164,100 @@ fn close_frame(code: u16) -> tokio_tungstenite::tungstenite::protocol::CloseFram
     tokio_tungstenite::tungstenite::protocol::CloseFrame {
         code: code.into(),
         reason: "".into(),
+    }
+}
+
+#[cfg(test)]
+mod fixture_identity_tests {
+    use super::*;
+
+    #[test]
+    fn registration_override_is_name_scoped_and_recovery_stable() {
+        let mut shared = Shared::default();
+        shared
+            .world
+            .gate
+            .registration_agent_ids
+            .insert("alice".into(), "gate_alice_only".into());
+        let register = |shared: &mut Shared, name: &str| {
+            let (status, answer) = gate_register(
+                &mut shared.world,
+                "sh_at_fixture",
+                &json!({"name":name,"recovery":"fixture-recovery"}),
+            );
+            assert_eq!(status, 200);
+            answer
+        };
+        let alice = register(&mut shared, "alice");
+        let bob = register(&mut shared, "bob");
+        assert_eq!(alice["agent_id"], "gate_alice_only");
+        assert_ne!(alice["agent_id"], bob["agent_id"]);
+        assert_ne!(alice["gid"], bob["gid"]);
+        assert_eq!(bob["agent_id"], shared.world.agents["bob"].id);
+        assert_ne!(alice["agent_id"], shared.world.agents["alice"].id);
+        let renewed = register(&mut shared, "alice");
+        assert_eq!(renewed["agent_id"], alice["agent_id"]);
+        assert_eq!(renewed["gid"], alice["gid"]);
+        assert_ne!(renewed["token"], alice["token"]);
+        assert!(!gate_token_current(
+            &shared.world,
+            alice["token"].as_str().unwrap()
+        ));
+        assert!(gate_token_current(
+            &shared.world,
+            renewed["token"].as_str().unwrap()
+        ));
+    }
+
+    #[test]
+    fn default_dm_thread_reply_preserves_parent_channel_and_explicit_overrides() {
+        let mut shared = Shared::default();
+        let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+        let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            "/v1/dm",
+            "",
+            &alice.token,
+            &json!({"to":"bob","text":"parent"}),
+        );
+        assert_eq!(status, 200, "{answer}");
+        let parent = answer["data"]["message"]["id"].as_str().unwrap();
+        let parent_channel = shared.world.deliveries["bob"][0].item["channel_id"].clone();
+        assert!(parent_channel.as_str().unwrap().starts_with("dmch_"));
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            &format!("/v1/messages/{parent}/replies"),
+            "",
+            &bob.token,
+            &json!({"text":"reply"}),
+        );
+        assert_eq!(status, 200, "{answer}");
+        let reply = &shared.world.deliveries["alice"][0].item;
+        assert_eq!(reply["reason"], "thread-reply");
+        assert_eq!(reply["channel_id"], parent_channel);
+        assert_eq!(reply["message"]["channel_id"], parent_channel);
+        assert_eq!(reply["message"]["thread_id"], parent);
+        let stored = shared.world.messages.last().unwrap().clone();
+        let override_id = queue(
+            &mut shared.world,
+            "alice",
+            &stored,
+            "thread-reply",
+            Some("channel_explicit"),
+        );
+        let overridden = shared.world.deliveries["alice"]
+            .iter()
+            .find(|d| d.item["id"] == override_id)
+            .unwrap();
+        assert_eq!(overridden.item["channel_id"], "channel_explicit");
+        let non_dm_id = queue(&mut shared.world, "alice", &stored, "channel", None);
+        let non_dm = shared.world.deliveries["alice"]
+            .iter()
+            .find(|d| d.item["id"] == non_dm_id)
+            .unwrap();
+        assert_eq!(non_dm.item["channel_id"], "dmch");
     }
 }

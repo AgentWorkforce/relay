@@ -510,9 +510,11 @@ pub fn run_locked(
     if !owner.owns(states, agent) {
         return Err(EnrollError::Unconfigured);
     }
-    // A retry may yet succeed (or already have): before it can reach the
-    // network again, it loses the permission to be abandoned, durably.
-    let mut state = states.load(agent)?;
+    // Settle prior visible writes before inspecting retry authority. The
+    // terminal bit is cleared only at the actual transport boundary below,
+    // after local validation, never merely because a retry was requested.
+    states.settle()?;
+    let state = states.load(agent)?;
     // A local renewal-key refusal is not a new transport attempt. Preserve
     // safe explicit abandonment of a definitively failed signed operation.
     if operation == Operation::Renew {
@@ -524,14 +526,6 @@ pub fn run_locked(
             keys.settle()?;
             validate_pending_renewal_key(keys, agent, pending)?;
         }
-    }
-    if let Some(pending) = state
-        .pending
-        .as_mut()
-        .filter(|p| p.operation == operation && p.terminal)
-    {
-        pending.terminal = false;
-        states.save(agent, &state, owner)?;
     }
     let result = run_steps(states, keys, agent, operation, transport, owner);
     if result.as_ref().is_err_and(definitive) {
@@ -580,6 +574,37 @@ fn validate_pending_renewal_key(
         return Err(EnrollError::State(
             "runtime key changed under a pending operation",
         ));
+    }
+    Ok(())
+}
+
+/// A terminal retry loses safe-abandonment permission before transport.
+/// If that reset failed, no transport ran: restore the exact prior terminal
+/// snapshot while the same actor lock is held. A failed restoration remains
+/// fail-closed; it never grants abandonment after possible transport.
+fn begin_retry_transport(
+    states: &SenderStates,
+    agent: &str,
+    state: &mut SenderState,
+    pending: &mut Pending,
+    owner: &ActorLock,
+) -> Result<(), EnrollError> {
+    if !pending.terminal {
+        return Ok(());
+    }
+    let original = state.clone();
+    pending.terminal = false;
+    state.pending = Some(pending.clone());
+    if let Err(error) = states.save(agent, state, owner) {
+        *state = original;
+        *pending = state.pending.clone().expect("terminal pending snapshot");
+        // In particular, a failed final directory sync may have made the
+        // reset visible. Do not let a later successful settle adopt it as
+        // evidence of a retry that never left this function.
+        states
+            .save(agent, state, owner)
+            .map_err(|_| EnrollError::RecoveryUncertain)?;
+        return Err(error);
     }
     Ok(())
 }
@@ -649,6 +674,7 @@ fn run_steps(
         expected_current_id: pending.expected_current_id.clone(),
     };
     if pending.challenge.is_none() {
+        begin_retry_transport(states, agent, &mut state, &mut pending, owner)?;
         let challenge = transport
             .challenge(&request)
             .map_err(EnrollError::Transport)?;
@@ -688,6 +714,7 @@ fn run_steps(
         state.pending = Some(pending.clone());
         states.save(agent, &state, owner)?;
     }
+    begin_retry_transport(states, agent, &mut state, &mut pending, owner)?;
     let issued = transport
         .enroll(&EnrollRequest {
             request,
@@ -1782,6 +1809,88 @@ mod tests {
                     );
                     assert!(states.load(AGENT).unwrap().pending.is_none());
                 }
+            }
+        }
+    }
+    #[test]
+    fn terminal_retry_reset_sync_failure_restores_safe_abandonment_before_transport() {
+        thread_local! {
+            static RESET_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static RESET_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        fn reset_sync(dir: &Path) -> std::io::Result<()> {
+            let visible = std::fs::read(dir.join(format!("{AGENT}.json")))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<SenderState>(&b).ok());
+            if RESET_FAULT.with(std::cell::Cell::get)
+                && visible
+                    .as_ref()
+                    .and_then(|s| s.pending.as_ref())
+                    .is_some_and(|p| p.signature.is_some() && !p.terminal)
+            {
+                RESET_FAULT.with(|f| f.set(false));
+                RESET_HITS.with(|n| n.set(n.get() + 1));
+                return Err(std::io::Error::other(
+                    "injected visible terminal reset directory sync",
+                ));
+            }
+            super::super::sync_dir(dir)
+        }
+        for abandon in [false, true] {
+            let (folder, states, keys, engine) = enrolled();
+            *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Invalid));
+            assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+            let terminal = states.load(AGENT).unwrap();
+            assert!(terminal.pending.as_ref().unwrap().terminal);
+            let frozen = engine.enrolls.borrow().last().unwrap().clone();
+            let before = (
+                engine.challenges.borrow().len(),
+                engine.enrolls.borrow().len(),
+            );
+            let broken = SenderStates::with_sync(folder.path(), reset_sync);
+            RESET_HITS.with(|n| n.set(0));
+            RESET_FAULT.with(|f| f.set(true));
+            let result = run(&broken, &keys, AGENT, Operation::Renew, &engine);
+            RESET_FAULT.with(|f| f.set(false));
+            assert!(result.is_err());
+            assert_eq!(
+                RESET_HITS.with(std::cell::Cell::get),
+                1,
+                "actual post-rename sync failure reached"
+            );
+            assert_eq!(
+                (
+                    engine.challenges.borrow().len(),
+                    engine.enrolls.borrow().len()
+                ),
+                before,
+                "no retry transport"
+            );
+            let reopened = SenderStates::new(folder.path());
+            reopened.settle().unwrap();
+            assert_eq!(
+                reopened.load(AGENT).unwrap(),
+                terminal,
+                "exact terminal state restored durably"
+            );
+            if abandon {
+                assert_eq!(reopened.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
+                assert_eq!(
+                    reopened.load(AGENT).unwrap().incarnation,
+                    terminal.incarnation
+                );
+            } else {
+                // Once the reset really settled and transport was attempted,
+                // an unavailable result is uncertain and cannot be abandoned.
+                *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+                assert!(run(&reopened, &keys, AGENT, Operation::Renew, &engine).is_err());
+                assert_eq!(engine.enrolls.borrow().len(), before.1 + 1);
+                assert_eq!(engine.enrolls.borrow().last().unwrap(), &frozen);
+                assert!(!reopened.load(AGENT).unwrap().pending.unwrap().terminal);
+                assert_eq!(
+                    reopened.abandon_pending(AGENT),
+                    Err(EnrollError::OtherOperationPending(Operation::Renew))
+                );
             }
         }
     }

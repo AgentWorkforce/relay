@@ -958,6 +958,17 @@ pub fn socket_response_with_headers(
     socket_response_with(socket, method, path, body, timeout, headers)
 }
 
+/// A local failure before any request bytes could be written. Kept as typed
+/// error context so mutating callers can distinguish setup from lost receipts.
+#[derive(Debug)]
+pub(crate) struct SocketSetupFailure;
+impl std::fmt::Display for SocketSetupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Agent Relay's session socket could not be connected and verified")
+    }
+}
+impl std::error::Error for SocketSetupFailure {}
+
 fn socket_response_with(
     socket: &Path,
     method: &str,
@@ -966,9 +977,9 @@ fn socket_response_with(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>)> {
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| timeout_error(method, path, timeout))?;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        anyhow::Error::new(timeout_error(method, path, timeout)).context(SocketSetupFailure)
+    })?;
     let on_timeout = |error: std::io::Error| -> anyhow::Error {
         if timed_out(&error) {
             timeout_error(method, path, timeout).into()
@@ -976,18 +987,20 @@ fn socket_response_with(
             error.into()
         }
     };
-    let mut stream = BlockingCoreStream::connect_until(socket, deadline).map_err(|error| {
-        if timed_out(&error) {
-            timeout_error(method, path, timeout)
-        } else {
-            SafeError("Agent Relay's session socket is unavailable.".into())
-        }
-    })?;
+    let mut stream = BlockingCoreStream::connect_until(socket, deadline)
+        .map_err(|error| {
+            if timed_out(&error) {
+                timeout_error(method, path, timeout)
+            } else {
+                SafeError("Agent Relay's session socket is unavailable.".into())
+            }
+        })
+        .map_err(|error| anyhow::Error::new(error).context(SocketSetupFailure))?;
     if stream.peer_credentials().map(|peer| peer.uid).ok() != Some(current_uid()) {
-        return Err(SafeError(
+        return Err(anyhow::Error::new(SafeError(
             "The session socket is not served by your own Agent Relay core.".into(),
-        )
-        .into());
+        ))
+        .context(SocketSetupFailure));
     }
     let content_type = if matches!(
         path,

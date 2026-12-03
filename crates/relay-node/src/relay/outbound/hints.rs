@@ -87,10 +87,24 @@ pub fn reply_hint_with_token(
         "your reply",
     ];
     let agents = ["curl", "-s", "--unix-socket", path, "http://relay/agents"];
+    // Put the caller-owned placeholder inside the command before the
+    // Codex eval wrapper quotes it. Appending a header to eval reparses it.
+    let keyed_send = [
+        "curl",
+        "-s",
+        "--unix-socket",
+        path,
+        &url,
+        "--header",
+        "Idempotency-Key: <stable-key>",
+        "--data-binary",
+        "your reply",
+    ];
     Some(format!(
-        "[reply: {}]\n[agents: {}]\n[protected sending: add --header 'Idempotency-Key: <stable-key>' to curl; choose the key once and reuse it with the exact recipient, parent and text on every retry.]",
+        "[reply: {}]\n[agents: {}]\n[protected sending: choose the key once and reuse it with the exact recipient, parent and text on every retry. Replace <stable-key> in this conditional example before use: {}]",
         curl_hint(&send, kind),
-        curl_hint(&agents, kind)
+        curl_hint(&agents, kind),
+        curl_hint(&keyed_send, kind)
     ))
 }
 
@@ -292,5 +306,84 @@ pub fn shell_quote(value: &str) -> String {
         value.to_string()
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod keyed_eval_tests {
+    use super::*;
+    #[test]
+    fn a_keyed_curl_example_keeps_its_header_one_argument_inside_the_codex_eval() {
+        let hint = reply_hint(
+            Path::new("/public fixture/relay.sock"),
+            Some("alice"),
+            None,
+            "42",
+            SessionKind::Codex,
+            false,
+        )
+        .unwrap();
+        let lines: Vec<_> = hint.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            !lines[0].contains("Idempotency-Key"),
+            "ordinary command remains keyless"
+        );
+        let command = lines[2]
+            .split_once("conditional example before use: ")
+            .unwrap()
+            .1
+            .strip_suffix(']')
+            .unwrap();
+        assert!(
+            command.starts_with("eval "),
+            "exercise the actual Linux Codex wrapper"
+        );
+        assert!(command.contains("<stable-key>"));
+        // The fixture, acting as caller, supplies its own stable key. curl
+        // is a local shell function: this executes quoting, never HTTP.
+        let script = format!(
+            "curl() {{ printf '%s\\0' \"$@\"; }}; {}",
+            command.replace("<stable-key>", "reply-42")
+        );
+        struct Owned(Option<std::process::Child>);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                if let Some(c) = self.0.as_mut() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+        let mut owned = Owned(Some(
+            std::process::Command::new("bash")
+                .args(["--noprofile", "--norc", "-c", &script])
+                .env_remove("BASH_ENV")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if owned.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "owned quoting child deadline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let output = owned.0.take().unwrap().wait_with_output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let args: Vec<_> = text.split('\0').filter(|s| !s.is_empty()).collect();
+        assert_eq!(args.iter().filter(|s| **s == "--header").count(), 1);
+        let header = args.iter().position(|s| *s == "--header").unwrap();
+        assert_eq!(args[header + 1], "Idempotency-Key: reply-42");
+        assert!(args.contains(&"/public fixture/relay.sock"));
+        assert!(args.contains(&"http://relay/send?to=alice&reply_to=42"));
+        assert!(args.contains(&"your reply"));
     }
 }

@@ -369,7 +369,7 @@ impl Core {
                         .await;
                 }
                 KeyProof::Unreachable => {
-                    self.leave_unreachable(registration, name).await;
+                    self.leave_unreachable(&verified, name, archived).await?;
                     removed = Ok(());
                 }
                 KeyProof::Unknown => {}
@@ -400,7 +400,15 @@ impl Core {
     /// deleted there by hand); a webhook elsewhere answers not found and is
     /// untouched. Nothing is removed by name. What may be left is named,
     /// before the registration that recorded it is dropped.
-    async fn leave_unreachable(&self, registration: &Registration, name: &str) {
+    async fn leave_unreachable(
+        &self,
+        registration: &Registration,
+        name: &str,
+        archived: bool,
+    ) -> Result<(), RpcError> {
+        // Proof awaited: Unreachable describes the remote workspace, not the
+        // current local lifecycle. Never turn it into a revived agent's cleanup.
+        self.removal_preflight(registration, archived)?;
         let mut left = Vec::new();
         if let Some(webhook) = &registration.webhook {
             let current = self
@@ -409,7 +417,16 @@ impl Core {
             let revoked = match current {
                 Some(current) => {
                     let base = &registration.base_url;
-                    let result = client::delete_webhook(base, &current.key, &webhook.id).await;
+                    self.removal_preflight(registration, archived)?;
+                    let result = client::delete_once(
+                        base,
+                        &current.key,
+                        &format!(
+                            "/v1/webhooks/{}",
+                            crate::relay::sdk_gaps::segment(&webhook.id)
+                        ),
+                    )
+                    .await;
                     self.observe_relaycast_write_result(
                         &self.relaycast_scope(base, &current.key),
                         &result,
@@ -443,6 +460,7 @@ impl Core {
             Level::Warning,
             format!("@{name}'s workspace no longer accepts the key it registered with, and this computer's workspace does not hold this agent, so it was taken off this computer only; whatever it has in the workspace it registered with stays there.{rest}"),
         );
+        Ok(())
     }
 
     /// A fresh local decision before each remote request. This cannot bind

@@ -196,3 +196,59 @@ async fn keyed_channel_retry_timeout_after_ordinary_admission_preserves_the_orig
         h.stop().await;
     }
 }
+
+#[tokio::test]
+async fn a_keyed_ordinary_claim_storage_failure_preserves_prior_delivery_uncertainty() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_keyed_ordinary_claim_storage_failure_preserves_prior_delivery_uncertainty"
+    )) {
+        return;
+    }
+    use crate::relay::delivery::claim_save_failures;
+    struct Disarm(std::path::PathBuf);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            claim_save_failures::arm(&self.0, false);
+        }
+    }
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let body = json!({"to":"alice","text":"same ordinary request"});
+    let key = "ordinary-before-claim-fault";
+    let original = socket_send(&h, body.clone(), key).await.unwrap();
+    assert!(id_of(&original["message_id"]).is_some());
+    let before = h.fake.calls("POST", "/v1/dm").len();
+    assert_eq!(before, 1, "original ordinary request actually accepted");
+    let path = h.core.store.path();
+    claim_save_failures::arm(&path, true);
+    let disarm = Disarm(path);
+    let error = socket_send(&h, body.clone(), key).await.unwrap_err();
+    assert_eq!((error.status, error.code.as_str()), (500, "save_failed"));
+    assert!(error.message.contains("This attempt did not send"));
+    assert!(error.message.contains("Prior use") && error.message.contains("same key"));
+    assert!(error.message.contains("Earlier delivery remains uncertain"));
+    assert!(!error.message.contains("nothing was sent") && !error.message.contains("recover it"));
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        before,
+        "no retry POST after failed claim"
+    );
+    let text = body.to_string();
+    let raw=format!("POST /send HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",text.len());
+    let (status, result) = http(&h.relay_socket, raw.as_bytes()).await;
+    assert_eq!(status, 500);
+    assert_eq!(result["error"]["code"], "save_failed");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was sent"),
+        "unkeyed current attempt remains definite"
+    );
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), before);
+    drop(disarm);
+    h.stop().await;
+}

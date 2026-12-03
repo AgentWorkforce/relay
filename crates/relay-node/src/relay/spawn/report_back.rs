@@ -346,11 +346,13 @@ async fn requester_name_status(
     );
     let http = sdk_gaps::route_http(&route).ok()?;
     match sdk_gaps::get_agent(&http, name).await {
-        Ok(Some(agent)) => Some(match agent["id"].as_str() {
-            Some(id) if id == agent_id => RequesterName::Same,
-            Some(_) => RequesterName::Different,
-            None => RequesterName::Unverified,
-        }),
+        Ok(Some(agent)) => match agent["id"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) if id == agent_id => Some(RequesterName::Same),
+            Some(_) => Some(RequesterName::Different),
+            // A malformed success is not evidence of absence or replacement.
+            // Keep the frozen work but withhold its send until lookup verifies.
+            None => None,
+        },
         Ok(None) => Some(RequesterName::Missing),
         Err(_) => None,
     }

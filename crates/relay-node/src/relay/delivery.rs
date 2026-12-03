@@ -1592,11 +1592,12 @@ impl Core {
                 if claim_save_failures::settle_armed(&self.store.path()) {
                     return Err(TargetClaimError::NotSaved);
                 }
-                match self.store.settle_protected_reply_claim(
+                match self.store.settle_protected_reply_claim_on_route(
                     &claim_agent,
                     target.ok_or(TargetClaimError::Gone)?,
                     owner,
                     journal_actor,
+                    verified_route,
                 ) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(TargetClaimError::Gone),
@@ -2821,15 +2822,21 @@ impl Core {
         let Some((registration, token, captured_sender)) = owner else {
             return;
         };
-        if reply.targets_integration(&registration) {
-            // Would be written back to the provider as a comment nobody
-            // asked for.
-            let _ = automatic::discard_integration_reply(
-                &self.store,
-                reply,
-                &registration,
-                &captured_sender,
-            );
+        if self
+            .store
+            .read(|s| s.reply_parent_targets_integration(&registration, &reply.message_id))
+        {
+            // Non-routable facts may veto the primary row. They never become
+            // cleanup/dispatch work. Only an actual integration routing row
+            // may use the existing exact-row retirement boundary.
+            if reply.targets_integration(&registration) {
+                let _ = automatic::discard_integration_reply(
+                    &self.store,
+                    reply,
+                    &registration,
+                    &captured_sender,
+                );
+            }
             return;
         }
         let changing = || {

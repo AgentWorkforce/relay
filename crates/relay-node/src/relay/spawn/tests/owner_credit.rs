@@ -313,6 +313,7 @@ async fn nothing_is_credited_until_the_node_is_claimed_for_the_person_signed_in(
 struct CreditBroker {
     url: String,
     seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    bodies: Arc<Mutex<Vec<(String, String, Value)>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -339,6 +340,8 @@ fn credit_broker(
     let stopping = stop.clone();
     let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
     let log = seen.clone();
+    let bodies: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
+    let body_log = bodies.clone();
     let worker = std::thread::spawn(move || {
         while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
             let (mut stream, _) = match listener.accept() {
@@ -394,6 +397,43 @@ fn credit_broker(
                         .then(|| value.trim().to_string())
                 })
                 .unwrap_or_default();
+            let length: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            assert!(length <= 64 * 1024, "owned credit request body bound");
+            let mut request_body = bytes[end + 4..].to_vec();
+            assert!(
+                request_body.len() <= length,
+                "owned fixture accepts one framed request"
+            );
+            while request_body.len() < length
+                && std::time::Instant::now() < deadline
+                && !stopping.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let remaining = (length - request_body.len()).min(buffer.len());
+                match stream.read(&mut buffer[..remaining]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request_body.extend_from_slice(&buffer[..n]),
+                }
+            }
+            if request_body.len() != length {
+                continue;
+            }
+            let parsed = if length == 0 {
+                Value::Null
+            } else {
+                serde_json::from_slice(&request_body).expect("actual credit PATCH is JSON")
+            };
+            body_log
+                .lock()
+                .unwrap()
+                .push((method.into(), bearer.clone(), parsed));
             log.lock()
                 .unwrap()
                 .push((method.into(), path.into(), bearer.clone()));
@@ -405,6 +445,7 @@ fn credit_broker(
     CreditBroker {
         url,
         seen,
+        bodies,
         stop,
         worker: Some(worker),
     }
@@ -735,6 +776,26 @@ async fn first_time_credit_never_promotes_a_retry_node_credential_to_patch_autho
             }
         );
         let calls = cast.seen.lock().unwrap().clone();
+        let expected_metadata =
+            Value::Object(core.node_owner("node_desktop_1").unwrap().metadata());
+        let patches: Vec<_> = cast
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "PATCH")
+            .cloned()
+            .collect();
+        assert_eq!(patches.len(), if node_retry { 1 } else { 2 });
+        for (_, _, body) in &patches {
+            assert_eq!(
+                body["metadata"], expected_metadata,
+                "real PATCH publishes owner metadata"
+            );
+        }
+        if !node_retry {
+            assert_eq!(patches[1].1, "Bearer rk_live_retry_fixture");
+        }
         assert_eq!(
             calls.iter().filter(|(m, _, _)| m == "PATCH").count(),
             if node_retry { 1 } else { 2 },
@@ -789,4 +850,124 @@ async fn first_time_credit_never_promotes_a_retry_node_credential_to_patch_autho
         });
         core.stop().await;
     }
+}
+
+#[tokio::test]
+async fn credit_tracks_proved_key_progress_across_lookup_then_patch_rotations() {
+    if credit_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "credit_tracks_proved_key_progress_across_lookup_then_patch_rotations"
+    )) {
+        return;
+    }
+    type Effect = Box<dyn FnOnce() + Send>;
+    let hook: Arc<Mutex<Option<Effect>>> = Arc::default();
+    let effect = hook.clone();
+    let cast = credit_broker(move |method, path, bearer| {
+        assert_eq!(path, "/v1/agents/w1");
+        if (method, bearer) == ("GET", "Bearer rk_live_k0_fixture") {
+            return (
+                401,
+                json!({"ok":false,"error":{"code":"unauthorized","message":"old lookup key"}}),
+            );
+        }
+        if (method, bearer) == ("PATCH", "Bearer rk_live_k1_fixture") {
+            effect
+                .lock()
+                .unwrap()
+                .take()
+                .expect("actual K1 PATCH must advance available workspace key")();
+            return (
+                401,
+                json!({"ok":false,"error":{"code":"unauthorized","message":"old patch key"}}),
+            );
+        }
+        assert!(matches!(
+            (method, bearer),
+            ("GET", "Bearer rk_live_k1_fixture")
+                | ("GET", "Bearer rk_live_k2_fixture")
+                | ("PATCH", "Bearer rk_live_k2_fixture")
+        ));
+        (
+            200,
+            json!({"ok":true,"data":{"id":"agent_w1","name":"w1","type":"agent","status":"offline","metadata":{}}}),
+        )
+    });
+    let home = tempfile::tempdir().unwrap();
+    let core = core_signed_in(
+        home.path(),
+        Arc::new(FakeSpawner::default()),
+        Arc::new(SignedIn),
+        &cast.url,
+    );
+    claimed(&core, USER, "me");
+    core.store.update_current(|s| {
+        s.accept_spawns=Some(false);
+        let owner=serde_json::from_value(json!({"name":"w1","agentID":"agent_w1","baseURL":cast.url,
+            "workspaceKey":"rk_live_k0_fixture","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+            "registeredAt":"2026-12-03T00:00:00Z","spawn":{"nodeID":"node_desktop_1","nodeName":"desk","invocationID":"inv_w1","harness":"codex"}})).unwrap();
+        s.add(owner,crate::relay::workspace::Secret::new("at_fixture"));
+    }).unwrap();
+    let workspace = crate::relay::workspace::Workspace {
+        key: crate::relay::workspace::Secret::new("rk_live_k1_fixture"),
+        base_url: cast.url.clone(),
+        workspace_id: Some(WORKSPACE.into()),
+        source: crate::relay::workspace::WorkspaceSource::Cloud,
+        control_url: None,
+        gate_url: None,
+    };
+    *core.workspace.lock().unwrap() = Some(workspace.clone());
+    let changing = core.clone();
+    let mut next = workspace;
+    next.key = crate::relay::workspace::Secret::new("rk_live_k2_fixture");
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        *changing.workspace.lock().unwrap() = Some(next)
+    }));
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        core.credit_spawned("w1", "agent_w1"),
+    )
+    .await
+    .unwrap();
+    let calls = cast.seen.lock().unwrap().clone();
+    let bodies = cast.bodies.lock().unwrap().clone();
+    let expected = Value::Object(core.node_owner("node_desktop_1").unwrap().metadata());
+    let local = core.store.read(|s| {
+        (
+            s.registration_named("w1").unwrap().clone(),
+            s.agent_owners.contains_key("agent_w1"),
+        )
+    });
+    core.stop().await;
+    assert_eq!(result, Credit::Credited);
+    assert!(
+        hook.lock().unwrap().is_none(),
+        "second rotation occurs only at real K1 PATCH"
+    );
+    let expected_calls = [
+        ("GET", "rk_live_k0_fixture"),
+        ("GET", "rk_live_k1_fixture"),
+        ("GET", "rk_live_k1_fixture"),
+        ("PATCH", "rk_live_k1_fixture"),
+        ("GET", "rk_live_k2_fixture"),
+        ("PATCH", "rk_live_k2_fixture"),
+    ];
+    assert_eq!(calls.len(), expected_calls.len());
+    for ((method, path, bearer), (m, k)) in calls.iter().zip(expected_calls) {
+        assert_eq!(method, m);
+        assert_eq!(path, "/v1/agents/w1");
+        assert_eq!(bearer, &format!("Bearer {k}"));
+    }
+    let patches: Vec<_> = bodies.iter().filter(|(m, _, _)| m == "PATCH").collect();
+    assert_eq!(patches.len(), 2);
+    for (_, _, body) in patches {
+        assert_eq!(body["metadata"], expected);
+    }
+    assert!(local.1);
+    assert_eq!(
+        local.0.workspace_key.as_ref().unwrap().expose(),
+        "rk_live_k2_fixture"
+    );
+    assert!(local.0.control_url.is_none());
 }

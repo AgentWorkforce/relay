@@ -120,6 +120,7 @@ impl Core {
                     key: current,
                     control_url,
                 } => {
+                    registration.workspace_key = Some(current.clone());
                     key = current;
                     registration.control_url = control_url;
                     lookup = self.read_record(&registration, &key).await;

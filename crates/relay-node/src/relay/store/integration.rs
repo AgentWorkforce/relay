@@ -51,6 +51,14 @@ pub struct Integration {
     /// if its first cloud request or the process stops before `ready` flips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<bool>,
+    /// true: removal-origin work requires a new eligible removal decision.
+    /// false: explicit ordinary setup/unsubscribe. None: legacy unknown.
+    #[serde(
+        rename = "removalCleanup",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub removal_cleanup: Option<bool>,
 }
 
 impl Integration {
@@ -69,6 +77,7 @@ impl Integration {
             subscription_id: None,
             ready: None,
             terminal: None,
+            removal_cleanup: Some(false),
         }
     }
 
@@ -88,6 +97,27 @@ impl Integration {
 pub(super) fn preserve_filters(result: &mut super::Store, sources: &[&super::Store]) {
     for registration in &mut result.registrations {
         for entry in registration.integrations.iter_mut().flatten() {
+            // A legacy omission cannot turn removal work into an ordinary
+            // background retry. Explicit false is a deliberate local clear.
+            if entry.removal_cleanup.is_none() {
+                entry.removal_cleanup = sources
+                    .iter()
+                    .flat_map(|store| &store.registrations)
+                    .filter(|old| {
+                        old.agent_id == registration.agent_id
+                            && old.base_url == registration.base_url
+                            && old.target == registration.target
+                    })
+                    .flat_map(|old| old.integrations.iter().flatten())
+                    .find(|old| {
+                        old.id == entry.id
+                            && old.provider == entry.provider
+                            && old.workspace_id == entry.workspace_id
+                            && old.path_glob == entry.path_glob
+                            && old.removal_cleanup == Some(true)
+                    })
+                    .map(|_| true);
+            }
             if entry.event_types.is_some() {
                 continue;
             }
@@ -173,5 +203,332 @@ mod tests {
         assert!(Store::merged(&base, &removed, &base).registrations[0]
             .integrations
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod removal_provenance_tests {
+    use super::super::{Registration, SessionKind, Store, Target};
+    use super::*;
+    #[test]
+    fn n6_removal_cleanup_marker_roundtrip_legacy_omission_and_entry_retirement() {
+        let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+        assert_eq!(entry.removal_cleanup, Some(false));
+        entry.removal_cleanup = Some(true);
+        let mut owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","target":serde_json::to_value(Target::new(SessionKind::Codex,"session")).unwrap(),"baseURL":"https://relay.test","registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+        owner.integrations = Some(vec![entry.clone()]);
+        let mut base = Store::default();
+        base.registrations.push(owner);
+        assert_eq!(
+            serde_json::from_value::<Integration>(serde_json::to_value(&entry).unwrap()).unwrap(),
+            entry
+        );
+        for path in ["ours-fast", "theirs-fast", "full"] {
+            let mut legacy = base.clone();
+            legacy.registrations[0].integrations.as_mut().unwrap()[0].removal_cleanup = None;
+            let mut other = base.clone();
+            if path == "full" {
+                legacy.allow_self_registration = Some(false);
+                other.show_relay_messages = Some(false);
+            }
+            for reverse in [false, true] {
+                let merged = if reverse {
+                    Store::merged(&base, &other, &legacy)
+                } else {
+                    Store::merged(&base, &legacy, &other)
+                };
+                assert_eq!(
+                    merged.registrations[0].integrations.as_ref().unwrap()[0].removal_cleanup,
+                    Some(true),
+                    "{path}/{reverse}"
+                );
+            }
+        }
+        let mut cleared = base.clone();
+        cleared.registrations[0].integrations.as_mut().unwrap()[0].removal_cleanup = Some(false);
+        assert_eq!(
+            Store::merged(&base, &cleared, &base).registrations[0]
+                .integrations
+                .as_ref()
+                .unwrap()[0]
+                .removal_cleanup,
+            Some(false)
+        );
+        let mut gone = base.clone();
+        gone.registrations[0].integrations = None;
+        assert!(Store::merged(&base, &gone, &base).registrations[0]
+            .integrations
+            .is_none());
+    }
+}
+
+// The persisted negative marker already means unfinished removal. Normalize
+// only its redundant ready projection; absent/false markers retain legacy meaning.
+pub(super) fn normalize_removal_ready(store: &mut super::Store) {
+    for entry in store
+        .registrations
+        .iter_mut()
+        .flat_map(|r| r.integrations.iter_mut().flatten())
+    {
+        if entry.removal_cleanup == Some(true) {
+            entry.ready = Some(false);
+        }
+    }
+}
+
+// Registration rows are merged as a whole. Reconcile this negative provenance
+// field separately so an unrelated stale metadata edit cannot erase it. A
+// deliberate false transition must have observed true in the common baseline.
+pub(super) fn reconcile_removal_cleanup(
+    result: &mut super::Store,
+    base: &super::Store,
+    ours: &super::Store,
+    theirs: &super::Store,
+) {
+    fn owner<'a>(
+        store: &'a super::Store,
+        expected: &super::Registration,
+    ) -> Option<&'a super::Registration> {
+        store.registrations.iter().find(|old| {
+            old.name == expected.name
+                && old.agent_id == expected.agent_id
+                && old.base_url == expected.base_url
+                && old.target == expected.target
+        })
+    }
+    fn same_entry(a: &Integration, b: &Integration) -> bool {
+        a.id == b.id
+            && a.provider == b.provider
+            && a.workspace_id == b.workspace_id
+            && a.path_glob == b.path_glob
+    }
+    for registration in &mut result.registrations {
+        let before = owner(base, registration);
+        let sides = [owner(ours, registration), owner(theirs, registration)];
+        if let Some(entries) = registration.integrations.as_mut() {
+            entries.retain(|entry| {
+                let old = before.and_then(|r| {
+                    r.integrations
+                        .iter()
+                        .flatten()
+                        .find(|i| same_entry(i, entry))
+                });
+                // Do not resurrect a baseline entry deliberately retired by
+                // either same-owner side; another owner's omissions say nothing.
+                old.is_none()
+                    || !sides.iter().flatten().any(|r| {
+                        !r.integrations
+                            .iter()
+                            .flatten()
+                            .any(|i| same_entry(i, entry))
+                    })
+            });
+            for entry in entries.iter_mut() {
+                let old = before
+                    .and_then(|r| {
+                        r.integrations
+                            .iter()
+                            .flatten()
+                            .find(|i| same_entry(i, entry))
+                    })
+                    .and_then(|i| i.removal_cleanup);
+                let markers: Vec<_> = sides
+                    .iter()
+                    .flatten()
+                    .flat_map(|r| r.integrations.iter().flatten())
+                    .filter(|i| same_entry(i, entry))
+                    .filter_map(|i| i.removal_cleanup)
+                    .collect();
+                // Derive the FIELD independently of whole-row selection and
+                // preserve_filters' legacy restoration. None is unknown, not
+                // a changed false. A clear observed from a true baseline is
+                // deliberate even if the other side only omitted the field.
+                entry.removal_cleanup = if old == Some(true) && markers.contains(&false) {
+                    Some(false)
+                } else if markers.contains(&true) {
+                    Some(true) // new true wins over an unobserved/stale false
+                } else if markers.contains(&false) {
+                    Some(false)
+                } else {
+                    old
+                };
+                // Retaining unfinished removal provenance must also retain
+                // its existing admission hold, even if a stale row was ready.
+                if entry.removal_cleanup == Some(true) {
+                    entry.ready = Some(false);
+                }
+            }
+            if entries.is_empty() {
+                registration.integrations = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod removal_marker_concurrency_tests {
+    use super::super::{Registration, Store, StoreHandle};
+    use super::*;
+    #[test]
+    fn n6_removal_marker_survives_stale_metadata_but_explicit_clear_and_retirement_work() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("store.json");
+        let mut owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","target":{"kind":"codex","id":"session"},"baseURL":"https://relay.test","registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+        let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+        entry.ready = Some(true);
+        owner.integrations = Some(vec![entry]);
+        let first = StoreHandle::open(path.clone(), "fixture");
+        first
+            .update_current(|s| s.registrations.push(owner))
+            .unwrap();
+        let stale = StoreHandle::open(path.clone(), "fixture");
+        first
+            .update_current(|s| {
+                let e = &mut s.registrations[0].integrations.as_mut().unwrap()[0];
+                e.ready = Some(false);
+                e.removal_cleanup = Some(true);
+            })
+            .unwrap();
+        stale
+            .update(|s| s.registrations[0].title = "unrelated stale title".into())
+            .unwrap();
+        let reopened = StoreHandle::open(path.clone(), "fixture");
+        let marked = reopened.read(Clone::clone);
+        assert_eq!(
+            marked.registrations[0].integrations.as_ref().unwrap()[0].removal_cleanup,
+            Some(true)
+        );
+        assert_eq!(
+            marked.registrations[0].integrations.as_ref().unwrap()[0].ready,
+            Some(false),
+            "stale ready=true cannot reopen a retained removal filter"
+        );
+        assert_eq!(marked.registrations[0].title, "unrelated stale title");
+        reopened
+            .update_current(|s| {
+                s.registrations[0].integrations.as_mut().unwrap()[0].removal_cleanup = Some(false)
+            })
+            .unwrap();
+        assert_eq!(
+            StoreHandle::open(path.clone(), "fixture").read(|s| s.registrations[0]
+                .integrations
+                .as_ref()
+                .unwrap()[0]
+                .removal_cleanup),
+            Some(false)
+        );
+        let mut retired = marked.clone();
+        retired.registrations[0].integrations = None;
+        let mut edited = marked.clone();
+        edited.registrations[0].title = "late title".into();
+        for reverse in [false, true] {
+            let merged = if reverse {
+                Store::merged(&marked, &edited, &retired)
+            } else {
+                Store::merged(&marked, &retired, &edited)
+            };
+            assert!(merged.registrations[0].integrations.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod removal_marker_observed_clear_tests {
+    use super::super::{Registration, Store};
+    use super::*;
+    #[test]
+    fn n6_observed_removal_clear_survives_legacy_omission_in_both_merge_orientations() {
+        for baseline in [false, true] {
+            for path in ["ours-fast", "theirs-fast", "full"] {
+                let mut owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","target":{"kind":"codex","id":"session"},"baseURL":"https://relay.test","registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+                let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+                entry.ready = Some(false);
+                entry.removal_cleanup = Some(baseline);
+                owner.integrations = Some(vec![entry]);
+                let mut base = Store::default();
+                base.registrations.push(owner);
+                let mut omitted = base.clone();
+                let mut changed = base.clone();
+                changed.registrations[0].integrations.as_mut().unwrap()[0].removal_cleanup =
+                    Some(!baseline);
+                if path == "full" {
+                    omitted.registrations[0].integrations.as_mut().unwrap()[0].removal_cleanup =
+                        None;
+                    omitted.registrations[0].title = "legacy unrelated title edit".into();
+                }
+                for reverse in [false, true] {
+                    let merged = if reverse {
+                        Store::merged(&base, &changed, &omitted)
+                    } else {
+                        Store::merged(&base, &omitted, &changed)
+                    };
+                    assert_eq!(
+                        merged.registrations[0].integrations.as_ref().unwrap()[0].removal_cleanup,
+                        Some(!baseline),
+                        "baseline={baseline}/{path}/{reverse}"
+                    );
+                    if path == "full" {
+                        assert_eq!(merged.registrations[0].title,
+                        if reverse {base.registrations[0].title.as_str()} else {"legacy unrelated title edit"},
+                        "unrelated whole-row metadata keeps existing ours-wins conflict semantics");
+                    }
+                }
+            }
+        }
+        // Explicit clear from true remains false when the other known side
+        // still reports unchanged true. Conversely a fresh true from false
+        // cannot be erased by stale false plus unrelated metadata.
+        let mut owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","target":{"kind":"codex","id":"session"},"baseURL":"https://relay.test","registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+        for baseline in [false, true] {
+            let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+            entry.removal_cleanup = Some(baseline);
+            owner.integrations = Some(vec![entry]);
+            let mut base = Store::default();
+            base.registrations.push(owner.clone());
+            let mut stale = base.clone();
+            stale.registrations[0].title = "other metadata".into();
+            let mut changed = base.clone();
+            changed.registrations[0].integrations.as_mut().unwrap()[0].removal_cleanup =
+                Some(!baseline);
+            for reverse in [false, true] {
+                let merged = if reverse {
+                    Store::merged(&base, &changed, &stale)
+                } else {
+                    Store::merged(&base, &stale, &changed)
+                };
+                assert_eq!(
+                    merged.registrations[0].integrations.as_ref().unwrap()[0].removal_cleanup,
+                    Some(!baseline)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod removal_marker_decode_tests {
+    use super::super::{Registration, Store, StoreHandle};
+    use super::*;
+    #[test]
+    fn n6_loaded_known_removal_marker_keeps_admission_hold_without_changing_ordinary_or_unknown_entries(
+    ) {
+        for marker in [None, Some(false), Some(true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.json");
+            let mut owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","target":{"kind":"codex","id":"session"},"baseURL":"https://relay.test","registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+            let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+            entry.removal_cleanup = marker;
+            entry.ready = Some(true);
+            owner.integrations = Some(vec![entry]);
+            let mut raw = Store::default();
+            raw.registrations.push(owner);
+            std::fs::write(&path, raw.encode()).unwrap();
+            let handle = StoreHandle::open(path, "fixture");
+            handle.read(|s| {
+                let e = &s.registrations[0].integrations.as_ref().unwrap()[0];
+                assert_eq!(e.removal_cleanup, marker);
+                assert_eq!(e.ready, Some(marker != Some(true)));
+            });
+        }
     }
 }

@@ -707,11 +707,21 @@ pub(crate) mod tests {
             Ok(line)
         };
         let line = read_line(&mut reader)?;
-        let path = line
-            .split_whitespace()
-            .nth(1)
-            .ok_or_else(invalid)?
-            .to_string();
+        let mut fields = line.trim_end_matches("\r\n").split(' ');
+        let method = fields.next().ok_or_else(invalid)?;
+        let path = fields.next().ok_or_else(invalid)?.to_string();
+        let version = fields.next().ok_or_else(invalid)?;
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || !path.starts_with('/')
+            || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+            || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            || fields.next().is_some()
+        {
+            return Err(invalid());
+        }
         let mut headers = Vec::new();
         loop {
             let header = read_line(&mut reader)?;
@@ -893,6 +903,52 @@ pub(crate) mod tests {
                 std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err()
             );
             drop(held);
+        }
+    }
+
+    #[test]
+    fn fake_engine_rejects_incomplete_request_lines_before_recording_or_responding() {
+        for request_line in [
+            "GET /missing-version",
+            "GET /bad-version HTTP/2",
+            "GET /extra HTTP/1.1 extra",
+        ] {
+            let (url, seen) = fake_engine(Box::new(|r| {
+                assert_eq!(r.path, "/complete");
+                ok(serde_json::json!({"complete":true}))
+            }));
+            let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+            let mut bad =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(bad, "{request_line}\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            match bad.read_to_end(&mut response) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("malformed request did not close: {other:?}"),
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while seen.server.last_exchange_error.lock().unwrap().is_none() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            assert_eq!(
+                *seen.server.last_exchange_error.lock().unwrap(),
+                Some(std::io::ErrorKind::InvalidData)
+            );
+            assert!(seen.lock().unwrap().is_empty());
+            assert!(response.is_empty());
+            let mut good =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            good.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            good.write_all(b"GET /complete HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            good.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.contains("\"complete\":true"));
+            assert_eq!(seen.lock().unwrap().len(), 1);
         }
     }
 

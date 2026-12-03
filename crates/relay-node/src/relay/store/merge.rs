@@ -35,11 +35,12 @@ impl Store {
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
+            super::integration::reconcile_removal_cleanup(&mut result, base, ours, theirs);
             result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
-            result.preserve_duplicate_integration_vetoes(&[base, ours, theirs]);
+            result.remember_reply_channel_evidence(&[base, ours, theirs]);
             result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
             return result;
@@ -51,11 +52,12 @@ impl Store {
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
+            super::integration::reconcile_removal_cleanup(&mut result, base, ours, theirs);
             result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
             result.preserve_baseline_claim_conflicts(base);
-            result.preserve_duplicate_integration_vetoes(&[base, ours, theirs]);
+            result.remember_reply_channel_evidence(&[base, ours, theirs]);
             result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
             return result;
@@ -254,6 +256,7 @@ impl Store {
                 theirs.replies.as_deref().unwrap_or_default(),
                 |r| (r.agent_id.clone(), r.message_id.clone()),
             )),
+            reply_channel_evidence: None, // exact live-parent union below, including legacy omissions
             reply_routes: non_empty(merge_keyed(
                 base.reply_routes.as_deref().unwrap_or_default(),
                 ours.reply_routes.as_deref().unwrap_or_default(),
@@ -371,7 +374,7 @@ impl Store {
         result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
         result.merge_reply_claimed(base, ours, theirs);
         result.preserve_baseline_claim_conflicts(base);
-        result.preserve_duplicate_integration_vetoes(&[base, ours, theirs]);
+        result.remember_reply_channel_evidence(&[base, ours, theirs]);
         result.preserve_automatic_conflicts(&[base, ours, theirs]);
         result.normalize_reply_ownership();
         for list in [
@@ -402,6 +405,7 @@ impl Store {
         result.tidy_activation_failures();
         preserve_spawn_origins(&mut result, &[ours, theirs, base]);
         super::integration::preserve_filters(&mut result, &[ours, theirs, base]);
+        super::integration::reconcile_removal_cleanup(&mut result, base, ours, theirs);
         // A save made before the organization's lock arrived must not leave
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
@@ -420,6 +424,8 @@ impl Store {
             .flatten()
             .map(|r| (r.agent_id.clone(), r.message_id.clone()))
             .collect();
+        // Preserve ordered OCCURRENCES, not just first-seen distinct tuples.
+        // A legacy subset of [A,B,A,C] must not reconstruct [A,A,B,C].
         let mut wanted = HashMap::new();
         let mut wanted_order = Vec::new();
         for input in inputs {
@@ -432,92 +438,86 @@ impl Store {
             let mut counts = HashMap::new();
             for a in input.automatic_reply_attempts.iter().flatten() {
                 let parent = (a.agent_id.clone(), a.message_id.clone());
-                if live.contains(&parent) && parents[&parent] > 1 {
-                    let entry = counts
-                        .entry(automatic_attempt_identity(a))
-                        .or_insert((0usize, a.clone()));
-                    entry.0 += 1;
-                }
-            }
-            for attempt in input.automatic_reply_attempts.iter().flatten() {
-                let key = automatic_attempt_identity(attempt);
-                let Some((count, _)) = counts.get(&key) else {
+                if !live.contains(&parent) || parents[&parent] < 2 {
                     continue;
-                };
-                if !wanted.contains_key(&key) {
-                    wanted_order.push(key.clone());
                 }
-                let entry = wanted.entry(key).or_insert((0usize, attempt.clone()));
-                entry.0 = entry.0.max(*count);
+                let key = automatic_attempt_identity(a);
+                let occurrence = counts.entry(key.clone()).or_insert(0usize);
+                *occurrence += 1;
+                let maximum = wanted.entry(key).or_insert(0usize);
+                if *occurrence > *maximum {
+                    wanted_order.push(a.clone());
+                    *maximum = *occurrence;
+                }
             }
         }
         if wanted.is_empty() {
             return;
         }
         let list = self.automatic_reply_attempts.get_or_insert_with(Vec::new);
-        let mut have = HashMap::new();
-        for a in list.iter() {
-            *have.entry(automatic_attempt_identity(a)).or_insert(0usize) += 1;
+        let old = std::mem::take(list);
+        let mut emitted = HashSet::new();
+        for attempt in old {
+            if wanted.contains_key(&automatic_attempt_identity(&attempt)) {
+                let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
+                if emitted.insert(parent.clone()) {
+                    list.extend(
+                        wanted_order
+                            .iter()
+                            .filter(|a| a.agent_id == parent.0 && a.message_id == parent.1)
+                            .cloned(),
+                    );
+                }
+            } else {
+                list.push(attempt);
+            }
         }
-        for key in wanted_order {
-            let Some((count, attempt)) = wanted.remove(&key) else {
-                continue;
-            };
-            let present = have.entry(key).or_insert(0usize);
-            while *present < count {
-                list.push(attempt.clone());
-                *present += 1;
+        for attempt in &wanted_order {
+            let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
+            if emitted.insert(parent.clone()) {
+                list.extend(
+                    wanted_order
+                        .iter()
+                        .filter(|a| a.agent_id == parent.0 && a.message_id == parent.1)
+                        .cloned(),
+                );
             }
         }
     }
 
-    // First-match routing remains first-match. A later duplicate's positive
-    // integration evidence is a veto, not an alternative route to elect. Keep
-    // that existing row after deduplication only while this exact parent lives.
-    // No field/schema or unrelated owner's evidence is manufactured.
-    fn preserve_duplicate_integration_vetoes(&mut self, inputs: &[&Store]) {
+    // Channel observations are facts, not routing rows and not a permanent
+    // classification against whichever integration channel is selected now.
+    // Preserve known facts across legacy omissions, only for live parents.
+    pub(super) fn remember_reply_channel_evidence(&mut self, inputs: &[&Store]) {
         let live: HashSet<_> = self
             .replies
             .iter()
             .flatten()
-            .map(|r| (r.agent_id.clone(), r.message_id.clone()))
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
             .collect();
-        let owners: HashMap<_, _> = self
-            .registrations
-            .iter()
-            .map(|r| (r.agent_id.as_str(), r))
-            .collect();
-        for input in inputs {
-            let mut count = HashMap::new();
-            for row in input.replies.iter().flatten() {
-                *count
-                    .entry((row.agent_id.as_str(), row.message_id.as_str()))
-                    .or_insert(0usize) += 1;
-            }
-            for row in input.replies.iter().flatten() {
-                let key = (row.agent_id.as_str(), row.message_id.as_str());
-                let Some(owner) = owners.get(key.0) else {
-                    continue;
-                };
-                if count[&key] < 2
-                    || !live.contains(&(row.agent_id.clone(), row.message_id.clone()))
-                    || !row.targets_integration(owner)
-                {
-                    continue;
+        let mut facts = BTreeSet::new();
+        for source in std::iter::once(&*self).chain(inputs.iter().copied()) {
+            for fact in source.reply_channel_evidence.iter().flatten() {
+                if live.contains(&(fact.agent_id.as_str(), fact.message_id.as_str())) {
+                    facts.insert(fact.clone());
                 }
-                let rows = self.replies.get_or_insert_with(Vec::new);
-                if !rows.iter().any(|r| {
-                    r.agent_id == row.agent_id
-                        && r.message_id == row.message_id
-                        && r.targets_integration(owner)
-                }) {
-                    rows.push(row.clone());
+            }
+            for row in source.replies.iter().flatten() {
+                if live.contains(&(row.agent_id.as_str(), row.message_id.as_str())) {
+                    if let Some(channel) = &row.channel_id {
+                        facts.insert(ReplyChannelEvidence {
+                            agent_id: row.agent_id.clone(),
+                            message_id: row.message_id.clone(),
+                            channel_id: channel.clone(),
+                        });
+                    }
                 }
             }
         }
+        self.reply_channel_evidence = (!facts.is_empty()).then(|| facts.into_iter().collect());
     }
 
-    fn collapse_duplicate_reply_rows(&mut self) {
+    pub(super) fn collapse_duplicate_reply_rows(&mut self) {
         let mut seen = HashSet::new();
         if let Some(rows) = self.replies.as_mut() {
             rows.retain(|row| seen.insert((row.agent_id.clone(), row.message_id.clone())));

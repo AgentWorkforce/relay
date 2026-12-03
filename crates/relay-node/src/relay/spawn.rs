@@ -2717,11 +2717,18 @@ mod tests {
         // A currently-owned launch action is refused before any HTTP or
         // delivery locking, instead of waiting delivery -> action.
         let changing = core.lock_spawn_action("w1").await;
-        let busy = core.unregister_archived_for_spawn_fence_test("w1").await;
+        let busy = tokio::time::timeout(
+            Duration::from_secs(2),
+            core.unregister_archived_for_spawn_fence_test("w1"),
+        )
+        .await;
         let no_request = seen.lock().unwrap().is_empty();
         drop(changing);
         assert_eq!(
-            busy.unwrap_err().data.kind,
+            busy.expect("contended cleanup must return without waiting for the action owner")
+                .unwrap_err()
+                .data
+                .kind,
             crate::relay::protocol::ErrorKind::Busy
         );
         assert!(no_request);

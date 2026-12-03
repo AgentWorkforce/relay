@@ -344,7 +344,7 @@ pub fn prepare_with(
             {
                 *still_bound = false;
             }
-            prepared = match outbox.dispatch(prepared, &client) {
+            prepared = match outbox.dispatch_for_rebind(prepared, &client) {
                 Ok(receipt) => {
                     Prepared::Done(crate::relay::op_sender::journal::Completed(Ok(receipt)))
                 }
@@ -355,7 +355,7 @@ pub fn prepare_with(
                 }
                 // Only the canonical missing outcome reaches binding. Any
                 // eventual POST still goes through current route/claim gates.
-                Err(SendError::Unconfigured) => {
+                Err(SendError::NotAccepted) => {
                     bind_locked(&states, &keys, &admission.agent, &client, &lock)?;
                     outbox.prepare_locked_with(
                         &states,
@@ -746,9 +746,9 @@ impl ProtectedOp {
             return result;
         }
         let resume = &self.source;
-        match self.outbox.dispatch(self.prepared, &self.client) {
+        match self.outbox.dispatch_for_rebind(self.prepared, &self.client) {
             // The outcome-only lookup found no accepted original.
-            Err(SendError::Unconfigured) => {
+            Err(SendError::NotAccepted) => {
                 let dir = &resume.private_dir;
                 let (states, keys) = (SenderStates::new(dir), KeyStore::new(dir));
                 bind_locked(&states, &keys, &resume.agent, &self.client, &self.lock)?;

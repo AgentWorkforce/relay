@@ -19,6 +19,9 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         "mismatch",
         "missing",
         "transient",
+        "malformed-missing-id",
+        "malformed-non-string-id",
+        "malformed-empty-id",
         "raced-nonce",
         "raced-invocation",
         "raced-protected",
@@ -27,6 +30,9 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         let mode = Arc::new(AtomicUsize::new(match phase {
             "missing" => 2,
             "transient" => 3,
+            "malformed-missing-id" => 4,
+            "malformed-non-string-id" => 5,
+            "malformed-empty-id" => 6,
             _ => 0,
         }));
         let active = mode.clone();
@@ -49,6 +55,9 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                     ),
                     2 => support::op_sender_tls::fail(404, "agent_not_found"),
                     3 => support::op_sender_tls::fail(503, "unavailable"),
+                    4 => support::op_sender_tls::ok(json!({"name":"alice"})),
+                    5 => support::op_sender_tls::ok(json!({"id":42,"name":"alice"})),
+                    6 => support::op_sender_tls::ok(json!({"id":"","name":"alice"})),
                     _ => support::op_sender_tls::ok(
                         json!({"id":"different-requester","name":"alice"}),
                     ),
@@ -172,10 +181,10 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
             .filter_map(|event| event.data["message"].as_str().map(str::to_string))
             .filter(|message| message.starts_with("@worker cannot send its final answer:"))
             .collect();
-        if phase == "transient" {
+        if phase == "transient" || phase.starts_with("malformed-") {
             assert!(
                 guidance.is_empty(),
-                "an unavailable lookup is not a permanent-name rejection"
+                "an unavailable or malformed lookup is not a permanent-name rejection"
             );
         } else {
             assert_eq!(
@@ -210,7 +219,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                     Some("42")
                 ));
             });
-        } else if phase == "transient" {
+        } else if phase == "transient" || phase.starts_with("malformed-") {
             core.store.read(|s| {
                 assert_eq!(s.replies.as_ref().unwrap()[0], row);
                 assert_eq!(s.automatic_reply_attempts.as_ref().unwrap()[0], attempt);
@@ -223,7 +232,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
             assert_eq!(
                 accepted.load(Ordering::SeqCst),
                 1,
-                "healthy lookup preserves original automatic retry"
+                "healthy lookup preserves the original frozen body/key after unavailable or malformed lookup"
             );
             assert!(
                 core.activity_list(None).iter().any(|a| a.outcome

@@ -634,6 +634,21 @@ impl Core {
         })
     }
 
+    /// Own a built-in asynchronous write-capable task through the same
+    /// final writer fence. Acquire BEFORE spawn; nested tasks must acquire
+    /// their own permit before the outer task can release its permit.
+    /// The fence observes counts and never prevents this continuous handoff.
+    pub(crate) fn spawn_owned_write<T: Send + 'static>(
+        &self,
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let permit = self.blocking_writes.start();
+        tokio::spawn(async move {
+            let _permit = permit;
+            work.await
+        })
+    }
+
     /// Keep a nested producer counted from before it is spawned until its
     /// future is dropped. A cancelled outer JoinSet may not yet have polled
     /// cancellation of an inner producer that is about to enqueue a writer.
@@ -1289,7 +1304,7 @@ fn serve_relay_send(core: &Arc<Core>) -> Option<RelaySocket> {
     ));
     if relay_send.agent_led_defaults_at_start {
         let setup = outbound.clone();
-        tokio::spawn(async move { setup.setup().apply_defaults().await });
+        core.spawn_owned_write(async move { setup.setup().apply_defaults().await });
     }
     match RelaySocket::start(
         outbound,

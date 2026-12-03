@@ -25,8 +25,27 @@ impl Closed {
         if std::mem::replace(&mut self.fired, true) {
             return;
         }
+        let mut first_panic = None;
         for extension in &self.core.plugins.extensions {
-            extension.connection_closed(&self.context);
+            // Every extension gets its once-only close signal even when an
+            // earlier extension fails. A later owner may need it to settle
+            // the call that the connection must retain before joining I/O.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extension.connection_closed(&self.context);
+            }));
+            if let Err(payload) = outcome {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+            }
+        }
+        // The normal connection path catches this and joins handler + I/O
+        // before reporting failure. During fallback Drop an existing panic
+        // already marks failure; never abort the process with a double panic.
+        if !std::thread::panicking() {
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 }

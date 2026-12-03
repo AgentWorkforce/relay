@@ -375,3 +375,95 @@ fn lost_socket_receipts_are_unknown_and_keyed_retries_keep_exact_wire_bytes() {
         }
     }
 }
+
+#[test]
+fn socket_setup_is_not_a_lost_receipt_and_504_is_not_a_refusal() {
+    use crate::relay::transport::CoreListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    struct OwnedResponseWorker(Option<std::thread::JoinHandle<String>>);
+    impl Drop for OwnedResponseWorker {
+        fn drop(&mut self) {
+            if let Some(worker) = self.0.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    for keyed in [false, true] {
+        let mut arguments = json!({"to":"alice@laptop","text":"same request"});
+        if keyed {
+            arguments["idempotency_key"] = json!("mcp-uncertain");
+        }
+        let request =
+            json!({"id":1,"method":"tools/call","params":{"name":TOOL,"arguments":arguments}});
+        let home = tempfile::tempdir().unwrap();
+        let missing = home.path().join("absent.sock");
+        let setup = dispatch(&request, &mut |args| send_message_on_socket(args, &missing));
+        let reason = setup["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(setup["result"]["isError"], true);
+        assert!(reason.contains("this attempt did not submit a send"));
+        assert!(
+            !reason.contains("delivery is unknown") && !reason.contains("inspect the conversation")
+        );
+        assert!(!reason.contains(missing.to_str().unwrap()));
+        for (status, response, uncertain) in [
+            (
+                504,
+                r#"{"ok":false,"error":{"code":"send_in_doubt","message":"private backend detail"}}"#,
+                true,
+            ),
+            (504, "gateway timed out", true),
+            (
+                403,
+                r#"{"ok":false,"error":{"code":"sender_proof_invalid","message":"proof refused"}}"#,
+                false,
+            ),
+        ] {
+            let socket = home
+                .path()
+                .join(format!("response-{status}-{}.sock", response.len()));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut listener = {
+                let _entered = runtime.enter();
+                CoreListener::bind(&socket).unwrap()
+            };
+            let mut worker = OwnedResponseWorker(Some(std::thread::spawn(move || {
+                runtime.block_on(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let mut stream = listener.accept().await.unwrap();
+                    let mut head=Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") { assert!(head.len()<8192); head.push(stream.read_u8().await.unwrap()); }
+                    let head=String::from_utf8(head).unwrap();
+                    let length:usize=head.lines().find_map(|s|s.strip_prefix("Content-Length: ")).unwrap().parse().unwrap();
+                    assert!(length<=65_536); let mut body=vec![0;length]; stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(body,b"same request");
+                    let wire=format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len());
+                    stream.write_all(wire.as_bytes()).await.unwrap();
+                    head
+                }).await.expect("owned response server deadline")
+            })
+            })));
+            let answer = dispatch(&request, &mut |args| send_message_on_socket(args, &socket));
+            let captured = worker.0.take().unwrap().join().unwrap();
+            assert_eq!(
+                captured.matches("Idempotency-Key: mcp-uncertain").count(),
+                usize::from(keyed)
+            );
+            assert_eq!(answer["result"]["isError"], true);
+            let reason = answer["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(reason.contains("delivery is unknown"), uncertain);
+            if uncertain {
+                assert!(
+                    !reason.contains("could not send this message")
+                        && !reason.contains("private backend detail")
+                );
+                assert_eq!(reason.contains("same idempotency_key"), keyed);
+                assert_eq!(reason.contains("inspect the conversation"), !keyed);
+            } else {
+                assert!(reason.contains("proof refused"));
+            }
+        }
+    }
+}

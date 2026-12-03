@@ -155,11 +155,12 @@ fn field_name(name: &str) -> bool {
 
 /// Returns only a complete HTTP request; a closed TLS probe is not one.
 fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
-    read_request_observed(reader, None)
+    read_request_observed(reader, None, None)
 }
 fn read_request_observed(
     reader: &mut impl std::io::BufRead,
     progress: Option<&std::sync::atomic::AtomicUsize>,
+    stage: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<Seen> {
     let mut remaining = MAX_REQUEST_HEADERS;
     let mut read_header = |line: &mut String, reader: &mut dyn std::io::BufRead| -> Option<()> {
@@ -188,6 +189,10 @@ fn read_request_observed(
         || fields.next().is_some()
     {
         return None;
+    }
+    // Stage1 is the actual header read phase, not transport/TLS progress.
+    if let Some(stage) = stage {
+        stage.store(1, Ordering::SeqCst);
     }
     let mut headers = Vec::new();
     loop {
@@ -237,8 +242,24 @@ fn read_request_observed(
     if lengths.next().is_some() || length > MAX_REQUEST_BODY {
         return None;
     }
+    if let Some(stage) = stage {
+        stage.store(2, Ordering::SeqCst);
+    }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).ok()?;
+    let mut read = 0;
+    while read < length {
+        let n = reader.read(&mut body[read..]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        read += n;
+        if let Some(progress) = progress {
+            progress.fetch_add(n, Ordering::SeqCst);
+        }
+    }
+    if let Some(stage) = stage {
+        stage.store(3, Ordering::SeqCst);
+    }
     Some(Seen {
         method,
         path,
@@ -258,6 +279,7 @@ pub struct Fake {
     pub seen: Arc<Mutex<Vec<Seen>>>,
     stop: Arc<AtomicBool>,
     request_progress: Arc<std::sync::atomic::AtomicUsize>,
+    request_stage: Arc<std::sync::atomic::AtomicUsize>,
     transport_progress: Arc<std::sync::atomic::AtomicUsize>,
     io_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -344,6 +366,8 @@ fn start_configured_clock(
     let seen = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let request_stage = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_stage = request_stage.clone();
     let transport_progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let transport_observed = transport_progress.clone();
     let io_error = Arc::new(Mutex::new(None));
@@ -375,7 +399,10 @@ fn start_configured_clock(
                 continue;
             };
             let mut reader = BufReader::new(rustls::StreamOwned::new(conn, io));
-            let Some(request) = read_request_observed(&mut reader, Some(&request_progress)) else {
+            worker_stage.store(0, Ordering::SeqCst);
+            let Some(request) =
+                read_request_observed(&mut reader, Some(&request_progress), Some(&worker_stage))
+            else {
                 continue;
             };
             if reader.get_ref().sock.check().is_err() {
@@ -410,6 +437,7 @@ fn start_configured_clock(
         seen,
         stop,
         request_progress: progress,
+        request_stage,
         transport_progress,
         io_error,
         thread: Some(thread),
@@ -734,6 +762,7 @@ impl GateModel {
                 .or_else(|| ok(serde_json::json!({"id": g.agent_id}))),
             // Authenticated fault injection: only a bearer relaygate accepts
             // reaches (or consumes) these.
+            "/v1/dm/conversations" if r.method != "GET" => fail(405, "method_not_allowed"),
             "/v1/dm/conversations"
                 if g.registers > 0 && g.conversations_refused_after_register.is_some() =>
             {
@@ -1097,7 +1126,26 @@ mod contract_tests {
             let mut client = tls_client(&fake.url);
             client.write_all(raw).unwrap();
             client.flush().unwrap();
-            wait_until(|| fake.request_progress.load(Ordering::SeqCst) > 0);
+            if raw.starts_with(b"POST ") {
+                wait_until(|| {
+                    fake.request_stage.load(Ordering::SeqCst) == 2
+                        && fake.request_progress.load(Ordering::SeqCst) >= raw.len()
+                });
+                assert!(
+                    fake.seen.lock().unwrap().is_empty(),
+                    "one body byte cannot complete nine-byte body"
+                );
+            } else {
+                wait_until(|| {
+                    fake.request_stage.load(Ordering::SeqCst) == 1
+                        && fake.request_progress.load(Ordering::SeqCst)
+                            >= b"GET /v1/agent HTTP/1.1\r\n".len()
+                });
+                assert!(
+                    fake.seen.lock().unwrap().is_empty(),
+                    "parser remains in incomplete header phase"
+                );
+            }
             let seen = fake.seen.clone();
             let error = fake.io_error.clone();
             assert_eq!(*error.lock().unwrap(), None);
@@ -1952,5 +2000,42 @@ mod contract_tests {
             201,
             "other operations remain live"
         );
+    }
+    #[test]
+    fn conversation_wrong_method_cannot_consume_lookup_hook_or_fault() {
+        let model = GateModel::default();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        {
+            let mut g = model.state.lock().unwrap();
+            g.valid.insert("at_fixture_conversations".into());
+            g.conversations = Some(serde_json::json!([{"id":"dm_fixture"}]));
+            g.on_next_conversations = Some(Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let request = |method: &str| Seen {
+            method: method.into(),
+            path: "/v1/dm/conversations".into(),
+            headers: vec![(
+                "Authorization".into(),
+                "Bearer at_fixture_conversations".into(),
+            )],
+            body: vec![],
+        };
+        assert_eq!(model.answer(&request("POST")).unwrap().0, 405);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(model.state.lock().unwrap().on_next_conversations.is_some());
+        let good = model.answer(&request("GET")).unwrap();
+        assert_eq!(good.0, 200);
+        let body: serde_json::Value = serde_json::from_str(&good.1).unwrap();
+        assert_eq!(body["data"][0]["id"], "dm_fixture");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let mut g = model.state.lock().unwrap();
+        g.registers = 1;
+        g.conversations_refused_after_register = Some(Duration::ZERO);
+        drop(g);
+        assert_eq!(model.answer(&request("POST")).unwrap().0, 405);
+        assert_eq!(model.answer(&request("GET")).unwrap().0, 401);
     }
 }

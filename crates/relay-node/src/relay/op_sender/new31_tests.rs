@@ -1027,3 +1027,328 @@ async fn frozen_none_checks_new_automatic_reservations_without_claiming_new_answ
         h.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_unblocks() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_unblocks"
+    )) {
+        return;
+    }
+    use fs2::FileExt;
+    let (mut h, _model, private, seen, actor, _fake) = gate_over_https().await;
+    // Keep actual fixture state if any unexpected setup/assertion unwinds
+    // before its owned daemon has demonstrably settled.
+    h._temp.disable_cleanup(true);
+    struct Shutdown(Arc<crate::relay::daemon::Core>);
+    impl Drop for Shutdown {
+        fn drop(&mut self) {
+            self.0.request_shutdown();
+        }
+    }
+    let _shutdown = Shutdown(h.core.clone());
+    super::super::SenderStates::new(&private)
+        .set_approved_ref(&actor, None)
+        .unwrap();
+    let path = h.core.store.path();
+    let gate = h.core.gate_locks.get("codex-api");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    struct Resume(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let resume = Resume(Some(resume_tx));
+    let _probe = crate::relay::outbound::ordinary_claim_probe::arm(&path, move || {
+        let _ = entered_tx.send(());
+        resume_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("actual claim released by controller");
+    });
+    let key = "ordinary-claim-owned-deadline";
+    crate::relay::outbound::send_trace::set_test_deadline(key, Duration::from_secs(2));
+    let before = requests(&seen, "/v1/dm", None).len();
+    let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The actual file lock MUST have a release owner independent of Tokio:
+    // background Store readers can synchronously block runtime workers behind
+    // this deliberately held lock. Their starvation must fail the hard answer
+    // witness finitely, never prevent the test from releasing its own lock.
+    type Witness = (bool, bool, bool, bool, bool, bool);
+    struct Controller(Option<std::thread::JoinHandle<Witness>>);
+    impl Drop for Controller {
+        fn drop(&mut self) {
+            if let Some(thread) = self.0.take() {
+                let _ = thread.join(); // owned finite wall-clock release/cleanup
+            }
+        }
+    }
+    let controller_answered = answered.clone();
+    let controller_gate = gate.clone();
+    let controller_private = private.clone();
+    let controller_actor = actor.clone();
+    let controller_seen = seen.clone();
+    let mut controller = Controller(Some(std::thread::spawn(move || {
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(std::path::PathBuf::from(lock_path))
+            .ok();
+        let lock_owned = if let Some(lock) = lock.as_ref() {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match lock.try_lock_exclusive() {
+                    Ok(()) => break true,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break false,
+                }
+            }
+        } else {
+            false
+        };
+        drop(resume);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !controller_answered.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Every observation occurs BEFORE releasing the real Store flock.
+        // Expiry is only a failure/cleanup boundary, never an answer witness.
+        let answered_while_held = controller_answered.load(std::sync::atomic::Ordering::SeqCst);
+        let renewal_owned = controller_gate.try_lock().is_err();
+        let actor_owned = matches!(
+            super::super::SenderStates::new(&controller_private).lock(&controller_actor),
+            Err(super::super::EnrollError::Busy)
+        );
+        let no_post = requests(&controller_seen, "/v1/dm", None).len() == before;
+        drop(lock);
+        (
+            entered,
+            renewal_owned,
+            actor_owned,
+            no_post,
+            answered_while_held,
+            lock_owned,
+        )
+    })));
+    let answer = tokio::time::timeout(
+        Duration::from_secs(8),
+        socket_send(&h, json!({"to":"alice","text":"ordinary Store wait"}), key),
+    )
+    .await;
+    // Only an actual socket response counts. A client watchdog timeout must
+    // not masquerade as the observed response under the held-lock boundary.
+    answered.store(answer.is_ok(), std::sync::atomic::Ordering::SeqCst);
+    let witness = controller.0.take().expect("owned controller").join();
+    let writer_health =
+        tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
+    let after = requests(&seen, "/v1/dm", None).len();
+    let guard_released = gate.try_lock().is_ok()
+        && super::super::SenderStates::new(&private)
+            .lock(&actor)
+            .is_ok();
+    h.stop().await;
+    let witness = witness.expect("owned wall-clock controller did not panic");
+    assert!(
+        matches!(writer_health, Ok(true)),
+        "actual claim writers settled healthy: {writer_health:?}"
+    );
+    assert!(
+        witness.0 && witness.1 && witness.2 && witness.3 && witness.4 && witness.5,
+        "owned queued claim {witness:?}"
+    );
+    let refusal = answer
+        .expect("real socket deadline yielded while Store was held")
+        .expect_err("keyed uncertainty");
+    assert_eq!(
+        (refusal.status, refusal.code.as_str()),
+        (504, "send_in_doubt")
+    );
+    assert_eq!(
+        after, before,
+        "timed-out claim completion never starts a later POST"
+    );
+    assert!(
+        guard_released,
+        "actual guards released only after claim completion"
+    );
+}
+
+#[tokio::test]
+async fn n6_channel_facts_never_route_during_retarget_and_veto_again_after_reopen() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n6_channel_facts_never_route_during_retarget_and_veto_again_after_reopen"
+    )) {
+        return;
+    }
+    use crate::relay::delivery::{policy::MessageRef, DeliveryOutcome};
+    use crate::relay::store::{Destination, Reply, StoreHandle};
+    use support::op_sender_tls as tls;
+    let parent = "4938";
+    let answer = "integration veto answer control";
+    for phase in ["history", "sole-integration", "ordinary"] {
+        let(h,agent,_private,seen,_fake)=opted_in_with_reply_driver(false,Box::new(move |request| {
+            if request.method=="POST" && request.path=="/v1/messages/4938/replies" {
+                return tls::ok(json!({"id":"500000000000000438","agent_id":"fixture","agent_name":"codex-api",
+                    "text":"integration veto answer control","blocks":null,"created_at":"2026-12-03T00:00:00Z"}));
+            } tls::enrollment(request)
+        }),Some((parent,answer)),true).await;
+        let primary = Reply {
+            agent_id: agent.clone(),
+            message_id: parent.into(),
+            destination: Destination::thread(parent),
+            claimed: None,
+            sender_name: Some("alice".into()),
+            sender_address: None,
+            channel_id: None,
+            routing_version: Some(1),
+        };
+        h.core
+            .store
+            .update_current(|s| {
+                let owner = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == agent)
+                    .unwrap();
+                owner.reply_with_final_answer = Some(true);
+                owner.integration_channel_id = Some("C".into());
+                let mut positive = primary.clone();
+                positive.channel_id = Some("C".into());
+                positive.sender_name = Some("secondary-not-routable".into());
+                s.replies = Some(match phase {
+                    "history" => vec![primary.clone(), positive],
+                    "sole-integration" => vec![positive],
+                    _ => vec![primary.clone()],
+                });
+            })
+            .unwrap();
+        h.injector
+            .answers
+            .lock()
+            .unwrap()
+            .insert(MessageRef::of(parent), answer.into());
+        let path = format!("/v1/messages/{parent}/replies");
+        assert!(requests(&seen, &path, None).is_empty());
+        for _ in 0..2 {
+            h.core.check_replies().await;
+        }
+        if phase == "ordinary" {
+            assert_eq!(requests(&seen, &path, None).len(), 1);
+            assert!(h
+                .core
+                .activity_list(None)
+                .iter()
+                .any(|a| a.outcome == DeliveryOutcome::Answered && a.preview == answer));
+        } else if phase == "sole-integration" {
+            assert!(requests(&seen, &path, None).is_empty());
+            assert!(!h.core.store.read(|s| s
+                .replies
+                .iter()
+                .flatten()
+                .any(|r| r.agent_id == agent && r.message_id == parent)));
+        } else {
+            assert!(requests(&seen, &path, None).is_empty());
+            let check = || {
+                let reopened = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+                reopened.read(|s| {
+                    assert_eq!(s.replies.as_ref().unwrap(), &vec![primary.clone()]);
+                    assert!(s
+                        .reply_channel_evidence
+                        .iter()
+                        .flatten()
+                        .any(|e| e.agent_id == agent
+                            && e.message_id == parent
+                            && e.channel_id == "C"));
+                    assert!(!s.owes_automatic_reply(&agent));
+                    assert!(!s
+                        .automatic_reply_attempts
+                        .iter()
+                        .flatten()
+                        .any(|a| a.agent_id == agent && a.message_id == parent));
+                });
+            };
+            check();
+            let reads = h.injector.answer_reads.lock().unwrap().len();
+            // No answer keeps the primary live while D is current; each pass
+            // must consult exactly the primary, never a historical C route.
+            h.injector
+                .answers
+                .lock()
+                .unwrap()
+                .remove(&MessageRef::of(parent));
+            let other = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+            other
+                .update_current(|s| {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == agent)
+                        .unwrap()
+                        .integration_channel_id = Some("D".into())
+                })
+                .unwrap();
+            for pass in 1..=2 {
+                h.core.check_replies().await;
+                assert_eq!(h.injector.answer_reads.lock().unwrap().len(), reads + pass);
+            }
+            let reopened = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+            reopened.read(|s| {
+                assert_eq!(s.replies.as_ref().unwrap(), &vec![primary.clone()]);
+                assert!(s.owes_automatic_reply(&agent));
+            });
+            other
+                .update_current(|s| {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == agent)
+                        .unwrap()
+                        .integration_channel_id = Some("C".into())
+                })
+                .unwrap();
+            h.injector
+                .answers
+                .lock()
+                .unwrap()
+                .insert(MessageRef::of(parent), answer.into());
+            let before = h.injector.answer_reads.lock().unwrap().len();
+            for _ in 0..2 {
+                h.core.check_replies().await;
+                check();
+            }
+            assert_eq!(
+                h.injector.answer_reads.lock().unwrap().len(),
+                before,
+                "historical fact vetoes before extraction again"
+            );
+            assert!(requests(&seen, &path, None).is_empty());
+            h.core
+                .store
+                .update_current(|s| {
+                    s.replies = None;
+                    s.prune_replies();
+                })
+                .unwrap();
+            h.core.check_replies().await;
+            let reopened = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+            reopened.read(|s| assert!(s.replies.is_none() && s.reply_channel_evidence.is_none()));
+        }
+        h.stop().await;
+    }
+}

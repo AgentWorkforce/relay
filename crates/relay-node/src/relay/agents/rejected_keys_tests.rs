@@ -156,9 +156,21 @@ fn fixture_exchange(
         Ok::<_, std::io::Error>(())
     };
     read_header(&mut reader, &mut line)?;
-    let mut parts = line.split_whitespace();
+    let mut parts = line.trim_end_matches("\r\n").split(' ');
     let method = parts.next().ok_or_else(invalid)?.to_string();
     let path = parts.next().ok_or_else(invalid)?.to_string();
+    let version = parts.next().ok_or_else(invalid)?;
+    if method.is_empty()
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || parts.next().is_some()
+    {
+        return Err(invalid());
+    }
     let (mut key, mut length) = (String::new(), None);
     loop {
         read_header(&mut reader, &mut line)?;
@@ -201,8 +213,11 @@ fn fixture_exchange(
     let mut body = vec![0; length.unwrap_or(0)];
     reader.read_exact(&mut body)?;
     reader.get_ref().check()?;
+    // Complete input is evidence even when a strict responder panics.
+    log.lock()
+        .unwrap()
+        .push((method.clone(), path.clone(), key.clone()));
     let (status, body) = answer(&method, &path, &key);
-    log.lock().unwrap().push((method, path, key));
     if body.len() > 64 * 1024 {
         return Err(invalid());
     }
@@ -311,6 +326,7 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
         "partial-body",
         "partial-body-tight",
         "invalid-length",
+        "missing-version",
         "duplicate-tight-length",
         "whitespace-before-colon",
         "signed-length",
@@ -320,6 +336,7 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
         let malformed = matches!(
             phase,
             "invalid-length"
+                | "missing-version"
                 | "duplicate-tight-length"
                 | "whitespace-before-colon"
                 | "signed-length"
@@ -362,6 +379,7 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
                 }
                 "partial-body-tight" => b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx",
                 "invalid-length" => b"POST /partial HTTP/1.1\r\nContent-Length: 65537\r\n\r\n",
+                "missing-version" => b"GET /guard-positive\r\nHost: localhost\r\nAuthorization: Bearer MiXeD_fixture\r\n\r\n",
                 "duplicate-tight-length" => {
                     b"POST /partial HTTP/1.1\r\nContent-Length:9\r\nContent-Length: 9\r\n\r\n"
                 }
@@ -2844,6 +2862,15 @@ async fn archived_integration_deletes_recheck_current_eligibility_after_discover
                     );
                 })
                 .unwrap();
+            let original_cleanup_bits = core.store.read(|s| {
+                let entry = &s
+                    .registration_named("gone")
+                    .unwrap()
+                    .integrations
+                    .as_ref()
+                    .unwrap()[0];
+                (entry.ready, entry.removal_cleanup)
+            });
             let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
             let refreshed = core.clone();
             let changed: Arc<
@@ -2944,10 +2971,26 @@ async fn archived_integration_deletes_recheck_current_eligibility_after_discover
                         deletes[0].1.ends_with("/webhooks/rf_sub_0") && deletes[0].2 == RELAYFILE
                     );
                 }
+                let mut expected = changed.lock().unwrap().clone().unwrap();
+                if boundary == "discovery" && matches!(phase, "revived" | "pending-refusal") {
+                    // Exact zero destructive requests was asserted above.
+                    // Project only THIS operation's verified entry rollback;
+                    // preserve every changed owner/route/credential/other field.
+                    let entry = &mut expected
+                        .0
+                        .iter_mut()
+                        .find(|r| r.name == "gone")
+                        .unwrap()
+                        .integrations
+                        .as_mut()
+                        .unwrap()[0];
+                    entry.ready = original_cleanup_bits.0;
+                    entry.removal_cleanup = Some(original_cleanup_bits.1.unwrap_or(false));
+                }
                 assert_eq!(
                     reopened.read(|s| (s.registrations.clone(), s.tokens.clone())),
-                    changed.lock().unwrap().clone().unwrap(),
-                    "full fresh owner/token state retained"
+                    expected,
+                    "full fresh owner/token retained with only proved zero-effect entry rollback"
                 );
                 if phase == "pending-refusal" {
                     assert!(reopened.read(|s| s.has_pending_refusal("agent-gone")));
@@ -3031,7 +3074,12 @@ async fn successful_alias_progress_is_the_key_proof_scope_and_failed_save_is_not
         );
         let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
         if phase == "alias-save-fails" {
-            assert_eq!(result.unwrap_err().data.kind, ErrorKind::StoreFailed);
+            let error = result.unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::StoreFailed);
+            assert!(error.message.contains("Relaycast removed alias @alias-now"));
+            assert!(error
+                .message
+                .contains("saving the local registration failed"));
             assert_eq!(
                 calls.len(),
                 1,
@@ -3444,6 +3492,468 @@ async fn integration_cleanup_accepts_only_the_known_missing_prefix_decode_projec
                     !seen.lock().unwrap().iter().any(|(_, _, k)| k == "at_gone"),
                     "leaving agent skips its potentially revoked agent token"
                 );
+            }
+        }
+        core.stop().await;
+    }
+    removal_scope_child_complete();
+}
+
+#[test]
+fn responder_panic_retains_the_complete_request_evidence_before_join() {
+    let (base, seen, server) =
+        relaycast(|_, _, _| panic!("fixed complete-request responder panic"));
+    let address = base.strip_prefix("http://").unwrap().parse().unwrap();
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .write_all(
+            b"GET /panic-evidence HTTP/1.1\r\nAuthorization: Bearer at_fixture_evidence\r\n\r\n",
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(server)));
+    assert!(
+        joined.is_err(),
+        "responder failure cannot become healthy fixture shutdown"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(
+            "GET".into(),
+            "/panic-evidence".into(),
+            "at_fixture_evidence".into()
+        )]
+    );
+    assert!(std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err());
+}
+
+#[tokio::test]
+async fn n6_cleanup_origin_blocks_background_after_revival_and_partial_effect_then_resumes_when_due(
+) {
+    if removal_scope_clean_roots(concat!(module_path!(),"::",
+        "n6_cleanup_origin_blocks_background_after_revival_and_partial_effect_then_resumes_when_due")) {return;}
+    use crate::relay::store::StoreHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for partial in [false, true] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let hit = Arc::new(AtomicUsize::new(0));
+        let hits = hit.clone();
+        let effect = hook.clone();
+        let (base, seen, _server) = relaycast(move |method, path, key| {
+            let selected = if partial {
+                method == "DELETE" && key == RELAYFILE && path.ends_with("/webhooks/rf_sub_0")
+            } else {
+                method == "GET" && key == CURRENT
+            };
+            if selected {
+                if let Some(f) = effect.lock().unwrap().take() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    f();
+                }
+            }
+            match (method, key) {
+                ("GET", RELAYFILE) => (200, r#"{"subscriptions":[]}"#.into()),
+                ("GET", _) => empty_list(),
+                _ => (204, String::new()),
+            }
+        });
+        let (core, _home) = core_with_relayfile(&base);
+        integrated(&core, &base, CURRENT, &["acme/api#1"]);
+        let original = core
+            .store
+            .update_current(|s| {
+                let row = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.name == "gone")
+                    .unwrap();
+                row.archived_at = Some("2026-12-03T00:00:00Z".into());
+                let entry = &mut row.integrations.as_mut().unwrap()[0];
+                entry.ready = Some(true);
+                entry.removal_cleanup = Some(false);
+                entry.subscription_id = Some("outbound_0".into());
+                entry.webhook_id = Some("hook_0".into());
+                row.clone()
+            })
+            .unwrap();
+        assert!(core.store.read(
+            |s| crate::relay::agents::roster_publication::current_removal_due(
+                s,
+                s.registration_named("gone").unwrap(),
+                &std::collections::HashSet::new(),
+                chrono::Utc::now()
+            )
+        ));
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let refreshed = core.clone();
+        let at_mutation: Arc<Mutex<Option<(Registration, Option<Secret>)>>> = Arc::default();
+        let captured = at_mutation.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            other
+                .update_current(|s| {
+                    let row = s
+                        .registrations
+                        .iter_mut()
+                        .find(|r| r.name == "gone")
+                        .unwrap();
+                    row.archived_at = None;
+                    row.missing_since = None;
+                    row.title = "revived during real HTTP".into();
+                })
+                .unwrap();
+            refreshed.store.update_current(|_| ()).unwrap();
+            *captured.lock().unwrap() = Some(other.read(|s| {
+                (
+                    s.registration_named("gone").unwrap().clone(),
+                    s.tokens.get("gone").cloned(),
+                )
+            }));
+        }));
+        let result = core.unregister_archived("gone").await;
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(result.unwrap_err().data.kind, ErrorKind::Busy);
+        assert_eq!(
+            hit.load(Ordering::SeqCst),
+            1,
+            "real discovery/effect boundary entered"
+        );
+        assert!(hook.lock().unwrap().is_none());
+        let deletes: Vec<_> = calls
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .cloned()
+            .collect();
+        if partial {
+            assert_eq!(
+                deletes,
+                vec![(
+                    "DELETE".into(),
+                    "/v1/workspaces/ws1/webhooks/rf_sub_0".into(),
+                    RELAYFILE.into()
+                )]
+            );
+        } else {
+            assert!(
+                deletes.is_empty(),
+                "discovery revival prevents even first attempted DELETE"
+            );
+        }
+        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let mut expected = at_mutation.lock().unwrap().clone().unwrap();
+        if !partial {
+            let entry = &mut expected.0.integrations.as_mut().unwrap()[0];
+            entry.ready = original.integrations.as_ref().unwrap()[0].ready;
+            entry.removal_cleanup = original.integrations.as_ref().unwrap()[0].removal_cleanup;
+        }
+        assert_eq!(
+            reopened.read(|s| (
+                s.registration_named("gone").unwrap().clone(),
+                s.tokens.get("gone").cloned()
+            )),
+            expected,
+            "only exact unstarted entry rollback; lifecycle/title/current token retained"
+        );
+        if partial {
+            let entry = &expected.0.integrations.as_ref().unwrap()[0];
+            assert_eq!(entry.ready, Some(false));
+            assert_eq!(entry.removal_cleanup, Some(true));
+            assert_eq!(entry.cloud_subscription_id.as_deref(), Some("rf_sub_0"));
+            assert_eq!(entry.subscription_id.as_deref(), Some("outbound_0"));
+        }
+        let before = seen.lock().unwrap().clone();
+        core.retry_unfinished_integrations().await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            before,
+            "background performs NO lookup/DELETE/leave against revived cleanup"
+        );
+        assert_eq!(
+            StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| (
+                s.registration_named("gone").unwrap().clone(),
+                s.tokens.get("gone").cloned()
+            )),
+            expected
+        );
+        // A new ordinary eligible removal decision may continue partial work;
+        // no background replay, re-registration or fabricated provider rollback.
+        core.store
+            .update_current(|s| {
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.name == "gone")
+                    .unwrap()
+                    .archived_at = Some("2026-12-03T00:00:00Z".into())
+            })
+            .unwrap();
+        core.unregister_archived("gone").await.unwrap();
+        let all = seen.lock().unwrap().clone();
+        assert_eq!(
+            all.iter()
+                .filter(|(m, p, k)| m == "DELETE"
+                    && p.ends_with("/webhooks/rf_sub_0")
+                    && k == RELAYFILE)
+                .count(),
+            if partial { 2 } else { 1 }
+        );
+        for path in [
+            "/v1/subscriptions/outbound_0",
+            "/v1/webhooks/hook_0",
+            "/v1/agents/gone",
+        ] {
+            assert_eq!(
+                all.iter()
+                    .filter(|(m, p, k)| m == "DELETE" && p == path && k == CURRENT)
+                    .count(),
+                1,
+                "fresh eligible {path}"
+            );
+        }
+        let final_store = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        assert!(final_store
+            .read(|s| s.registration_named("gone").is_none() && !s.tokens.contains_key("gone")));
+        core.stop().await;
+    }
+    removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn n6_unknown_cleanup_defers_background_but_explicit_unsubscribe_and_known_retry_still_work()
+{
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n6_unknown_cleanup_defers_background_but_explicit_unsubscribe_and_known_retry_still_work"
+    )) {
+        return;
+    }
+    use crate::relay::store::StoreHandle;
+    for ordinary in [false, true] {
+        let (base, seen, _server) = relaycast(|method, _, key| match (method, key) {
+            ("GET", RELAYFILE) => (200, r#"{"subscriptions":[]}"#.into()),
+            ("GET", _) => empty_list(),
+            _ => (204, String::new()),
+        });
+        let (core, _home) = core_with_relayfile(&base);
+        integrated(&core, &base, CURRENT, &["acme/api#1"]);
+        let initial = core
+            .store
+            .update_current(|s| {
+                let row = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.name == "gone")
+                    .unwrap();
+                row.archived_at = None;
+                row.missing_since = None;
+                let entry = &mut row.integrations.as_mut().unwrap()[0];
+                entry.ready = Some(false);
+                entry.terminal = None;
+                entry.removal_cleanup = ordinary.then_some(false);
+                row.clone()
+            })
+            .unwrap();
+        core.retry_unfinished_integrations().await;
+        if !ordinary {
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "legacy unknown never reaches automatic transport"
+            );
+            assert_eq!(
+                StoreHandle::open(core.store.path(), &core.machine_prefix)
+                    .read(|s| s.registration_named("gone").cloned()),
+                Some(initial)
+            );
+            core.unsubscribe_integration("gone", "github", "acme/api#1")
+                .await
+                .unwrap();
+        }
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "DELETE"
+                    && p.ends_with("/webhooks/rf_sub_0")
+                    && k == RELAYFILE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "POST" && p.ends_with("/leave") && k == "at_gone")
+                .count(),
+            1,
+            "actual authenticated channel leave"
+        );
+        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        assert!(reopened.read(|s| !s.registration_named("gone").unwrap().has_integrations()));
+        assert!(
+            reopened.read(|s| s.tokens.get("gone").is_some()),
+            "ordinary unsubscribe does not unregister current owner"
+        );
+        core.stop().await;
+    }
+    removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn n6_unreachable_proof_cannot_delete_fallback_webhook_after_local_scope_changes() {
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n6_unreachable_proof_cannot_delete_fallback_webhook_after_local_scope_changes"
+    )) {
+        return;
+    }
+    use crate::relay::store::StoreHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for phase in ["due", "revived", "refusal", "replacement"] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let entered = hits.clone();
+        let (base, seen, _server) = relaycast(move |method, path, key| {
+            if method == "GET" && path == "/v1/agents/gone" && key == CURRENT {
+                if let Some(change) = effect.lock().unwrap().take() {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    change();
+                }
+                return not_found(); // genuine remote missing, not a proved replacement identity
+            }
+            match (method, key) {
+                (_, OLD) => rejected(),
+                ("DELETE", CURRENT) => (204, String::new()),
+                _ => not_found(),
+            }
+        });
+        let (core, _home) = core(&base);
+        stranded(&core, &base);
+        core.store.update_current(|s|{
+            let row=s.registrations.iter_mut().find(|r|r.name=="gone").unwrap();
+            row.archived_at=Some("2026-12-03T00:00:00Z".into());
+            row.webhook=serde_json::from_value(serde_json::json!({
+                "id":"wh_fallback_1","url":"https://hooks.invalid/wh_fallback_1","token":"wh_fixture_only",
+                "channelName":"hook-gone","channelID":"ch_1"})).unwrap();
+        }).unwrap();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let refreshed = core.clone();
+        let at_proof: Arc<
+            Mutex<
+                Option<(
+                    Vec<Registration>,
+                    std::collections::BTreeMap<String, Secret>,
+                )>,
+            >,
+        > = Arc::default();
+        let captured = at_proof.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            other
+                .update_current(|s| match phase {
+                    "revived" => {
+                        let row = s
+                            .registrations
+                            .iter_mut()
+                            .find(|r| r.name == "gone")
+                            .unwrap();
+                        row.archived_at = None;
+                        row.missing_since = None;
+                    }
+                    "refusal" => s.queue_refusal("n6-fallback-pending-refusal", "agent-gone"),
+                    "replacement" => {
+                        let row = s
+                            .registrations
+                            .iter_mut()
+                            .find(|r| r.name == "gone")
+                            .unwrap();
+                        row.agent_id = "replacement-at-proof".into();
+                        row.target.id = "00000000-0000-4000-8000-000000000099".into();
+                    }
+                    _ => {}
+                })
+                .unwrap();
+            refreshed.store.update_current(|_| ()).unwrap();
+            *captured.lock().unwrap() =
+                Some(other.read(|s| (s.registrations.clone(), s.tokens.clone())));
+        }));
+        let result = core.unregister_archived("gone").await;
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "{phase}: actual current-key remote proof boundary"
+        );
+        assert!(hook.lock().unwrap().is_none());
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "GET" && p == "/v1/agents/gone" && k == CURRENT)
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "DELETE" && p == "/v1/webhooks/wh_fallback_1" && k == OLD)
+                .count(),
+            1,
+            "{phase}: saved-key immutable webhook deletion refused before by-name agent removal"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "DELETE" && p == "/v1/agents/gone" && k == OLD)
+                .count(),
+            0,
+            "refused resource cleanup never reached saved-key by-name agent deletion"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, p, k)| m == "DELETE" && p == "/v1/agents/gone" && k == CURRENT)
+                .count(),
+            0,
+            "unreachable proof never borrows current credential for by-name agent deletion"
+        );
+        let fallback: Vec<_> = calls
+            .iter()
+            .filter(|(m, _, k)| m == "DELETE" && k == CURRENT)
+            .cloned()
+            .collect();
+        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        if phase == "due" {
+            result.unwrap();
+            assert_eq!(
+                fallback,
+                vec![(
+                    "DELETE".into(),
+                    "/v1/webhooks/wh_fallback_1".into(),
+                    CURRENT.into()
+                )],
+                "exact immutable webhook ID only, one strict attempt"
+            );
+            assert_eq!(names(&core), ["kept"]);
+            assert!(
+                reopened
+                    .read(|s| s.registration_named("gone").is_none()
+                        && !s.tokens.contains_key("gone"))
+            );
+        } else {
+            assert_eq!(result.unwrap_err().data.kind, ErrorKind::Busy, "{phase}");
+            assert!(
+                fallback.is_empty(),
+                "{phase}: no fallback transport after current local scope changed"
+            );
+            assert_eq!(reopened.read(|s|(s.registrations.clone(),s.tokens.clone())),at_proof.lock().unwrap().clone().unwrap(),
+                "{phase}: complete current owner/token snapshot retained, not reattributed to the proof");
+            if phase == "refusal" {
+                assert!(reopened.read(|s| s.has_pending_refusal("agent-gone")));
             }
         }
         core.stop().await;

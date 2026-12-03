@@ -225,6 +225,10 @@ struct Served {
 }
 
 fn serve() -> Served {
+    serve_with_preceding(Vec::new())
+}
+
+fn serve_with_preceding(mut extensions: Vec<Arc<dyn MethodExtension>>) -> Served {
     let probe = Arc::new(Probe::default());
     let home = tempfile::tempdir().unwrap();
     let config = Config {
@@ -238,8 +242,9 @@ fn serve() -> Served {
         push_timing: PushTiming::default(),
         delivery_timing: DeliveryTiming::default(),
     };
+    extensions.push(probe.clone());
     let plugins = Plugins {
-        extensions: vec![probe.clone()],
+        extensions,
         ..Plugins::default()
     };
     let core = Core::with_plugins(config, plugins).0;
@@ -950,4 +955,84 @@ async fn healthy_actual_notification_and_expected_child_cancellation_remain_heal
     assert_eq!(tasks.active(), (0, 0));
     assert_eq!(tasks.forwarder_panics() + tasks.writer_panics(), 0);
     assert_eq!(probe.closed_count(), 1);
+}
+
+#[tokio::test]
+async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_io() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    struct Earlier {
+        panics: bool,
+        calls: AtomicUsize,
+    }
+    impl MethodExtension for Earlier {
+        fn specs(&self) -> Vec<MethodSpec> {
+            Vec::new()
+        }
+        fn call<'a>(
+            &'a self,
+            _core: &'a Arc<Core>,
+            _context: &'a CallContext,
+            _method: &'a str,
+            _raw: Value,
+        ) -> BoxFuture<'a, Option<Result<Value, RpcError>>> {
+            Box::pin(async { None })
+        }
+        fn connection_closed(&self, _context: &CallContext) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.panics {
+                panic!("fixed earlier close callback panic");
+            }
+        }
+    }
+    for panics in [true, false] {
+        let earlier = Arc::new(Earlier {
+            panics,
+            calls: AtomicUsize::new(0),
+        });
+        let mut served = serve_with_preceding(vec![earlier.clone()]);
+        let tasks = task_probe::Probe::new(&served.core.store.path());
+        let (mut lines, mut write) = greeted(&served.socket).await;
+        send(&mut write, 2, Slow::NAME, json!({})).await;
+        let admitted = within(Duration::from_secs(5), served.probe.slow_started.notified())
+            .await
+            .is_ok();
+        served.core.request_shutdown();
+        served.stop.send_replace(true);
+        let result = within(Duration::from_secs(5), &mut served.server).await;
+        // Always release and drain the actual owner before any assertion,
+        // including the old skipped-hook failure path.
+        served.probe.release_slow.notify_one();
+        drop((lines, write));
+        if result.is_err() {
+            if within(Duration::from_secs(5), &mut served.server)
+                .await
+                .is_err()
+            {
+                let _ = served._home.keep();
+                panic!("released close-chain fixture did not settle");
+            }
+        }
+        assert!(admitted);
+        assert!(
+            matches!(result,Ok(Ok(healthy)) if healthy==!panics),
+            "close-chain health {result:?}"
+        );
+        assert_eq!(earlier.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            served.probe.closed_count(),
+            1,
+            "later extension notified exactly once"
+        );
+        assert!(
+            served.probe.slow_woken.load(Ordering::SeqCst),
+            "actual admitted owner woke from its close signal"
+        );
+        assert!(served.probe.slow_finished.load(Ordering::SeqCst));
+        assert!(!served.probe.slow_dropped.load(Ordering::SeqCst));
+        assert_eq!(
+            tasks.active(),
+            (0, 0),
+            "I/O tasks settled before reported failure"
+        );
+    }
 }

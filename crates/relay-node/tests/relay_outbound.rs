@@ -7150,7 +7150,7 @@ async fn gate_reply_uses_the_authenticated_actor_when_registration_id_is_distinc
     }
     let h = Harness::start_gate().await;
     h.fake
-        .set_gate_registration_id(Some("gate_registration_row_only"));
+        .set_gate_registration_id("codex-api", Some("gate_registration_row_only"));
     h.register(IN_CODEX, json!({"name":"codex-api"})).await;
     let actor = h.fake.agent("codex-api").unwrap();
     assert_ne!(actor.id, "gate_registration_row_only");

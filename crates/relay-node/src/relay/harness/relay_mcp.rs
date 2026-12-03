@@ -121,10 +121,27 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         crate::relay::cli::SOCKET_TIMEOUT,
         arguments["idempotency_key"].as_str(),
     )
-    .map_err(|_| UnknownDelivery {
-        keyed: arguments["idempotency_key"].as_str().is_some(),
+    .map_err(|error| -> anyhow::Error {
+        if error
+            .downcast_ref::<crate::relay::cli::SocketSetupFailure>()
+            .is_some()
+        {
+            SocketUnavailable.into()
+        } else {
+            UnknownDelivery {
+                keyed: arguments["idempotency_key"].as_str().is_some(),
+            }
+            .into()
+        }
     })?;
     if !(200..300).contains(&status) {
+        let response: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if status == 504 || response["error"]["code"] == "send_in_doubt" {
+            return Err(UnknownDelivery {
+                keyed: arguments["idempotency_key"].as_str().is_some(),
+            }
+            .into());
+        }
         return Err(Refused::from_body(&body, status).into());
     }
     receipt(&body, recipient).map_err(|_| {
@@ -134,6 +151,15 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         .into()
     })
 }
+
+#[derive(Debug)]
+struct SocketUnavailable;
+impl std::fmt::Display for SocketUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Agent Relay could not connect to and verify its local session socket; this attempt did not submit a send. Check that the selected Agent Relay build is running.")
+    }
+}
+impl std::error::Error for SocketUnavailable {}
 
 /// A complete request may already have reached Core. Never expose a raw
 /// transport/receipt error or infer a refusal from the missing answer.
@@ -229,7 +255,10 @@ fn dispatch(request: &Value, send: &mut impl FnMut(&Value) -> Result<Value>) -> 
                         ),
                         None => match error.downcast_ref::<UnknownDelivery>() {
                             Some(unknown) => format!("{unknown} No broader permission was granted."),
-                            None => "Agent Relay could not send this message. No broader permission was granted.".into(),
+                            None => match error.downcast_ref::<SocketUnavailable>() {
+                                Some(setup) => format!("{setup} No broader permission was granted."),
+                                None => "Agent Relay could not send this message. No broader permission was granted.".into(),
+                            },
                         },
                     };
                     json!({"isError":true,"content":[{"type":"text","text":text}]})

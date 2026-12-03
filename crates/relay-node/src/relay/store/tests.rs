@@ -3883,6 +3883,27 @@ fn only_current_invocation_work_holds_a_launch_and_missing_volatile_authority_is
         store.automatic_attempt_scope(&attempt),
         AutomaticAttemptScope::Current
     );
+    assert!(store.owes_automatic_reply(&owner.agent_id));
+    // An unset projection bit does not invalidate genuinely current unsent
+    // work, but neither may it override a known possible/ambiguous phase.
+    let mut unclaimed_current = store.clone();
+    unclaimed_current.replies.as_mut().unwrap()[0].claimed = None;
+    assert!(unclaimed_current.owes_automatic_reply(&owner.agent_id));
+    let mut possible = unclaimed_current.clone();
+    possible.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true;
+    assert!(!possible.owes_automatic_reply(&owner.agent_id));
+    let mut ambiguous = unclaimed_current;
+    let mut other = attempt.clone();
+    other.nonce = "other-witness".into();
+    other.may_have_sent = true;
+    ambiguous
+        .automatic_reply_attempts
+        .as_mut()
+        .unwrap()
+        .push(other);
+    let evidence = ambiguous.automatic_reply_attempts.clone();
+    assert!(!ambiguous.owes_automatic_reply(&owner.agent_id));
+    assert_eq!(ambiguous.automatic_reply_attempts, evidence);
     store.registrations[0].alias = Some(AgentAlias {
         name: "new-alias".into(),
         agent_id: "new-sender".into(),
@@ -3901,9 +3922,22 @@ fn only_current_invocation_work_holds_a_launch_and_missing_volatile_authority_is
     store.registrations[0].spawn.as_mut().unwrap().invocation_id = "replacement".into();
     assert!(!store.owes_automatic_reply(&owner.agent_id));
     store.replies.as_mut().unwrap()[0].claimed = None;
+    let old_witness = store.automatic_reply_attempts.clone();
+    assert!(
+        !store.owes_automatic_reply(&owner.agent_id),
+        "an unset claimed projection cannot reauthorize a retained replaced invocation"
+    );
+    assert_eq!(
+        store.automatic_reply_attempts, old_witness,
+        "lifetime classification does not remove or rewrite frozen evidence"
+    );
+    // This is a separate legacy state: no retained frozen phase exists.
+    // It preserves the established unclaimed-parent grace without adopting
+    // the replaced invocation's old body or asserting it was never sent.
+    store.automatic_reply_attempts = None;
     assert!(
         store.owes_automatic_reply(&owner.agent_id),
-        "legacy unclaimed row retains its existing grace behavior"
+        "a genuinely unowned legacy unclaimed row retains existing grace"
     );
 }
 
@@ -3997,11 +4031,15 @@ fn plain_dm_selection_excludes_known_channel_work_but_keeps_unknown_routes_conse
     let owner = fresh("worker");
     let endpoint = Endpoint::Name("alice".into());
     for (kind, channel, eligible) in [
-        ("mention", "channel", false),
-        ("thread-reply", "channel", false),
-        ("dm", "gdm_team", false),
-        ("dm", "dmch_candidate", true),
-        ("unknown", "unknown", true),
+        ("mention", Some("channel"), false),
+        ("thread-reply", Some("channel"), false),
+        ("dm", Some("gdm_team"), false),
+        ("dm", Some("dmch_candidate"), true),
+        // A literal non-DM channel ID is positive channel evidence even
+        // when kind is unknown; it is not an absence sentinel.
+        ("unknown", Some("unknown"), false),
+        ("unknown", Some("ordinary-channel"), false),
+        ("unknown", None, true),
     ] {
         let mut s = Store::default();
         s.add(owner.clone(), token("at_owner"));
@@ -4010,7 +4048,7 @@ fn plain_dm_selection_excludes_known_channel_work_but_keeps_unknown_routes_conse
             agent_id: owner.agent_id.clone(),
             message_id: "42".into(),
             kind: Some(kind.into()),
-            channel_id: Some(channel.into()),
+            channel_id: channel.map(str::to_string),
             peer_name: Some("alice".into()),
             ..Default::default()
         }]);
@@ -4018,7 +4056,7 @@ fn plain_dm_selection_excludes_known_channel_work_but_keeps_unknown_routes_conse
             s.socket_reply_parent(&owner.agent_id, &endpoint, None)
                 .is_some(),
             eligible,
-            "{kind}/{channel}"
+            "{kind}/{channel:?}"
         );
         assert_eq!(
             s.socket_reply_target(&owner.agent_id, &endpoint, None)
@@ -6176,8 +6214,14 @@ fn duplicate_integration_veto_survives_fast_and_full_merge_without_routing_elect
                 );
                 if !other_owner {
                     assert!(
-                        merged.replies.iter().flatten().any(|r| r == &positive),
-                        "actual existing positive row retained, no invented field"
+                        merged
+                            .reply_channel_evidence
+                            .iter()
+                            .flatten()
+                            .any(|e| e.agent_id == owner.agent_id
+                                && e.message_id == "42"
+                                && e.channel_id == "provider-channel"),
+                        "existing channel fact is retained without a second routable row"
                     );
                     assert_eq!(
                         merged.automatic_attempt_scope(&attempt),
@@ -6191,6 +6235,549 @@ fn duplicate_integration_veto_survives_fast_and_full_merge_without_routing_elect
                     gone.replies.is_none(),
                     "{path}: no parent resurrected by negative evidence"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn n6_channel_facts_survive_retarget_legacy_omission_and_parent_group_pruning() {
+    for path in ["ours-fast", "theirs-fast", "full"] {
+        for reverse in [false, true] {
+            let mut owner = fresh("n6-history");
+            owner.reply_with_final_answer = Some(true);
+            owner.integration_channel_id = Some("C".into());
+            let primary = automatic_row(&owner, "parent", false);
+            let mut channel = primary.clone();
+            channel.channel_id = Some("C".into());
+            channel.sender_name = Some("must-not-be-elected".into());
+            let mut base = Store::default();
+            base.add(owner.clone(), token("at_fixture"));
+            base.replies = Some(vec![primary.clone(), channel]);
+            let mut ours = base.clone();
+            let mut theirs = base.clone();
+            match path {
+                "ours-fast" => theirs.allow_self_registration = Some(false),
+                "theirs-fast" => ours.allow_self_registration = Some(false),
+                _ => {
+                    ours.allow_self_registration = Some(false);
+                    theirs.show_relay_messages = Some(false);
+                }
+            }
+            let mut merged = if reverse {
+                Store::merged(&base, &theirs, &ours)
+            } else {
+                Store::merged(&base, &ours, &theirs)
+            };
+            assert_eq!(merged.replies.as_ref().unwrap(), &vec![primary.clone()]);
+            assert!(merged.reply_parent_targets_integration(&merged.registrations[0], "parent"));
+            let wire = merged.encode();
+            assert!(String::from_utf8_lossy(&wire).contains("replyChannelEvidence"));
+            let decoded = Store::decode(&wire, PREFIX).unwrap().store;
+            assert_eq!(
+                decoded.reply_channel_evidence,
+                merged.reply_channel_evidence
+            );
+            merged.registrations[0].integration_channel_id = Some("D".into());
+            let mut omitted = merged.clone();
+            omitted.reply_channel_evidence = None;
+            let after_legacy = Store::merged(&merged, &omitted, &merged);
+            assert!(!after_legacy
+                .reply_parent_targets_integration(&after_legacy.registrations[0], "parent"));
+            assert!(
+                after_legacy.owes_automatic_reply(&owner.agent_id),
+                "ordinary at D, but history is not routing work"
+            );
+            let mut back = after_legacy;
+            back.registrations[0].integration_channel_id = Some("C".into());
+            assert!(back.reply_parent_targets_integration(&back.registrations[0], "parent"));
+            assert!(!back.owes_automatic_reply(&owner.agent_id));
+            assert_eq!(back.replies.as_ref().unwrap(), &vec![primary.clone()]);
+            // Same message under another owner is not evidence for this owner.
+            let mut foreign = back.clone();
+            foreign.reply_channel_evidence.as_mut().unwrap()[0].agent_id = "foreign".into();
+            assert!(!foreign.reply_parent_targets_integration(&foreign.registrations[0], "parent"));
+            let mut retired = back.clone();
+            retired.replies = None;
+            let gone = Store::merged(&back, &retired, &back);
+            assert!(gone.replies.is_none() && gone.reply_channel_evidence.is_none());
+            let mut orphan = back.clone();
+            orphan.replies = None;
+            let decoded = Store::decode(&orphan.encode(), PREFIX).unwrap().store;
+            assert!(
+                decoded.reply_channel_evidence.is_none(),
+                "load trims facts without exact parent"
+            );
+        }
+    }
+    let legacy = Store::default();
+    assert!(!String::from_utf8_lossy(&legacy.encode()).contains("replyChannelEvidence"));
+    assert!(Store::decode(&legacy.encode(), PREFIX)
+        .unwrap()
+        .store
+        .reply_channel_evidence
+        .is_none());
+    let mut owner = fresh("n6-cap");
+    owner.reply_with_final_answer = Some(true);
+    let mut store = Store::default();
+    store.add(owner.clone(), token("at_fixture"));
+    let mut rows = Vec::new();
+    for i in 0..=REMEMBERED_REPLIES {
+        let primary = automatic_row(&owner, &format!("cap-{i}"), true);
+        let mut secondary = primary.clone();
+        secondary.channel_id = Some("C".into());
+        rows.push(primary);
+        rows.push(secondary);
+    }
+    store.replies = Some(rows);
+    store.prune_replies();
+    assert_eq!(store.replies.as_ref().unwrap().len(), REMEMBERED_REPLIES);
+    assert!(
+        store
+            .replies
+            .iter()
+            .flatten()
+            .all(|r| r.channel_id.is_none()),
+        "cap never promotes a secondary fact into a route"
+    );
+    assert!(!store
+        .replies
+        .iter()
+        .flatten()
+        .any(|r| r.message_id == "cap-0"));
+    assert!(!store
+        .reply_channel_evidence
+        .iter()
+        .flatten()
+        .any(|e| e.message_id == "cap-0"));
+    assert_eq!(
+        store.reply_channel_evidence.as_ref().unwrap().len(),
+        REMEMBERED_REPLIES
+    );
+}
+
+#[test]
+fn n6_unfinished_attempt_retention_and_owed_uniqueness_do_not_depend_on_claimed_projection() {
+    for claimed in [false, true] {
+        for variant in [
+            "unsent",
+            "possible",
+            "conflicting",
+            "foreign-only",
+            "unbacked",
+        ] {
+            let mut owner = fresh("n6-owed");
+            owner.reply_with_final_answer = Some(true);
+            let mut s = Store::default();
+            s.add(owner.clone(), token("at_fixture"));
+            s.replies = Some(vec![automatic_row(&owner, "parent", claimed)]);
+            let first = frozen_automatic(&owner, "parent", variant == "possible");
+            s.automatic_reply_attempts = match variant {
+                "unbacked" => None,
+                "conflicting" => {
+                    let mut second = first.clone();
+                    second.nonce = "other".into();
+                    second.may_have_sent = true;
+                    Some(vec![first.clone(), second])
+                }
+                "foreign-only" => {
+                    let mut foreign = first.clone();
+                    foreign.agent_id = "foreign".into();
+                    Some(vec![foreign])
+                }
+                _ => Some(vec![first.clone()]),
+            };
+            assert_eq!(
+                s.owes_automatic_reply(&owner.agent_id),
+                variant == "unsent" || (!claimed && matches!(variant, "unbacked" | "foreign-only")),
+                "{variant}/{claimed}"
+            );
+            s.registrations[0].reply_with_final_answer = Some(false);
+            s.prune_replies();
+            let should_keep = claimed || matches!(variant, "unsent" | "possible" | "conflicting");
+            assert_eq!(
+                s.replies.is_some(),
+                should_keep,
+                "{variant}/{claimed}: final-off retains every actual unfinished witness"
+            );
+            if matches!(variant, "unsent" | "possible" | "conflicting") {
+                assert_eq!(s.automatic_reply_attempts.as_ref().unwrap()[0], first);
+            }
+            assert!(!s.owes_automatic_reply(&owner.agent_id));
+        }
+    }
+}
+
+#[test]
+fn n6_plain_dm_inference_refuses_positive_channel_even_with_unknown_route() {
+    for source in ["route", "row", "fact", "none", "dm"] {
+        let owner = fresh("n6-dm");
+        let mut s = Store::default();
+        s.add(owner.clone(), token("at_fixture"));
+        let mut row = automatic_row(&owner, "parent", false);
+        if source == "row" {
+            row.channel_id = Some("ordinary".into());
+        }
+        s.replies = Some(vec![row]);
+        let route: ReplyRoute=serde_json::from_value(serde_json::json!({"agentID":owner.agent_id,"messageID":"parent","kind":"unknown",
+            "channelID":if source=="route" {Some("ordinary")} else if source=="dm" {Some("dmch_fixture")} else {None}})).unwrap();
+        s.reply_routes = Some(vec![route]);
+        if source == "fact" {
+            s.reply_channel_evidence = Some(vec![ReplyChannelEvidence {
+                agent_id: owner.agent_id.clone(),
+                message_id: "parent".into(),
+                channel_id: "ordinary".into(),
+            }]);
+        }
+        assert_eq!(
+            s.socket_reply_parent(&owner.agent_id, &Endpoint::Name("alice".into()), None)
+                .is_some(),
+            matches!(source, "none" | "dm"),
+            "{source}"
+        );
+        assert_eq!(
+            s.socket_reply_parent(
+                &owner.agent_id,
+                &Endpoint::Name("alice".into()),
+                Some("parent")
+            )
+            .as_deref(),
+            Some("parent"),
+            "explicit parent compatibility"
+        );
+    }
+}
+
+#[test]
+fn n6_direct_prune_never_promotes_secondary_claimed_projection_to_parent_lifetime() {
+    for primary_claimed in [false, true] {
+        let mut owner = fresh("n6-primary-prune");
+        owner.reply_with_final_answer = Some(false);
+        let mut s = Store::default();
+        s.add(owner.clone(), token("at_fixture"));
+        let first = automatic_row(&owner, "parent", primary_claimed);
+        let mut secondary = first.clone();
+        secondary.claimed = (!primary_claimed).then_some(true);
+        secondary.channel_id = Some("C".into());
+        s.replies = Some(vec![first.clone(), secondary]);
+        s.prune_replies();
+        assert_eq!(s.replies.is_some(), primary_claimed);
+        if primary_claimed {
+            assert_eq!(s.replies.as_ref().unwrap(), &vec![first]);
+            assert_eq!(s.reply_channel_evidence.as_ref().unwrap().len(), 1);
+        } else {
+            assert!(s.reply_channel_evidence.is_none());
+        }
+    }
+    for may_have_sent in [false, true] {
+        let mut owner = fresh("n6-backed-prune");
+        owner.reply_with_final_answer = Some(false);
+        let mut s = Store::default();
+        s.add(owner.clone(), token("at_fixture"));
+        let first = automatic_row(&owner, "parent", false);
+        let mut secondary = first.clone();
+        secondary.claimed = Some(true);
+        secondary.channel_id = Some("C".into());
+        let attempt = frozen_automatic(&owner, "parent", may_have_sent);
+        s.replies = Some(vec![first.clone(), secondary]);
+        s.automatic_reply_attempts = Some(vec![attempt.clone()]);
+        s.prune_replies();
+        assert_eq!(s.replies, Some(vec![first]));
+        assert_eq!(s.automatic_reply_attempts, Some(vec![attempt]));
+    }
+}
+
+#[test]
+fn n6_conflict_occurrences_keep_interleaving_across_legacy_subset_merges() {
+    let mut owner = fresh("n6-occurrences");
+    owner.reply_with_final_answer = Some(true);
+    let first = frozen_automatic(&owner, "parent", true);
+    let mut second = first.clone();
+    second.nonce = "second".into();
+    let mut third = first.clone();
+    third.nonce = "third".into();
+    let expected = vec![first.clone(), second.clone(), first.clone(), third];
+    let mut base = Store::default();
+    base.add(owner.clone(), token("at_fixture"));
+    base.replies = Some(vec![automatic_row(&owner, "parent", true)]);
+    base.automatic_reply_attempts = Some(expected.clone());
+    for retained in [
+        vec![first.clone()],
+        vec![second.clone()],
+        vec![first.clone(), first.clone()],
+    ] {
+        for path in ["ours-fast", "theirs-fast", "full"] {
+            let mut legacy = base.clone();
+            legacy.automatic_reply_attempts = Some(retained.clone());
+            let mut other = base.clone();
+            if path == "ours-fast" {
+                legacy = base.clone();
+                other.automatic_reply_attempts = Some(retained.clone());
+            }
+            if path == "full" {
+                legacy.allow_self_registration = Some(false);
+                other.show_relay_messages = Some(false);
+            }
+            for reverse in [false, true] {
+                let merged = if reverse {
+                    Store::merged(&base, &other, &legacy)
+                } else {
+                    Store::merged(&base, &legacy, &other)
+                };
+                assert_eq!(
+                    merged.automatic_reply_attempts.as_ref(),
+                    Some(&expected),
+                    "{path}/{reverse}: no grouped occurrence reorder"
+                );
+                assert!(!merged.owes_automatic_reply(&owner.agent_id));
+            }
+        }
+    }
+    let mut gone = base.clone();
+    gone.replies = None;
+    gone.automatic_reply_attempts = None;
+    assert!(Store::merged(&base, &gone, &base)
+        .automatic_reply_attempts
+        .is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn n6_protected_settlement_checks_exact_route_in_the_current_locked_file() {
+    for phase in ["unchanged", "revoked", "changed", "foreign-owner"] {
+        let dir = Dir::new();
+        let owner = fresh("n6-protected-route");
+        let actor = owner.agent_id.clone();
+        let mut store = Store::default();
+        store.add(owner.clone(), token("at_fixture"));
+        store.replies = Some(vec![automatic_row(&owner, "parent", false)]);
+        store.reply_claims = Some(vec![ReplyClaim {
+            agent_id: actor.clone(),
+            message_id: "parent".into(),
+            owner: "protected-key".into(),
+            journal_actor_id: Some(actor.clone()),
+        }]);
+        let route = ReplyRoute {
+            agent_id: actor.clone(),
+            message_id: "parent".into(),
+            peer_name: Some("alice".into()),
+            peer_id: Some("alice-id".into()),
+            kind: Some("dm".into()),
+            channel_id: Some("dmch_fixture".into()),
+            ..Default::default()
+        };
+        store.reply_routes = Some(vec![route.clone()]);
+        dir.write(&store);
+        let claimant = StoreHandle::open(dir.path.clone(), PREFIX);
+        assert!(
+            claimant
+                .settle_protected_reply_claim_on_route(
+                    &actor,
+                    "parent",
+                    "protected-key",
+                    &actor,
+                    Some(&route)
+                )
+                .unwrap(),
+            "initial exact route and known owner, including unclaimed projection"
+        );
+        let independent = StoreHandle::open(dir.path.clone(), PREFIX);
+        independent
+            .update_current(|s| match phase {
+                "revoked" => s.reply_routes = None,
+                "changed" => {
+                    s.reply_routes.as_mut().unwrap()[0].channel_id = Some("different".into())
+                }
+                "foreign-owner" => s.reply_routes.as_mut().unwrap()[0].agent_id = "foreign".into(),
+                _ => s.allow_self_registration = Some(false),
+            })
+            .unwrap();
+        assert_eq!(
+            claimant
+                .settle_protected_reply_claim_on_route(
+                    &actor,
+                    "parent",
+                    "protected-key",
+                    &actor,
+                    Some(&route)
+                )
+                .unwrap(),
+            phase == "unchanged",
+            "{phase}: cached claim cannot settle changed route"
+        );
+        assert!(
+            claimant
+                .settle_protected_reply_claim(&actor, "parent", "protected-key", &actor)
+                .unwrap(),
+            "outcome-only ownership settlement is unchanged"
+        );
+        let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+        assert_eq!(
+            reopened.read(|s| s.reply_claims.clone()),
+            store.reply_claims,
+            "no owner stolen or fabricated"
+        );
+    }
+}
+
+#[test]
+fn n6_primary_unclaimed_does_not_enter_completed_cap_and_deletion_beats_metadata_edit() {
+    let mut owner = fresh("n6-cap-primary");
+    owner.reply_with_final_answer = Some(true);
+    let mut s = Store::default();
+    s.add(owner.clone(), token("at_fixture"));
+    let first = automatic_row(&owner, "pending-primary", false);
+    let mut secondary = first.clone();
+    secondary.claimed = Some(true);
+    secondary.channel_id = Some("C".into());
+    let mut rows = vec![first.clone(), secondary];
+    for i in 0..=REMEMBERED_REPLIES {
+        rows.push(automatic_row(&owner, &format!("completed-{i}"), true));
+    }
+    s.replies = Some(rows);
+    s.prune_replies();
+    assert_eq!(
+        s.replies.as_ref().unwrap()[0],
+        first,
+        "secondary claimed cannot turn live primary into completed cap entry"
+    );
+    assert_eq!(s.replies.as_ref().unwrap().len(), REMEMBERED_REPLIES + 1);
+    assert!(s
+        .reply_channel_evidence
+        .iter()
+        .flatten()
+        .any(|e| e.agent_id == owner.agent_id
+            && e.message_id == "pending-primary"
+            && e.channel_id == "C"));
+    let mut edited = s.clone();
+    edited.replies.as_mut().unwrap()[0].sender_name = Some("new metadata".into());
+    let mut retired = s.clone();
+    retired
+        .replies
+        .as_mut()
+        .unwrap()
+        .retain(|r| r.message_id != "pending-primary");
+    for reverse in [false, true] {
+        let merged = if reverse {
+            Store::merged(&s, &retired, &edited)
+        } else {
+            Store::merged(&s, &edited, &retired)
+        };
+        assert!(!merged
+            .replies
+            .iter()
+            .flatten()
+            .any(|r| r.message_id == "pending-primary"));
+        assert!(!merged
+            .reply_channel_evidence
+            .iter()
+            .flatten()
+            .any(|e| e.message_id == "pending-primary"));
+    }
+}
+
+#[test]
+fn n6_singleton_branch_channel_facts_survive_fast_full_and_foreign_owner_merges() {
+    for path in ["new-full", "ours-fast", "theirs-fast", "existing-full"] {
+        for reverse in [false, true] {
+            for foreign in [false, true] {
+                let mut owner = fresh("n6-singleton");
+                owner.reply_with_final_answer = Some(true);
+                owner.integration_channel_id = Some("C".into());
+                let primary = automatic_row(&owner, "parent", false);
+                let mut positive = primary.clone();
+                positive.channel_id = Some("C".into());
+                positive.sender_name = Some("independent-positive-sender".into());
+                if foreign {
+                    positive.agent_id = "foreign-owner".into();
+                }
+                let mut base = Store::default();
+                base.add(owner.clone(), token("at_fixture"));
+                if path != "new-full" {
+                    base.replies = Some(vec![primary.clone()]);
+                }
+                let mut ours = base.clone();
+                let mut theirs = base.clone();
+                if path == "new-full" {
+                    ours.replies = Some(vec![primary.clone()]);
+                    theirs.replies = Some(vec![positive.clone()]);
+                } else if path == "theirs-fast" {
+                    ours.replies = Some(vec![positive.clone()]);
+                } else {
+                    theirs.replies = Some(vec![positive.clone()]);
+                    if path == "existing-full" {
+                        ours.allow_self_registration = Some(false);
+                        theirs.show_relay_messages = Some(false);
+                    }
+                }
+                for input in [&base, &ours, &theirs] {
+                    let mut seen = std::collections::HashSet::new();
+                    assert!(
+                        input
+                            .replies
+                            .iter()
+                            .flatten()
+                            .all(|r| seen.insert((r.agent_id.clone(), r.message_id.clone()))),
+                        "no input contains duplicate owner/parent rows: {path}/{reverse}/{foreign}"
+                    );
+                    assert!(
+                        input.replies.iter().flatten().count() <= 1,
+                        "actual discriminating singleton inputs"
+                    );
+                }
+                let merged = if reverse {
+                    Store::merged(&base, &theirs, &ours)
+                } else {
+                    Store::merged(&base, &ours, &theirs)
+                };
+                let own: Vec<_> = merged
+                    .replies
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.agent_id == owner.agent_id)
+                    .collect();
+                if foreign && path != "new-full" {
+                    // Replacing a baseline owner row with another owner's row
+                    // retires the old parent; facts cannot recreate it.
+                    assert!(own.is_empty());
+                    assert!(!merged
+                        .reply_channel_evidence
+                        .iter()
+                        .flatten()
+                        .any(|e| e.agent_id == owner.agent_id));
+                    continue;
+                }
+                assert_eq!(own.len(), 1);
+                let expected = if foreign || (path == "new-full" && !reverse) {
+                    &primary
+                } else {
+                    &positive
+                };
+                assert_eq!(
+                    own[0], expected,
+                    "the generic first routing row is not replaced by fact restoration"
+                );
+                assert_eq!(
+                    merged.reply_parent_targets_integration(&merged.registrations[0], "parent"),
+                    !foreign
+                );
+                assert_eq!(merged.owes_automatic_reply(&owner.agent_id), foreign);
+                if !foreign {
+                    assert!(merged
+                        .reply_channel_evidence
+                        .iter()
+                        .flatten()
+                        .any(|e| e.agent_id == owner.agent_id
+                            && e.message_id == "parent"
+                            && e.channel_id == "C"));
+                    let mut retargeted = merged.clone();
+                    retargeted.registrations[0].integration_channel_id = Some("D".into());
+                    assert!(!retargeted
+                        .reply_parent_targets_integration(&retargeted.registrations[0], "parent"));
+                    retargeted.registrations[0].integration_channel_id = Some("C".into());
+                    assert!(retargeted
+                        .reply_parent_targets_integration(&retargeted.registrations[0], "parent"));
+                }
             }
         }
     }
