@@ -250,6 +250,10 @@ pub(crate) fn script_runs(script: &str, argv: &[String]) -> bool {
     if plain_shell_script(argv) == Some(script) {
         return true;
     }
+    #[cfg(target_os = "macos")]
+    if super::matches_retained_zsh_script(script, argv) {
+        return true;
+    }
     shell_words::split(script).is_ok_and(|words| words == argv)
 }
 

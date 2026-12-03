@@ -27,6 +27,29 @@ pub(super) fn window_native_turn(
         admit,
         false,
         None,
+        None,
+    )
+}
+
+pub(super) fn window_native_turn_with_receipt(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        false,
+        None,
+        Some(accepted),
     )
 }
 
@@ -50,6 +73,54 @@ pub(super) fn window_native_turn_fast(
         admit,
         true,
         None,
+        None,
+    )
+}
+
+/// The host verifies expiry after discovering its exact owner and immediately
+/// before start-turn. Expiry changes only the service tier, never delivery.
+pub(super) fn window_native_turn_fast_until(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    deadline: std::time::Instant,
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        true,
+        Some(deadline),
+        None,
+    )
+}
+
+pub(super) fn window_native_turn_fast_until_with_receipt(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    deadline: std::time::Instant,
+    accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        true,
+        Some(deadline),
+        Some(accepted),
     )
 }
 
@@ -71,6 +142,7 @@ pub(super) fn window_native_turn_fast_with_receipt(
         expected_owner,
         admit,
         true,
+        None,
         Some(accepted),
     )
 }
@@ -83,6 +155,7 @@ fn window_native_turn_with_speed(
     expected_owner: &str,
     admit: &(dyn Fn() -> bool + Send + Sync),
     fast: bool,
+    deadline: Option<std::time::Instant>,
     accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
 ) -> Result<bool, TurnError> {
     let mut session = match ipc::Session::connect(socket) {
@@ -96,7 +169,7 @@ fn window_native_turn_with_speed(
     if owners.get(thread).map(String::as_str) != Some(expected_owner) || !admit() {
         return Ok(false);
     }
-    let started = if fast {
+    let started = if fast && deadline.is_none_or(|until| std::time::Instant::now() < until) {
         session.start_turn_fast(thread, text, message_id, expected_owner)
     } else {
         session.start_turn(thread, text, message_id, expected_owner, None)

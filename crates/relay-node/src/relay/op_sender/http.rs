@@ -1,0 +1,1038 @@
+//! OP sender v3 over HTTP: the Engine enrollment routes, protected DM and
+//! DM-thread reply sends, and the outcome lookup after a lost answer.
+//!
+//! Opt-in and unwired: nothing in the running core builds a `Client` yet.
+//! Every call authenticates with the actor's existing bearer (direct, or
+//! the Gate's agent token); the proof headers ride beside it.
+//!
+//! Answers are read strictly: a capped body, the exact expected status per
+//! route, the `{"ok": true, "data": {…}}` envelope and the route's own
+//! fields. Upstream error text is never kept: refusals map to a fixed
+//! `Refusal`, and anything unexpected is treated as no answer.
+
+use super::enrollment::{
+    Challenge, ChallengeRequest, EnrollRequest, EnrollmentTransport, Incarnation, Operation,
+    Refusal, TransportError,
+};
+use super::{check_path, Intent, KeyStore, ProofError, INCARNATION_HEADER, PROOF_HEADER};
+use serde_json::Value;
+use std::io::Read as _;
+use std::time::Duration;
+
+/// The most of any answer read, the same bound relaygate puts on the
+/// Engine answers it relays (`readOpBytes(…, 1_000_000)`): a receipt repeats
+/// the message text (`data.text` and `data.message.text`), escaped, so a
+/// smaller cap could hide an accepted long message. A larger body is refused
+/// without buffering the rest.
+const MAX_BODY: u64 = 1_000_000;
+
+/// One actor's authenticated path to the Engine (or the Gate in front of it).
+pub struct Client {
+    base_url: String,
+    bearer: String,
+    agent: ureq::Agent,
+}
+
+fn bearer_ok(bearer: &str) -> bool {
+    !bearer.is_empty() && bearer.len() <= 4096 && bearer.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+impl Client {
+    /// Exactly an HTTPS origin (no path, user info, query or fragment) and a
+    /// non-empty visible-ASCII bearer. Nothing is sent in the clear.
+    pub fn new(base_url: &str, bearer: &str) -> Result<Client, TransportError> {
+        let refused = TransportError::Refused(Refusal::Other);
+        let url = url::Url::parse(base_url).map_err(|_| refused.clone())?;
+        let origin_only = (url.path() == "/" || url.path().is_empty())
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.host().is_some();
+        if url.scheme() != "https" || !origin_only || !bearer_ok(bearer) {
+            return Err(refused);
+        }
+        Ok(Client::build(url.origin().ascii_serialization(), bearer))
+    }
+
+    /// Tests only: a plain-HTTP loopback fake Engine.
+    #[cfg(test)]
+    pub(crate) fn loopback_for_tests(base_url: &str, bearer: &str) -> Client {
+        let url = url::Url::parse(base_url).unwrap();
+        assert!(matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]")
+        ));
+        Client::build(url.origin().ascii_serialization(), bearer)
+    }
+
+    /// The normalized origin this client sends to (never its bearer).
+    pub fn origin(&self) -> &str {
+        &self.base_url
+    }
+
+    fn build(base_url: String, bearer: &str) -> Client {
+        Client {
+            base_url,
+            bearer: bearer.to_string(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(20))
+                .redirects(0)
+                .build(),
+        }
+    }
+
+    /// POSTs exact `body` bytes and returns the envelope's `data` object for
+    /// one of `expected` statuses. Any other answer is a fixed refusal or
+    /// `Unavailable`; nothing upstream is copied out.
+    fn post(
+        &self,
+        path: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        expected: &[u16],
+    ) -> Result<serde_json::Map<String, Value>, TransportError> {
+        let mut request = self
+            .agent
+            .post(&format!("{}{path}", self.base_url))
+            .set("Authorization", &format!("Bearer {}", self.bearer))
+            .set("Content-Type", "application/json");
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let (status, response) = match request.send_bytes(body) {
+            Ok(response) => (response.status(), response),
+            Err(ureq::Error::Status(status, response)) => (status, response),
+            Err(ureq::Error::Transport(_)) => return Err(TransportError::Unavailable),
+        };
+        let value = read_capped(response);
+        if expected.contains(&status) {
+            return match value.as_ref().map(|v| (v.get("ok"), v.get("data"))) {
+                Some((Some(Value::Bool(true)), Some(Value::Object(data)))) => Ok(data.clone()),
+                _ => Err(TransportError::Unavailable),
+            };
+        }
+        // The status alone classifies a refused bearer, a rate limit and a
+        // server error, whatever the body (a proxy's may not be JSON). Any
+        // other answer needs the documented code in a JSON envelope; without
+        // one it says nothing definite.
+        match (status, value) {
+            (401 | 403 | 429, None) => Err(refusal(status, &Value::Null)),
+            (_, Some(value)) => Err(refusal(status, &value)),
+            (_, None) => Err(TransportError::Unavailable),
+        }
+    }
+
+    fn post_json(
+        &self,
+        path: &str,
+        body: &impl serde::Serialize,
+        expected: &[u16],
+    ) -> Result<serde_json::Map<String, Value>, TransportError> {
+        let bytes = serde_json::to_vec(body).expect("request always serializes");
+        self.post(path, &bytes, &[], expected)
+    }
+}
+
+/// Reads at most `MAX_BODY` bytes of JSON; more, or not JSON, is `None`.
+fn read_capped(response: ureq::Response) -> Option<Value> {
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BODY {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// A non-success answer as a fixed category. Only the documented code in
+/// the structured `{"ok": false, "error": {"code": …}}` envelope is read.
+fn refusal(status: u16, value: &Value) -> TransportError {
+    if status == 503 {
+        return TransportError::Unavailable;
+    }
+    let code = match (
+        value.get("ok"),
+        value.get("error").and_then(|e| e.get("code")),
+    ) {
+        (Some(Value::Bool(false)), Some(Value::String(code))) => code.as_str(),
+        _ => "",
+    };
+    match code {
+        "sender_incarnation_unavailable" => TransportError::Unavailable,
+        "sender_challenge_expired" => TransportError::ChallengeExpired,
+        "sender_incarnation_stale" => TransportError::Refused(Refusal::Stale),
+        "sender_incarnation_invalid" => TransportError::Refused(Refusal::Invalid),
+        "sender_enrollment_conflict" => TransportError::Refused(Refusal::EnrollmentConflict),
+        "idempotency_key_reused" => TransportError::Refused(Refusal::IdempotencyReused),
+        "sender_original_unavailable" => TransportError::Refused(Refusal::OriginalUnavailable),
+        "rate_limited" => TransportError::Refused(Refusal::RateLimited),
+        _ if status == 429 => TransportError::Refused(Refusal::RateLimited),
+        // A 410 without the documented code does not establish a deleted
+        // original: no definite answer.
+        _ if status == 410 => TransportError::Unavailable,
+        _ if status == 401 || status == 403 => TransportError::Refused(Refusal::Unauthorized),
+        // An unexpected success may have committed; a redirect or server
+        // error says nothing either way: all are no usable answer.
+        _ if (200..400).contains(&status) || status >= 500 => TransportError::Unavailable,
+        _ => TransportError::Refused(Refusal::Other),
+    }
+}
+
+/// A bounded visible-ASCII string field, or no answer.
+fn field(value: &serde_json::Map<String, Value>, name: &str) -> Result<String, TransportError> {
+    match value.get(name) {
+        Some(Value::String(text))
+            if (1..=255).contains(&text.len())
+                && text.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            Ok(text.clone())
+        }
+        _ => Err(TransportError::Unavailable),
+    }
+}
+
+/// An opaque Engine message id: a bounded visible-ASCII string.
+fn message_id(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text)
+            if (1..=255).contains(&text.len())
+                && text.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            Some(text.clone())
+        }
+        _ => None,
+    }
+}
+
+/// A receipt's message id: `id`, which a nested `message.id` (a DM receipt)
+/// must repeat.
+fn receipt_id(receipt: &serde_json::Map<String, Value>) -> Option<String> {
+    let id = message_id(receipt.get("id"))?;
+    match receipt.get("message") {
+        None => Some(id),
+        Some(Value::Object(message)) => {
+            (message_id(message.get("id")).as_deref() == Some(id.as_str())).then_some(id)
+        }
+        Some(_) => None,
+    }
+}
+
+impl EnrollmentTransport for Client {
+    fn challenge(&self, request: &ChallengeRequest) -> Result<Challenge, TransportError> {
+        let data = self.post_json("/v1/agent/sender-incarnation/challenge", request, &[200])?;
+        Ok(Challenge {
+            challenge_id: field(&data, "challenge_id")?,
+            challenge: field(&data, "challenge")?,
+            workspace_id: field(&data, "workspace_id")?,
+            agent_id: field(&data, "agent_id")?,
+        })
+    }
+
+    fn enroll(&self, request: &EnrollRequest) -> Result<Incarnation, TransportError> {
+        let data = self.post_json("/v1/agent/sender-incarnation/enroll", request, &[200])?;
+        let Some(Value::Object(issued)) = data.get("sender_incarnation") else {
+            return Err(TransportError::Unavailable);
+        };
+        // A retirement must be explicit: `data.retired: true` (its record has
+        // no `retired_at`; only the public epoch read carries that). `run`
+        // also requires exactly the expected incarnation id.
+        let retired = matches!(data.get("retired"), Some(Value::Bool(true)));
+        if request.request.operation == Operation::Retire && !retired {
+            return Err(TransportError::Unavailable);
+        }
+        Ok(Incarnation {
+            id: field(issued, "id")?,
+            issued_at: field(issued, "issued_at")?,
+            workspace_id: field(issued, "workspace_id")?,
+            agent_id: field(issued, "agent_id")?,
+            approved_enrollment_ref: field(issued, "approved_enrollment_ref")?,
+            runtime_public_key: field(issued, "runtime_public_key")?,
+            retired,
+        })
+    }
+}
+
+/// The actor's lock as a send error.
+pub(crate) fn lock_actor(
+    states: &super::SenderStates,
+    agent: &str,
+) -> Result<super::ActorLock, SendError> {
+    states.lock(agent).map_err(|error| match error {
+        super::EnrollError::Busy => SendError::Busy,
+        // An invalid actor id is not a storage failure.
+        super::EnrollError::Proof(error) => SendError::Proof(error),
+        _ => SendError::Storage,
+    })
+}
+
+/// An accepted message: the Engine's opaque message id and its receipt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Receipt {
+    pub message_id: String,
+    pub receipt: serde_json::Map<String, Value>,
+}
+
+/// A protected send, built once and frozen: the exact body bytes, the
+/// incarnation it was signed under, its Idempotency-Key and both proof
+/// headers. Every attempt sends exactly these; nothing is ever re-signed
+/// under a newer incarnation.
+#[derive(Clone, Debug)]
+pub struct ProtectedSend {
+    pub(crate) path: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) intent: Intent,
+    pub(crate) incarnation_header: String,
+    pub(crate) proof_header: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// No enrolled incarnation, no key, or the operator's approval no longer
+    /// names it: OP sending is unconfigured. Ordinary messaging is a
+    /// separate, unqualified path.
+    Unconfigured,
+    Proof(ProofError),
+    /// The Engine refused. Never retried under another epoch.
+    Refused(Refusal),
+    /// No answer, and the outcome lookup found no accepted message: the
+    /// same frozen request may be sent again.
+    NotAccepted,
+    /// No usable answer, and the outcome could not be learned either.
+    InDoubt,
+    /// The original was accepted and later deleted.
+    OriginalUnavailable,
+    /// An enroll, renew or retire is pending for this actor: no protected
+    /// send until it finishes.
+    LifecyclePending,
+    /// Another call is working on this actor; nothing was built.
+    Busy,
+    /// The actor's state could not be made durable before signing.
+    Storage,
+}
+
+impl ProtectedSend {
+    /// Freezes a send for `agent` (Core-local id) from its stored
+    /// incarnation and key, under the actor's lock and after settling its
+    /// state, so it signs only a consistent, durable configuration. `body` is
+    /// serialized here once.
+    pub fn build(
+        states: &super::SenderStates,
+        keys: &KeyStore,
+        agent: &str,
+        path: &str,
+        body: &Value,
+        request_key: &str,
+    ) -> Result<ProtectedSend, SendError> {
+        check_path(path).map_err(SendError::Proof)?;
+        let owner = lock_actor(states, agent)?;
+        ProtectedSend::build_locked(states, keys, agent, path, body, request_key, &owner)
+    }
+
+    /// `build` for a caller already holding the actor's lock.
+    pub(crate) fn build_locked(
+        states: &super::SenderStates,
+        keys: &KeyStore,
+        agent: &str,
+        path: &str,
+        body: &Value,
+        request_key: &str,
+        _owner: &super::ActorLock,
+    ) -> Result<ProtectedSend, SendError> {
+        check_path(path).map_err(SendError::Proof)?;
+        states.settle().map_err(|_| SendError::Storage)?;
+        keys.settle().map_err(|_| SendError::Storage)?;
+        let state = states.load(agent).map_err(|_| SendError::Storage)?;
+        if state.pending.is_some() {
+            return Err(SendError::LifecyclePending);
+        }
+        let incarnation = state.incarnation.ok_or(SendError::Unconfigured)?;
+        // The operator's current approval must still name this incarnation's
+        // enrollment: a removed or changed ref stops protected sending.
+        if state.approved_enrollment_ref.as_deref()
+            != Some(incarnation.approved_enrollment_ref.as_str())
+        {
+            return Err(SendError::Unconfigured);
+        }
+        let key = keys
+            .load(agent)
+            .map_err(SendError::Proof)?
+            .ok_or(SendError::Unconfigured)?;
+        if key.public_key() != incarnation.runtime_public_key {
+            return Err(SendError::Unconfigured);
+        }
+        let bytes = serde_json::to_vec(body).expect("body always serializes");
+        let intent = Intent::new(
+            &incarnation.workspace_id,
+            &incarnation.agent_id,
+            &incarnation.id,
+            request_key,
+            path,
+            &bytes,
+        )
+        .map_err(SendError::Proof)?;
+        let headers = key.sign_send(&intent);
+        Ok(ProtectedSend {
+            path: path.to_string(),
+            body: bytes,
+            intent,
+            incarnation_header: headers.incarnation,
+            proof_header: headers.proof,
+        })
+    }
+
+    /// Sends the frozen request. A created message must carry its opaque
+    /// id. After a lost or unusable answer it asks for the original's
+    /// outcome (same incarnation and digest) instead of guessing.
+    pub fn send(&self, client: &Client) -> Result<Receipt, SendError> {
+        let headers = [
+            ("Idempotency-Key", self.intent.request_key.as_str()),
+            (INCARNATION_HEADER, self.incarnation_header.as_str()),
+            (PROOF_HEADER, self.proof_header.as_str()),
+        ];
+        match client.post(&self.path, &self.body, &headers, &[200, 201]) {
+            Ok(data) => match receipt_id(&data) {
+                Some(message_id) => Ok(Receipt {
+                    message_id,
+                    receipt: data,
+                }),
+                None => self.outcome(client),
+            },
+            Err(TransportError::Refused(Refusal::OriginalUnavailable)) => {
+                Err(SendError::OriginalUnavailable)
+            }
+            Err(TransportError::Refused(refusal)) => Err(SendError::Refused(refusal)),
+            Err(_) => self.outcome(client),
+        }
+    }
+
+    /// `POST /v1/agent/sender-incarnation/outcome` for this frozen request.
+    /// Accepted means an opaque message id that the returned receipt repeats.
+    pub fn outcome(&self, client: &Client) -> Result<Receipt, SendError> {
+        let lookup = serde_json::json!({
+            "request_key": self.intent.request_key,
+            "incarnation_id": self.intent.incarnation_id,
+            "original_proof_sha256": self.intent.digest(),
+        });
+        match client.post_json("/v1/agent/sender-incarnation/outcome", &lookup, &[200]) {
+            Ok(data) => match data.get("status").and_then(Value::as_str) {
+                Some("accepted") => {
+                    let message_id =
+                        message_id(data.get("message_id")).ok_or(SendError::InDoubt)?;
+                    let Some(Value::Object(receipt)) = data.get("outcome") else {
+                        return Err(SendError::InDoubt);
+                    };
+                    if receipt_id(receipt).as_deref() != Some(message_id.as_str()) {
+                        return Err(SendError::InDoubt);
+                    }
+                    Ok(Receipt {
+                        message_id,
+                        receipt: receipt.clone(),
+                    })
+                }
+                Some("missing") => Err(SendError::NotAccepted),
+                _ => Err(SendError::InDoubt),
+            },
+            Err(TransportError::Refused(Refusal::OriginalUnavailable)) => {
+                Err(SendError::OriginalUnavailable)
+            }
+            Err(TransportError::Refused(refusal)) => Err(SendError::Refused(refusal)),
+            Err(_) => Err(SendError::InDoubt),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::enrollment::{run, EnrollError, Operation, SenderStates};
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    const SENTINEL: &str = "PRIVATE-SENTINEL-7f3c";
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Seen {
+        pub(crate) path: String,
+        pub(crate) headers: Vec<(String, String)>,
+        pub(crate) body: Vec<u8>,
+    }
+
+    impl Seen {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    pub(crate) type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
+
+    /// A fake Engine speaking the real `{"ok", "data"}` / `{"ok": false,
+    /// "error": {"code", "message"}}` envelopes. `None` drops the connection
+    /// without answering (a lost response).
+    pub(crate) fn fake_engine(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let mut headers = Vec::new();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let h = h.trim_end();
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some((n, v)) = h.split_once(':') {
+                        headers.push((n.trim().to_string(), v.trim().to_string()));
+                    }
+                }
+                let length = headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request = Seen {
+                    path,
+                    headers,
+                    body,
+                };
+                log.lock().unwrap().push(request.clone());
+                if let Some((status, json)) = responder(&request) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    pub(crate) fn ok(data: Value) -> Option<(u16, String)> {
+        Some((
+            200,
+            serde_json::json!({"ok": true, "data": data}).to_string(),
+        ))
+    }
+
+    pub(crate) fn fail(status: u16, code: &str) -> Option<(u16, String)> {
+        Some((
+            status,
+            serde_json::json!({"ok": false, "error": {"code": code, "message": SENTINEL}})
+                .to_string(),
+        ))
+    }
+
+    /// The enrollment routes, like the Engine: the record echoes the
+    /// request's key and ref; a retire answer confirms it explicitly.
+    pub(crate) fn enrollment_answer(request: &Seen) -> Option<(u16, String)> {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        match request.path.as_str() {
+            "/v1/agent/sender-incarnation/challenge" => ok(serde_json::json!({
+                "challenge_id": "ch-1", "challenge": "nonce", "expires_at": "2026-12-01T09:01:00.000Z",
+                "workspace_id": "4242", "agent_id": "300000000000000001",
+            })),
+            "/v1/agent/sender-incarnation/enroll" => {
+                let retire = body["operation"] == "retire";
+                let issued = serde_json::json!({
+                    "id": body["expected_current_id"].as_str().unwrap_or("si_1"),
+                    "issued_at": "2026-12-01T09:00:00.000Z",
+                    "workspace_id": "4242", "agent_id": "300000000000000001",
+                    "approved_enrollment_ref": body["approved_enrollment_ref"],
+                    "runtime_public_key": body["runtime_public_key"],
+                });
+                ok(serde_json::json!({"sender_incarnation": issued, "retired": retire}))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn enrolled(url: &str) -> (tempfile::TempDir, SenderStates, KeyStore, Client) {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::new(folder.path());
+        let keys = KeyStore::new(folder.path());
+        states
+            .set_approved_ref("local-1", Some("enrollment-test"))
+            .unwrap();
+        let client = Client::loopback_for_tests(url, "at_test");
+        run(&states, &keys, "local-1", Operation::Enroll, &client).unwrap();
+        (folder, states, keys, client)
+    }
+
+    pub(crate) fn dm() -> Value {
+        serde_json::json!({"to": "worker", "text": "approved dev canary", "mode": "wait"})
+    }
+
+    /// Captured HTTP from the final Gate 51a + Engine f021 composition
+    /// (op-sender-v3-http-envelope-fixtures-final-f021, sha256 71a2cad2…; its
+    /// provenance paths here are reduced to file names, responses unchanged),
+    /// replayed by route. Its Control samples were explicitly fake.
+    fn fixture(name: &str) -> Option<(u16, String)> {
+        let all: Value = serde_json::from_str(include_str!("v3-http-fixtures.json")).unwrap();
+        let f = all["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap_or_else(|| panic!("fixture {name}"))
+            .clone();
+        Some((f["status"].as_u64().unwrap() as u16, f["json"].to_string()))
+    }
+
+    #[test]
+    fn the_captured_fixtures_parse_end_to_end() {
+        let retiring = Arc::new(Mutex::new(false));
+        let lose = Arc::new(Mutex::new(false));
+        let created = Arc::new(Mutex::new(false));
+        let (r, l, c) = (retiring.clone(), lose.clone(), created.clone());
+        let (url, _seen) = fake_engine(Box::new(move |req| match req.path.as_str() {
+            "/v1/agent/sender-incarnation/challenge" => fixture("challenge"),
+            "/v1/agent/sender-incarnation/enroll" if *c.lock().unwrap() => {
+                // A lifecycle answer with 201 is not accepted (200 only).
+                fixture("enroll").map(|(_, json)| (201, json))
+            }
+            "/v1/agent/sender-incarnation/enroll" if *r.lock().unwrap() => {
+                fixture("retire_confirmation")
+            }
+            "/v1/agent/sender-incarnation/enroll" => fixture("enroll"),
+            // The error captures were taken on POST /v1/dm: served there.
+            "/v1/dm" if req.header("Idempotency-Key") == Some("fx-3a") => {
+                fixture("invalid_local_proof_gate")
+            }
+            "/v1/dm" if req.header("Idempotency-Key") == Some("fx-3b") => {
+                fixture("invalid_translation_engine")
+            }
+            // The Gate's lost-response answer, then recovery via outcome.
+            "/v1/dm" if *l.lock().unwrap() => fixture("qualified_dm_gate_lost_response"),
+            "/v1/dm" => fixture("qualified_dm_fresh_engine"),
+            "/v1/messages/253483973287120896/replies" => fixture("dm_reply_fresh_gate"),
+            "/v1/agent/sender-incarnation/outcome" => fixture("outcome_accepted_gate"),
+            _ => None,
+        }));
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::new(folder.path());
+        let keys = KeyStore::new(folder.path());
+        // The captured run used the public TEST vector key; install it as
+        // this actor's runtime key so the issued record matches.
+        let vectors: Value = serde_json::from_str(include_str!("v3-vectors.json")).unwrap();
+        let pkcs8 = base64::engine::general_purpose::STANDARD
+            .decode(vectors["test_private_key_pkcs8"].as_str().unwrap())
+            .unwrap();
+        super::super::write_private(
+            &folder.path().join("op-sender-keys"),
+            &folder.path().join("op-sender-keys/local-1.pkcs8"),
+            &pkcs8,
+            super::super::sync_dir,
+        )
+        .unwrap();
+        states
+            .set_approved_ref("local-1", Some("approved-composition-test"))
+            .unwrap();
+        let client = Client::loopback_for_tests(&url, "at_test");
+        let issued = run(&states, &keys, "local-1", Operation::Enroll, &client)
+            .unwrap()
+            .unwrap();
+        assert_eq!(issued.id, "si_253483973240983552");
+        assert_eq!(issued.workspace_id, "253483973064822784");
+        assert_eq!(issued.agent_id, "253483973186457600");
+        // Fresh Engine DM (201, id == message.id) and Gate DM-thread reply (201).
+        let send =
+            ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "fx-1").unwrap();
+        assert_eq!(send.send(&client).unwrap().message_id, "253483973287120896");
+        let reply = ProtectedSend::build(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/messages/253483973287120896/replies",
+            &serde_json::json!({"text": "r"}),
+            "fx-2",
+        )
+        .unwrap();
+        assert_eq!(
+            reply.send(&client).unwrap().message_id,
+            "253483973354229760"
+        );
+        // Gate lost-response 503, recovered from the accepted outcome.
+        *lose.lock().unwrap() = true;
+        assert_eq!(send.send(&client).unwrap().message_id, "253483973287120896");
+        // Invalid local proof (Gate) and invalid translation (Engine), on
+        // the route they were captured for.
+        for key in ["fx-3a", "fx-3b"] {
+            let r = ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), key).unwrap();
+            assert_eq!(
+                r.send(&client),
+                Err(SendError::Refused(Refusal::Invalid)),
+                "{key}"
+            );
+        }
+        // A 201 renewal answer is not a confirmed lifecycle result.
+        *created.lock().unwrap() = true;
+        assert!(run(&states, &keys, "local-1", Operation::Renew, &client).is_err());
+        *created.lock().unwrap() = false;
+        assert_eq!(
+            run(&states, &keys, "local-1", Operation::Renew, &client)
+                .unwrap()
+                .unwrap()
+                .id,
+            "si_253483973240983552"
+        );
+        // Retire confirmation (retired: true, exact id, no retired_at).
+        *retiring.lock().unwrap() = true;
+        assert_eq!(
+            run(&states, &keys, "local-1", Operation::Retire, &client),
+            Ok(None)
+        );
+        assert!(keys.load("local-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn production_clients_require_an_https_origin_and_a_bearer() {
+        assert!(Client::new("https://engine.example", "at_live_x").is_ok());
+        assert!(Client::new("https://engine.example/", "at_live_x").is_ok());
+        for bad in [
+            "http://engine.example",
+            "http://127.0.0.1:9",
+            "https://engine.example/v1",
+            "https://u:p@engine.example",
+            "https://engine.example?x=1",
+            "https://engine.example#f",
+            "ftp://engine.example",
+            "nope",
+        ] {
+            assert!(Client::new(bad, "at_live_x").is_err(), "{bad}");
+        }
+        for bearer in ["", "has space", "line\nbreak"] {
+            assert!(
+                Client::new("https://engine.example", bearer).is_err(),
+                "{bearer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enrollment_reads_the_real_envelope_and_stores_the_answer() {
+        let (url, seen) = fake_engine(Box::new(enrollment_answer));
+        let (_f, states, keys, _client) = enrolled(&url);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].header("Authorization"), Some("Bearer at_test"));
+        let challenge: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(challenge["operation"], "enroll");
+        let enroll: Value = serde_json::from_slice(&seen[1].body).unwrap();
+        assert_eq!(enroll["challenge_id"], "ch-1");
+        assert_eq!(
+            enroll["enrollment_request_id"],
+            challenge["enrollment_request_id"]
+        );
+        let incarnation = states.load("local-1").unwrap().incarnation.unwrap();
+        assert_eq!(
+            (incarnation.id.as_str(), incarnation.workspace_id.as_str()),
+            ("si_1", "4242")
+        );
+        assert!(!incarnation.retired);
+        assert!(keys.load("local-1").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_retirement_needs_an_explicit_confirmation_of_the_same_incarnation() {
+        let (url, _seen) = fake_engine(Box::new(|r| {
+            if r.path == "/v1/agent/sender-incarnation/enroll" {
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                if body["operation"] == "retire" {
+                    // Answered like an ordinary record: not a confirmation.
+                    return ok(serde_json::json!({"sender_incarnation": {
+                        "id": "si_1", "issued_at": "x", "workspace_id": "4242",
+                        "agent_id": "300000000000000001",
+                        "approved_enrollment_ref": body["approved_enrollment_ref"],
+                        "runtime_public_key": body["runtime_public_key"],
+                    }}));
+                }
+            }
+            enrollment_answer(r)
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        assert!(run(&states, &keys, "local-1", Operation::Retire, &client).is_err());
+        assert!(keys.load("local-1").unwrap().is_some(), "the key is kept");
+        assert!(states.load("local-1").unwrap().incarnation.is_some());
+    }
+
+    #[test]
+    fn a_protected_send_carries_exact_bytes_and_returns_the_engine_receipt() {
+        let (url, seen) = fake_engine(Box::new(|r| {
+            match r.path.as_str() {
+            "/v1/dm" => Some((
+                201,
+                serde_json::json!({"ok": true, "data": {"id": "500000000000000001", "conversation_id": "dm_x"}})
+                    .to_string(),
+            )),
+            _ => enrollment_answer(r),
+        }
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        let send = ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "request-001")
+            .unwrap();
+        let receipt = send.send(&client).unwrap();
+        assert_eq!(receipt.message_id, "500000000000000001");
+        let request = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(request.body, send.body, "exact bytes that were hashed");
+        assert_eq!(request.header("Idempotency-Key"), Some("request-001"));
+        assert_eq!(request.header(INCARNATION_HEADER), Some("si_1"));
+        let proof: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(request.header(PROOF_HEADER).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            proof["body_sha256"],
+            super::super::sha256_hex(&request.body)
+        );
+        assert_eq!(
+            (proof["workspace_id"].as_str(), proof["agent_id"].as_str()),
+            (Some("4242"), Some("300000000000000001"))
+        );
+    }
+
+    #[test]
+    fn a_lost_answer_asks_for_the_original_outcome_and_never_resigns() {
+        let sends = Arc::new(Mutex::new(0));
+        let count = sends.clone();
+        let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+            "/v1/messages/77/replies" => {
+                *count.lock().unwrap() += 1;
+                None
+            }
+            "/v1/agent/sender-incarnation/outcome" => ok(serde_json::json!({
+                "status": "accepted", "message_id": "500000000000000009",
+                "outcome": {"id": "500000000000000009"},
+            })),
+            _ => enrollment_answer(r),
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        let body = serde_json::json!({"text": "done"});
+        let send = ProtectedSend::build(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/messages/77/replies",
+            &body,
+            "k-1",
+        )
+        .unwrap();
+        assert_eq!(send.send(&client).unwrap().message_id, "500000000000000009");
+        assert_eq!(*sends.lock().unwrap(), 1, "no blind resend");
+        let lookup: Value =
+            serde_json::from_slice(&seen.lock().unwrap().last().unwrap().body).unwrap();
+        assert_eq!(lookup["incarnation_id"], "si_1");
+        assert_eq!(lookup["original_proof_sha256"], send.intent.digest());
+        let again = ProtectedSend::build(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/messages/77/replies",
+            &body,
+            "k-1",
+        )
+        .unwrap();
+        assert_eq!(
+            again.proof_header, send.proof_header,
+            "a rebuild is identical"
+        );
+    }
+
+    #[test]
+    fn unusable_successes_are_never_accepted() {
+        let (url, _seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+            // An unexpected success status, then a bare (unenveloped) body.
+            "/v1/dm" => Some((
+                202,
+                serde_json::json!({"ok": true, "data": {"id": "5"}}).to_string(),
+            )),
+            "/v1/messages/1/replies" => Some((201, r#"{"id":"5"}"#.into())),
+            "/v1/messages/2/replies" => Some((
+                201,
+                format!(
+                    r#"{{"ok":true,"data":{{"id":"5","pad":"{}"}}}}"#,
+                    "x".repeat(1_100_000)
+                ),
+            )),
+            // An accepted outcome whose receipt names another message.
+            "/v1/agent/sender-incarnation/outcome" => ok(serde_json::json!({
+                "status": "accepted", "message_id": "5", "outcome": {"id": "6"},
+            })),
+            _ => enrollment_answer(r),
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        for path in ["/v1/dm", "/v1/messages/1/replies", "/v1/messages/2/replies"] {
+            let body = if path == "/v1/dm" {
+                dm()
+            } else {
+                serde_json::json!({"text": "x"})
+            };
+            let send = ProtectedSend::build(&states, &keys, "local-1", path, &body, "k").unwrap();
+            assert_eq!(send.send(&client), Err(SendError::InDoubt), "{path}");
+        }
+    }
+
+    #[test]
+    fn refusals_are_fixed_categories_without_upstream_text() {
+        let (url, _seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => fail(409, "sender_incarnation_stale"),
+            "/v1/messages/3/replies" => fail(400, SENTINEL),
+            "/v1/agent/sender-incarnation/outcome" => fail(410, "sender_original_unavailable"),
+            _ => enrollment_answer(r),
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        let send = ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "k-2").unwrap();
+        let stale = send.send(&client);
+        assert_eq!(stale, Err(SendError::Refused(Refusal::Stale)));
+        assert_eq!(send.outcome(&client), Err(SendError::OriginalUnavailable));
+        let reply = ProtectedSend::build(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/messages/3/replies",
+            &serde_json::json!({"text": "x"}),
+            "k-3",
+        )
+        .unwrap();
+        let other = reply.send(&client);
+        assert_eq!(other, Err(SendError::Refused(Refusal::Other)));
+        for error in [format!("{stale:?}"), format!("{other:?}")] {
+            assert!(!error.contains(SENTINEL), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_long_escaped_receipt_is_accepted_on_send_and_on_outcome() {
+        // A 40 KiB message repeated in `text` and `message.text`, escaped
+        // (every character a \uXXXX escape: six bytes each).
+        let text: String = "\u{1F600}é\u{0007}".repeat(40 * 1024 / 8);
+        let receipt = serde_json::json!({
+            "id": "500000000000000077", "text": text,
+            "message": {"id": "500000000000000077", "text": text},
+        });
+        let escaped = serde_json::to_string(&serde_json::json!({"ok": true, "data": receipt}))
+            .unwrap()
+            .replace('é', "\\u00e9");
+        assert!(escaped.len() > 80 * 1024, "{}", escaped.len());
+        let (body, again) = (escaped.clone(), escaped);
+        let lost = Arc::new(Mutex::new(false));
+        let l = lost.clone();
+        let (url, _seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" if *l.lock().unwrap() => None,
+            "/v1/dm" => Some((201, body.clone())),
+            "/v1/agent/sender-incarnation/outcome" => {
+                let data: Value = serde_json::from_str(&again).unwrap();
+                ok(serde_json::json!({
+                    "status": "accepted", "message_id": "500000000000000077",
+                    "outcome": data["data"],
+                }))
+            }
+            _ => enrollment_answer(r),
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        let send =
+            ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "long-1").unwrap();
+        assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+        *lost.lock().unwrap() = true;
+        assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+    }
+
+    #[test]
+    fn statuses_classify_refusals_whatever_the_body() {
+        let (url, _seen) = fake_engine(Box::new(|r| {
+            let plain = |status: u16| Some((status, "<html>proxy</html>".to_string()));
+            match (r.path.as_str(), r.header("Idempotency-Key")) {
+                ("/v1/dm", Some("p401")) => plain(401),
+                ("/v1/dm", Some("p429")) => plain(429),
+                ("/v1/dm", Some("p410")) | ("/v1/agent/sender-incarnation/outcome", _) => {
+                    fail(410, "something_else")
+                }
+                ("/v1/dm", Some("p400")) => plain(400),
+                _ => enrollment_answer(r),
+            }
+        }));
+        let (_f, states, keys, client) = enrolled(&url);
+        let send = |key: &str| {
+            ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), key)
+                .unwrap()
+                .send(&client)
+        };
+        assert_eq!(send("p401"), Err(SendError::Refused(Refusal::Unauthorized)));
+        assert_eq!(send("p429"), Err(SendError::Refused(Refusal::RateLimited)));
+        // A 410 without the documented code is no deleted original: the
+        // outcome is asked, and its own unknown 410 leaves it in doubt.
+        assert_eq!(send("p410"), Err(SendError::InDoubt));
+        // Another non-JSON refusal says nothing definite.
+        assert_eq!(send("p400"), Err(SendError::InDoubt));
+    }
+
+    #[test]
+    fn a_removed_ref_a_pending_lifecycle_or_a_busy_actor_stops_protected_sends() {
+        let (url, _seen) = fake_engine(Box::new(enrollment_answer));
+        let (_f, states, keys, _client) = enrolled(&url);
+        let build =
+            || ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "k").map(|_| ());
+        assert_eq!(build(), Ok(()));
+        let owner = states.lock("local-1").unwrap();
+        assert_eq!(build(), Err(SendError::Busy));
+        drop(owner);
+        states.set_approved_ref("local-1", None).unwrap();
+        assert_eq!(build(), Err(SendError::Unconfigured));
+        states
+            .set_approved_ref("local-1", Some("another-approval"))
+            .unwrap();
+        assert_eq!(build(), Err(SendError::Unconfigured));
+        states
+            .set_approved_ref("local-1", Some("enrollment-test"))
+            .unwrap();
+        let unreachable = Client::loopback_for_tests("http://127.0.0.1:1", "at_test");
+        assert!(matches!(
+            run(&states, &keys, "local-1", Operation::Renew, &unreachable),
+            Err(EnrollError::Transport(_))
+        ));
+        assert_eq!(build(), Err(SendError::LifecyclePending));
+        // No incarnation at all: unconfigured; channel posts are not proof operations.
+        assert_eq!(
+            ProtectedSend::build(&states, &keys, "local-2", "/v1/dm", &dm(), "k").map(|_| ()),
+            Err(SendError::Unconfigured)
+        );
+        assert!(matches!(
+            ProtectedSend::build(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/channels/x/messages",
+                &dm(),
+                "k"
+            ),
+            Err(SendError::Proof(ProofError::UnsupportedPath))
+        ));
+    }
+}

@@ -13,7 +13,7 @@
 //! ```text
 //! "usage": {
 //!   "observed_at": "2026-11-30T09:00:00Z", "source": "claude-oauth-usage",
-//!   "plan": "max", "account": "acct_3f2a9c…",
+//!   "plan": "max",
 //!   "used_percent": 100, "exhausted": true, "limited_until": "2026-12-02T02:00:00Z",
 //!   "windows": [
 //!     {"window": "five_hour", "used_percent": 12, "resets_at": "2026-11-30T12:00:00Z"},
@@ -23,9 +23,8 @@
 //! ```
 //!
 //! `used_percent` is the fullest window, `exhausted` says one window is used
-//! up, and `limited_until` is when the last used-up window resets. A reading
-//! that failed carries `error` and no windows, so a requester can tell
-//! "could not read" from "plenty left".
+//! up. When every exhausted window has a reset time, `limited_until` is
+//! the latest reset. Failed, stale and expired readings are omitted.
 
 use super::wire::HarnessId;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -35,13 +34,21 @@ use serde_json::{json, Map, Value};
 pub const MAX_WINDOWS: usize = 6;
 /// The longest free-text field (`window`, `plan`, `source`, `account`) kept.
 pub const MAX_LABEL: usize = 64;
-/// The longest `error` kept.
-pub const MAX_ERROR: usize = 160;
+/// A reading is usable for at most one collection interval plus two polls.
+const MAX_AGE_SECONDS: i64 = 330;
 
 /// The host's source of subscription usage. `usage` must answer from memory
 /// at once: it runs on every heartbeat (every 12 s), and never waits on the
 /// network or a lock held across I/O.
 pub trait SubscriptionUsage: Send + Sync {
+    /// Replace demand with the harnesses allowed in this advertisement.
+    /// An empty slice revokes demand and invalidates cached and pending reads,
+    /// so a reading taken before sharing was turned off is never published
+    /// after it is turned back on. Required, with no default, so no host can
+    /// skip revocation by accident. Implementations must answer from memory
+    /// without waiting on I/O.
+    fn set_offered(&self, harnesses: &[HarnessId]);
+
     /// The latest reading for `harness`, or `None` when the host has none
     /// (the harness is not signed in, is billed by API key, or is not known).
     fn usage(&self, harness: HarnessId) -> Option<HarnessUsage>;
@@ -64,65 +71,71 @@ pub struct UsageWindow {
 /// One harness's reading.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HarnessUsage {
-    /// When the host read it.
+    /// When the provider measurement was obtained.
     pub observed_at: Option<DateTime<Utc>>,
     /// Where it came from, such as `claude-oauth-usage` or `codex-session`.
     pub source: String,
     /// The plan the login is on (`pro`, `max`, `plus`, `team`…), if known.
     pub plan: Option<String>,
-    /// An opaque, stable id for the login, never an email address: two
-    /// computers with the same id share one subscription, so moving a spawn
-    /// between them frees nothing.
+    /// Optional workspace-scoped correlation token. A host may supply one only
+    /// with explicit consent for that workspace and provenance from the same
+    /// login as the measurement. The token must be unguessable outside the
+    /// workspace. Equal tokens there identify sibling hosts on one subscription.
     pub account: Option<String>,
     pub windows: Vec<UsageWindow>,
-    /// Why the last reading failed, if it did. Kept short; never a
-    /// credential or a response body.
+    /// Why the last reading failed, if it did. Failed readings are omitted.
     pub error: Option<String>,
 }
 
 impl HarnessUsage {
     /// The bounded wire form, judged against `now`.
-    pub fn to_json(&self, now: DateTime<Utc>) -> Value {
-        // Every readable window counts towards the summary; only the list
-        // sent is bounded.
-        let valid: Vec<&UsageWindow> = self
-            .windows
-            .iter()
-            .filter(|window| window.used_percent.is_finite() && !window.window.trim().is_empty())
-            .collect();
-        // A window whose reset has passed since the reading starts over: it
-        // limits nothing and counts as unused until the next reading. Judged
-        // on the reading itself, never on the rounded number sent.
-        let current = |window: &UsageWindow| match window.resets_at {
-            Some(at) if at <= now => 0.0,
-            _ => window.used_percent.clamp(0.0, 100.0),
-        };
-        let limiting = |window: &UsageWindow| current(window) >= 100.0;
-        let used_percent = valid
-            .iter()
-            .map(|window| current(window))
-            .fold(None, |max: Option<f64>, used| {
-                Some(max.map_or(used, |m: f64| m.max(used)))
+    pub fn to_json(&self, now: DateTime<Utc>) -> Option<Value> {
+        let age = now.signed_duration_since(self.observed_at?);
+        if age < chrono::Duration::zero()
+            || age >= chrono::Duration::seconds(MAX_AGE_SECONDS)
+            || self.error.is_some()
+            || self.windows.iter().any(|window| {
+                window.resets_at.is_some_and(|at| at <= now)
+                    || !(0.0..=100.0).contains(&window.used_percent)
+                    || window.window.trim().is_empty()
             })
-            .map(percent);
-        let exhausted = valid.iter().any(|window| limiting(window));
-        let limited_until = valid
-            .iter()
-            .filter(|window| limiting(window))
-            .filter_map(|window| window.resets_at)
-            .max();
-        let windows: Vec<BoundedWindow> = valid
+        {
+            return None;
+        }
+        let windows: Vec<BoundedWindow> = self
+            .windows
             .iter()
             .take(MAX_WINDOWS)
             .map(|window| {
                 (
                     bounded(&window.window, MAX_LABEL),
-                    percent(current(window)),
+                    percent(window.used_percent),
                     window.resets_at,
                     window.window_minutes,
                 )
             })
             .collect();
+        let used_percent = percent(
+            self.windows
+                .iter()
+                .map(|window| window.used_percent)
+                .reduce(f64::max)?,
+        );
+        let exhausted_windows = self
+            .windows
+            .iter()
+            .filter(|window| window.used_percent >= 100.0);
+        let exhausted = exhausted_windows.clone().next().is_some();
+        let limited_until = if exhausted_windows
+            .clone()
+            .any(|window| window.resets_at.is_none())
+        {
+            None
+        } else {
+            exhausted_windows
+                .filter_map(|window| window.resets_at)
+                .max()
+        };
         let mut out = Map::new();
         out.insert("observed_at".into(), json!(self.observed_at.map(iso)));
         out.insert("source".into(), json!(bounded(&self.source, MAX_LABEL)));
@@ -153,10 +166,7 @@ impl HarnessUsage {
                     .collect(),
             ),
         );
-        if let Some(error) = self.error.as_deref().filter(|e| !e.trim().is_empty()) {
-            out.insert("error".into(), json!(bounded(error, MAX_ERROR)));
-        }
-        Value::Object(out)
+        Some(Value::Object(out))
     }
 }
 
@@ -167,10 +177,8 @@ fn iso(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// 0 to 100, to one decimal place. Only a window that is used up reads
-/// 100: anything short of it stays at most 99.9 once rounded.
+/// Round to one decimal place while reserving 100 for exhausted windows.
 fn percent(used: f64) -> f64 {
-    let used = used.clamp(0.0, 100.0);
     let rounded = (used * 10.0).round() / 10.0;
     if used < 100.0 {
         rounded.min(99.9)
@@ -219,7 +227,7 @@ mod tests {
             error: None,
         };
         assert_eq!(
-            usage.to_json(at(10)),
+            usage.to_json(at(9) + chrono::Duration::minutes(1)).unwrap(),
             json!({
                 "observed_at": "2026-11-30T09:00:00Z", "source": "claude-oauth-usage",
                 "plan": "max", "account": "acct_1", "used_percent": 100.0,
@@ -233,72 +241,74 @@ mod tests {
     }
 
     #[test]
-    fn a_window_whose_reset_has_passed_no_longer_limits() {
-        let usage = HarnessUsage {
-            windows: vec![
-                window("five_hour", 100.0, Some(at(9))),
-                window("weekly", 40.0, Some(at(20))),
-            ],
+    fn stale_future_expired_and_failed_measurements_are_omitted() {
+        let mut usage = HarnessUsage {
+            observed_at: Some(at(9)),
+            windows: vec![window("five_hour", 100.0, None)],
             ..HarnessUsage::default()
         };
-        let json = usage.to_json(at(10));
-        assert_eq!(json["exhausted"], false);
-        assert_eq!(json["limited_until"], Value::Null);
-        assert_eq!(json["used_percent"], 40.0);
-        // The list agrees with the summary: the window starts over at 0.
-        assert_eq!(json["windows"][0]["used_percent"], 0.0);
-        assert_eq!(json["windows"][0]["resets_at"], "2026-11-30T09:00:00Z");
+        let before_reset = usage.to_json(at(9)).unwrap();
+        assert_eq!(before_reset["exhausted"], true);
+        assert_eq!(before_reset["limited_until"], Value::Null);
+        assert_eq!(usage.to_json(at(9) + chrono::Duration::seconds(330)), None);
+        assert_eq!(usage.to_json(at(8)), None);
+        usage.windows[0].resets_at = Some(at(9));
+        assert_eq!(usage.to_json(at(9)), None);
+        usage.windows[0].resets_at = None;
+        usage.error = Some("synthetic 429".into());
+        assert_eq!(usage.to_json(at(9)), None);
+        usage.error = None;
+        usage.windows.clear();
+        assert_eq!(usage.to_json(at(9)), None);
     }
 
     #[test]
-    fn nearly_full_is_not_used_up_and_a_seventh_window_still_counts() {
-        let nearly = HarnessUsage {
-            windows: vec![window("weekly", 99.96, Some(at(20)))],
+    fn nearly_full_stays_below_100_and_unlisted_windows_count() {
+        let mut usage = HarnessUsage {
+            observed_at: Some(at(9)),
+            windows: (0..MAX_WINDOWS)
+                .map(|i| window(&format!("w{i}"), 99.96, Some(at(12))))
+                .collect(),
             ..HarnessUsage::default()
-        }
-        .to_json(at(10));
-        assert_eq!(nearly["exhausted"], false);
-        assert_eq!(nearly["limited_until"], Value::Null);
+        };
+        let nearly = usage.to_json(at(9)).unwrap();
         assert_eq!(nearly["used_percent"], 99.9);
         assert_eq!(nearly["windows"][0]["used_percent"], 99.9);
-        let seventh = HarnessUsage {
-            windows: (0..MAX_WINDOWS)
-                .map(|i| window(&format!("w{i}"), 10.0, Some(at(20))))
-                .chain([window("weekly_opus", 100.0, Some(at(22)))])
-                .collect(),
-            ..HarnessUsage::default()
-        }
-        .to_json(at(10));
-        assert_eq!(seventh["windows"].as_array().unwrap().len(), MAX_WINDOWS);
-        assert_eq!(seventh["exhausted"], true);
-        assert_eq!(seventh["used_percent"], 100.0);
-        assert_eq!(seventh["limited_until"], "2026-11-30T22:00:00Z");
+        assert_eq!(nearly["exhausted"], false);
+        usage.windows.push(window("weekly", 100.0, Some(at(20))));
+        let with_seventh = usage.to_json(at(9)).unwrap();
+        assert_eq!(
+            with_seventh["windows"].as_array().unwrap().len(),
+            MAX_WINDOWS
+        );
+        assert_eq!(with_seventh["used_percent"], 100.0);
+        assert_eq!(with_seventh["exhausted"], true);
+        assert_eq!(with_seventh["limited_until"], "2026-11-30T20:00:00Z");
     }
 
     #[test]
-    fn readings_are_bounded_and_never_invent_a_number() {
-        let usage = HarnessUsage {
-            source: "x".repeat(200),
-            windows: (0..10)
-                .map(|i| window(&format!("w{i}"), 150.0, None))
-                .chain([window("bad", f64::NAN, None)])
-                .collect(),
-            error: Some("e".repeat(500)),
+    fn only_opted_in_attributed_siblings_can_be_correlated() {
+        let measurement = HarnessUsage {
+            observed_at: Some(at(9)),
+            windows: vec![window("weekly", 23.0, None)],
             ..HarnessUsage::default()
         };
-        let json = usage.to_json(at(10));
-        assert_eq!(json["source"].as_str().unwrap().len(), MAX_LABEL);
-        assert_eq!(json["windows"].as_array().unwrap().len(), MAX_WINDOWS);
-        assert_eq!(json["windows"][0]["used_percent"], 100.0);
-        assert_eq!(json["error"].as_str().unwrap().len(), MAX_ERROR);
-        let failed = HarnessUsage {
-            error: Some("not signed in".into()),
-            ..HarnessUsage::default()
-        }
-        .to_json(at(10));
-        assert_eq!(failed["used_percent"], Value::Null);
-        assert_eq!(failed["exhausted"], false);
-        assert_eq!(failed["windows"], json!([]));
-        assert!(failed.get("plan").is_none() && failed.get("account").is_none());
+        let attributed = |token: &str| {
+            HarnessUsage {
+                account: Some(token.into()),
+                ..measurement.clone()
+            }
+            .to_json(at(9))
+            .unwrap()
+        };
+        assert_eq!(
+            attributed("synthetic-scope-a")["account"],
+            "synthetic-scope-a"
+        );
+        assert_ne!(
+            attributed("synthetic-scope-a")["account"],
+            attributed("synthetic-scope-b")["account"]
+        );
+        assert!(measurement.to_json(at(9)).unwrap().get("account").is_none());
     }
 }

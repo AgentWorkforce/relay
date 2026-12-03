@@ -63,7 +63,7 @@ impl Core {
             if crate::relay::spawn::from_requester(&owner, delivery) {
                 store.record_reply_opportunity(delivery, &owner, true, &prefix);
             } else {
-                store.record_reply_route(&owner.agent_id, &delivery.message_id);
+                store.record_reply_route_for(&owner.agent_id, delivery);
             }
         });
     }
@@ -71,7 +71,7 @@ impl Core {
     pub(super) fn authorize_reply_parent(&self, registration: &Registration, message_id: &str) {
         let _ = self.store.remember(|store| {
             let owner = store.reply_owner(registration).agent_id.clone();
-            store.record_reply_route(&owner, message_id);
+            store.record_channel_reply_route(&owner, message_id);
         });
     }
 
@@ -129,6 +129,20 @@ impl Core {
         }
         if self.organization_now_holds(registration, delivery) {
             return InjectOutcome::Waiting(HELD_SINCE.into());
+        }
+        if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
+            let opted_out = !self.store.read(|store| store.mobile_native_continuation_on());
+            if opted_out && reservation.ready_to_submit {
+                return if self.remove_unsubmitted_native_reservation(&reservation) {
+                    InjectOutcome::Refused("Native continuation was turned off before submission.".into())
+                } else {
+                    InjectOutcome::Waiting("Waiting to save the native cancellation.".into())
+                };
+            }
+            if source != InputSource::Owner {
+                return InjectOutcome::Waiting("Waiting for the pinned native owner route.".into());
+            }
+            return self.deliver_native_continuation(registration, delivery, text).await;
         }
         if let Some(outcome) = self
             .previous_mobile_delivery(registration, delivery, source.mobile_turn())

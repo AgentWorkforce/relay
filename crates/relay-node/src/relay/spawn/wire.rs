@@ -827,20 +827,24 @@ mod tests {
         let usage = json!({"source": "claude-oauth-usage", "used_percent": 100.0,
             "exhausted": true, "limited_until": "2026-12-02T02:00:00Z", "windows": []});
         advertisement.live.usage.insert("claude", usage.clone());
-        let frame = identity().heartbeat(&advertisement);
-        let live = |name: &str| {
-            frame["capabilities"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|c| c["name"] == name)
-                .unwrap()["metadata"]["live"]
-                .clone()
-        };
-        assert_eq!(live("spawn:claude")["usage"], usage);
-        assert_eq!(live("spawn:claude")["slots"]["max"], 8);
-        // Unknown is never advertised as unused: no reading, no `usage`.
-        assert!(live("spawn:codex").get("usage").is_none());
+        for frame in [
+            identity().register("node_register_1", &advertisement),
+            identity().heartbeat(&advertisement),
+        ] {
+            let live = |name: &str| {
+                frame["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["name"] == name)
+                    .unwrap()["metadata"]["live"]
+                    .clone()
+            };
+            assert_eq!(live("spawn:claude")["usage"], usage);
+            assert_eq!(live("spawn:claude")["slots"]["max"], 8);
+            assert!(live("spawn:codex").get("usage").is_none());
+            assert!(live("release").get("usage").is_none());
+        }
     }
 
     #[test]

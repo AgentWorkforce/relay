@@ -137,14 +137,28 @@ impl CodexRouter {
         text: &str,
         admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> InjectOutcome {
-        match self.native_attempt(thread, id, text, admit, false, None) {
+        match self.native_attempt(thread, id, text, admit, false, None, None) {
             Ok(outcome) => outcome,
             Err(error) => InjectOutcome::InDoubt(error),
         }
     }
 
-    /// The same native-window receipt and owner checks with a per-turn fast
-    /// tier. No production caller exists until exact Cloud attestation lands.
+    pub fn inject_native_existing_guarded_with_receipt(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, false, None, Some(accepted)) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    /// The same native-window receipt and owner checks with an explicit
+    /// per-turn fast tier. Production uses the deadline-bearing variant.
     #[allow(dead_code)]
     pub(crate) fn inject_native_existing_fast_guarded(
         &self,
@@ -153,7 +167,7 @@ impl CodexRouter {
         text: &str,
         admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> InjectOutcome {
-        match self.native_attempt(thread, id, text, admit, true, None) {
+        match self.native_attempt(thread, id, text, admit, true, None, None) {
             Ok(outcome) => outcome,
             Err(error) => InjectOutcome::InDoubt(error),
         }
@@ -168,7 +182,48 @@ impl CodexRouter {
         admit: &(dyn Fn() -> bool + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
-        match self.native_attempt(thread, id, text, admit, true, Some(accepted)) {
+        match self.native_attempt(thread, id, text, admit, true, None, Some(accepted)) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    /// Production Cloud-attested Fast turn. The deadline is checked again by
+    /// the exact window host immediately before its start-turn request.
+    pub(crate) fn inject_native_existing_fast_guarded_until(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, true, Some(deadline), None) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    /// Cloud-attested Fast turn with the exact native acceptance receipt.
+    /// The host checks the deadline after owner discovery, before start-turn.
+    pub(crate) fn inject_native_existing_fast_guarded_until_with_receipt(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(
+            thread,
+            id,
+            text,
+            admit,
+            true,
+            Some(deadline),
+            Some(accepted),
+        ) {
             Ok(outcome) => outcome,
             Err(error) => InjectOutcome::InDoubt(error),
         }
@@ -181,6 +236,7 @@ impl CodexRouter {
         text: &str,
         admit: &(dyn Fn() -> bool + Send + Sync),
         fast: bool,
+        fast_until: Option<std::time::Instant>,
         accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
     ) -> Result<InjectOutcome, String> {
         if !valid_input(thread, id, text) {
@@ -236,7 +292,13 @@ impl CodexRouter {
             return Ok(outcome);
         }
         if !self.routes.idle(thread) {
-            return Ok(InjectOutcome::WaitingForTurn(BEHIND_TURN.into()));
+            // This check precedes submit_native. The normal receipt caller
+            // can release its pre-dispatch reservation and retry safely.
+            return Ok(if accepted.is_some() {
+                InjectOutcome::Waiting(BEHIND_TURN.into())
+            } else {
+                InjectOutcome::WaitingForTurn(BEHIND_TURN.into())
+            });
         }
         if !self.routes.hidden_refs(thread).is_empty() {
             return Ok(InjectOutcome::Waiting(BEHIND_HIDDEN.into()));
@@ -246,7 +308,9 @@ impl CodexRouter {
             Some(true) => return Ok(InjectOutcome::Waiting(BEHIND_QUEUE.into())),
             None => return Ok(InjectOutcome::Waiting(QUEUE_UNREADABLE.into())),
         }
-        self.submit_native(&path, &key, thread, id, text, &bound, admit, fast, accepted)
+        self.submit_native(
+            &path, &key, thread, id, text, &bound, admit, fast, fast_until, accepted,
+        )
     }
 
     fn missing_native_owner(
@@ -301,6 +365,7 @@ impl CodexRouter {
         bound: &Entry,
         admit: &(dyn Fn() -> bool + Send + Sync),
         fast: bool,
+        fast_until: Option<std::time::Instant>,
         accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
     ) -> Result<InjectOutcome, String> {
         if !admit() {
@@ -336,7 +401,16 @@ impl CodexRouter {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(receipt);
             }
         };
-        let result = if fast {
+        let result = if let Some(deadline) = fast_until {
+            match accepted {
+                Some(_) => self.routes.native_window_fast_until_with_receipt(
+                    thread, text, id, owner, admit, deadline, &capture,
+                ),
+                None => self
+                    .routes
+                    .native_window_fast_until(thread, text, id, owner, admit, deadline),
+            }
+        } else if fast {
             match accepted {
                 Some(_) => self
                     .routes
@@ -345,6 +419,9 @@ impl CodexRouter {
                     .routes
                     .native_window_fast(thread, text, id, owner, admit),
             }
+        } else if accepted.is_some() {
+            self.routes
+                .native_window_with_receipt(thread, text, id, owner, admit, &capture)
         } else {
             self.routes.native_window(thread, text, id, owner, admit)
         };

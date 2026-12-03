@@ -18,11 +18,19 @@ impl Store {
             (base.refused_delivery_ids.is_empty() || !side.refused_delivery_ids.is_empty())
                 && (base.pending_refusal_settlements.is_none()
                     || side.pending_refusal_settlements.is_some())
+                && (base.pending_native_settlements.is_none()
+                    || side.pending_native_settlements.is_some())
                 && (base.auto_activation_failures.is_none()
                     || side.auto_activation_failures.is_some())
         };
+        let ingress_records = ingress_records::IngressRecords::merged([
+            base.ingress_records.as_ref(),
+            ours.ingress_records.as_ref(),
+            theirs.ingress_records.as_ref(),
+        ]);
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
+            result.ingress_records = ingress_records;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
@@ -32,6 +40,7 @@ impl Store {
         }
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
+            result.ingress_records = ingress_records;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
@@ -43,6 +52,7 @@ impl Store {
         let mut result = Store {
             registrations,
             tokens,
+            ingress_records,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
             agent_repositories: merge_maps(
                 &base.agent_repositories,
@@ -278,6 +288,29 @@ impl Store {
                         .or(base.pending_refusal_settlements.as_deref())
                         .unwrap_or_default(),
                     |pending| pending.delivery_id.clone(),
+                ))
+            },
+            pending_native_settlements: if base.pending_native_settlements.is_none()
+                && ours.pending_native_settlements.is_none()
+                && theirs.pending_native_settlements.is_none()
+            {
+                None
+            } else {
+                Some(merge_keyed(
+                    base.pending_native_settlements.as_deref().unwrap_or_default(),
+                    ours.pending_native_settlements
+                        .as_deref()
+                        .or(base.pending_native_settlements.as_deref())
+                        .unwrap_or_default(),
+                    theirs.pending_native_settlements
+                        .as_deref()
+                        .or(base.pending_native_settlements.as_deref())
+                        .unwrap_or_default(),
+                    |pending| (
+                        pending.base_url.clone(),
+                        pending.recipient_id.clone(),
+                        pending.delivery_id.clone(),
+                    ),
                 ))
             },
             in_doubt_delivery_ids: merge_keyed(
