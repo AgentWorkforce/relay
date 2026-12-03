@@ -46,6 +46,13 @@ async fn new18_gate_with_challenge_fault(
 // accepted original priority and explicit operator abandonment remain distinct.
 #[tokio::test]
 async fn new18_unsigned_renewal_guidance_preserves_signed_uncertainty_and_original_priority() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "new18_unsigned_renewal_guidance_preserves_signed_uncertainty_and_original_priority"
+    )) {
+        return;
+    }
     use super::super::{Operation, SenderStates};
     for signed in [false, true] {
         let challenge_fault = Arc::new(AtomicBool::new(false));
@@ -136,6 +143,13 @@ async fn new18_unsigned_renewal_guidance_preserves_signed_uncertainty_and_origin
 // alone (no new identity) and absent private key do not hide an old receipt.
 #[tokio::test]
 async fn new18_stale_ready_terminal_replay_checks_known_identity_but_not_private_key() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "new18_stale_ready_terminal_replay_checks_known_identity_but_not_private_key"
+    )) {
+        return;
+    }
     for (case, change_workspace, change_actor) in [
         ("workspace-only", true, false),
         ("actor-only", false, true),
@@ -331,6 +345,13 @@ async fn new18_stale_ready_terminal_replay_checks_known_identity_but_not_private
 // actor-lock bypass. The nested dispatch must win before outer state writes.
 #[tokio::test]
 async fn new18_post_callback_reload_preserves_nested_terminal_and_possible_dispatch() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "new18_post_callback_reload_preserves_nested_terminal_and_possible_dispatch"
+    )) {
+        return;
+    }
     use super::super::{
         http::{Client, SendError},
         journal::Outbox,
@@ -478,6 +499,13 @@ async fn new18_post_callback_reload_preserves_nested_terminal_and_possible_dispa
 #[tokio::test]
 async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_requests_stay_closed()
 {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_requests_stay_closed"
+    )) {
+        return;
+    }
     use super::super::journal::Outbox;
     for outcome in ["accepted", "deleted", "missing", "unavailable"] {
         let (h, model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
@@ -596,6 +624,13 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
 // so the later nested POST is the only possible accepted original.
 #[tokio::test]
 async fn new18_callback_dispatch_revision_resolves_original_without_second_post() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "new18_callback_dispatch_revision_resolves_original_without_second_post"
+    )) {
+        return;
+    }
     use super::super::{
         enrollment::Refusal,
         http::{Client, SendError},
@@ -820,6 +855,13 @@ async fn new18_callback_dispatch_revision_resolves_original_without_second_post(
 
 #[tokio::test]
 async fn new18_dispatch_revision_failure_never_reposts_an_uncertain_operation() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "new18_dispatch_revision_failure_never_reposts_an_uncertain_operation"
+    )) {
+        return;
+    }
     use super::super::{
         enrollment::Refusal,
         http::{Client, SendError},

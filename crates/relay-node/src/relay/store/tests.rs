@@ -5790,3 +5790,58 @@ fn a_protected_owner_survives_other_handle_cap_and_settlement_checks_the_current
         .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
         .is_err());
 }
+
+#[test]
+fn owed_scope_index_keeps_exact_parent_integration_exclusion_and_other_owners_separate() {
+    for phase in [
+        "current",
+        "wrong-origin",
+        "integration",
+        "duplicate-integration",
+        "other-owner-integration",
+        "unknown-credential",
+    ] {
+        let mut owner = fresh("owed-index");
+        owner.reply_with_final_answer = Some(true);
+        owner.integration_channel_id = Some("provider-channel".into());
+        let mut store = Store::default();
+        store.add(owner.clone(), token("at_fixture"));
+        let mut row = automatic_row(&owner, "42", true);
+        let mut attempt = frozen_automatic(&owner, "42", false);
+        match phase {
+            "wrong-origin" => attempt.base_url = "https://old.invalid".into(),
+            "integration" => row.channel_id = Some("provider-channel".into()),
+            "unknown-credential" => {
+                store.tokens.remove(&owner.name);
+            }
+            _ => {}
+        }
+        store.replies = Some(vec![row.clone()]);
+        if phase == "duplicate-integration" || phase == "other-owner-integration" {
+            let mut integration = row.clone();
+            integration.channel_id = Some("provider-channel".into());
+            if phase == "other-owner-integration" {
+                integration.agent_id = "another-owner".into();
+            }
+            store.replies.as_mut().unwrap().push(integration);
+        }
+        store.automatic_reply_attempts = Some(vec![attempt.clone()]);
+        assert_eq!(
+            store.owes_automatic_reply(&owner.agent_id),
+            !matches!(
+                phase,
+                "wrong-origin" | "integration" | "duplicate-integration"
+            ),
+            "{phase}"
+        );
+        assert_eq!(
+            store.automatic_attempt_scope(&attempt),
+            match phase {
+                "wrong-origin" | "integration" | "duplicate-integration" =>
+                    AutomaticAttemptScope::Replaced,
+                "unknown-credential" => AutomaticAttemptScope::Unknown,
+                _ => AutomaticAttemptScope::Current,
+            }
+        );
+    }
+}

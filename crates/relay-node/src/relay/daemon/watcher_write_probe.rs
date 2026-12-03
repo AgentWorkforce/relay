@@ -43,6 +43,8 @@ struct State {
     finished: AtomicUsize,
     released: Mutex<bool>,
     changed: Condvar,
+    armed: Mutex<Option<(tokio::time::Instant, tokio::time::Instant)>>,
+    arms: AtomicUsize,
     // A failed assertion cannot remove files from underneath a held worker.
     _home: Arc<RetainedHome>,
 }
@@ -68,6 +70,8 @@ impl Probe {
             finished: AtomicUsize::new(0),
             released: Mutex::new(!hold),
             changed: Condvar::new(),
+            armed: Mutex::new(None),
+            arms: AtomicUsize::new(0),
             _home: home,
         });
         let previous = registry()
@@ -82,6 +86,12 @@ impl Probe {
     }
     pub(crate) fn finished(&self) -> usize {
         self.state.finished.load(Ordering::Acquire)
+    }
+    pub(crate) fn arm(&self) -> Option<(tokio::time::Instant, tokio::time::Instant)> {
+        *self.state.armed.lock().unwrap()
+    }
+    pub(crate) fn arms(&self) -> usize {
+        self.state.arms.load(Ordering::Acquire)
     }
     pub(crate) fn release(&self) {
         *self.state.released.lock().unwrap() = true;
@@ -121,4 +131,17 @@ pub(crate) fn before(path: &Path, kind: &'static str) -> Option<Finished> {
         "test hold was not explicitly released before its safety deadline"
     );
     Some(Finished(state.clone()))
+}
+
+/// The producer records the EXACT deadline used by sleep_until/reset_at.
+pub(crate) fn armed(path: &Path, kind: &'static str, next: tokio::time::Instant) {
+    let state = registry()
+        .lock()
+        .unwrap()
+        .get(&(path.to_path_buf(), kind))
+        .cloned();
+    if let Some(state) = state {
+        *state.armed.lock().unwrap() = Some((tokio::time::Instant::now(), next));
+        state.arms.fetch_add(1, Ordering::Release);
+    }
 }

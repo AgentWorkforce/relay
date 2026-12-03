@@ -44,6 +44,8 @@ pub mod channel_text;
 pub mod final_answer;
 mod inbox_watch;
 mod integration_routing;
+#[cfg(test)]
+mod lifecycle_tests;
 mod native_settlement;
 mod person_alert;
 pub mod policy;
@@ -361,6 +363,8 @@ fn clean_terminal(
 
 #[derive(Default)]
 struct Line {
+    /// Exact in-memory pump owner; never an authority or persistent identity.
+    owner: Option<Arc<()>>,
     /// Pushed deliveries, each with how many queue reads had started when
     /// it was pushed.
     pushed: VecDeque<(Delivery, u64)>,
@@ -399,6 +403,8 @@ pub struct DeliveryState {
     pub(crate) codex_mobile: crate::relay::codex_mobile::Manager,
     pub(crate) native_continuation_capabilities: crate::relay::native_continuation::Capabilities,
     lines: HashMap<String, Line>,
+    /// Sticky unexpected pump termination; healthy lines must still drain.
+    pump_failed: bool,
     /// Deliveries tried and not yet settled, by delivery id. Dropped once
     /// a delivery settles, leaves its queue, or its agent is removed.
     retries: HashMap<String, Retry>,
@@ -1112,6 +1118,35 @@ fn record_reply(
     store.record_reply_opportunity(delivery, &owner, manual, prefix);
 }
 
+/// Cleanup belongs to the actual task, not the line-map presence alone.
+/// A newer same-name pump can already exist when an older normal pump exits.
+struct PumpOwner {
+    core: Arc<Core>,
+    name: String,
+    identity: Arc<()>,
+    completed: bool,
+}
+impl Drop for PumpOwner {
+    fn drop(&mut self) {
+        let mut state = self
+            .core
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ours = state
+            .lines
+            .get(&self.name)
+            .and_then(|line| line.owner.as_ref())
+            .is_some_and(|own| Arc::ptr_eq(own, &self.identity));
+        if !self.completed || ours {
+            state.pump_failed = true;
+        }
+        if ours {
+            state.lines.remove(&self.name);
+        }
+    }
+}
+
 impl Core {
     /// A push channel's wake: `frame` is a pushed delivery, `None` asks for
     /// a queue read.
@@ -1148,12 +1183,44 @@ impl Core {
                 }
                 None => line.drain = true,
             }
-            !std::mem::replace(&mut line.running, true)
+            if std::mem::replace(&mut line.running, true) {
+                None
+            } else {
+                let owner = Arc::new(());
+                line.owner = Some(owner.clone());
+                Some(owner)
+            }
         };
-        if start {
+        if let Some(identity) = start {
             if let Some(core) = self.arc() {
                 let name = name.to_string();
-                tokio::spawn(async move { core.pump(name).await });
+                // Acquire the owner BEFORE spawning, and move it inside the
+                // actual pump so panic/cancellation cannot orphan its line.
+                let owner = PumpOwner {
+                    core: core.clone(),
+                    name: name.clone(),
+                    identity,
+                    completed: false,
+                };
+                tokio::spawn(async move {
+                    let mut owner = owner;
+                    core.pump(name).await;
+                    owner.completed = true;
+                });
+            } else {
+                let mut state = self
+                    .delivery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.pump_failed = true;
+                if state
+                    .lines
+                    .get(name)
+                    .and_then(|line| line.owner.as_ref())
+                    .is_some_and(|own| Arc::ptr_eq(own, &identity))
+                {
+                    state.lines.remove(name);
+                }
             }
         }
     }
@@ -2265,8 +2332,17 @@ impl Core {
     }
 
     /// Waits until every agent's line of work has stopped.
-    pub(crate) async fn deliveries_stopped(&self) {
-        while !self.delivery.lock().unwrap().lines.is_empty() {
+    pub(crate) async fn deliveries_stopped(&self) -> bool {
+        loop {
+            {
+                let state = self
+                    .delivery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.lines.is_empty() {
+                    return !state.pump_failed;
+                }
+            }
             #[cfg(test)]
             drain_probe::observed_pending(&self.store.path());
             tokio::time::sleep(Duration::from_millis(20)).await;

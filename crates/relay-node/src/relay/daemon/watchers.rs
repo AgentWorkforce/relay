@@ -16,13 +16,17 @@ impl Watchers {
     /// Stop top-level producers before observing the Core writer count.
     /// Discovery's nested producer has its own pre-spawn lease: aborting the
     /// top wrapper cannot hide a child still polling toward a blocking write.
-    pub(super) async fn stop(mut self) {
+    pub(super) async fn stop(mut self) -> bool {
+        let mut healthy = true;
         for task in &self.0 {
             task.abort();
         }
         for task in self.0.drain(..) {
-            let _ = task.await;
+            if let Err(error) = task.await {
+                healthy &= error.is_cancelled();
+            }
         }
+        healthy
     }
 }
 

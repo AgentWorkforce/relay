@@ -2405,6 +2405,31 @@ impl Store {
         &self,
         attempt: &AutomaticReplyAttempt,
     ) -> AutomaticAttemptScope {
+        let Some(owner) = self
+            .registrations
+            .iter()
+            .find(|r| r.agent_id == attempt.agent_id)
+        else {
+            return AutomaticAttemptScope::Replaced;
+        };
+        if owner.target != attempt.target
+            || owner.spawn.as_ref().map(|s| &s.invocation_id) != attempt.invocation_id.as_ref()
+        {
+            return AutomaticAttemptScope::Replaced;
+        }
+        let targets_integration = self.replies.iter().flatten().any(|r| {
+            r.agent_id == attempt.agent_id
+                && r.message_id == attempt.message_id
+                && r.targets_integration(owner)
+        });
+        self.automatic_attempt_scope_with_integration(attempt, targets_integration)
+    }
+
+    fn automatic_attempt_scope_with_integration(
+        &self,
+        attempt: &AutomaticReplyAttempt,
+        targets_integration: bool,
+    ) -> AutomaticAttemptScope {
         use AutomaticAttemptScope::*;
         let Some(owner) = self
             .registrations
@@ -2418,11 +2443,7 @@ impl Store {
         {
             return Replaced;
         }
-        if self.replies.iter().flatten().any(|r| {
-            r.agent_id == attempt.agent_id
-                && r.message_id == attempt.message_id
-                && r.targets_integration(owner)
-        }) {
+        if targets_integration {
             return Replaced;
         }
         let Some((effective, _)) = self.credential_named(&owner.name) else {
@@ -2454,13 +2475,22 @@ impl Store {
     }
 
     pub fn owes_automatic_reply(&self, agent_id: &str) -> bool {
-        if !self
+        let Some(owner) = self
             .registrations
             .iter()
-            .any(|r| r.agent_id == agent_id && r.final_answers_on())
-        {
+            .find(|r| r.agent_id == agent_id && r.final_answers_on())
+        else {
             return false;
-        }
+        };
+        // Any integration row for a parent excludes its automatic attempt,
+        // including duplicate parent rows; another owner's rows do not.
+        let integration_parents: HashSet<&str> = self
+            .replies
+            .iter()
+            .flatten()
+            .filter(|row| row.agent_id == agent_id && row.targets_integration(owner))
+            .map(|row| row.message_id.as_str())
+            .collect();
         // One scan per owed decision, then exact owner/parent candidates only.
         let mut attempts: std::collections::HashMap<&str, Vec<&AutomaticReplyAttempt>> =
             std::collections::HashMap::new();
@@ -2507,7 +2537,10 @@ impl Store {
                                     )
                             }))
                         && !matches!(
-                            self.automatic_attempt_scope(attempt),
+                            self.automatic_attempt_scope_with_integration(
+                                attempt,
+                                integration_parents.contains(attempt.message_id.as_str()),
+                            ),
                             AutomaticAttemptScope::Replaced
                         )
                 })
@@ -3448,6 +3481,79 @@ impl StoreHandle {
                 options.read(true);
                 #[cfg(windows)]
                 options.write(true); // FlushFileBuffers needs write access, never truncate.
+                options
+                    .open(&file.path)
+                    .map_err(|e| failed(e))?
+                    .sync_all()
+                    .map_err(|e| failed(e))?;
+                crate::platform::fs::sync_dir(file.path.parent().unwrap_or(Path::new(".")))
+                    .map_err(|e| failed(e))?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Before automatic HTTP, settle only the exact possible-send witness
+    /// still present in the current file. Another whole-file writer may omit
+    /// it between CAS and this decision. Never restore it from this handle.
+    /// The sibling file lock spans validation and sync, not the later HTTP.
+    pub(crate) fn settle_automatic_reply_attempt(
+        &self,
+        expected: &AutomaticReplyAttempt,
+    ) -> Result<bool, StoreError> {
+        if !expected.may_have_sent {
+            return Ok(false);
+        }
+        blocking(|| {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(blocked) = &state.file.blocked {
+                return Err(blocked.clone());
+            }
+            state.file.with_lock(|file| {
+                let current = match file.read() {
+                    Contents::Store(decoded) => decoded.store,
+                    Contents::Missing => return Ok(false),
+                    Contents::Undecodable => {
+                        return Err(StoreError::ChangedUnreadable {
+                            path: file.path.clone(),
+                        })
+                    }
+                    Contents::Unreadable(reason) => {
+                        return Err(StoreError::Unreadable {
+                            path: file.path.clone(),
+                            reason,
+                        })
+                    }
+                };
+                let mut attempts = current
+                    .automatic_reply_attempts
+                    .iter()
+                    .flatten()
+                    .filter(|a| {
+                        a.agent_id == expected.agent_id && a.message_id == expected.message_id
+                    });
+                if attempts.next() != Some(expected)
+                    || attempts.next().is_some()
+                    || current.reply_claims.iter().flatten().any(|c| {
+                        c.agent_id == expected.agent_id && c.message_id == expected.message_id
+                    })
+                    || !current.replies.iter().flatten().any(|row| {
+                        row.agent_id == expected.agent_id
+                            && row.message_id == expected.message_id
+                            && row.claimed == Some(true)
+                            && row.destination == expected.destination
+                    })
+                {
+                    return Ok(false);
+                }
+                let failed = |error: std::io::Error| StoreError::Write {
+                    path: file.path.clone(),
+                    reason: error.kind().to_string(),
+                };
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true);
                 options
                     .open(&file.path)
                     .map_err(|e| failed(e))?

@@ -1892,7 +1892,12 @@ These two methods use the existing privileged bridge restricted to the machine's
 current UID, like settings and agent management. They are not SEND/MCP tools and
 do not prove that a process is a human operator. Same-user processes already
 inside this local owner boundary must be trusted. A remote agent bearer is not
-authority for either method.
+authority for either method. The mutating `sender_proof.abandon_pending` also
+uses the bridge's existing person-control guard: a caller identified inside a
+registered or ambiguous agent session is refused. Run the explicit recovery
+command outside registered agent sessions. Safe `sender_proof.status` remains
+read-only under its separate policy. This classification is not human attestation
+or isolation from arbitrary same-user code.
 
 First read `agents.list` to choose the current exact name, then inspect that
 actor's pending operation and obtain its local actor ID (select the intended core socket

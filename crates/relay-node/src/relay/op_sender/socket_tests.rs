@@ -88,6 +88,54 @@ fn record_private_dm_route(s: &mut crate::relay::store::Store, agent: &str, pare
     record_route(s, agent, parent, "dm", &format!("dmch_{PRIVATE_PAIR}"));
 }
 
+/// Direct loopback TLS fixtures run with their exact cfg(test) origin CA.
+/// Keep production's inherited-root refusal: only a bounded child has the
+/// two overrides removed, never this process or any machine trust setting.
+fn run_with_clean_tls_roots(full_test_name: &str) -> bool {
+    if !["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+    {
+        return false;
+    }
+    let test_name = full_test_name.split_once("::").unwrap().1;
+    let output = tempfile::tempfile().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
+        .stdout(std::process::Stdio::from(output.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(output.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("controlled TLS fixture child exceeded its deadline: {test_name}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    use std::io::{Read as _, Seek as _};
+    let mut output = output;
+    output.rewind().unwrap();
+    let mut captured = String::new();
+    output.read_to_string(&mut captured).unwrap();
+    assert!(
+        status.success(),
+        "controlled TLS fixture child failed: {test_name}"
+    );
+    assert!(
+        captured.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "the exact TLS fixture must execute once, not filter out or ignore: {test_name}"
+    );
+    true
+}
+
 // MARK: Test trust isolation
 
 fn challenge(url: &str) -> Result<super::Challenge, super::TransportError> {
@@ -2309,28 +2357,53 @@ async fn a_journaled_reply_whose_parent_was_pruned_recovers_its_original() {
     let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let k = known.clone();
     // Recorded only when the reply actually arrives.
-    let accepted: Arc<Mutex<Option<String>>> = Arc::default();
+    let accepted: Arc<Mutex<Option<tls::AcceptedOperation>>> = Arc::default();
     let acc = accepted.clone();
+    let runtime_public_key: Arc<Mutex<Option<String>>> = Arc::default();
+    let public = runtime_public_key.clone();
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
         false,
         Box::new(move |r| match r.path.as_str() {
             // Accepted (as 500000000000000055), the answer lost.
             "/v1/messages/888/replies" => {
-                *acc.lock().unwrap() = Some("500000000000000055".into());
+                assert_eq!(r.method, "POST");
+                let public = public
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("actual enrollment key");
+                let original =
+                    tls::AcceptedOperation::from_verified_send(r, &public, "500000000000000055")
+                        .expect("accept only the exact authenticated original operation");
+                *acc.lock().unwrap() = Some(original);
                 None
             }
             "/v1/agent/sender-incarnation/outcome"
                 if k.load(std::sync::atomic::Ordering::SeqCst) =>
             {
                 match acc.lock().unwrap().clone() {
-                    Some(id) => tls::ok(json!({
-                        "status": "accepted", "message_id": id, "outcome": {"id": id},
-                    })),
+                    Some(original) => {
+                        let lookup: Value = serde_json::from_slice(&r.body).unwrap();
+                        if r.method != "POST" || !original.matches_lookup(&lookup) {
+                            return tls::fail(409, "sender_incarnation_conflict");
+                        }
+                        tls::ok(json!({
+                            "status": "accepted", "message_id": original.message_id,
+                            "outcome": {"id": original.message_id},
+                        }))
+                    }
                     None => tls::ok(json!({"status": "missing"})),
                 }
             }
             "/v1/agent/sender-incarnation/outcome" => tls::fail(503, "unavailable"),
-            _ => tls::enrollment(r),
+            _ => {
+                if r.method == "POST" && r.path == ENROLL {
+                    let body: Value = serde_json::from_slice(&r.body).unwrap();
+                    *public.lock().unwrap() =
+                        body["runtime_public_key"].as_str().map(str::to_owned);
+                }
+                tls::enrollment(r)
+            }
         }),
     )
     .await;
@@ -3118,19 +3191,12 @@ impl BridgeManifest {
         }
         assert_eq!(
             pins["publishedGate"],
-            "51a41b02ab11e9151b12645c9c84e09a71873020"
+            "b784293731b3c546d46c74a0887449db86726af0"
         );
         assert_eq!(pins["engine"], "252725bf3a9846cbde99dfb3259dbc41681210f6");
-        // The Gate checkout: the published commit, or the reviewed local
-        // commit whose tree (74c7fd21) is the published one's.
-        assert!(
-            matches!(
-                pins["gate"].as_str(),
-                Some(
-                    "51a41b02ab11e9151b12645c9c84e09a71873020"
-                        | "c6eaa993aedc14f06b8af359719103544c73cb38"
-                )
-            ),
+        // This diagnostic uses the exact merged and qualified Gate source.
+        assert_eq!(
+            pins["gate"], pins["publishedGate"],
             "the pinned Gate commit"
         );
         BridgeManifest {
@@ -4332,6 +4398,20 @@ async fn a_reply_resent_after_a_gate_renewal_rechecks_its_destination() {
         "the refused send only: no resend"
     );
     assert!(model.state.lock().unwrap().accepted.get("cdd2").is_none());
+    let renewed = gate_token_of(&h);
+    let snapshot = seen.lock().unwrap().clone();
+    let registered = snapshot
+        .iter()
+        .rposition(|r| r.method == "POST" && r.path == "/v1/register")
+        .expect("actual Gate renewal request");
+    assert!(
+        snapshot[registered + 1..].iter().any(|r| {
+            r.method == "GET"
+                && r.path == "/v1/dm/conversations"
+                && r.header("Authorization") == Some(format!("Bearer {renewed}").as_str())
+        }),
+        "the renewed credential actually rechecks the now-three-participant destination"
+    );
     h.stop().await;
 }
 
@@ -6163,6 +6243,22 @@ async fn a_recovery_decided_under_the_lock_survives_a_gate_renewal() {
         requests(&seen, "/v1/messages/909/replies", Some("fence")).is_empty(),
         "never sent"
     );
+    let renewed = gate_token_of(&h);
+    let snapshot = seen.lock().unwrap().clone();
+    let registered = snapshot
+        .iter()
+        .rposition(|r| r.method == "POST" && r.path == "/v1/register")
+        .expect("actual Gate renewal request");
+    assert!(
+        snapshot[registered + 1..].iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/v1/agent/sender-incarnation/outcome"
+                && r.header("Authorization") == Some(format!("Bearer {renewed}").as_str())
+                && serde_json::from_slice::<Value>(&r.body)
+                    .is_ok_and(|b| b["request_key"] == "fence")
+        }),
+        "the renewed credential actually continues exact original recovery after route restoration"
+    );
     model.state.lock().unwrap().on_register = None;
     h.stop().await;
 }
@@ -7003,9 +7099,18 @@ async fn an_automatic_claim_sync_failure_keeps_one_frozen_owned_attempt_across_r
                 })
                 .unwrap();
             let key = format!("fresh-reserved-{ordinary}-{may_have_sent}");
+            // Protected fresh admission has a durable fresh-key decision.
+            // Ordinary keyed admission cannot disprove an earlier acceptance
+            // under that key, even though this invocation makes no POST.
+            let expected = if ordinary {
+                (504, "send_in_doubt".into())
+            } else {
+                (409, "reply_answer_pending".into())
+            };
             assert_eq!(
                 code(socket_send(&h, body.clone(), &key).await),
-                (409, "reply_answer_pending".into())
+                expected,
+                "ordinary={ordinary}, may_have_sent={may_have_sent}"
             );
             assert!(requests(&seen, "/v1/messages/4710/replies", None).is_empty());
         }
@@ -7775,22 +7880,37 @@ async fn fixture_restart_refuses_timeout_before_editing_and_releases_injected_ta
     let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let witness = edited.clone();
     tokio::time::pause();
-    let attempt = tokio::spawn(async move {
+    let mut attempt = tokio::spawn(async move {
         h.restart_after(move |_| {
             witness.store(true, std::sync::atomic::Ordering::SeqCst);
         })
         .await;
         h.stop().await;
     });
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(16)).await;
-    let result = attempt.await;
-    // The old handle may be detached by the rejected harness timeout. Complete
-    // it explicitly before assertions so this control cannot leak its task.
-    let _ = release.send(());
-    done.await.unwrap();
+    // Process the actual fifteen-second harness deadline in timer order.
+    tokio::time::sleep(Duration::from_secs(16)).await;
     tokio::time::resume();
-    assert!(result.unwrap_err().is_panic());
+    let observed =
+        crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(3), &mut attempt).await;
+    let watchdog_expired = observed.is_err();
+    // A missing inner timeout must not strand the synthetic old runner.
+    // Release and drain it BEFORE any assertion, then settle the attempt too.
+    let _ = release.send(());
+    let drained = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), done).await;
+    let result = match observed {
+        Ok(result) => Some(result),
+        Err(_) => {
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(15), &mut attempt)
+                .await
+                .ok()
+        }
+    };
+    assert!(!watchdog_expired, "restart did not enforce its own timeout");
+    assert!(
+        matches!(drained, Ok(Ok(()))),
+        "synthetic old runner must be actually drained"
+    );
+    assert!(matches!(result, Some(Err(error)) if error.is_panic()));
     assert!(!edited.load(std::sync::atomic::Ordering::SeqCst));
 }
 

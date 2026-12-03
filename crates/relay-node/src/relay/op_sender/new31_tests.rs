@@ -568,6 +568,14 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
             .unwrap()
             .insert(MessageRef::of("4824"), "terminal answer".into());
         h.core.check_replies().await;
+        assert_eq!(
+            h.core.activity_list(None).iter().any(|a| {
+                a.outcome == crate::relay::delivery::DeliveryOutcome::Answered
+                    && a.preview == "terminal answer"
+            }),
+            status == 201,
+            "{phase}/{status}: confirmed SDK success, not only a POST counter; 503 stays uncertain",
+        );
         let dispatched_posts = posts.load(Ordering::SeqCst);
         assert_eq!(
             dispatched_posts,

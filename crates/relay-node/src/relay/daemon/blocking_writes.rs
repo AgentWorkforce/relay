@@ -1,6 +1,6 @@
 //! Ownership of tracked blocking writers after their awaiting request ends.
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use tokio::sync::Notify;
@@ -8,6 +8,8 @@ use tokio::sync::Notify;
 #[derive(Default)]
 pub(super) struct Tracker {
     active: AtomicUsize,
+    // Sticky for this Core: a dropped await must not erase a writer panic.
+    failed: AtomicBool,
     changed: Notify,
 }
 pub(super) struct Permit(Arc<Tracker>);
@@ -18,13 +20,13 @@ impl Tracker {
     }
     // Caller first stops/drains admitted producers. Pending permits include
     // queued closures, running closures and closures with a dropped await.
-    pub(super) async fn stopped(&self) {
+    pub(super) async fn stopped(&self) -> bool {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.active.load(Ordering::Acquire) == 0 {
-                return;
+                return !self.failed.load(Ordering::Acquire);
             }
             notified.await;
         }
@@ -32,6 +34,9 @@ impl Tracker {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.failed.store(true, Ordering::Release);
+        }
         if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.0.changed.notify_waiters();
         }

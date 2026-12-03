@@ -220,7 +220,11 @@ impl Core {
         }.map_err(|error| {
             RpcError::new(
                 ErrorKind::StoreFailed,
-                format!("@{name} was removed from Agent Relay, but this computer could not save that. {error}"),
+                if launched_at_gate && registration.gate.is_none() {
+                    format!("This computer could not save cleanup for @{name}; its Gate launch has not been released by this call. {error}")
+                } else {
+                    format!("@{name} was removed from Agent Relay, but this computer could not save that. {error}")
+                },
             )
         })?;
         match commit {

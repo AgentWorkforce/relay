@@ -68,6 +68,10 @@ impl Core {
     // server.rs admits this bridge only for current_uid. This is the existing
     // machine-owner IPC trust boundary, not proof of a human operator PID.
     // Session SEND and its HTTP/MCP routes do not expose these methods.
+    // server::call_from also applies the existing person-control guard to
+    // abandon_pending: known agent-session callers are refused, while a
+    // same-user process outside sessions (or without platform PID) is allowed.
+    // This is not human attestation or a boundary against arbitrary same-user code.
     fn check_sender_recovery_identity(&self, name: &str, expected: &str) -> Result<(), RpcError> {
         let matches = self
             .store

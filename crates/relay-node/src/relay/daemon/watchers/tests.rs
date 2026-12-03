@@ -1,6 +1,7 @@
 //! Actual built-in watcher write ownership; explicit outer-lock composition,
 //! not a claim to exercise the full serve_with command/runtime wrapper.
 use super::*;
+use crate::relay::daemon::lifecycle_probe::within;
 use crate::relay::{
     daemon::{
         watcher_write_probe::{Probe, RetainedHome},
@@ -106,18 +107,24 @@ async fn held_actual_write(kind: &'static str) {
     let root_at_exit = root.clone();
     let codex_at_exit = codex.clone();
     let mut owner = tokio::spawn(async move {
-        watchers.stop().await;
-        let _ = stopped_tx.send(());
-        owned.blocking_write_producers_stopped().await;
-        owned.blocking_writes_stopped().await;
-        let written_before_unlock = completed(&root_at_exit, &codex_at_exit, kind);
+        let top = within(Duration::from_secs(5), watchers.stop()).await;
+        let _ = stopped_tx.send(matches!(top, Ok(true)));
+        let producers = within(
+            Duration::from_secs(5),
+            owned.blocking_write_producers_stopped(),
+        )
+        .await;
+        let writers = within(Duration::from_secs(5), owned.blocking_writes_stopped()).await;
+        let written_before_unlock = completed(&root_at_exit, &codex_at_exit, kind)
+            && matches!(producers, Ok(true))
+            && matches!(writers, Ok(true));
         drop(outer);
         written_before_unlock
     });
     // Joining the TOP supervisors is not enough for a child held mid-poll.
     // The producer/queued-write permit must still fence the real outer lock.
     let top_stopped = tokio::time::timeout(Duration::from_secs(5), stopped_rx).await;
-    let top_joined = matches!(top_stopped, Ok(Ok(())));
+    let top_joined = matches!(top_stopped, Ok(Ok(true)));
     let observed = tokio::time::timeout(Duration::from_millis(50), &mut owner).await;
     let mut finished = match observed {
         Ok(result) => Some(result),
@@ -132,12 +139,14 @@ async fn held_actual_write(kind: &'static str) {
         until(|| cleanup.started() > 0).await;
         // Nested JoinSet cancellation must now have DROPPED the producer
         // future. Only the actual queued/running SQL writer remains held.
-        let producer_gone = tokio::time::timeout(
-            Duration::from_secs(5),
-            core.blocking_write_producers_stopped(),
-        )
-        .await
-        .is_ok();
+        let producer_gone = matches!(
+            within(
+                Duration::from_secs(5),
+                core.blocking_write_producers_stopped()
+            )
+            .await,
+            Ok(true)
+        );
         if finished.is_none() {
             if let Ok(result) = tokio::time::timeout(Duration::from_millis(50), &mut owner).await {
                 finished = Some(result);
@@ -194,22 +203,33 @@ async fn real_watcher_cadences_preserve_files_and_stop_before_later_mutation() {
     let sweep = Probe::new(home.clone(), &root, "attachments-sweep", false);
     let cleanup = Probe::new(home.clone(), &codex, "codex-cleanup", false);
     let watchers = start(&core);
-    until_stage("initial real sweep and queue cleanup", || {
-        sweep.finished() >= 1 && cleanup.finished() >= 1
+    until_stage("actual first callbacks AND next timers armed", || {
+        sweep.finished() >= 1
+            && cleanup.finished() >= 1
+            && sweep.arm().is_some()
+            && cleanup.arm().is_some()
     })
     .await;
     assert!(completed(&root, &codex, "attachments-sweep"));
     assert!(completed(&root, &codex, "codex-cleanup"));
-    // The standalone socket uses only the actual-writer fence. A live
-    // discovery producer lease is not itself an outstanding writer and must
-    // not deadlock that narrower drain while this Core keeps serving.
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), core.blocking_writes_stopped())
+        within(Duration::from_secs(5), core.blocking_writes_stopped())
             .await
-            .is_ok()
+            .expect("active real writer fence")
     );
-    // The five-second maintenance cadence still runs actual SQLite cleanup.
-    let cleanup_before = cleanup.finished();
+    let (queue_armed, queue_next) = cleanup.arm().unwrap();
+    let (sweep_armed, sweep_next) = sweep.arm().unwrap();
+    assert_eq!(
+        queue_next - queue_armed,
+        Duration::from_secs(5),
+        "actual queue timer uses independent expected5s period"
+    );
+    assert_eq!(
+        sweep_next - sweep_armed,
+        Duration::from_secs(3600),
+        "actual sweep timer uses independent expected1h period"
+    );
+    let cleanup_before = cleanup.started();
     {
         let db = rusqlite::Connection::open(codex.join("queue_1.sqlite")).unwrap();
         insert(
@@ -219,25 +239,55 @@ async fn real_watcher_cadences_preserve_files_and_stop_before_later_mutation() {
             1,
         );
     }
-    // A probe can finish before its supervisor resumes and arms its next
-    // timer. Let paused-clock auto-advance process ready work/ticks in order;
-    // a direct jump followed by a busy yield loop can freeze before that tick.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    until_stage("next five-second real queue cleanup", || {
-        cleanup.finished() > cleanup_before && !ids(&codex).iter().any(|id| id == "next-old-relay")
+    tokio::time::advance(queue_next - tokio::time::Instant::now() - Duration::from_millis(1)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        cleanup.started(),
+        cleanup_before,
+        "no actual queue cleanup before its expected tick"
+    );
+    assert!(ids(&codex).iter().any(|id| id == "next-old-relay"));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    until_stage("at-tick real queue mutation and rearm", || {
+        cleanup.finished() > cleanup_before
+            && !ids(&codex).iter().any(|id| id == "next-old-relay")
+            && cleanup.arms() >= 2
     })
     .await;
-    // The next hourly sweep still removes only empty/expired attachment dirs.
+    let sweep_before = sweep.started();
     std::fs::create_dir_all(root.join("next-empty")).unwrap();
-    tokio::time::sleep(Duration::from_secs(3600)).await;
-    until_stage("next hourly real attachment sweep", || {
-        sweep.finished() >= 2 && !root.join("next-empty").exists()
+    tokio::time::advance(sweep_next - tokio::time::Instant::now() - Duration::from_millis(1)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        sweep.started(),
+        sweep_before,
+        "no actual attachment sweep before expected tick"
+    );
+    assert!(root.join("next-empty").is_dir());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    until_stage("at-tick real sweep mutation and rearm", || {
+        sweep.finished() > sweep_before && !root.join("next-empty").exists() && sweep.arms() >= 2
     })
     .await;
     core.request_shutdown();
-    watchers.stop().await;
-    core.blocking_write_producers_stopped().await;
-    core.blocking_writes_stopped().await;
+    assert!(within(Duration::from_secs(5), watchers.stop())
+        .await
+        .expect("top watcher stop real-wall deadline"));
+    assert!(within(
+        Duration::from_secs(5),
+        core.blocking_write_producers_stopped()
+    )
+    .await
+    .expect("nested producer fence real-wall deadline"));
+    assert!(
+        within(Duration::from_secs(5), core.blocking_writes_stopped())
+            .await
+            .expect("actual writer fence real-wall deadline")
+    );
     let counts = (sweep.started(), cleanup.started());
     std::fs::create_dir_all(root.join("after-stop-empty")).unwrap();
     {
@@ -253,11 +303,7 @@ async fn real_watcher_cadences_preserve_files_and_stop_before_later_mutation() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(
-        (sweep.started(), cleanup.started()),
-        counts,
-        "no actual write may be scheduled after stop"
-    );
+    assert_eq!((sweep.started(), cleanup.started()), counts);
     assert!(root.join("after-stop-empty").is_dir());
     assert!(ids(&codex).iter().any(|id| id == "after-stop-relay"));
     assert_eq!(
@@ -265,6 +311,92 @@ async fn real_watcher_cadences_preserve_files_and_stop_before_later_mutation() {
         b"kept-real-file"
     );
     home.finish();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_actual_sweep_rearms_one_hour_after_completion_without_catchup() {
+    let home = RetainedHome::new();
+    let core = core(home.path());
+    let (root, _codex) = fixture(home.path(), &core);
+    let sweep = Probe::new(home.clone(), &root, "attachments-sweep", true);
+    let watchers = start(&core);
+    until_stage("actual held initial sweep", || sweep.started() == 1).await;
+    tokio::time::advance(Duration::from_secs(7200)).await;
+    assert!(root.join("empty").is_dir());
+    sweep.release();
+    until_stage(
+        "slow callback complete and actual next deadline armed",
+        || sweep.finished() == 1 && sweep.arm().is_some(),
+    )
+    .await;
+    let (armed, next) = sweep.arm().unwrap();
+    assert_eq!(next - armed, Duration::from_secs(3600));
+    assert_eq!(armed, tokio::time::Instant::now());
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        sweep.started(),
+        1,
+        "no immediate overdue sweep after the slow completion"
+    );
+    std::fs::create_dir_all(root.join("next-empty")).unwrap();
+    tokio::time::advance(next - tokio::time::Instant::now() - Duration::from_millis(1)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(sweep.started(), 1);
+    assert!(root.join("next-empty").is_dir());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    until_stage(
+        "second sweep at one full hour after actual completion",
+        || sweep.finished() == 2 && !root.join("next-empty").exists(),
+    )
+    .await;
+    core.request_shutdown();
+    assert!(within(Duration::from_secs(5), watchers.stop())
+        .await
+        .unwrap());
+    assert!(within(
+        Duration::from_secs(5),
+        core.blocking_write_producers_stopped()
+    )
+    .await
+    .unwrap());
+    assert!(
+        within(Duration::from_secs(5), core.blocking_writes_stopped())
+            .await
+            .unwrap()
+    );
+    home.finish();
+}
+
+#[tokio::test]
+async fn watcher_stop_accepts_normal_cancel_but_retains_prior_panic() {
+    for failed in [false, true] {
+        let first = tokio::spawn(async move {
+            if failed {
+                panic!("test-only actual watcher panic");
+            }
+            std::future::pending::<()>().await;
+        });
+        if failed {
+            within(Duration::from_secs(5), async {
+                while !first.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let watchers = Watchers(vec![first, tokio::spawn(std::future::pending::<()>())]);
+        assert_eq!(
+            within(Duration::from_secs(5), watchers.stop())
+                .await
+                .unwrap(),
+            !failed
+        );
+    }
 }
 
 struct NoDirect;
@@ -318,9 +450,20 @@ async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_sta
     let core_kept_serving = !core.stopping();
     let listener_freed = !crate::relay::transport::is_served(&socket_path) && !pointer.exists();
     core.request_shutdown();
-    watchers.stop().await;
-    core.blocking_write_producers_stopped().await;
-    core.blocking_writes_stopped().await;
+    assert!(within(Duration::from_secs(5), watchers.stop())
+        .await
+        .expect("top watcher stop real-wall deadline"));
+    assert!(within(
+        Duration::from_secs(5),
+        core.blocking_write_producers_stopped()
+    )
+    .await
+    .expect("nested producer fence real-wall deadline"));
+    assert!(
+        within(Duration::from_secs(5), core.blocking_writes_stopped())
+            .await
+            .expect("actual writer fence real-wall deadline")
+    );
     assert!(
         socket_done && core_kept_serving && listener_freed,
         "socket drain must exclude live daemon-maintenance leases"

@@ -444,7 +444,7 @@ impl Core {
                 self.hub.activity(
                     Level::Warning,
                     format!(
-                        "@{}'s final answer was not sent: @{} is no longer the agent that asked for it.",
+                        "@{} cannot send its final answer to the current holder of @{}: that name no longer belongs to the agent that asked for it. Earlier delivery may remain uncertain.",
                         registration.name, name.value
                     ),
                 );

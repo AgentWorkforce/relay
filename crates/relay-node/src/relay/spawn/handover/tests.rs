@@ -143,29 +143,7 @@ impl Observe for Turns {
 }
 
 fn core(home: &std::path::Path, spawner: Arc<FakeClaude>) -> (Arc<Core>, Arc<Turns>) {
-    let config = crate::relay::daemon::Config {
-        paths: crate::relay::paths::CorePaths::for_socket(home.join("core.sock")).unwrap(),
-        home: home.into(),
-        app_data_dir: home.join("app-data"),
-        env: [(
-            "RELAYCAST_URL".to_string(),
-            "http://localhost:9".to_string(),
-        )]
-        .into(),
-        version: "0.0.0-test".into(),
-        host_name: "Test Desk.local".into(),
-        rediscover_every: Duration::from_secs(3600),
-        push_timing: crate::relay::push::PushTiming::default(),
-        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
-    };
-    let plugins = crate::relay::daemon::Plugins {
-        spawner,
-        ..crate::relay::daemon::Plugins::default()
-    };
-    let (core, _signals) = Core::with_plugins(config, plugins);
-    LEDGERS.lock().unwrap().remove(&core.config.app_data_dir);
-    let turns = Arc::new(Turns::default());
-    core.ledger().set_observer(turns.clone());
+    let (core, turns, _signals) = native_core_with_signals(home, spawner);
     (core, turns)
 }
 

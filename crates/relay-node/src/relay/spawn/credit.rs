@@ -89,7 +89,7 @@ impl Core {
                 .filter(|r| r.agent_id == agent_id && r.spawn.is_some() && r.gate.is_none())
                 .cloned()
         });
-        let Some(registration) = registration else {
+        let Some(mut registration) = registration else {
             return Credit::Left;
         };
         if self.store.read(|s| s.agent_owners.contains_key(agent_id)) {
@@ -113,8 +113,12 @@ impl Core {
         // A saved key rejected since a rotation is replaced, as for writes.
         if let Some(Err(error)) = &lookup {
             match self.prove_rejected_key(&registration, &key, error).await {
-                KeyProof::Current { key: current, .. } => {
+                KeyProof::Current {
+                    key: current,
+                    control_url,
+                } => {
                     key = current;
+                    registration.control_url = control_url;
                     lookup = self.read_record(&registration, &key).await;
                 }
                 KeyProof::Unreachable => return Credit::Left,

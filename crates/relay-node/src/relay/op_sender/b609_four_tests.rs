@@ -5,6 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
 async fn b609_ended_launch_adopts_other_handle_owed_work_and_keeps_unreadable_store_closed() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "b609_ended_launch_adopts_other_handle_owed_work_and_keeps_unreadable_store_closed"
+    )) {
+        return;
+    }
     use crate::relay::store::{
         AutomaticReplyAttempt, Destination, GateEnrolment, LaunchGate, Reply, SpawnOrigin,
     };
@@ -193,6 +200,13 @@ async fn b609_ended_launch_adopts_other_handle_owed_work_and_keeps_unreadable_st
 
 #[tokio::test]
 async fn b609_unchanged_bearer_pending_key_loss_is_outcome_only_and_restoration_is_a_new_attempt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "b609_unchanged_bearer_pending_key_loss_is_outcome_only_and_restoration_is_a_new_attempt"
+    )) {
+        return;
+    }
     use super::super::KeyStore;
     for (damage, outcome) in [
         ("missing", "accepted"),
@@ -376,6 +390,13 @@ fn b609_key_sync(dir: &std::path::Path) -> std::io::Result<()> {
 
 #[tokio::test]
 async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_denied_snapshot() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_denied_snapshot"
+    )) {
+        return;
+    }
     use super::super::{
         http::Client,
         journal::{Outbox, Prepared},
@@ -686,6 +707,13 @@ impl Drop for B609ClaimFaultCleanup {
 
 #[tokio::test]
 async fn b609_same_socket_call_cannot_restore_denied_approval_through_outcome_401() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "b609_same_socket_call_cannot_restore_denied_approval_through_outcome_401"
+    )) {
+        return;
+    }
     use super::super::{journal::Outbox, SenderStates};
     use crate::relay::delivery::claim_save_failures;
     let (h, model, private, seen, agent, _fake) = gate_over_https_with_reply_driver(true).await;

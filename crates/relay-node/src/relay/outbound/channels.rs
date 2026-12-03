@@ -274,12 +274,19 @@ impl Outbound {
             Some(dir) => {
                 use crate::relay::op_sender::hook;
                 let (agent, request_key) = (registration.agent_id.clone(), key.clone());
-                let admission = tokio::task::spawn_blocking(move || {
-                    hook::admit(&dir, &agent, request_key.as_deref())
-                })
-                .await
-                .map_err(|_| OutboundError::new(500, "send_failed", "The channel reply stopped."))?
-                .map_err(|error| super::op_send_error(error, key.is_some()))?;
+                let admission = self
+                    .core
+                    .spawn_blocking_write(move || {
+                        #[cfg(test)]
+                        let _completed =
+                            crate::relay::daemon::lifecycle_probe::channel_admission(&dir);
+                        hook::admit(&dir, &agent, request_key.as_deref())
+                    })
+                    .await
+                    .map_err(|_| {
+                        OutboundError::new(500, "send_failed", "The channel reply stopped.")
+                    })?
+                    .map_err(|error| super::op_send_error(error, key.is_some()))?;
                 if admission.mode == hook::Mode::Protected {
                     return Err(OutboundError::new(
                         409,

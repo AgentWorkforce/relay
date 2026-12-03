@@ -643,12 +643,12 @@ impl Core {
 
     /// Called only after top maintenance supervisors are stopped/joined.
     /// Then no nested producer can enqueue a writer after the writer fence.
-    pub(crate) async fn blocking_write_producers_stopped(&self) {
-        self.blocking_write_producers.stopped().await;
+    pub(crate) async fn blocking_write_producers_stopped(&self) -> bool {
+        self.blocking_write_producers.stopped().await
     }
 
-    pub(crate) async fn blocking_writes_stopped(&self) {
-        self.blocking_writes.stopped().await;
+    pub(crate) async fn blocking_writes_stopped(&self) -> bool {
+        self.blocking_writes.stopped().await
     }
 
     /// Stops every push channel and tells clients the daemon is going.
@@ -979,15 +979,22 @@ async fn run_owned_with_replies(
     stop_signals: Option<StopSignals>,
     background_replies: bool,
 ) -> Result<()> {
+    // Own signal observation before startup effects. Poll a buffered OS signal
+    // immediately; later select it alongside sync without cancelling sync work.
+    let mut startup_signal = Box::pin(stop_on_signals(core.clone(), stop_signals));
+    let _ = futures_util::FutureExt::now_or_never(startup_signal.as_mut());
     // A watcher may request shutdown before the runner is first polled.
     // Do not start discovery, registration, networking or background tasks
     // once that request is already retained.
     if core.stopping() {
         // A public in-process caller may already have used this Core before
         // starting its runner. Do not release its owned writes on early stop.
+        let pumps_settled = core.deliveries_stopped().await;
+        let writers_settled = core.blocking_writes_stopped().await;
         core.stop().await;
-        core.deliveries_stopped().await;
-        core.blocking_writes_stopped().await;
+        if !pumps_settled || !writers_settled {
+            anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
+        }
         return Ok(());
     }
     let waker = core.clone();
@@ -996,7 +1003,26 @@ async fn run_owned_with_replies(
             .pump_push_signals(signals, move |agent, frame| waker.wake(agent, frame)),
     );
     let mut refresher = Some(tokio::spawn(refresh::run(core.clone())));
-    core.sync_agents().await;
+    {
+        let sync = async {
+            if !core.stopping() {
+                #[cfg(test)]
+                lifecycle_probe::sync_started(&core.store.path());
+                core.sync_agents().await;
+            }
+        };
+        tokio::pin!(sync);
+        tokio::select! {
+            biased;
+            _ = startup_signal.as_mut() => { sync.await; }
+            _ = &mut sync => {}
+        }
+    }
+    // Account for a signal queued during sync's final Ready poll too.
+    // A completed signal future already set stopping=true; never repoll it.
+    if !core.stopping() {
+        let _ = futures_util::FutureExt::now_or_never(startup_signal.as_mut());
+    }
     // sync_agents may have awaited an in-flight reconciliation while a
     // retained stop arrived. Only the pump and refresher exist at this point;
     // own their settlement instead of starting later services after the stop.
@@ -1021,7 +1047,9 @@ async fn run_owned_with_replies(
                 "Stopped before background work settled; state must not be reused yet.",
             );
         }
-        if !settled {
+        if settlement.is_err() {
+            #[cfg(test)]
+            lifecycle_probe::retained_drain(&core.store.path());
             // Startup's push pump may already have started an injection. Keep
             // its async save/ack owner AND every blocking pass alive to finish.
             let _ = settle_background(
@@ -1032,18 +1060,18 @@ async fn run_owned_with_replies(
             )
             .await;
         }
-        core.blocking_writes_stopped().await;
+        let writers_settled = core.blocking_writes_stopped().await;
         pump.abort();
         let _ = pump.await;
         core.stop().await;
-        if !settled {
+        if !settled || !writers_settled {
             anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
         }
         return Ok(());
     }
     let mut delivery = Some(tokio::spawn(core.clone().delivery_loop()));
     let mut replies = background_replies.then(|| tokio::spawn(core.clone().reply_loop()));
-    let signal_watch = tokio::spawn(stop_on_signals(core.clone(), stop_signals));
+    let signal_watch = tokio::spawn(startup_signal);
     let account = core
         .plugins
         .account
@@ -1071,8 +1099,10 @@ async fn run_owned_with_replies(
     } else {
         true
     };
-    watchers.stop().await;
-    core.blocking_write_producers_stopped().await;
+    #[cfg(test)]
+    lifecycle_probe::outbound_settled(&core.store.path(), outbound_settled);
+    let watchers_settled = watchers.stop().await;
+    let producers_settled = core.blocking_write_producers_stopped().await;
     if let Some(account) = account {
         account.abort();
     }
@@ -1097,7 +1127,9 @@ async fn run_owned_with_replies(
             "Stopped before background work settled; state must not be reused yet.",
         );
     }
-    if !fully_settled {
+    if settlement.is_err() {
+        #[cfg(test)]
+        lifecycle_probe::retained_drain(&core.store.path());
         // The missed grace remains an error, but is not cancellation proof.
         // Retain the real supervisor/reply futures and delivery lines so a
         // blocking effect still gets its async save/ack bookkeeping. This may
@@ -1130,17 +1162,23 @@ async fn run_owned_with_replies(
             server.await
         }
     };
-    let server_stopped = server_result.is_ok();
+    let server_stopped = matches!(server_result, Ok(true));
     // Admitted calls can time out while their tracked blocking closure is
     // still writing. No admitted producer remains after both server drains.
-    core.blocking_writes_stopped().await;
+    let writers_settled = core.blocking_writes_stopped().await;
     core.stop_runtime().await;
     members.abort();
     let _ = members.await;
     pump.abort();
     let _ = pump.await;
     drop(socket);
-    if !fully_settled || !outbound_settled || !server_stopped {
+    if !fully_settled
+        || !outbound_settled
+        || !server_stopped
+        || !watchers_settled
+        || !producers_settled
+        || !writers_settled
+    {
         anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
     }
     Ok(())
@@ -1148,6 +1186,10 @@ async fn run_owned_with_replies(
 
 #[cfg(test)]
 pub(crate) mod exit_probe;
+#[cfg(test)]
+pub(crate) mod lifecycle_probe;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 pub(crate) mod settlement_probe;
 #[cfg(test)]
@@ -1162,7 +1204,7 @@ async fn background_settlement(
     refresher: &mut Option<
         tokio::task::JoinHandle<std::result::Result<(), tokio::task::JoinError>>,
     >,
-    pumps: impl std::future::Future<Output = ()>,
+    pumps: impl std::future::Future<Output = bool>,
 ) -> std::result::Result<bool, tokio::time::error::Elapsed> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let settlement = tokio::time::timeout_at(
@@ -1185,14 +1227,14 @@ async fn settle_background(
     refresher: &mut Option<
         tokio::task::JoinHandle<std::result::Result<(), tokio::task::JoinError>>,
     >,
-    pumps: impl std::future::Future<Output = ()>,
+    pumps: impl std::future::Future<Output = bool>,
 ) -> bool {
     let mut joined = true;
     if let Some(task) = delivery.as_mut() {
         joined &= task.await.is_ok();
         *delivery = None;
     }
-    pumps.await;
+    joined &= pumps.await;
     if let Some(handle) = replies.as_mut() {
         joined &= handle.await.is_ok();
         *replies = None;
@@ -1295,7 +1337,10 @@ impl StopSignals {
 }
 
 async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals>) {
-    let Some(mut signals) = signals else { return };
+    let Some(mut signals) = signals else {
+        std::future::pending::<()>().await;
+        return;
+    };
     signals.recv().await;
     core.request_shutdown();
 }
@@ -2017,6 +2062,7 @@ mod background_grace_tests {
             let settling =
                 settle_background(&mut delivery, &mut replies, &mut refresher, async move {
                     drain_witness.store(true, Ordering::SeqCst);
+                    true
                 });
             tokio::pin!(settling);
             let early = tokio::time::timeout(Duration::from_millis(50), &mut settling).await;
@@ -2056,7 +2102,7 @@ mod background_grace_tests {
         let mut replies = Some(tokio::spawn(async {}));
         let mut refresher = Some(tokio::spawn(async { Ok(()) }));
         assert!(
-            settle_background(&mut delivery, &mut replies, &mut refresher, async {}).await,
+            settle_background(&mut delivery, &mut replies, &mut refresher, async { true }).await,
             "healthy completed workers retain success"
         );
     }

@@ -16,6 +16,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 
 /// A TLS identity: the CA a client must trust, the server's chain and key.
 pub struct Identity {
@@ -57,11 +58,108 @@ impl Seen {
 
 /// A bounded local fixture request, not the production message-size policy.
 const MAX_REQUEST_BODY: usize = 256 * 1024;
+const MAX_REQUEST_HEADERS: usize = 16 * 1024;
+
+// A single accepted connection has one wall-clock budget, including TLS and
+// dribbling headers/body. Short kernel waits let guard drop interrupt it.
+struct FixtureIo {
+    tcp: std::net::TcpStream,
+    stop: Arc<AtomicBool>,
+    deadline: Instant,
+    error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+}
+impl FixtureIo {
+    fn check(&self) -> std::io::Result<()> {
+        let kind = if self.stop.load(Ordering::SeqCst) {
+            Some(std::io::ErrorKind::ConnectionAborted)
+        } else if Instant::now() >= self.deadline {
+            Some(std::io::ErrorKind::TimedOut)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            *self.error.lock().unwrap() = Some(kind);
+            return Err(kind.into());
+        }
+        Ok(())
+    }
+}
+impl std::io::Read for FixtureIo {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            self.check()?;
+            match self.tcp.read(bytes) {
+                Ok(n) => {
+                    self.check()?;
+                    return Ok(n);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+impl std::io::Write for FixtureIo {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        loop {
+            self.check()?;
+            match self.tcp.write(bytes) {
+                Ok(n) => {
+                    self.check()?;
+                    return Ok(n);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.check()
+    }
+}
+
+fn field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
 
 /// Returns only a complete HTTP request; a closed TLS probe is not one.
 fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
+    read_request_observed(reader, None)
+}
+fn read_request_observed(
+    reader: &mut impl std::io::BufRead,
+    progress: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<Seen> {
+    let mut remaining = MAX_REQUEST_HEADERS;
+    let mut read_header = |line: &mut String, reader: &mut dyn std::io::BufRead| -> Option<()> {
+        line.clear();
+        let n = reader.take(remaining as u64).read_line(line).ok()?;
+        remaining -= n;
+        if let Some(progress) = progress {
+            progress.fetch_add(n, Ordering::SeqCst);
+        }
+        if n == 0 || !line.ends_with('\n') {
+            return None;
+        }
+        Some(())
+    };
     let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 || !line.ends_with('\n') {
+    if read_header(&mut line, reader).is_none() {
         return None;
     }
     let mut fields = line.split_whitespace();
@@ -78,14 +176,25 @@ fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
     let mut headers = Vec::new();
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header).ok()? == 0 || !header.ends_with('\n') {
+        if read_header(&mut header, reader).is_none() {
             return None;
         }
         if matches!(header.as_str(), "\r\n" | "\n") {
             break;
         }
-        let (name, value) = header.trim_end().split_once(':')?;
-        headers.push((name.trim().to_string(), value.trim().to_string()));
+        let header = header
+            .strip_suffix('\n')?
+            .strip_suffix('\r')
+            .unwrap_or_else(|| header.strip_suffix('\n').unwrap());
+        let (name, value) = header.split_once(':')?;
+        // No whitespace before colon, empty name, folding, or control bytes.
+        if !field_name(name) || value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return None;
+        }
+        headers.push((
+            name.to_string(),
+            value.trim_matches([' ', '\t']).to_string(),
+        ));
     }
     // This fixture implements fixed-length HTTP only. Never log a chunked
     // request as a complete bodyless mutation (including TE + CL).
@@ -132,6 +241,8 @@ pub struct Fake {
     pub url: String,
     pub seen: Arc<Mutex<Vec<Seen>>>,
     stop: Arc<AtomicBool>,
+    request_progress: Arc<std::sync::atomic::AtomicUsize>,
+    io_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     _trust: Option<test_tls::Registration>,
 }
@@ -156,13 +267,19 @@ pub fn start(responder: Responder) -> Fake {
 /// Starts a fake serving `identity`; clients for its origin trust `trusted`
 /// (none: no test trust at all).
 pub fn start_with(identity: &Identity, trusted: Option<&[u8]>, responder: Responder) -> Fake {
-    start_configured(identity, trusted, responder, None)
+    start_configured(identity, trusted, responder, None, Duration::from_secs(5))
 }
 
 /// A fixture-local retry hint, for exercising real renewal spacing.
 /// Existing fakes retain their original response headers.
 pub fn start_with_retry_after(responder: Responder, seconds: u64) -> Fake {
-    start_configured(&A, Some(A.ca), responder, Some(seconds))
+    start_configured(
+        &A,
+        Some(A.ca),
+        responder,
+        Some(seconds),
+        Duration::from_secs(5),
+    )
 }
 
 fn start_configured(
@@ -170,6 +287,7 @@ fn start_configured(
     trusted: Option<&[u8]>,
     responder: Responder,
     retry_after: Option<u64>,
+    request_budget: Duration,
 ) -> Fake {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -191,25 +309,46 @@ fn start_configured(
     let trust = trusted.map(|ca| test_tls::trust(&url, ca));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let (log, stopping) = (seen.clone(), stop.clone());
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let io_error = Arc::new(Mutex::new(None));
+    let (log, stopping, request_progress, error) = (
+        seen.clone(),
+        stop.clone(),
+        progress.clone(),
+        io_error.clone(),
+    );
     let thread = std::thread::spawn(move || {
         for stream in listener.incoming() {
             if stopping.load(Ordering::SeqCst) {
                 return;
             }
             let Ok(tcp) = stream else { continue };
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            tcp.set_read_timeout(Some(Duration::from_millis(25)))
+                .unwrap();
+            tcp.set_write_timeout(Some(Duration::from_millis(25)))
+                .unwrap();
+            let io = FixtureIo {
+                tcp,
+                stop: stopping.clone(),
+                deadline: Instant::now() + request_budget,
+                error: error.clone(),
+            };
             let Ok(conn) = rustls::ServerConnection::new(config.clone()) else {
                 continue;
             };
-            let mut reader = BufReader::new(rustls::StreamOwned::new(conn, tcp));
-            let Some(request) = read_request(&mut reader) else {
+            let mut reader = BufReader::new(rustls::StreamOwned::new(conn, io));
+            let Some(request) = read_request_observed(&mut reader, Some(&request_progress)) else {
                 continue;
             };
+            if reader.get_ref().sock.check().is_err() {
+                continue;
+            }
             log.lock().unwrap().push(request.clone());
             let tls = reader.get_mut();
             if let Some((status, json)) = responder(&request) {
+                // A complete request may deliberately hold its response while a
+                // test observes admission. Only actual response I/O is bounded.
+                tls.sock.deadline = Instant::now() + Duration::from_secs(5);
                 let retry = if status == 503 {
                     retry_after
                         .map(|s| format!("Retry-After: {s}\r\n"))
@@ -232,6 +371,8 @@ fn start_configured(
         url,
         seen,
         stop,
+        request_progress: progress,
+        io_error,
         thread: Some(thread),
         _trust: trust,
     }
@@ -739,6 +880,10 @@ mod contract_tests {
             b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
             b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: invalid\r\n\r\n{}",
             b"POST /v1/dm HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length :2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\n: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nBad Header: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nBad\tHeader: 2\r\n\r\n{}",
         ] {
             assert!(read_request(&mut std::io::Cursor::new(bytes)).is_none());
         }
@@ -793,6 +938,152 @@ mod contract_tests {
                 "valid after oversized input"
             );
         }
+    }
+
+    fn tls_client(url: &str) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(A.ca.to_vec())).unwrap();
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(cfg), "127.0.0.1".try_into().unwrap()).unwrap();
+        let tcp = std::net::TcpStream::connect(url.trim_start_matches("https://")).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        stream.conn.complete_io(&mut stream.sock).unwrap();
+        stream
+    }
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while !condition() {
+            assert!(Instant::now() < end, "fixture witness not observed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    #[test]
+    fn fixture_header_budget_and_field_names_preserve_complete_requests() {
+        let long = format!(
+            "GET / HTTP/1.1\r\nX-Long: {}\r\n\r\n",
+            "x".repeat(MAX_REQUEST_HEADERS)
+        );
+        let mut reader = std::io::Cursor::new(long.as_bytes());
+        assert!(read_request(&mut reader).is_none());
+        assert_eq!(reader.position(), MAX_REQUEST_HEADERS as u64);
+        for raw in [
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length:2\r\n\r\n{}".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\ncOnTeNt-LeNgTh:\t2 \t\r\n\r\n{}".as_slice(),
+        ] {
+            assert_eq!(
+                read_request(&mut std::io::Cursor::new(raw)).unwrap().body,
+                b"{}"
+            );
+        }
+        let fake = start(Box::new(|_| ok(serde_json::json!({"complete":true}))));
+        for raw in [
+            b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length:2\r\n\r\n{}".as_slice(),
+        ] {
+            let mut client = tls_client(&fake.url);
+            client.write_all(raw).unwrap();
+            client.flush().unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.contains("\"complete\":true"));
+        }
+        assert_eq!(fake.seen.lock().unwrap().len(), 2);
+        assert_eq!(fake.seen.lock().unwrap()[1].body, b"{}");
+    }
+    #[test]
+    fn complete_fixture_response_may_be_held_beyond_its_request_budget() {
+        let fake = start_configured(
+            &A,
+            Some(A.ca),
+            Box::new(|_| {
+                std::thread::sleep(Duration::from_millis(550));
+                ok(serde_json::json!({"released":true}))
+            }),
+            None,
+            Duration::from_millis(400),
+        );
+        let mut client = tls_client(&fake.url);
+        client
+            .write_all(b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        client.flush().unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(response.contains("\"released\":true"));
+        assert_eq!(fake.seen.lock().unwrap().len(), 1);
+        assert_eq!(*fake.io_error.lock().unwrap(), None);
+    }
+    #[test]
+    fn fixture_teardown_interrupts_partial_headers_and_bodies_without_timeout() {
+        for raw in [
+            b"GET /v1/agent HTTP/1.1\r\nX-Held: ".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nContent-Length:9\r\n\r\nx".as_slice(),
+        ] {
+            let fake = start(Box::new(|_| panic!("incomplete request reached responder")));
+            let mut client = tls_client(&fake.url);
+            client.write_all(raw).unwrap();
+            client.flush().unwrap();
+            wait_until(|| fake.request_progress.load(Ordering::SeqCst) > 0);
+            let seen = fake.seen.clone();
+            let error = fake.io_error.clone();
+            assert_eq!(*error.lock().unwrap(), None);
+            let start = Instant::now();
+            drop(fake);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "guard waited for five-second request deadline"
+            );
+            assert_eq!(
+                *error.lock().unwrap(),
+                Some(std::io::ErrorKind::ConnectionAborted)
+            );
+            assert!(seen.lock().unwrap().is_empty());
+            drop(client);
+        }
+    }
+    #[test]
+    fn fixture_total_request_deadline_expires_while_header_bytes_keep_arriving() {
+        // A byte arrives every20ms, below the25ms kernel wait, but cannot renew
+        // the accepted connection's absolute budget.
+        let fake = start_configured(
+            &A,
+            Some(A.ca),
+            Box::new(|_| panic!("partial request admitted")),
+            None,
+            Duration::from_millis(400),
+        );
+        let mut client = tls_client(&fake.url);
+        client.write_all(b"GET / HTTP/1.1\r\nX-Dribble: ").unwrap();
+        client.flush().unwrap();
+        wait_until(|| fake.request_progress.load(Ordering::SeqCst) > 0);
+        let started = Instant::now();
+        let mut writes = 0;
+        while fake.io_error.lock().unwrap().is_none() && started.elapsed() < Duration::from_secs(2)
+        {
+            if client.write_all(b"x").and_then(|_| client.flush()).is_err() {
+                break;
+            }
+            writes += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_until(|| fake.io_error.lock().unwrap().is_some());
+        assert!(writes >= 2, "no dribbling bytes exercised");
+        assert_eq!(
+            *fake.io_error.lock().unwrap(),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(fake.seen.lock().unwrap().is_empty());
     }
 
     fn signed_gate_request(

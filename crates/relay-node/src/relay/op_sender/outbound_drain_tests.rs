@@ -268,6 +268,13 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
 
 #[tokio::test]
 async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writer_finishes() {
+    actual_orphaned_writer(false).await;
+}
+#[tokio::test]
+async fn actual_post_accept_writer_panic_after_http_timeout_fails_socket_and_daemon_settlement() {
+    actual_orphaned_writer(true).await;
+}
+async fn actual_orphaned_writer(panic_after_accept: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use support::op_sender_tls::SendHold;
     let (mut h, model, private, seen, _actor, _fake) =
@@ -288,7 +295,13 @@ async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writ
     let hold = Arc::new(SendHold::default());
     let release = hold.release_on_drop();
     model.state.lock().unwrap().send_hold = Some(hold.clone());
-    let key = "timed-out-protected-writer";
+    let key = if panic_after_accept {
+        "panicked-post-accept-writer"
+    } else {
+        "timed-out-protected-writer"
+    };
+    let lifecycle = crate::relay::daemon::lifecycle_probe::SyncProbe::new(&h.core.store.path());
+    let mut accepted_panic = None;
     assert!(requests(&seen, "/v1/dm", Some(key)).is_empty());
     let outer = crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).unwrap();
     let daemon = h.task.take().unwrap();
@@ -306,9 +319,19 @@ async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writ
                 .filter_map(|entry| std::fs::read(entry.path()).ok())
                 .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .any(|entry| {
-                    entry["intent"]["request_key"] == key && entry["status"] == "accepted"
+                    entry["intent"]["request_key"] == key
+                        && if panic_after_accept {
+                            entry["status"] == "pending"
+                                && entry["may_have_sent"] == true
+                                && entry["dispatch_revision"] == 1
+                        } else {
+                            entry["status"] == "accepted"
+                        }
                 });
-            exit_witness.store(success && accepted && durable, Ordering::SeqCst);
+            exit_witness.store(
+                success == !panic_after_accept && accepted && durable,
+                Ordering::SeqCst,
+            );
         },
     );
     let mut owner = tokio::spawn(async move {
@@ -362,6 +385,13 @@ async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writ
                 .await
                 .unwrap()
         };
+        if entered && panic_after_accept {
+            // Only Accepted-status save may trip this exact dir/key seam.
+            // Initial Pending/revision writes already occurred before POST.
+            accepted_panic = Some(super::super::journal::test_save_failure::arm_panic(
+                &private, key,
+            ));
+        }
         if entered {
             // The actual /send Trace deadline is45s. Its ureq TLS worker uses
             // wall-clock I/O; virtual time does not release the real backend.
@@ -413,13 +443,42 @@ async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writ
         "actual /send deadline answered while its blocking POST remained held"
     );
     assert_eq!(answer["ok"], false);
-    assert!(
-        matches!(exit, Ok(Ok(Ok(Ok(()))))),
-        "real daemon drains its orphaned-await writer: {exit:?}"
+    if panic_after_accept {
+        assert!(
+            matches!(exit, Ok(Ok(Ok(Err(_))))),
+            "actual post-accept writer panic must fail daemon settlement: {exit:?}"
+        );
+        assert_eq!(
+            accepted_panic.as_ref().unwrap().hits(),
+            1,
+            "actual accepted-status writer hit the panic seam"
+        );
+    } else {
+        assert!(
+            matches!(exit, Ok(Ok(Ok(Ok(()))))),
+            "real daemon drains its orphaned-await writer: {exit:?}"
+        );
+    }
+    assert_eq!(
+        lifecycle.outbound(),
+        Some(!panic_after_accept),
+        "actual RelaySocket::stop health reaches daemon"
     );
+    for _ in 0..2 {
+        assert_eq!(
+            crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(5),
+                h.core.blocking_writes_stopped()
+            )
+            .await
+            .unwrap(),
+            !panic_after_accept,
+            "zero-count failure remains sticky after dropped await"
+        );
+    }
     assert!(
         exit_wrote.load(Ordering::SeqCst),
-        "accepted journal persisted before explicit outer lock release"
+        "real exit retained the truthful accepted/Pending journal before explicit outer lock release"
     );
     let dm_posts_after = seen
         .lock()
@@ -442,5 +501,145 @@ async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writ
     );
     assert!(crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_ok());
     drop(h);
+    drop(retained.0.take().unwrap());
+}
+
+#[tokio::test]
+async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_callback_finishes() {
+    use crate::relay::daemon::lifecycle_probe::{within, ChannelAdmissionHold};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let actor = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    let parent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to":"alice","text":"channel admission parent"}),
+        )
+        .await
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let route = crate::relay::outbound::channels::thread_route("swarm", &parent);
+    h.core
+        .store
+        .update(move |s| {
+            s.reply_routes
+                .get_or_insert_with(Vec::new)
+                .push(crate::relay::store::ReplyRoute {
+                    agent_id: actor,
+                    message_id: route,
+                    ..Default::default()
+                })
+        })
+        .unwrap();
+    let mut retained = RetainOutboundHome(Some(std::mem::replace(
+        &mut h._temp,
+        tempfile::tempdir().unwrap(),
+    )));
+    let _stop = RequestShutdownOnDrop(h.core.clone());
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    let hold = ChannelAdmissionHold::new(&private);
+    let key = "actual-held-channel-admission";
+    let reply_path = format!("/v1/messages/{parent}/replies");
+    let before = h.fake.calls("POST", &reply_path).len();
+    let outer = crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).unwrap();
+    let daemon = h.task.take().unwrap();
+    let mut owner = tokio::spawn(async move {
+        let answer = daemon.await;
+        drop(outer);
+        answer
+    });
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent = done.clone();
+    let sending = async {
+        h.sessions.call_from(
+            std::process::id() as i32,
+            session(
+                SessionKind::Codex,
+                CODEX,
+                "/Users/me/Projects/Relay Desktop",
+            ),
+        );
+        let body = json!({"channel":"swarm","thread_id":parent,"text":"no detached channel reply"})
+            .to_string();
+        let raw=format!("POST /send HTTP/1.1\r\nHost: relay\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        let mut stream = crate::relay::transport::CoreStream::connect(&h.relay_socket)
+            .await
+            .unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        within(Duration::from_secs(12), stream.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8(bytes).unwrap();
+        let status: u16 = response.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        sent.store(true, std::sync::atomic::Ordering::Release);
+        (status, body)
+    };
+    let controller = async {
+        let entered = within(Duration::from_secs(5), async {
+            while !hold.entered() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        if entered {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(46)).await;
+            tokio::time::resume();
+        }
+        let replied = within(Duration::from_secs(2), async {
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        h.core.request_shutdown();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let owned = !owner.is_finished()
+            && crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_err()
+            && hold.holding();
+        let no_reply = h.fake.calls("POST", &reply_path).len() == before;
+        hold.release();
+        let exit = within(Duration::from_secs(15), &mut owner).await;
+        (entered, replied, owned, no_reply, exit)
+    };
+    let ((status, answer), (entered, replied, owned, no_reply, exit)) =
+        tokio::join!(sending, controller);
+    assert!(
+        entered && replied && owned && no_reply,
+        "entered={entered} replied={replied} owned={owned} no_reply={no_reply}"
+    );
+    assert_eq!(status, 504);
+    assert_eq!(answer["ok"], false);
+    assert!(
+        matches!(exit, Ok(Ok(Ok(Ok(()))))),
+        "actual daemon settles only after held callback: {exit:?}"
+    );
+    assert!(hold.finished());
+    assert_eq!(
+        h.fake.calls("POST", &reply_path).len(),
+        before,
+        "timed-out request cannot resume and send after admission returns"
+    );
+    assert!(h.core.blocking_writes_stopped().await);
+    assert!(crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_ok());
+    h.stop().await;
     drop(retained.0.take().unwrap());
 }

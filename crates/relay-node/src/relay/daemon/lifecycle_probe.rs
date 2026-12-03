@@ -1,0 +1,190 @@
+//! Test-only startup observation and cancellable REAL-wall watchdog.
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
+};
+#[derive(Default)]
+struct State {
+    started: AtomicBool,
+    outbound: Mutex<Option<bool>>,
+    retained: AtomicUsize,
+}
+fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
+    static VALUES: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
+    VALUES.get_or_init(Default::default)
+}
+pub(crate) struct SyncProbe(PathBuf, Arc<State>);
+impl SyncProbe {
+    pub(crate) fn new(path: &Path) -> Self {
+        let flag = Arc::new(State::default());
+        let prior = registry().lock().unwrap().insert(path.into(), flag.clone());
+        assert!(prior.is_none());
+        Self(path.into(), flag)
+    }
+    pub(crate) fn started(&self) -> bool {
+        self.1.started.load(Ordering::Acquire)
+    }
+    pub(crate) fn outbound(&self) -> Option<bool> {
+        *self.1.outbound.lock().unwrap()
+    }
+    pub(crate) fn retained_drains(&self) -> usize {
+        self.1.retained.load(Ordering::Acquire)
+    }
+}
+impl Drop for SyncProbe {
+    fn drop(&mut self) {
+        registry().lock().unwrap().remove(&self.0);
+    }
+}
+pub(crate) fn sync_started(path: &Path) {
+    if let Some(flag) = registry().lock().unwrap().get(path).cloned() {
+        flag.started.store(true, Ordering::Release);
+    }
+}
+struct WallTimer {
+    cancel: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for WallTimer {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+/// The timer does not depend on paused Tokio time or its blocking pool.
+/// It cancels+joins its private thread when the watched future finishes/drops.
+/// This bounds the test await; it cannot cancel a running blocking callback.
+pub(crate) async fn within<F: Future>(
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, &'static str> {
+    let (cancel, waiting) = std::sync::mpsc::channel();
+    let (expired, deadline) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        if matches!(
+            waiting.recv_timeout(duration),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            let _ = expired.send(());
+        }
+    });
+    let _timer = WallTimer {
+        cancel: Some(cancel),
+        thread: Some(thread),
+    };
+    tokio::pin!(future);
+    tokio::select! {biased; value=&mut future=>Ok(value), _=deadline=>Err("real wall-clock watchdog expired")}
+}
+
+pub(crate) fn outbound_settled(path: &Path, healthy: bool) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        *state.outbound.lock().unwrap() = Some(healthy);
+    }
+}
+pub(crate) fn core(
+    home: &Path,
+    plugins: super::Plugins,
+) -> (
+    Arc<super::Core>,
+    tokio::sync::mpsc::UnboundedReceiver<crate::relay::push::PushSignal>,
+) {
+    let config = super::Config {
+        paths: crate::relay::paths::CorePaths::for_socket(home.join("core.sock")).unwrap(),
+        home: home.into(),
+        app_data_dir: home.join("app-data"),
+        env: Default::default(),
+        version: "test".into(),
+        host_name: "Fixture".into(),
+        rediscover_every: Duration::from_secs(3600),
+        push_timing: Default::default(),
+        delivery_timing: Default::default(),
+    };
+    super::Core::with_plugins(config, plugins)
+}
+
+pub(crate) fn retained_drain(path: &Path) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        state.retained.fetch_add(1, Ordering::Release);
+    }
+}
+
+// Exact-private-directory, test-only hold at the real channel admission
+// callback. Its guard marks completion only after hook::admit returned.
+#[derive(Default)]
+struct ChannelAdmissionState {
+    entered: AtomicBool,
+    released: Mutex<bool>,
+    wake: std::sync::Condvar,
+    finished: AtomicBool,
+}
+fn channel_registry() -> &'static Mutex<HashMap<PathBuf, Arc<ChannelAdmissionState>>> {
+    static VALUES: OnceLock<Mutex<HashMap<PathBuf, Arc<ChannelAdmissionState>>>> = OnceLock::new();
+    VALUES.get_or_init(Default::default)
+}
+pub(crate) struct ChannelAdmissionHold(PathBuf, Arc<ChannelAdmissionState>);
+impl ChannelAdmissionHold {
+    pub(crate) fn new(dir: &Path) -> Self {
+        let state = Arc::new(ChannelAdmissionState::default());
+        assert!(channel_registry()
+            .lock()
+            .unwrap()
+            .insert(dir.into(), state.clone())
+            .is_none());
+        Self(dir.into(), state)
+    }
+    pub(crate) fn entered(&self) -> bool {
+        self.1.entered.load(Ordering::Acquire)
+    }
+    pub(crate) fn finished(&self) -> bool {
+        self.1.finished.load(Ordering::Acquire)
+    }
+    pub(crate) fn holding(&self) -> bool {
+        self.entered() && !self.finished() && !*self.1.released.lock().unwrap()
+    }
+    pub(crate) fn release(&self) {
+        *self.1.released.lock().unwrap() = true;
+        self.1.wake.notify_all();
+    }
+}
+impl Drop for ChannelAdmissionHold {
+    fn drop(&mut self) {
+        self.release();
+        channel_registry().lock().unwrap().remove(&self.0);
+    }
+}
+pub(crate) struct ChannelAdmissionCompletion(Option<Arc<ChannelAdmissionState>>);
+impl Drop for ChannelAdmissionCompletion {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            state.finished.store(true, Ordering::Release);
+        }
+    }
+}
+pub(crate) fn channel_admission(dir: &Path) -> ChannelAdmissionCompletion {
+    let state = channel_registry().lock().unwrap().get(dir).cloned();
+    if let Some(state) = &state {
+        state.entered.store(true, Ordering::Release);
+        let lock = state.released.lock().unwrap();
+        let (lock, _) = state
+            .wake
+            .wait_timeout_while(lock, Duration::from_secs(30), |released| !*released)
+            .unwrap();
+        let released = *lock;
+        drop(lock);
+        assert!(
+            released,
+            "channel admission hold safety expired before explicit release"
+        );
+    }
+    ChannelAdmissionCompletion(state)
+}

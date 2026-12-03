@@ -21,6 +21,7 @@ struct OwnedServerGuard {
     stop: Arc<std::sync::atomic::AtomicBool>,
     received: Arc<std::sync::atomic::AtomicUsize>,
     finished: Arc<std::sync::atomic::AtomicBool>,
+    exchanges: Arc<Mutex<Vec<Result<(), std::io::ErrorKind>>>>,
     worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
@@ -138,6 +139,14 @@ fn fixture_exchange(
         if header.is_empty() {
             break;
         }
+        let (field, _) = header.split_once(':').ok_or_else(invalid)?;
+        if field.is_empty()
+            || !field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(invalid());
+        }
         let lower = header.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("authorization: bearer ") {
             key = header[header.len() - value.len()..].to_string();
@@ -192,6 +201,8 @@ fn relaycast(
     let worker_stop = stop.clone();
     let worker_received = received.clone();
     let worker_finished = finished.clone();
+    let exchanges = Arc::new(Mutex::new(Vec::new()));
+    let worker_exchanges = exchanges.clone();
     let worker = std::thread::spawn(move || {
         let result = (|| -> std::io::Result<()> {
             while !worker_stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -199,13 +210,15 @@ fn relaycast(
                     Ok((stream, _)) => {
                         // Malformed, unfinished and closed requests are local
                         // failures; their socket is always dropped on return.
-                        let _ = fixture_exchange(
+                        let exchange = fixture_exchange(
                             stream,
                             worker_stop.clone(),
                             worker_received.clone(),
                             &log,
                             &answer,
-                        );
+                        )
+                        .map_err(|e| e.kind());
+                        worker_exchanges.lock().unwrap().push(exchange);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::park_timeout(Duration::from_millis(10));
@@ -226,6 +239,7 @@ fn relaycast(
             stop,
             received,
             finished,
+            exchanges,
             worker: Some(worker),
         },
     )
@@ -258,6 +272,8 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
         "partial-body-tight",
         "invalid-length",
         "duplicate-tight-length",
+        "whitespace-before-colon",
+        "deadline-expired",
     ] {
         let (base, seen, server) = relaycast(|method, path, key| {
             assert_eq!(key, "MiXeD_fixture");
@@ -274,11 +290,14 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
         positive(address, b"POST /guard-body HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer MiXeD_fixture\r\ncOnTeNt-LeNgTh:\t9 \t\r\n\r\n123456789");
         assert_eq!(seen.lock().unwrap().len(), 3, "phase={phase}");
         let finished = server.finished.clone();
+        let exchanges = server.exchanges.clone();
         let mut held = None;
         if phase != "idle" {
             let bytes: &[u8] = match phase {
                 "partial-header" => b"POST /partial HTTP/1.1\r\nContent-Length: 9\r\n",
                 "partial-body" => b"POST /partial HTTP/1.1\r\nContent-Length: 9\r\n\r\nx",
+                "deadline-expired" => b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx",
+                "whitespace-before-colon" => b"POST /partial HTTP/1.1\r\nContent-Length :9\r\n\r\n",
                 "partial-body-tight" => b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx",
                 "invalid-length" => b"POST /partial HTTP/1.1\r\nContent-Length: 65537\r\n\r\n",
                 "duplicate-tight-length" => {
@@ -306,7 +325,10 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
             // A real byte-read witness, not merely a connected client, proves
             // the worker reached the unfinished exchange before guard drop.
             assert!(!finished.load(Ordering::SeqCst), "phase={phase}");
-            if matches!(phase, "invalid-length" | "duplicate-tight-length") {
+            if matches!(
+                phase,
+                "invalid-length" | "duplicate-tight-length" | "whitespace-before-colon"
+            ) {
                 match stream.read(&mut [0u8; 1]) {
                     Ok(0) => {}
                     Err(error)
@@ -322,11 +344,28 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
                 }
                 positive(address, POSITIVE); // one bad connection must not kill the server
             }
+            if phase == "deadline-expired" {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while exchanges.lock().unwrap().len() < 4 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "absolute timeout outcome never observed"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                assert_eq!(
+                    exchanges.lock().unwrap().last(),
+                    Some(&Err(std::io::ErrorKind::TimedOut))
+                );
+            }
             held = Some(stream);
         }
         assert_eq!(
             seen.lock().unwrap().len(),
-            if matches!(phase, "invalid-length" | "duplicate-tight-length") {
+            if matches!(
+                phase,
+                "invalid-length" | "duplicate-tight-length" | "whitespace-before-colon"
+            ) {
                 4
             } else {
                 3
@@ -343,6 +382,26 @@ fn an_owned_relaycast_fixture_joins_idle_and_incomplete_request_workers() {
             TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err(),
             "phase={phase}: listener survived guard"
         );
+        if matches!(
+            phase,
+            "partial-header" | "partial-body" | "partial-body-tight"
+        ) {
+            assert_eq!(
+                exchanges.lock().unwrap().last(),
+                Some(&Err(std::io::ErrorKind::ConnectionAborted)),
+                "phase={phase}: finished alone does not prove stop interruption"
+            );
+        } else if phase == "deadline-expired" {
+            assert_eq!(
+                exchanges.lock().unwrap().last(),
+                Some(&Err(std::io::ErrorKind::TimedOut))
+            );
+        } else if phase != "idle" {
+            assert!(exchanges
+                .lock()
+                .unwrap()
+                .contains(&Err(std::io::ErrorKind::InvalidData)));
+        }
         drop(held);
     }
 }

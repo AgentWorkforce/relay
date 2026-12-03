@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
 async fn runtime5_restored_mismatched_key_cannot_start_binding_but_originals_recover() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "runtime5_restored_mismatched_key_cannot_start_binding_but_originals_recover"
+    )) {
+        return;
+    }
     use super::super::{KeyStore, SenderStates};
     let (h, model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
     let accepted = json!({"to":"alice","text":"cached key independent original"});
@@ -139,6 +146,13 @@ async fn runtime5_rate_gate(
 
 #[tokio::test]
 async fn runtime5_prior_429_recovers_original_but_fresh_429_stays_refused() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "runtime5_prior_429_recovers_original_but_fresh_429_stays_refused"
+    )) {
+        return;
+    }
     use super::super::{
         http::{Client, SendError},
         journal::Outbox,
@@ -238,6 +252,13 @@ async fn runtime5_prior_429_recovers_original_but_fresh_429_stays_refused() {
 
 #[tokio::test]
 async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "runtime5_first_callback_reservation_is_unsent_not_in_doubt"
+    )) {
+        return;
+    }
     use crate::relay::store::AutomaticReplyAttempt;
     let (h, _model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
     let parent = "4935";
@@ -358,6 +379,123 @@ async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
     let sent = socket_send(&h, body, "runtime5-reserved").await.unwrap();
     assert!(sent["message_id"].is_string());
     assert_eq!(requests(&seen, &path, Some("runtime5-reserved")).len(), 1);
+    drop(_automatic_owner);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn runtime5_ordinary_keyed_reservation_preserves_an_earlier_accepted_send() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::runtime5_ordinary_keyed_reservation_preserves_an_earlier_accepted_send"
+    )) {
+        return;
+    }
+    use crate::relay::store::AutomaticReplyAttempt;
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let body = json!({"to":"alice","text":"ordinary original whose receipt caller lost"});
+    let accepted = socket_send(&h, body.clone(), "ordinary-reserved-original")
+        .await
+        .unwrap();
+    assert!(accepted["message_id"].is_string());
+    // Discard the caller's receipt, but retain evidence of actual acceptance.
+    let posts_before = h.fake.calls("POST", "/v1/dm").len();
+    assert_eq!(posts_before, 1);
+    let actor = h
+        .core
+        .store
+        .read(|s| s.registration_named("codex-api").unwrap().agent_id.clone());
+    let _automatic_owner = h.core.automatic_owner_lock(&actor).unwrap();
+    h.core
+        .store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == actor)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    seed_unclaimed(&h, &actor, "4936");
+    h.core
+        .store
+        .update_current(|s| {
+            let owner = s.registration_named("codex-api").unwrap().clone();
+            let row = s
+                .replies
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.agent_id == actor && r.message_id == "4936")
+                .unwrap();
+            row.claimed = Some(true);
+            s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                agent_id: actor.clone(),
+                sender_agent_id: actor.clone(),
+                message_id: row.message_id.clone(),
+                nonce: "ordinary-reservation".into(),
+                invocation_id: None,
+                base_url: owner.base_url.clone(),
+                target: owner.target.clone(),
+                destination: row.destination.clone(),
+                text: "new automatic answer".into(),
+                request_key: format!("desktop-reply-{actor}-4936"),
+                may_have_sent: false,
+            }]);
+            assert!(s.socket_reply_reserved(
+                &actor,
+                &crate::relay::links::Endpoint::Name("alice".into()),
+                None
+            ));
+        })
+        .unwrap();
+    let before = h
+        .core
+        .store
+        .read(|s| (s.replies.clone(), s.automatic_reply_attempts.clone()));
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    assert!(
+        !super::super::journal::Outbox::new(&private)
+            .has_entry(&actor, "ordinary-reserved-original")
+            .unwrap(),
+        "ordinary retry has no protected receipt journal"
+    );
+    let retry = socket_send(&h, body.clone(), "ordinary-reserved-original")
+        .await
+        .expect_err("retry blocked by newer automatic work");
+    assert_eq!((retry.status, retry.code.as_str()), (504, "send_in_doubt"));
+    assert!(retry.message.contains("This attempt was blocked"));
+    assert!(retry.message.contains("Earlier delivery") && retry.message.contains("same key"));
+    assert!(!retry
+        .message
+        .to_ascii_lowercase()
+        .contains("nothing was sent"));
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        posts_before,
+        "blocked retry makes no second ordinary POST"
+    );
+    // No keyed earlier attempt exists for an unkeyed request: preserve the
+    // existing definite-unsent reservation response on the actual socket.
+    let text = body.to_string();
+    let raw = format!("POST /send HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}", text.len());
+    let (status, answer) = http(&h.relay_socket, raw.as_bytes()).await;
+    assert_eq!(status, 409);
+    assert_eq!(answer["error"]["code"], "reply_answer_pending");
+    assert!(answer["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Nothing was sent"));
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), posts_before);
+    assert_eq!(
+        h.core
+            .store
+            .read(|s| (s.replies.clone(), s.automatic_reply_attempts.clone())),
+        before,
+        "neither blocked path steals automatic ownership"
+    );
     drop(_automatic_owner);
     h.stop().await;
 }

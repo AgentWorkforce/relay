@@ -154,9 +154,11 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
             }
         };
         tokio::pin!(waiting);
+        let mut waiting_completed = false;
         for _ in 0..14 {
             if let std::task::Poll::Ready(seen) = futures_util::poll!(&mut waiting) {
                 warned = seen;
+                waiting_completed = true;
                 break;
             }
             tokio::task::yield_now().await;
@@ -166,12 +168,20 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-    }
-    if paused {
-        // Cross even the former two-second runtime grace while writer held.
-        tokio::time::advance(Duration::from_secs(3)).await;
-        tokio::task::yield_now().await;
-        tokio::time::resume();
+        if paused {
+            // Cross even the former two-second runtime grace while writer held.
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+        }
+        if !waiting_completed {
+            // Advancing does not prove this producer published its warning.
+            // Await the REAL event or early runner exit after the final jump.
+            warned =
+                crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(2), &mut waiting)
+                    .await
+                    .unwrap_or(false);
+        }
     }
     let pending_while_held = early.is_none() && !runner.is_finished();
     let lock_held = daemon::InstanceLock::acquire(&core.config.paths).is_err();

@@ -288,6 +288,7 @@ pub struct Completed(pub(super) Result<Receipt, SendError>);
 /// never combine the journal, permission or state handles from other requests.
 pub struct ReadyState {
     pub(super) file: PathBuf,
+    pub(super) outbox: Outbox,
     pub(super) entry: Entry,
     pub(super) still_bound: bool,
     pub(super) states: SenderStates,
@@ -295,6 +296,7 @@ pub struct ReadyState {
 }
 
 /// Journaled protected sends, beside the OP sender state.
+#[derive(Clone)]
 pub struct Outbox {
     dir: PathBuf,
     sync: SyncDir,
@@ -376,6 +378,10 @@ impl Outbox {
 
     /// Durably replaces one entry; only then may the caller go on.
     fn save(&self, path: &Path, entry: &Entry) -> Result<(), SendError> {
+        #[cfg(test)]
+        if matches!(&entry.status, Status::Accepted { .. }) {
+            test_save_failure::panic_if_armed(&self.dir, &entry.intent.request_key);
+        }
         #[cfg(test)]
         if test_save_failure::armed(&self.dir, &entry.intent.request_key) {
             return Err(SendError::Storage);
@@ -585,6 +591,7 @@ impl Outbox {
         Ok(Prepared::Ready(
             crate::relay::op_sender::journal::ReadyState {
                 file,
+                outbox: self.clone(),
                 entry,
                 still_bound,
                 states: states.clone(),
@@ -629,6 +636,7 @@ impl Outbox {
         entry: &mut Entry,
         states: &SenderStates,
         client: &Client,
+        revision_advanced: &mut bool,
     ) -> Result<Option<Result<Receipt, SendError>>, SendError> {
         let Some(observe) = observer.as_mut() else {
             return Ok(None);
@@ -642,6 +650,7 @@ impl Outbox {
         if !current.matches_frozen(entry) {
             return Err(SendError::InDoubt);
         }
+        *revision_advanced |= current.dispatch_revision != entry.dispatch_revision;
         if current.origin != client.origin() {
             return Err(SendError::Unconfigured);
         }
@@ -652,13 +661,35 @@ impl Outbox {
         if state.incarnation.as_ref().is_some_and(|i| {
             i.workspace_id != current.intent.workspace_id || i.agent_id != current.intent.agent_id
         }) {
-            return Err(SendError::Unconfigured);
+            return Err(if *revision_advanced {
+                SendError::InDoubt
+            } else {
+                SendError::Unconfigured
+            });
         }
         *entry = current;
         Ok(entry.terminal_result())
     }
 
     fn dispatch_inner(
+        &self,
+        prepared: Prepared,
+        client: &Client,
+        before_send: Option<&mut dyn FnMut() -> Result<(), SendError>>,
+        on_outcome_only: Option<&mut dyn FnMut()>,
+    ) -> Result<Receipt, SendError> {
+        match prepared {
+            Prepared::Done(done) => done.0,
+            Prepared::Ready(ready) => {
+                // Split callers may invoke dispatch on another Outbox. The
+                // originating directory AND sync policy own every reload/save.
+                let owner = ready.outbox.clone();
+                owner.dispatch_owned(Prepared::Ready(ready), client, before_send, on_outcome_only)
+            }
+        }
+    }
+
+    fn dispatch_owned(
         &self,
         prepared: Prepared,
         client: &Client,
@@ -673,6 +704,7 @@ impl Outbox {
                 still_bound,
                 states,
                 keys,
+                ..
             }) => (file, entry, still_bound, states, keys),
         };
         // More than one Ready snapshot can exist under the same valid
@@ -705,11 +737,17 @@ impl Outbox {
         if let Some(result) = entry.terminal_result() {
             return result;
         }
+        let mut revision_advanced = false;
         let mut still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
         if !still_bound {
-            if let Some(result) =
-                self.observe_and_reload(&mut on_outcome_only, &file, &mut entry, &states, client)?
-            {
+            if let Some(result) = self.observe_and_reload(
+                &mut on_outcome_only,
+                &file,
+                &mut entry,
+                &states,
+                client,
+                &mut revision_advanced,
+            )? {
                 return result;
             }
         }
@@ -753,6 +791,7 @@ impl Outbox {
             if !current.matches_frozen(&entry) {
                 return Err(revalidation_error());
             }
+            revision_advanced |= current.dispatch_revision != before_callback_revision;
             entry = current;
             states.settle().map_err(|_| revalidation_error())?;
             let current_state = states
@@ -761,7 +800,11 @@ impl Outbox {
             if current_state.incarnation.as_ref().is_some_and(|i| {
                 i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
             }) {
-                return Err(SendError::Unconfigured);
+                return Err(if revision_advanced {
+                    SendError::InDoubt
+                } else {
+                    SendError::Unconfigured
+                });
             }
             if let Some(result) = entry.terminal_result() {
                 return result;
@@ -774,12 +817,17 @@ impl Outbox {
                     &mut entry,
                     &states,
                     client,
+                    &mut revision_advanced,
                 )? {
                     return result;
                 }
                 match frozen.outcome(client) {
                     Ok(receipt) => Ok(receipt),
-                    Err(SendError::NotAccepted) => Err(SendError::Unconfigured),
+                    Err(SendError::NotAccepted) => Err(if revision_advanced {
+                        SendError::InDoubt
+                    } else {
+                        SendError::Unconfigured
+                    }),
                     Err(other) => Err(other),
                 }
             } else if entry.dispatch_revision != before_callback_revision {
@@ -789,6 +837,7 @@ impl Outbox {
                     &mut entry,
                     &states,
                     client,
+                    &mut revision_advanced,
                 )? {
                     return result;
                 }
@@ -859,7 +908,11 @@ impl Outbox {
         } else {
             match frozen.outcome(client) {
                 Ok(receipt) => Ok(receipt),
-                Err(SendError::NotAccepted) => Err(SendError::Unconfigured),
+                Err(SendError::NotAccepted) => Err(if revision_advanced {
+                    SendError::InDoubt
+                } else {
+                    SendError::Unconfigured
+                }),
                 Err(other) => Err(other),
             }
         };
@@ -919,6 +972,60 @@ pub(crate) mod test_save_failure {
         path::{Path, PathBuf},
         sync::Mutex,
     };
+    static PANICS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    static PANIC_HITS: Mutex<Vec<(PathBuf, String, usize)>> = Mutex::new(Vec::new());
+    /// Owns only this test's exact dir/key panic injection, never a live switch.
+    pub struct PanicGuard(PathBuf, String, usize);
+    fn panic_hits(dir: &Path, key: &str) -> usize {
+        PANIC_HITS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(d, k, _)| d == dir && k == key)
+            .map_or(0, |(_, _, n)| *n)
+    }
+    impl PanicGuard {
+        pub fn hits(&self) -> usize {
+            panic_hits(&self.0, &self.1) - self.2
+        }
+    }
+    pub fn arm_panic(private: &Path, key: &str) -> PanicGuard {
+        let dir = private.join("op-sender-outbox");
+        let before = panic_hits(&dir, key);
+        PANICS.lock().unwrap().push((dir.clone(), key.into()));
+        PanicGuard(dir, key.into(), before)
+    }
+    impl Drop for PanicGuard {
+        fn drop(&mut self) {
+            let mut values = PANICS.lock().unwrap();
+            if let Some(i) = values
+                .iter()
+                .position(|(d, k)| d == &self.0 && k == &self.1)
+            {
+                values.remove(i);
+            }
+        }
+    }
+    pub(super) fn panic_if_armed(dir: &Path, key: &str) {
+        let armed = PANICS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(d, k)| d == dir && k == key);
+        if armed {
+            {
+                let mut hits = PANIC_HITS.lock().unwrap();
+                if let Some((_, _, n)) = hits.iter_mut().find(|(d, k, _)| d == dir && k == key) {
+                    *n += 1;
+                } else {
+                    hits.push((dir.into(), key.into(), 1));
+                }
+            }
+            // Actual accepted-status save boundary, after any upstream effect.
+            // Neither injection mutex remains locked during unwinding.
+            panic!("test-only post-accept journal writer panic");
+        }
+    }
     static FAILURES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     static HITS: Mutex<Vec<(PathBuf, String, usize)>> = Mutex::new(Vec::new());
     pub struct Guard(PathBuf, String, usize);
@@ -1115,12 +1222,17 @@ mod tests {
                 Err(SendError::InDoubt)
             );
             assert!(
-                matches!(
-                    prepare("fixed"),
-                    Prepared::Ready(crate::relay::op_sender::journal::ReadyState { .. })
-                ),
-                "uncertainty stays pending"
+                !prepare("fixed").completed(),
+                "uncertainty stays pending, not terminal Ready"
             );
+            assert!(matches!(
+                outbox
+                    .load(&outbox.path("local-1", "fixed").unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                Status::Pending
+            ));
         }
         outcome.store(2, SeqCst);
         assert_eq!(
@@ -1165,9 +1277,17 @@ mod tests {
                 )),
                 Err(SendError::InDoubt)
             );
+            assert!(
+                !prepare("legacy-foreign").completed(),
+                "legacy uncertainty stays pending"
+            );
             assert!(matches!(
-                prepare("legacy-foreign"),
-                Prepared::Ready(crate::relay::op_sender::journal::ReadyState { .. })
+                outbox
+                    .load(&outbox.path("local-1", "legacy-foreign").unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                Status::Pending
             ));
         }
         outcome.store(2, SeqCst);
@@ -2603,6 +2723,363 @@ mod tests {
             assert_eq!(kept.dispatch_revision, Some(u64::MAX));
             if outcome >= 3 {
                 assert!(matches!(kept.status, Status::Pending));
+            }
+        }
+    }
+
+    #[test]
+    fn split_dispatch_settles_the_preparations_owner_directory_and_sync_policy() {
+        thread_local! {
+            static FAIL_ORIGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static ORIGIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn origin_sync(path: &Path) -> std::io::Result<()> {
+            if FAIL_ORIGIN.with(|v| v.get()) {
+                ORIGIN_HITS.with(|v| v.set(v.get() + 1));
+                return Err(std::io::Error::other(
+                    "original outbox settlement injection",
+                ));
+            }
+            sync_dir(path)
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_ORIGIN.with(|v| v.set(false));
+            }
+        }
+        for terminal in [false, true] {
+            let _reset = Reset;
+            let (url, seen, _) = engine(Arc::new(Mutex::new(false)), false);
+            let (folder, states, keys, client) = enrolled(&url);
+            let other_folder = tempfile::tempdir().unwrap();
+            let original = Outbox::with_sync(folder.path(), origin_sync);
+            let other = Outbox::new(other_folder.path());
+            let guard = states.lock("local-1").unwrap();
+            let prepare = || {
+                original
+                    .prepare_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        "owner-dir",
+                        &client,
+                        &guard,
+                    )
+                    .unwrap()
+            };
+            let receipt = if terminal {
+                Some(original.dispatch(prepare(), &client).unwrap())
+            } else {
+                None
+            };
+            let prepared = prepare();
+            let file = original.path("local-1", "owner-dir").unwrap();
+            let before = std::fs::read(&file).unwrap();
+            let http_before = seen.lock().unwrap().len();
+            let hits_before = ORIGIN_HITS.with(|v| v.get());
+            FAIL_ORIGIN.with(|v| v.set(true));
+            let mut claims = 0;
+            assert_eq!(
+                other.dispatch_with(prepared, &client, &mut || {
+                    claims += 1;
+                    Ok(())
+                }),
+                Err(SendError::Storage)
+            );
+            assert!(
+                ORIGIN_HITS.with(|v| v.get()) > hits_before,
+                "actual owner sync policy must be consulted even through another Outbox"
+            );
+            assert_eq!(claims, 0);
+            assert_eq!(seen.lock().unwrap().len(), http_before);
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            assert!(
+                !other.dir.exists(),
+                "dispatch must not settle/create the unrelated directory"
+            );
+            FAIL_ORIGIN.with(|v| v.set(false));
+            let recovered = other
+                .dispatch_with(prepare(), &client, &mut || {
+                    claims += 1;
+                    Ok(())
+                })
+                .unwrap();
+            if let Some(receipt) = receipt {
+                assert_eq!(recovered, receipt);
+            }
+            assert_eq!(claims, usize::from(!terminal));
+            assert!(original
+                .load(&file)
+                .unwrap()
+                .unwrap()
+                .terminal_result()
+                .unwrap()
+                .is_ok());
+            assert!(
+                !other.dir.exists(),
+                "healthy delegation still writes only the original directory"
+            );
+        }
+    }
+
+    #[test]
+    fn callback_revision_advance_preserves_uncertainty_across_authority_retirement() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        for observer in [false, true] {
+            for advance in [false, true] {
+                for outcome in [0, 1, 2] {
+                    // missing, exact accepted, exact deleted
+                    let mode = Arc::new(AtomicUsize::new(0));
+                    let answer = mode.clone();
+                    let expected: Arc<Mutex<Option<Value>>> = Arc::default();
+                    let lookup = expected.clone();
+                    let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+                        "/v1/dm" => None,
+                        "/v1/agent/sender-incarnation/outcome" => {
+                            let body: Value = serde_json::from_slice(&r.body).unwrap();
+                            assert_eq!(
+                                Some(body),
+                                *lookup.lock().unwrap(),
+                                "lookup is for the exact original immutable operation"
+                            );
+                            match answer.load(SeqCst) {
+                                0 => Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into())),
+                                1 => Some((200, r#"{"ok":true,"data":{"status":"accepted","message_id":"900000000000000081","outcome":{"id":"900000000000000081"}}}"#.into())),
+                                _ => fail(410, "sender_original_unavailable"),
+                            }
+                        }
+                        _ => enrollment_answer(r),
+                    }));
+                    let (folder, states, keys, client) = enrolled(&url);
+                    let outbox = Outbox::new(folder.path());
+                    let guard = states.lock("local-1").unwrap();
+                    let prepare = || {
+                        outbox
+                            .prepare_locked(
+                                &states,
+                                &keys,
+                                "local-1",
+                                "/v1/dm",
+                                &dm(),
+                                "retired-observer",
+                                &client,
+                                &guard,
+                            )
+                            .unwrap()
+                    };
+                    let first = prepare();
+                    let file = outbox.path("local-1", "retired-observer").unwrap();
+                    let frozen = outbox.load(&file).unwrap().unwrap();
+                    *expected.lock().unwrap() = Some(serde_json::json!({
+                        "request_key": frozen.intent.request_key,
+                        "incarnation_id": frozen.intent.incarnation_id,
+                        "original_proof_sha256": frozen.intent.digest(),
+                    }));
+                    assert_eq!(outbox.dispatch(first, &client), Err(SendError::NotAccepted));
+                    let mut outer = prepare();
+                    let mut inner = Some(prepare());
+                    if observer {
+                        let Prepared::Ready(ready) = &mut outer else {
+                            panic!("pending Ready");
+                        };
+                        ready.still_bound = false; // supported internal outcome-only preparation seam
+                    }
+                    let mut callbacks = 0;
+                    let mut act = || {
+                        callbacks += 1;
+                        if advance {
+                            assert_eq!(
+                                outbox.dispatch(inner.take().unwrap(), &client),
+                                Err(SendError::NotAccepted)
+                            );
+                        }
+                        super::super::run_locked(
+                            &states,
+                            &keys,
+                            "local-1",
+                            super::super::Operation::Retire,
+                            &client,
+                            &guard,
+                        )
+                        .unwrap();
+                        assert!(states.load("local-1").unwrap().incarnation.is_none());
+                        mode.store(outcome, SeqCst);
+                    };
+                    let result = if observer {
+                        outbox.dispatch_observed(
+                            outer,
+                            &client,
+                            Some(&mut || panic!("outcome-only never claims")),
+                            Some(&mut act),
+                        )
+                    } else {
+                        outbox.dispatch_with(outer, &client, &mut || {
+                            act();
+                            Ok(())
+                        })
+                    };
+                    drop(act);
+                    assert_eq!(callbacks, 1);
+                    match outcome {
+                        1 => assert_eq!(result.unwrap().message_id, "900000000000000081"),
+                        2 => assert_eq!(result, Err(SendError::OriginalUnavailable)),
+                        _ => assert_eq!(
+                            result,
+                            Err(if advance {
+                                SendError::InDoubt
+                            } else {
+                                SendError::Unconfigured
+                            })
+                        ),
+                    }
+                    assert_eq!(
+                        dm_requests(&seen).len(),
+                        if advance { 2 } else { 1 },
+                        "outer invocation never sends after either callback retires authority"
+                    );
+                    let kept = outbox.load(&file).unwrap().unwrap();
+                    assert_eq!(kept.dispatch_revision, Some(if advance { 2 } else { 1 }));
+                    assert_eq!(kept.may_have_sent, Some(true));
+                    if outcome == 0 {
+                        assert!(matches!(kept.status, Status::Pending));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_dispatch_then_known_identity_replacement_is_uncertain_without_cross_identity_http() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        for observer in [false, true] {
+            for advance in [false, true] {
+                let replacement = Arc::new(AtomicBool::new(false));
+                let replaced = replacement.clone();
+                let (url, seen) = fake_engine(Box::new(move |r| {
+                    match r.path.as_str() {
+                    "/v1/dm" => None,
+                    "/v1/agent/sender-incarnation/outcome" if replaced.load(SeqCst) => {
+                        Some((200, r#"{"ok":true,"data":{"status":"accepted","message_id":"900000000000000082","outcome":{"id":"900000000000000082"}}}"#.into()))
+                    }
+                    "/v1/agent/sender-incarnation/outcome" => Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into())),
+                    _ => enrollment_answer(r).map(|(status, body)| {
+                        if !replaced.load(SeqCst) { return (status, body); }
+                        let mut body: Value = serde_json::from_str(&body).unwrap();
+                        let record = if r.path.ends_with("/challenge") {
+                            &mut body["data"]
+                        } else {
+                            &mut body["data"]["sender_incarnation"]
+                        };
+                        record["workspace_id"] = serde_json::json!("4243");
+                        record["agent_id"] = serde_json::json!("300000000000000002");
+                        (status, body.to_string())
+                    }),
+                }
+                }));
+                let (folder, states, keys, client) = enrolled(&url);
+                let outbox = Outbox::new(folder.path());
+                let guard = states.lock("local-1").unwrap();
+                let prepare = || {
+                    outbox
+                        .prepare_locked(
+                            &states,
+                            &keys,
+                            "local-1",
+                            "/v1/dm",
+                            &dm(),
+                            "callback-new-identity",
+                            &client,
+                            &guard,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(
+                    outbox.dispatch(prepare(), &client),
+                    Err(SendError::NotAccepted)
+                );
+                let mut outer = prepare();
+                let mut inner = Some(prepare());
+                if observer {
+                    let Prepared::Ready(ready) = &mut outer else {
+                        panic!("pending Ready");
+                    };
+                    ready.still_bound = false;
+                }
+                let mut lookups_at_replacement = None;
+                let mut callbacks = 0;
+                let mut act = || {
+                    callbacks += 1;
+                    if advance {
+                        assert_eq!(
+                            outbox.dispatch(inner.take().unwrap(), &client),
+                            Err(SendError::NotAccepted)
+                        );
+                    }
+                    super::super::run_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        super::super::Operation::Retire,
+                        &client,
+                        &guard,
+                    )
+                    .unwrap();
+                    replacement.store(true, SeqCst);
+                    super::super::run_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        super::super::Operation::Enroll,
+                        &client,
+                        &guard,
+                    )
+                    .unwrap();
+                    let current = states.load("local-1").unwrap().incarnation.unwrap();
+                    assert_eq!(current.workspace_id, "4243");
+                    assert_eq!(current.agent_id, "300000000000000002");
+                    lookups_at_replacement = Some(
+                        seen.lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                            .count(),
+                    );
+                };
+                let result = if observer {
+                    outbox.dispatch_observed(
+                        outer,
+                        &client,
+                        Some(&mut || panic!("outcome-only never claims")),
+                        Some(&mut act),
+                    )
+                } else {
+                    outbox.dispatch_with(outer, &client, &mut || {
+                        act();
+                        Ok(())
+                    })
+                };
+                drop(act);
+                assert_eq!(callbacks, 1);
+                assert_eq!(
+                    result,
+                    Err(if advance {
+                        SendError::InDoubt
+                    } else {
+                        SendError::Unconfigured
+                    })
+                );
+                assert_eq!(seen.lock().unwrap().iter().filter(|r| r.path == "/v1/agent/sender-incarnation/outcome").count(), lookups_at_replacement.unwrap(),
+                    "known replacement identity cannot query or return the original actor's receipt");
+                assert_eq!(dm_requests(&seen).len(), if advance { 2 } else { 1 });
+                let kept = outbox
+                    .load(&outbox.path("local-1", "callback-new-identity").unwrap())
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(kept.status, Status::Pending));
+                assert_eq!(kept.dispatch_revision, Some(if advance { 2 } else { 1 }));
             }
         }
     }

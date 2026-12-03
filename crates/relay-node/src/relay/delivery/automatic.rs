@@ -15,10 +15,25 @@ pub(super) fn sender_scope(
     owner_id: &str,
     target: &crate::relay::store::Target,
 ) -> Option<(Registration, CapturedSender)> {
+    if !store.registrations.iter().any(|owner| {
+        owner.agent_id == owner_id && &owner.target == target && owner.final_answers_on()
+    }) {
+        return None;
+    }
+    sender_identity_scope(store, owner_id, target)
+}
+
+// Identity/credential lookup also serves proven-unsent cancellation. Turning
+// automatic replies off does not make otherwise unchanged credentials unknown.
+fn sender_identity_scope(
+    store: &Store,
+    owner_id: &str,
+    target: &crate::relay::store::Target,
+) -> Option<(Registration, CapturedSender)> {
     let owner = store
         .registrations
         .iter()
-        .find(|r| r.agent_id == owner_id && &r.target == target && r.final_answers_on())?;
+        .find(|r| r.agent_id == owner_id && &r.target == target)?;
     let (effective, _) = store.credential_named(&owner.name)?;
     let sender = effective
         .alias
@@ -152,7 +167,10 @@ impl Core {
         reserve(&self.store, reply, registration, text, captured)
     }
 
-    fn settle_automatic_reply(&self) -> std::io::Result<()> {
+    fn settle_automatic_reply(
+        &self,
+        admission: Option<&AutomaticReplyAttempt>,
+    ) -> std::io::Result<()> {
         #[cfg(test)]
         if super::claim_save_failures::settle_armed(&self.store.path()) {
             if super::claim_save_failures::rollback_armed(&self.store.path()) {
@@ -162,7 +180,23 @@ impl Core {
                 "injected automatic claim settlement failure",
             ));
         }
-        self.store.settle_durable()
+        if let Some(attempt) = admission {
+            #[cfg(test)]
+            admission_settlement_probe::run(&self.store.path());
+            let mut possible = attempt.clone();
+            possible.may_have_sent = true;
+            match self.store.settle_automatic_reply_attempt(&possible) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(std::io::Error::other(
+                    "automatic dispatch witness is not current",
+                )),
+                Err(_) => Err(std::io::Error::other(
+                    "automatic dispatch witness could not be settled",
+                )),
+            }
+        } else {
+            self.store.settle_durable()
+        }
     }
 
     /// The owner OS guard remains held through this call and HTTP. A
@@ -205,7 +239,7 @@ impl Core {
         if !matches!(changed, Ok(true)) {
             return false;
         }
-        if self.settle_automatic_reply().is_ok() {
+        if self.settle_automatic_reply(Some(attempt)).is_ok() {
             return true;
         }
         // Preserve this execution's zero-HTTP observation even when the
@@ -255,11 +289,16 @@ impl Core {
                     {
                         return Some(false);
                     }
-                    let Some((effective, _)) =
-                        sender_scope(s, &reply.agent_id, &expected.registration.target)
+                    let Some((mut effective, _)) =
+                        sender_identity_scope(s, &reply.agent_id, &expected.registration.target)
                     else {
                         return None; // missing credentials are unknown, not replacement
                     };
+                    // Only reply policy is irrelevant to this already-proven
+                    // zero-HTTP cancellation. Requester/route/origin/alias and
+                    // invocation changes still fail the exact captured comparison.
+                    effective.reply_with_final_answer =
+                        expected.registration.reply_with_final_answer;
                     if effective != expected.registration
                         || !s.replies.iter().flatten().any(|r| r == &expected.reply)
                     {
@@ -351,7 +390,7 @@ impl Core {
                 Ok(None) | Err(_) => return true,
             }
         }
-        if self.settle_automatic_reply().is_ok() {
+        if self.settle_automatic_reply(None).is_ok() {
             self.store
                 .automatic_reply_releases(|r| r.0.retain(|r| &r.attempt.nonce != nonce));
         }
@@ -458,10 +497,12 @@ impl Core {
         }
         let mut decided = false;
         let changed = self.store.update_current(|s| {
-            let Some((effective, _)) = sender_scope(s, &reply.agent_id, &registration.target)
+            let Some((mut effective, _)) =
+                sender_identity_scope(s, &reply.agent_id, &registration.target)
             else {
                 return false;
             };
+            effective.reply_with_final_answer = registration.reply_with_final_answer;
             // Includes the captured requester/launcher, route, alias and launch
             // invocation, not a fresh relabel of the old lookup's meaning.
             if &effective != registration
@@ -570,6 +611,39 @@ impl Core {
             channel_id: None,
             routing_version: Some(1),
         });
+    }
+}
+
+#[cfg(test)]
+mod admission_settlement_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    type Hook = Box<dyn FnOnce() + Send>;
+    static NEXT: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+    pub(super) struct Guard(PathBuf);
+    pub(super) fn once(path: &Path, hook: Hook) -> Guard {
+        let mut next = NEXT.lock().unwrap();
+        assert!(!next.iter().any(|(p, _)| p == path));
+        next.push((path.into(), hook));
+        Guard(path.into())
+    }
+    pub(super) fn run(path: &Path) {
+        let hook = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|(p, _)| p == path)
+                .map(|index| next.remove(index).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NEXT.lock().unwrap().retain(|(p, _)| p != &self.0);
+        }
     }
 }
 
@@ -926,6 +1000,9 @@ mod tests {
             "row-change",
             "same-nonce-tuple",
             "save-failure",
+            "policy-off-before-cancel",
+            "save-failure-policy-off",
+            "save-failure-policy-off-unknown",
             "settle-failure",
             "save-failure-row",
             "save-failure-requester",
@@ -1000,6 +1077,9 @@ mod tests {
             let mut observed = attempt.clone();
             other
                 .update_current(|s| match phase {
+                    "policy-off-before-cancel" => {
+                        s.registrations[0].reply_with_final_answer = Some(false);
+                    }
                     "true-observed" | "true-after-capture" => {
                         s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true
                     }
@@ -1052,7 +1132,7 @@ mod tests {
             if phase.starts_with("settle-failure") {
                 super::super::claim_save_failures::arm_settle(&path, false);
             }
-            if phase == "cancel" {
+            if phase == "cancel" || phase == "policy-off-before-cancel" {
                 core.store.read(|s| {
                     assert!(s.replies.is_none());
                     assert!(s.automatic_reply_attempts.is_none());
@@ -1087,6 +1167,12 @@ mod tests {
                 // save/sync, while the local cancellation memo is pending.
                 other
                     .update_current(|s| match phase {
+                        "save-failure-policy-off" | "save-failure-policy-off-unknown" => {
+                            s.registrations[0].reply_with_final_answer = Some(false);
+                            if phase == "save-failure-policy-off-unknown" {
+                                s.tokens.remove("worker");
+                            }
+                        }
                         "save-failure-row" => {
                             s.replies.as_mut().unwrap()[0].sender_address =
                                 Some("new-requester@desk".into())
@@ -1134,7 +1220,10 @@ mod tests {
                     .unwrap();
                 let late = other.snapshot();
                 assert!(core.cleanup_automatic_release(&reply));
-                if phase == "save-failure" || phase == "settle-failure" {
+                if phase == "save-failure"
+                    || phase == "save-failure-policy-off"
+                    || phase == "settle-failure"
+                {
                     core.store.read(|s| {
                         assert!(s.automatic_reply_attempts.is_none() && s.replies.is_none());
                         assert!(s.automatic_reply_releases.0.is_empty());
@@ -1159,7 +1248,8 @@ mod tests {
                             "{phase}: scope never relabelled"
                         );
                     });
-                    if phase == "save-failure-unknown" {
+                    if phase == "save-failure-unknown" || phase == "save-failure-policy-off-unknown"
+                    {
                         assert_eq!(
                             core.store.read(|s| s.automatic_reply_releases.0.len()),
                             1,
@@ -1191,6 +1281,154 @@ mod tests {
                         "{phase}: protected evidence unchanged"
                     );
                     assert!(s.automatic_reply_releases.0.is_empty());
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_admission_revalidates_the_actual_current_possible_send_file() {
+        use crate::relay::store::{ReplyClaim, StoreHandle};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for phase in [
+            "current",
+            "omitted",
+            "false",
+            "nonce",
+            "body",
+            "protected",
+            "row",
+            "unreadable",
+            "missing",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let config = crate::relay::daemon::Config {
+                paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                    .unwrap(),
+                home: home.path().into(),
+                app_data_dir: home.path().join("app-data"),
+                env: Default::default(),
+                version: "test".into(),
+                host_name: "fixture".into(),
+                rediscover_every: std::time::Duration::from_secs(3600),
+                push_timing: Default::default(),
+                delivery_timing: Default::default(),
+            };
+            let (core, _signals) = Core::new(config);
+            let owner: Registration = serde_json::from_value(serde_json::json!({
+                "name":"worker","agentID":"owner","baseURL":"https://fixture.invalid",
+                "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-02T00:00:00Z","replyWithFinalAnswer":true
+            }))
+            .unwrap();
+            let reply = crate::relay::spawn::report_back::owed(&owner.agent_id, "42", "alice");
+            core.store
+                .update_current(|s| {
+                    s.add(owner.clone(), Secret::new("at_fixture"));
+                    s.replies = Some(vec![reply.clone()]);
+                })
+                .unwrap();
+            core.store.update_current(|_| ()).unwrap();
+            let (registration, captured) = core
+                .store
+                .read(|s| sender_scope(s, &owner.agent_id, &owner.target).unwrap());
+            let _owner = core.automatic_reply_lock(&reply).unwrap();
+            let attempt = core
+                .reserve_automatic_reply(&reply, &registration, "frozen", &captured)
+                .unwrap()
+                .unwrap();
+            let path = core.store.path();
+            let effect_path = path.clone();
+            let hit = Arc::new(AtomicUsize::new(0));
+            let called = hit.clone();
+            let expected = attempt.clone();
+            let _probe = admission_settlement_probe::once(
+                &path,
+                Box::new(move || {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    // Actual CAS already saved the possible-send bit. This independent
+                    // whole-file writer intervenes before admission's durable decision.
+                    let other = StoreHandle::open(effect_path.clone(), "test");
+                    other.read(|s| {
+                        let current = &s.automatic_reply_attempts.as_ref().unwrap()[0];
+                        let mut possible = expected.clone();
+                        possible.may_have_sent = true;
+                        assert_eq!(current, &possible);
+                    });
+                    match phase {
+                        "unreadable" => std::fs::write(&effect_path, b"not json").unwrap(),
+                        "missing" => std::fs::remove_file(&effect_path).unwrap(),
+                        _ => other
+                            .update_current(|s| match phase {
+                                "current" => {}
+                                "omitted" => s.automatic_reply_attempts = None,
+                                "false" => {
+                                    s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent =
+                                        false
+                                }
+                                "nonce" => {
+                                    s.automatic_reply_attempts.as_mut().unwrap()[0].nonce =
+                                        "foreign".into()
+                                }
+                                "body" => {
+                                    s.automatic_reply_attempts.as_mut().unwrap()[0].text =
+                                        "different".into()
+                                }
+                                "protected" => {
+                                    s.reply_claims = Some(vec![ReplyClaim {
+                                        agent_id: expected.agent_id.clone(),
+                                        message_id: expected.message_id.clone(),
+                                        owner: "protected".into(),
+                                        journal_actor_id: Some("foreign-actor".into()),
+                                    }])
+                                }
+                                "row" => s.replies = None,
+                                _ => unreachable!(),
+                            })
+                            .unwrap(),
+                    }
+                }),
+            );
+            assert_eq!(
+                core.admit_automatic_reply(&attempt, &registration),
+                phase == "current",
+                "{phase}: only the exact durable witness may authorize caller HTTP"
+            );
+            assert_eq!(
+                hit.load(Ordering::SeqCst),
+                1,
+                "{phase}: actual CAS-to-settle seam hit"
+            );
+            if phase == "current" {
+                let reopened = StoreHandle::open(path.clone(), "test");
+                reopened.read(|s| {
+                    let mut possible = attempt.clone();
+                    possible.may_have_sent = true;
+                    assert_eq!(
+                        s.automatic_reply_attempts.as_ref().unwrap(),
+                        &vec![possible]
+                    );
+                    assert_eq!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
+                });
+            }
+            if phase == "omitted" {
+                let reopened = StoreHandle::open(path.clone(), "test");
+                assert!(
+                    reopened.read(|s| s.automatic_reply_attempts.is_none()),
+                    "never resurrect omitted authority from stale memory"
+                );
+            }
+            if phase == "nonce" || phase == "body" {
+                let reopened = StoreHandle::open(path, "test");
+                reopened.read(|s| {
+                    let kept = &s.automatic_reply_attempts.as_ref().unwrap()[0];
+                    assert!(kept.may_have_sent);
+                    assert_eq!(kept.nonce == "foreign", phase == "nonce");
+                    assert_eq!(kept.text == "different", phase == "body");
                 });
             }
         }

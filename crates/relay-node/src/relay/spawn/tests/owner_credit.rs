@@ -308,3 +308,225 @@ async fn nothing_is_credited_until_the_node_is_claimed_for_the_person_signed_in(
     eventually(|| core.store.read(|s| s.agent_owners.contains_key("agent_w1"))).await;
     assert!(roster_row(&core, &rest.record("w1")).is_self);
 }
+
+// A separate owned loopback broker; never changes the existing Rest fixture.
+struct CreditBroker {
+    url: String,
+    seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for CreditBroker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let result = worker.join();
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+}
+fn credit_broker(
+    answer: impl Fn(&str, &str, &str) -> (u16, Value) + Send + 'static,
+) -> CreditBroker {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = stop.clone();
+    let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+    let log = seen.clone();
+    let worker = std::thread::spawn(move || {
+        while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::park_timeout(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("owned broker accept: {error}"),
+            };
+            // macOS accepts inherit the listener's nonblocking flag. A timed
+            // blocking read must wait for headers rather than discard WouldBlock.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                if bytes.len() >= 16 * 1024
+                    || std::time::Instant::now() >= deadline
+                    || stopping.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            if bytes.len() > 16 * 1024 || std::time::Instant::now() >= deadline {
+                continue;
+            }
+            let Ok(head) = std::str::from_utf8(&bytes[..end]) else {
+                continue;
+            };
+            let mut words = head.lines().next().unwrap_or_default().split_whitespace();
+            let method = words.next().unwrap_or_default();
+            let path = words.next().unwrap_or_default();
+            let bearer = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            log.lock()
+                .unwrap()
+                .push((method.into(), path.into(), bearer.clone()));
+            let (status, body) = answer(method, path, &bearer);
+            let body = body.to_string();
+            let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    CreditBroker {
+        url,
+        seen,
+        stop,
+        worker: Some(worker),
+    }
+}
+
+#[tokio::test]
+async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_proof() {
+    for foreign in [false, true] {
+        let old = credit_broker(|_, _, _| {
+            (
+                401,
+                json!({"ok":false,"error":{"code":"token_invalid","message":"expired fixture"}}),
+            )
+        });
+        let owner_hash = crate::relay::people::identity_hash(USER);
+        let current = credit_broker(move |method, path, bearer| {
+            assert_eq!(method, "GET");
+            assert_eq!(path, "/relay-node/v1/agents/w1");
+            assert_eq!(bearer, "Bearer sh_wk_current_fixture");
+            (
+                200,
+                json!({"ok":true,"data":{"id":if foreign {"foreign-agent"} else {"agent_w1"},"name":"w1","type":"agent","status":"offline",
+                "metadata":{"owner_hash":owner_hash}}}),
+            )
+        });
+        let home = tempfile::tempdir().unwrap();
+        let cast = "http://127.0.0.1:9"; // a node credential must never go here
+        let core = core_signed_in(
+            home.path(),
+            Arc::new(FakeSpawner::default()),
+            Arc::new(SignedIn),
+            cast,
+        );
+        claimed(&core, USER, "me");
+        core.store.update_current(|s| {
+            // This tests credit for an already saved spawn, not node enrollment.
+            // Stop the helper's queued node reconciliation before its first await.
+            s.accept_spawns = Some(false);
+            let registration = serde_json::from_value(json!({
+                "name":"w1","agentID":"agent_w1","baseURL":cast,"controlURL":old.url,
+                "workspaceKey":"sh_wk_old_fixture","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-03T00:00:00Z","spawn":{"nodeID":"node_desktop_1","nodeName":"desk","invocationID":"inv_w1","harness":"codex"}
+            })).unwrap();
+            s.add(registration, crate::relay::workspace::Secret::new("at_fixture"));
+        }).unwrap();
+        *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
+            key: crate::relay::workspace::Secret::new("sh_wk_current_fixture"),
+            base_url: cast.into(),
+            workspace_id: Some(WORKSPACE.into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: Some(current.url.clone()),
+            gate_url: None,
+        });
+        assert!(
+            core.wanted_spawn_node().is_err(),
+            "credit-only fixture must not start a node enrollment producer"
+        );
+        assert!(
+            core.node_owner("node_desktop_1").is_some(),
+            "credit fixture: exact node claim is available before lookup"
+        );
+        let workspace = core
+            .workspace()
+            .expect("credit fixture: current workspace is present");
+        assert!(
+            workspace.base_url == cast
+                && workspace.key.expose() == "sh_wk_current_fixture"
+                && workspace.control_url.as_deref() == Some(current.url.as_str()),
+            "credit fixture: exact current origin/key/broker scope is installed"
+        );
+        assert!(crate::relay::sdk_gaps::workspace_http(&workspace).is_ok(),
+            "credit fixture: current broker transport can be constructed under existing trust fences");
+        let saved = core
+            .store
+            .read(|s| s.registration_named("w1").cloned())
+            .unwrap();
+        assert!(
+            saved.base_url == cast
+                && saved.control_url.as_deref() == Some(old.url.as_str())
+                && saved
+                    .workspace_key
+                    .as_ref()
+                    .is_some_and(|key| key.expose() == "sh_wk_old_fixture"),
+            "credit fixture: exact saved origin/key/broker scope is installed"
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            core.credit_spawned("w1", "agent_w1"),
+        )
+        .await
+        .unwrap();
+        let old_calls = old.seen.lock().unwrap().clone();
+        let new_calls = current.seen.lock().unwrap().clone();
+        assert_eq!(result, if foreign {Credit::Left} else {Credit::Credited},
+            "credit fixture phase: foreign={foreign}, old_requests={}, current_requests={}, node_owner_available={}, current_scope_unchanged={}",
+            old_calls.len(), new_calls.len(), core.node_owner("node_desktop_1").is_some(),
+            core.workspace().is_some_and(|w| w.base_url == workspace.base_url && w.key == workspace.key && w.control_url == workspace.control_url));
+        assert_eq!(
+            core.store.read(|s| s.agent_owners.contains_key("agent_w1")),
+            !foreign
+        );
+        assert!(!old_calls.is_empty(), "actual saved broker was refused");
+        assert!(
+            old_calls
+                .iter()
+                .all(|(method, path, bearer)| method == "GET"
+                    && path == "/relay-node/v1/agents/w1"
+                    && bearer == "Bearer sh_wk_old_fixture"),
+            "never leak the proved replacement bearer to the stale Control route"
+        );
+        assert_eq!(
+            new_calls.len(),
+            if foreign { 1 } else { 2 },
+            "proof plus fresh credit reread only after exact same-agent proof"
+        );
+        assert!(
+            new_calls.iter().all(|(method, _, _)| method == "GET"),
+            "already-owned credit needs no publication authority or PATCH"
+        );
+        core.stop().await;
+        drop(core);
+        drop(current);
+        drop(old);
+    }
+}

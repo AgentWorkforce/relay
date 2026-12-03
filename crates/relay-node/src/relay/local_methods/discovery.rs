@@ -231,6 +231,8 @@ async fn maintain(core: Arc<Core>) {
         let config = core.config();
         let env = |key: &str| config.env.get(key).cloned();
         let codex = crate::relay::codex::CodexConfig::from_env(&env, &config.home);
+        #[cfg(test)]
+        let cleanup_path = codex.sqlite_home.clone();
         let _ = core
             .spawn_blocking_write(move || {
                 #[cfg(test)]
@@ -241,7 +243,10 @@ async fn maintain(core: Arc<Core>) {
                 crate::relay::codex::cleanup_expired_queue(&codex, crate::relay::state::now_ms())
             })
             .await;
-        tokio::time::sleep(WATCH_EVERY).await;
+        let next = tokio::time::Instant::now() + WATCH_EVERY;
+        #[cfg(test)]
+        crate::relay::daemon::watcher_write_probe::armed(&cleanup_path, "codex-cleanup", next);
+        tokio::time::sleep_until(next).await;
     }
 }
 async fn compare(core: &Arc<Core>, sessions: &mut Option<Value>, fleet: &mut Option<Value>) {

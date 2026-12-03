@@ -272,6 +272,7 @@ pub(crate) async fn sweeper_owned(core: std::sync::Arc<crate::relay::daemon::Cor
     let root = core.config().app_data_dir.join(super::ATTACHMENTS_DIR);
     let mut stopping = core.shutdown_requested();
     let mut every = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = stopping.wait_for(|stop| *stop) => break,
@@ -280,15 +281,23 @@ pub(crate) async fn sweeper_owned(core: std::sync::Arc<crate::relay::daemon::Cor
         if core.stopping() {
             break;
         }
-        let root = root.clone();
+        let sweep_root = root.clone();
         let _ = core
             .spawn_blocking_write(move || {
                 #[cfg(test)]
-                let _write =
-                    crate::relay::daemon::watcher_write_probe::before(&root, "attachments-sweep");
-                sweep(&root, now_ms())
+                let _write = crate::relay::daemon::watcher_write_probe::before(
+                    &sweep_root,
+                    "attachments-sweep",
+                );
+                sweep(&sweep_root, now_ms())
             })
             .await;
+        // A slow real sweep earns a full hour after completion, never an
+        // immediate overdue catch-up pass. Standalone public sweeping unchanged.
+        let next = tokio::time::Instant::now() + std::time::Duration::from_secs(3600);
+        every.reset_at(next);
+        #[cfg(test)]
+        crate::relay::daemon::watcher_write_probe::armed(&root, "attachments-sweep", next);
     }
 }
 

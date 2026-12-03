@@ -3,8 +3,10 @@
 //! Every `/send` first takes an admission under the actor's lock, after
 //! settling its OP state. The journal is settled too for a keyed request
 //! or an actor with an approved ref (an unkeyed send by an actor with none
-//! can be no retry of a journaled operation), and the runtime keys only for
-//! a protected operation. A fault in any storage a send depends on fails it
+//! can be no retry of a journaled operation). Signing, binding and resending
+//! also require runtime-key settlement. Cached receipts and exact-original
+//! outcome-only recovery do not depend on the runtime key or its settlement.
+//! A fault in any storage a send depends on fails it
 //! closed; an ordinary unkeyed send depends on the OP state alone. An actor
 //! is in protected mode
 //! when an operator has set its approved enrollment ref, or when the

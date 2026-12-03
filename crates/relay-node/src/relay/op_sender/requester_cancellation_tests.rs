@@ -150,6 +150,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                     .unwrap();
             }));
         }
+        let mut warnings = core.hub.subscribe();
         tokio::time::timeout(Duration::from_secs(20), core.check_replies())
             .await
             .unwrap();
@@ -234,6 +235,12 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
             });
         }
         if phase == "raced-dispatch-witness" {
+            let warning = std::iter::from_fn(|| warnings.try_recv().ok())
+                .filter_map(|event| event.data["message"].as_str().map(str::to_string))
+                .find(|message| message.contains("current holder of @alice"))
+                .expect("actual requester rejection publishes accurate guidance");
+            assert!(warning.contains("Earlier delivery may remain uncertain"));
+            assert!(!warning.contains("was not sent"));
             let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
             reopened.read(|s| {
                 let mut possibly_sent = attempt.clone();

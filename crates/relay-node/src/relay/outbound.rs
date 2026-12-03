@@ -2336,7 +2336,13 @@ impl Outbound {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
                 .map_err(|error| {
-                    if error.data.kind == ErrorKind::Conflict {
+                    if error.data.kind == ErrorKind::Conflict && idempotency_key.is_some() {
+                        OutboundError::new(
+                            504,
+                            "send_in_doubt",
+                            "This attempt was blocked by an unfinished automatic answer. Earlier delivery with this Idempotency-Key remains uncertain; retry with the same key to recover it.",
+                        )
+                    } else if error.data.kind == ErrorKind::Conflict {
                         op_send_error(
                             crate::relay::op_sender::http::SendError::AnswerReserved,
                             false,
@@ -3673,8 +3679,8 @@ async fn accept_loop(
     }
     // A request deadline may have dropped a protected closure's await.
     // Standalone socket.stop owns that write too, not just daemon shutdown.
-    outbound.core.blocking_writes_stopped().await;
-    calls_finished
+    let writers_finished = outbound.core.blocking_writes_stopped().await;
+    calls_finished && writers_finished
 }
 
 #[cfg(test)]

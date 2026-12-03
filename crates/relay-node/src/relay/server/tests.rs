@@ -203,7 +203,7 @@ struct Served {
     probe: Arc<Probe>,
     socket: std::path::PathBuf,
     stop: watch::Sender<bool>,
-    server: tokio::task::JoinHandle<()>,
+    server: tokio::task::JoinHandle<bool>,
 }
 
 fn serve() -> Served {
@@ -245,10 +245,11 @@ impl Served {
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.core.request_shutdown();
         self.stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), self.server)
+        let healthy = tokio::time::timeout(Duration::from_secs(5), self.server)
             .await
             .expect("the server stops")
             .unwrap();
+        assert!(healthy, "native bridge child tasks settled without failure");
         self.probe
     }
 }

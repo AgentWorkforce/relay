@@ -39,14 +39,18 @@ pub async fn accept_loop(
     mut listener: CoreListener,
     core: Arc<Core>,
     mut stop: watch::Receiver<bool>,
-) {
+) -> bool {
+    let mut healthy = true;
     let mut connections = tokio::task::JoinSet::new();
     let mut next_connection_id = 1u64;
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             // Ended connections are reaped as they end, not at shutdown.
-            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                healthy &= result.is_ok();
+                continue;
+            },
             _ = stop.wait_for(|stop| *stop) => break,
         };
         let Ok(stream) = accepted else {
@@ -73,7 +77,10 @@ pub async fn accept_loop(
         }
     }
     drop(listener);
-    while connections.join_next().await.is_some() {}
+    while let Some(result) = connections.join_next().await {
+        healthy &= result.is_ok();
+    }
+    healthy
 }
 
 /// The pause after a failed `accept`.

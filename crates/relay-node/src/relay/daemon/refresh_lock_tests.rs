@@ -13,6 +13,7 @@ struct RefreshGate {
     changed: std::sync::Condvar,
     finished: AtomicBool,
     wrote: AtomicBool,
+    expired: AtomicBool,
 }
 impl RefreshGate {
     fn release(&self) {
@@ -47,6 +48,8 @@ impl Drop for KeepUntilJoined {
 struct HeldRefreshSettings {
     gate: Arc<RefreshGate>,
     marker: PathBuf,
+    // Fixture-owned only: normal controls retain their exact30s safety bound.
+    safety: Duration,
 }
 impl SettingsExtension for HeldRefreshSettings {
     fn get(&self) -> Map<String, Value> {
@@ -60,10 +63,20 @@ impl SettingsExtension for HeldRefreshSettings {
         // manually spawned stand-in worker and no production config writes.
         let held = self.gate.released.lock().unwrap();
         self.gate.entered.store(true, Ordering::SeqCst);
-        let _ = self
+        let (held, _) = self
             .gate
             .changed
-            .wait_timeout_while(held, Duration::from_secs(30), |released| !*released);
+            .wait_timeout_while(held, self.safety, |released| !*released)
+            .unwrap();
+        let explicitly_released = *held;
+        drop(held);
+        if !explicitly_released {
+            self.gate.expired.store(true, Ordering::SeqCst);
+        }
+        assert!(
+            explicitly_released,
+            "refresh fixture safety deadline expired before explicit release"
+        );
         // A real fixture-local filesystem write AFTER the held work is let go.
         self.gate.wrote.store(
             fs::write(&self.marker, b"refresh-write-finished").is_ok(),
@@ -78,7 +91,14 @@ fn configured_refresh_core(
     gate: Arc<RefreshGate>,
     marker: PathBuf,
 ) -> (Arc<Core>, mpsc::UnboundedReceiver<PushSignal>) {
-    configured_core_with_settings(home, Arc::new(HeldRefreshSettings { gate, marker }))
+    configured_core_with_settings(
+        home,
+        Arc::new(HeldRefreshSettings {
+            gate,
+            marker,
+            safety: Duration::from_secs(30),
+        }),
+    )
 }
 
 fn configured_core_with_settings(
@@ -121,6 +141,7 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
         let unlock_witness = write_before_unlock.clone();
         let finishing_gate = gate.clone();
         let finishing_marker = marker.clone();
+        let phases = super::lifecycle_probe::SyncProbe::new(&core.store.path());
         let settlement = super::settlement_probe::SettlementProbe::new(&core.store.path());
         let mut task = tokio::spawn(async move {
             // Deliberately mirrors serve_with's OUTER lock lifetime around
@@ -166,58 +187,60 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
             .unwrap_or_else(tokio::time::Instant::now);
         let mut early_exit = None;
         let mut deadline_seen = false;
-        if slow && entered && armed.is_some() {
+        let shutdown_elapsed = if slow && entered && armed.is_some() {
             // Poll both real runner completion and actual grace-expiry event
             // while advancing only this runtime's clock. This never releases
             // the blocking condvar or pretends it follows Tokio virtual time.
-            {
-                let waiting = async {
-                    loop {
-                        tokio::select! {
-                            result = &mut task => { early_exit = Some(result); return false; }
-                            event = events.recv() => match event {
-                                Ok(e) if e.topic == Topic::Activity && e.data["message"] == "Stopped before background work settled; state must not be reused yet." => return true,
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
-                                _ => {},
-                            }
+            let waiting = async {
+                loop {
+                    tokio::select! {
+                        result = &mut task => { early_exit = Some(result); return false; }
+                        event = events.recv() => match event {
+                            Ok(e) if e.topic == Topic::Activity && e.data["message"] == "Stopped before background work settled; state must not be reused yet." => return true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                            _ => {},
                         }
                     }
-                };
-                tokio::pin!(waiting);
-                for _ in 0..14 {
-                    if let std::task::Poll::Ready(seen) = futures_util::poll!(&mut waiting) {
-                        deadline_seen = seen;
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                    tokio::time::advance(Duration::from_secs(1)).await;
                 }
-                if !deadline_seen {
-                    tokio::task::yield_now().await;
-                    if let std::task::Poll::Ready(seen) = futures_util::poll!(&mut waiting) {
-                        deadline_seen = seen;
-                    }
+            };
+            tokio::pin!(waiting);
+            let mut waiting_completed = false;
+            for _ in 0..14 {
+                if let std::task::Poll::Ready(seen) = futures_util::poll!(&mut waiting) {
+                    deadline_seen = seen;
+                    waiting_completed = true;
+                    break;
                 }
-            }
-        }
-        let shutdown_elapsed = shutdown_started.elapsed();
-        if slow && entered && deadline_seen {
-            // Let the regressed abort/cleanup path run past its old server
-            // flush grace BEFORE checking ownership. Observing the warning
-            // alone could race ahead of the wrapper abort and falsely pass.
-            for _ in 0..4 {
                 tokio::task::yield_now().await;
-                tokio::time::advance(Duration::from_millis(500)).await;
+                tokio::time::advance(Duration::from_secs(1)).await;
             }
+            // Preserve the virtual grace-budget witness independently of
+            // how long the real-wall event watchdog takes to wake the task.
+            let virtual_elapsed = shutdown_started.elapsed();
+            tokio::time::resume();
+            if !waiting_completed {
+                // Timer advancement is not publication proof. Keep this SAME
+                // future alive until the actual warning/early exit arrives;
+                // a completed Ready(false) must never be polled again.
+                deadline_seen =
+                    super::lifecycle_probe::within(Duration::from_secs(2), &mut waiting)
+                        .await
+                        .unwrap_or(false);
+            }
+            virtual_elapsed
+        } else {
+            shutdown_started.elapsed()
+        };
+        if slow && entered && deadline_seen {
+            // The real clock is running again. Give the regressed abort path
+            // its former flush grace while the actual callback remains held.
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let runner_pending_while_held = !task.is_finished();
         let worker_held = !gate.finished.load(Ordering::SeqCst);
         let no_early_write = !marker.exists();
         // Real OS lock contention, no replacement process or configuration.
         let blocked_while_held = InstanceLock::acquire(&core.config.paths).is_err();
-        if slow && entered && armed.is_some() {
-            tokio::time::resume();
-        }
         // No assertion can strand the actual blocking settings callback.
         drop(release);
         let worker_finished = tokio::time::timeout(Duration::from_secs(5), async {
@@ -277,6 +300,11 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
         assert!(
             write_before_unlock.load(Ordering::SeqCst),
             "real refresh write completed before the runner released its outer lock"
+        );
+        assert_eq!(
+            phases.retained_drains(),
+            usize::from(slow),
+            "only actual missed grace invokes the retained second drain"
         );
         assert!(
             available_after_join,
@@ -490,4 +518,56 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
     );
     drop(core);
     drop(home.0.take().unwrap());
+}
+
+#[tokio::test]
+async fn actual_refresh_safety_expiry_fails_before_any_marker_write() {
+    let mut retained = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
+    let home = retained.0.as_ref().unwrap().path().to_path_buf();
+    let gate = Arc::new(RefreshGate::default());
+    let release = ReleaseRefresh(gate.clone());
+    let marker = home.join("must-not-write-on-expiry");
+    let settings = Arc::new(HeldRefreshSettings {
+        gate: gate.clone(),
+        marker: marker.clone(),
+        safety: Duration::from_millis(20),
+    });
+    let (core, signals) = configured_core_with_settings(&home, settings);
+    let _stop = StopOnDrop(core.clone());
+    let phases = super::lifecycle_probe::SyncProbe::new(&core.store.path());
+    let mut events = core.hub.subscribe();
+    let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    let running = core.clone();
+    let mut task = tokio::spawn(run_with(running, bound, signals, None));
+    let expired = super::lifecycle_probe::within(Duration::from_secs(5), async {
+        while !gate.expired.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    core.request_shutdown();
+    drop(release);
+    let stopped = super::lifecycle_probe::within(Duration::from_secs(5), &mut task).await;
+    assert!(expired);
+    assert!(matches!(stopped, Ok(Ok(Err(_)))));
+    assert_eq!(
+        phases.retained_drains(),
+        0,
+        "a completed failed settlement is not an expired grace"
+    );
+    let warned = std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
+        e.data["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Stopped before background work settled"))
+    });
+    assert!(
+        warned,
+        "completed failure still emits the settlement warning"
+    );
+    assert!(
+        !gate.wrote.load(Ordering::SeqCst) && !marker.exists(),
+        "actual safety expiry must never authorize a fixture write"
+    );
+    drop(retained.0.take().unwrap());
 }
