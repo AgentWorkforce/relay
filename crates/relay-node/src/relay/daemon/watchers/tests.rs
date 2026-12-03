@@ -117,9 +117,12 @@ async fn held_actual_write(kind: &'static str) {
         .await;
         let waiting = owned.blocking_writes_stopped();
         tokio::pin!(waiting);
-        let writer_pending = futures_util::poll!(&mut waiting).is_pending();
-        let _ = writer_wait_tx.send(writer_pending);
-        let writers = within(Duration::from_secs(5), &mut waiting).await;
+        let first = futures_util::poll!(&mut waiting);
+        let _ = writer_wait_tx.send(first.is_pending());
+        let writers = match first {
+            std::task::Poll::Ready(healthy) => Ok(healthy),
+            std::task::Poll::Pending => within(Duration::from_secs(5), &mut waiting).await,
+        };
         let written_before_unlock = completed(&root_at_exit, &codex_at_exit, kind)
             && matches!(producers, Ok(true))
             && matches!(writers, Ok(true));

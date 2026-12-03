@@ -944,15 +944,36 @@ pub(crate) fn socket_send_exchange(
 ) -> Result<()> {
     // Local validation is known-unsent; only transport/response loss after
     // this boundary needs recovery advice. Never echo the secret key/body.
+    let lost_receipt = || -> anyhow::Error {
+        SafeError(if idempotency_key.is_some() {
+            "The send receipt was lost. Retry the exact original destination and message with the same Idempotency-Key; an earlier send may have been accepted."
+        } else {
+            "The send receipt was lost. Check the conversation before resending; the original send may have been accepted."
+        }.into()).into()
+    };
     let (status, response) = socket_send_response(socket, path, body, timeout, idempotency_key)
         .map_err(|error| {
-            if error.downcast_ref::<SocketSetupFailure>().is_some() {return error;}
-            SafeError(if idempotency_key.is_some() {
-                "The send receipt was lost. Retry the exact original destination and message with the same Idempotency-Key; an earlier send may have been accepted."
+            if error.downcast_ref::<SocketSetupFailure>().is_some() {
+                error
             } else {
-                "The send receipt was lost. Check the conversation before resending; the original send may have been accepted."
-            }.into()).into()
+                lost_receipt()
+            }
         })?;
+    // EOF framing cannot establish a complete success envelope by itself.
+    // Do not print an incomplete/untrusted body as a successful send receipt.
+    if (200..300).contains(&status) {
+        let valid = serde_json::from_slice::<serde_json::Value>(&response)
+            .ok()
+            .is_some_and(|value| {
+                value.as_object().is_some_and(|object| {
+                    object.get("ok") == Some(&serde_json::Value::Bool(true))
+                        && !object.contains_key("error")
+                })
+            });
+        if !valid {
+            return Err(lost_receipt());
+        }
+    }
     print_socket_result(status, &response)
 }
 
@@ -1252,6 +1273,84 @@ mod tests {
         .unwrap_err();
         assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
         assert!(!error.to_string().contains("receipt was lost"));
+    }
+
+    #[test]
+    fn n30_cli_success_requires_complete_json_with_eof_or_length_framing() {
+        for keyed in [false, true] {
+            for with_length in [false, true] {
+                for (body, valid) in [
+                    (r#"{"ok":true}"#, true),
+                    ("", false),
+                    (r#"{"ok":"#, false),
+                    (r#"{"ok":false}"#, false),
+                    (r#"{"ok":true,"error":{"message":"private"}}"#, false),
+                    (r#"[]"#, false),
+                ] {
+                    let (_directory, socket, served) = serve_once(move |mut stream| async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            assert!(head.len() < 8192);
+                            head.push(stream.read_u8().await.unwrap());
+                        }
+                        let mut text = [0; 2];
+                        stream.read_exact(&mut text).await.unwrap();
+                        assert_eq!(&text, b"hi");
+                        let length = if with_length {
+                            format!("Content-Length: {}\r\n", body.len())
+                        } else {
+                            String::new()
+                        };
+                        stream
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n{body}"
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                    });
+                    let result = socket_send_exchange(
+                        &socket,
+                        "/send?to=alice",
+                        b"hi",
+                        Duration::from_secs(2),
+                        keyed.then_some("private-key"),
+                    );
+                    served.join().unwrap();
+                    if valid {
+                        assert!(result.is_ok());
+                    } else {
+                        let error = result.unwrap_err();
+                        let advice = error.to_string();
+                        assert!(error.downcast_ref::<SocketSetupFailure>().is_none());
+                        assert!(advice.contains("receipt was lost"));
+                        assert_eq!(advice.contains("same Idempotency-Key"), keyed);
+                        assert_eq!(advice.contains("Check the conversation"), !keyed);
+                        assert!(!advice.contains("private"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setup_context_preserves_the_safe_diagnostic_for_the_actual_cli_printer() {
+        // anyhow's typed downcast already traverses its contexts; the outer
+        // known-unsent marker does not hide the trusted SafeError from main.
+        let error = socket_send_exchange(
+            Path::new("/does-not-exist"),
+            "/send?to=alice",
+            b"hi",
+            Duration::from_secs(1),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
+        let safe = error.downcast_ref::<SafeError>().unwrap();
+        assert!(safe.0.contains("session socket is unavailable"));
     }
 
     #[test]

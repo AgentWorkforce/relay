@@ -638,7 +638,7 @@ fn queue_that_starts_a_turn(events: Arc<Mutex<Option<std::path::PathBuf>>>) -> S
             let reply = if method == "DELETE" {
                 "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string()
             } else {
-                if path.contains("deliveries") {
+                if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
                     use std::io::Write as _;
                     let path = events.lock().unwrap().clone();
                     let Some(path) = path else {

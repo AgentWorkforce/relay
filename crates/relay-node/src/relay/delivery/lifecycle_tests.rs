@@ -1,5 +1,6 @@
 //! Actual detached delivery-pump failure, plus matching-owner CAS control.
 use super::*;
+use crate::relay::daemon::lifecycle_probe::joined_within;
 use crate::relay::daemon::lifecycle_probe::{core as fixture_core, within};
 use crate::relay::daemon::{BoundSocket, InstanceLock, Plugins};
 use crate::relay::harness::HarnessId;
@@ -387,8 +388,15 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         })
         .await
         .is_ok();
-        let premature = within(Duration::from_millis(100), &mut owner).await;
+        let writer_settled = if native_first {
+            true
+        } else {
+            matches!(within(Duration::from_secs(5), core.blocking_writes_stopped()).await, Ok(healthy) if healthy == !writer_panics)
+        };
+        let (premature_on_time, premature) =
+            joined_within(Duration::from_millis(100), &mut owner).await;
         let separately_held = first_finished
+            && writer_settled
             && premature.is_err()
             && InstanceLock::acquire(&core.config.paths).is_err()
             && !(if native_first {
@@ -398,9 +406,9 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
             });
         drop(native_release);
         drop(writer_release);
-        let result = match premature {
-            Ok(result) => Ok(result),
-            Err(_) => within(Duration::from_secs(10), &mut owner).await,
+        let (joined_on_time, result) = match premature {
+            Ok(result) => (premature_on_time, Ok(result)),
+            Err(_) => joined_within(Duration::from_secs(10), &mut owner).await,
         };
         assert!(
             separately_held,
@@ -412,7 +420,7 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         assert!(live&&entered&&push_closed_while_held&&held,
             "live={live} entered={entered} push_closed_while_held={push_closed_while_held} held={held}");
         assert!(
-            matches!(result,Ok(Ok(ref answer)) if answer.is_ok()==!writer_panics),
+            joined_on_time && matches!(result,Ok(Ok(ref answer)) if answer.is_ok()==!writer_panics),
             "actual early-stop health: {result:?}"
         );
         assert!(

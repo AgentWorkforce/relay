@@ -190,13 +190,26 @@ async fn local_defaults_and_nested_bootstrap_keep_outer_lock_until_actual_writes
         let acquired = instance.is_ok();
         let instance = instance.ok();
         let owned = core.clone();
+        let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
         let mut owner = tokio::spawn(async move {
-            let health = owned.blocking_writes_stopped().await;
+            let waiting = owned.blocking_writes_stopped();
+            tokio::pin!(waiting);
+            let first = futures_util::poll!(&mut waiting);
+            let _ = observed_tx.send(first.is_pending());
+            let health = match first {
+                std::task::Poll::Ready(health) => health,
+                std::task::Poll::Pending => waiting.await,
+            };
             drop(instance);
             health
         });
+        let fence_observed_pending = matches!(
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), observed_rx)
+                .await,
+            Ok(Ok(true))
+        );
         let first = tokio::time::timeout(Duration::from_millis(50), &mut owner).await;
-        let pending = first.is_err();
+        let pending = fence_observed_pending && first.is_err();
         let lock_held = InstanceLock::acquire(&core.config.paths).is_err();
         // Always release both actual futures, then drain all owners BEFORE
         // asserting a stage, pending boundary, health, write or lock result.

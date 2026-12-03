@@ -329,6 +329,9 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
     let replacement_settled = stopped
         .as_ref()
         .is_some_and(|r| matches!(r, Ok(Ok(Ok(())))));
+    if replacement_settled {
+        h._temp.disable_cleanup(false); // the spare used by restart_after is settled too
+    }
     if !drained || !replacement_settled {
         let preserved = retained_home.0.take().unwrap().keep();
         panic!(
@@ -399,6 +402,8 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
     let sync_for_runner = release_sync.clone();
     let startup_events = Arc::new(std::sync::Mutex::new(None));
     let events_for_runner = startup_events.clone();
+    let actual_daemon_done = Arc::new(AtomicBool::new(false));
+    let done_for_runner = actual_daemon_done.clone();
     let mut h = Harness::start_inner_using(
         false,
         false,
@@ -409,6 +414,7 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
             let blocked = gate.load(Ordering::SeqCst);
             let mut released = sync_for_runner.subscribe();
             let events_for_runner = events_for_runner.clone();
+            let actual_done = done_for_runner.clone();
             async move {
                 if !blocked {
                     return daemon::run_with_manual_replies(core, bound, signals).await;
@@ -426,7 +432,11 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
                 // Capture before the replacement can publish any startup event.
                 *events_for_runner.lock().unwrap() = Some(core.hub.subscribe());
                 let running = core.clone();
-                let task = tokio::spawn(daemon::run_with_manual_replies(running, bound, supplied));
+                let task = tokio::spawn(async move {
+                    let result = daemon::run_with_manual_replies(running, bound, supplied).await;
+                    actual_done.store(true, Ordering::SeqCst);
+                    result
+                });
                 while !*released.borrow() {
                     if released.changed().await.is_err() {
                         break;
@@ -484,6 +494,7 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
     .await
     .is_ok();
     let pending_before_release = !h.task.as_ref().unwrap().is_finished();
+    let actual_pending_before_release = !actual_daemon_done.load(Ordering::SeqCst);
     drop(release);
     let mut task = h.task.take().unwrap();
     let result = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
@@ -493,8 +504,18 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
             retained.0.as_ref().unwrap().path().display()
         );
     }
+    if matches!(&result, Ok(Ok(Ok(())))) {
+        h._temp.disable_cleanup(false); // settled manually joined replacement's spare
+    }
     let no_successful_start = observed_no_successful_start(&mut events);
-    assert!(startup_polled && entered && actual_drain_seen && pending_before_release);
+    assert!(
+        startup_polled
+            && entered
+            && actual_drain_seen
+            && pending_before_release
+            && actual_pending_before_release
+            && actual_daemon_done.load(Ordering::SeqCst)
+    );
     assert!(
         matches!(result, Ok(Ok(Ok(())))),
         "healthy actual startup injection settles: {result:?}"

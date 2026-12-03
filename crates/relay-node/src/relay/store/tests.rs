@@ -3560,6 +3560,123 @@ fn automatic_row(owner: &Registration, parent: &str, claimed: bool) -> Reply {
 }
 
 #[test]
+fn decoding_filters_invalid_legacy_duplicates_before_choosing_a_valid_reply() {
+    let mut owner = fresh("decode-reply");
+    owner.reply_with_final_answer = Some(true);
+    owner.integration_channel_id = Some("C".into());
+    for legacy_first in [false, true] {
+        let mut store = Store::default();
+        store.add(owner.clone(), token("at_fixture"));
+        let modern = automatic_row(&owner, "parent", false);
+        let mut invalid = modern.clone();
+        invalid.routing_version = None;
+        let mut secondary = modern.clone();
+        secondary.channel_id = Some("C".into());
+        store.replies = Some(if legacy_first {
+            vec![invalid.clone(), modern.clone(), secondary.clone()]
+        } else {
+            vec![modern.clone(), invalid.clone(), secondary.clone()]
+        });
+        let decoded = Store::decode(&store.encode(), PREFIX).unwrap();
+        assert!(decoded.migrated);
+        assert_eq!(
+            decoded.store.replies.as_ref().unwrap(),
+            &vec![modern.clone()]
+        );
+        assert!(
+            decoded
+                .store
+                .reply_parent_targets_integration(&owner, "parent"),
+            "secondary channel evidence survives before filtering/dedup"
+        );
+        assert!(!decoded.store.owes_automatic_reply(&owner.agent_id));
+        assert!(
+            !Store::decode(&decoded.store.encode(), PREFIX)
+                .unwrap()
+                .migrated
+        );
+        // An already claimed legacy row is valid and retains first-row
+        // precedence over a later modern duplicate.
+        invalid.claimed = Some(true);
+        store.replies = Some(vec![invalid.clone(), modern, secondary]);
+        let decoded = Store::decode(&store.encode(), PREFIX).unwrap().store;
+        assert_eq!(decoded.replies.as_ref().unwrap(), &vec![invalid]);
+        assert!(decoded.reply_parent_targets_integration(&owner, "parent"));
+    }
+}
+
+#[test]
+fn known_reply_retirement_clears_only_its_automatic_reservation_on_full_and_fast_merges() {
+    let owner = fresh("retired-automatic");
+    let foreign = fresh("other-automatic");
+    for full in [false, true] {
+        for reverse in [false, true] {
+            let mut base = Store::default();
+            base.add(owner.clone(), token("at_fixture"));
+            base.add(foreign.clone(), token("at_other"));
+            let ours_attempt = frozen_automatic(&owner, "parent", true);
+            let foreign_attempt = frozen_automatic(&foreign, "parent", false);
+            let other_parent = frozen_automatic(&owner, "other-parent", false);
+            base.replies = Some(vec![
+                automatic_row(&owner, "parent", true),
+                automatic_row(&foreign, "parent", true),
+                automatic_row(&owner, "other-parent", true),
+            ]);
+            base.automatic_reply_attempts = Some(vec![
+                ours_attempt.clone(),
+                foreign_attempt.clone(),
+                other_parent.clone(),
+            ]);
+            let mut retired = base.clone();
+            retired
+                .replies
+                .as_mut()
+                .unwrap()
+                .retain(|r| r.agent_id != owner.agent_id || r.message_id != "parent");
+            retired.auto_activate = Some(true);
+            let mut other = base.clone();
+            if full {
+                other.auto_activate = Some(false);
+            }
+            let merged = if reverse {
+                Store::merged(&base, &other, &retired)
+            } else {
+                Store::merged(&base, &retired, &other)
+            };
+            let kept = merged.automatic_reply_attempts.as_ref().unwrap();
+            assert!(!kept.contains(&ours_attempt));
+            assert!(kept.contains(&foreign_attempt) && kept.contains(&other_parent));
+            assert!(!merged
+                .replies
+                .iter()
+                .flatten()
+                .any(|r| r.agent_id == owner.agent_id && r.message_id == "parent"));
+            let mut unknown = base.clone();
+            unknown.replies = None;
+            let mut edited = unknown.clone();
+            edited.auto_activate = Some(true);
+            let mut unknown_other = unknown.clone();
+            if full {
+                unknown_other.auto_activate = Some(false);
+            }
+            let merged_unknown = if reverse {
+                Store::merged(&unknown, &unknown_other, &edited)
+            } else {
+                Store::merged(&unknown, &edited, &unknown_other)
+            };
+            assert!(
+                merged_unknown
+                    .automatic_reply_attempts
+                    .as_ref()
+                    .unwrap()
+                    .contains(&ours_attempt),
+                "absence from every input cannot release an unknown reservation"
+            );
+        }
+    }
+}
+
+#[test]
 fn unfinished_automatic_work_is_not_counted_as_completed_history_across_both_http_phases() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("store.json");
@@ -7004,6 +7121,7 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
             .unwrap();
         let entered = Arc::new(AtomicUsize::new(0));
         let ticked = Arc::new(AtomicBool::new(false));
+        let entered_at_tick = Arc::new(AtomicUsize::new(0));
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let owner = handle.clone();
         let calls = entered.clone();
@@ -7048,8 +7166,14 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
                 }
             }));
         }
+        let tick_calls = entered.clone();
+        let tick_snapshot = entered_at_tick.clone();
         let ticker = tokio::spawn(async move {
+            while tick_calls.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
+            tick_snapshot.store(tick_calls.load(Ordering::SeqCst), Ordering::SeqCst);
             ticked.store(true, Ordering::SeqCst);
         });
         let mut outcomes = Vec::new();
@@ -7062,6 +7186,11 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
         // Each accessor/controller also retains its own fixture Arc on unwind.
         assert!(acquired);
         assert!(outcomes.iter().all(|result| result.is_ok()) && tick_result.is_ok());
+        assert_eq!(
+            entered_at_tick.load(Ordering::SeqCst),
+            2,
+            "the timer ran after both accessors entered, while the real mutex was held"
+        );
         let witness = witness.unwrap();
         assert!(witness.0&&witness.1,"settle={settle}: runtime timer must run while both real accessor calls wait: {witness:?}");
     }

@@ -346,7 +346,22 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = std::fs::OpenOptions::new();
+        // The general sync callback also syncs a private directory's parent,
+        // whose path may be an ordinary supported alias. Require the opened
+        // object to be a directory without blocking on a swapped FIFO.
+        // settle_dir separately refuses a non-plain outbox/state entry.
+        options
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK);
+        let file = options.open(dir)?;
+        if !file.metadata()?.is_dir() {
+            return Err(std::io::Error::other(
+                "directory sync requires a directory",
+            ));
+        }
+        file.sync_all()
     }
     #[cfg(not(unix))]
     {
@@ -593,7 +608,12 @@ pub(crate) fn settle_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
     // Only a directory that is positively absent has nothing to settle; one
     // whose metadata cannot be read is an error, never taken as absent.
     match std::fs::symlink_metadata(dir) {
-        Ok(_) => {}
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "directory settlement requires a plain directory",
+            ))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
@@ -1040,5 +1060,54 @@ mod tests {
             keys.load("n10-actor").unwrap().unwrap().public_key(),
             public
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod settlement_directory_tests {
+    use super::*;
+    #[test]
+    fn outbox_settlement_refuses_fifo_and_regular_file_with_absence_and_directory_positives() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "outbox_settlement_refuses_fifo_and_regular_file_with_absence_and_directory_positives"
+        )) else {
+            return;
+        };
+        let outbox = journal::Outbox::new(&home);
+        let dir = home.join("op-sender-outbox");
+        assert!(
+            outbox.settle().is_ok(),
+            "confirmed absence needs no directory"
+        );
+        let states = SenderStates::new(&home);
+        let owner = states.lock("settle-actor").unwrap();
+        let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fifo_test_child::loading(&home);
+        assert!(outbox.settle().is_err());
+        assert!(
+            sync_dir(&dir).is_err(),
+            "actual open refuses FIFO even after metadata changes"
+        );
+        assert!(std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        assert!(matches!(
+            states.lock("settle-actor"),
+            Err(EnrollError::Busy)
+        ));
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert!(outbox.settle().is_err());
+        assert!(sync_dir(&dir).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(outbox.settle().is_ok());
+        drop(owner);
+        fifo_test_child::complete(&home);
     }
 }

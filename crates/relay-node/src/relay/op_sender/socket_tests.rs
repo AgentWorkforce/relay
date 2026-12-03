@@ -9252,6 +9252,7 @@ async fn fixture_restart_cancelled_or_timed_out_wait_retains_join_before_same_ha
             );
             let polled = futures_util::poll!(&mut attempt);
             let pending = polled.is_pending();
+            let unedited_while_retry_pending = edits.load(Ordering::SeqCst) == 0;
             let _ = release.send(()); // release even if the earlier witness failed
             let result = match polled {
                 std::task::Poll::Ready(result) => Ok(result),
@@ -9263,7 +9264,7 @@ async fn fixture_restart_cancelled_or_timed_out_wait_retains_join_before_same_ha
                     .await
                 }
             };
-            pending && matches!(result, Ok(Ok(())))
+            pending && unedited_while_retry_pending && matches!(result, Ok(Ok(())))
         };
         let old_finished = matches!(
             crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), done).await,

@@ -313,11 +313,7 @@ impl Core {
         let mut work = WorkCounts::default();
         let mut agents = Vec::new();
         for registration in &registrations {
-            let record = state
-                .agents
-                .get(&registration.name)
-                .cloned()
-                .unwrap_or_default();
+            let record = state.record_for(registration).cloned().unwrap_or_default();
             let (process, evidence) = (record.process_evidence(now), record.work_evidence(now));
             if record.holds_slot() {
                 work.add(evidence.state);

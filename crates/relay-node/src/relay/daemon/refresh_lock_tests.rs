@@ -332,6 +332,7 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
     let bound = BoundSocket::bind(&core.config.paths).unwrap();
     let mut events = core.hub.subscribe();
     let settlement = super::settlement_probe::SettlementProbe::new(&core.store.path());
+    let service_probe = super::lifecycle_probe::SyncProbe::new(&core.store.path());
     let running = core.clone();
     let mut runner = tokio::spawn(async move { run_with(running, bound, signals, None).await });
     let refresh_entered = tokio::time::timeout(Duration::from_secs(5), async {
@@ -389,7 +390,7 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
         "healthy startup-stop settlement: {result:?}"
     );
     assert!(
-        !started_later_services,
+        !started_later_services && !service_probe.outbound_started(),
         "stop after sync must not announce/start later services"
     );
     assert!(gate.finished.load(Ordering::SeqCst) && marker.exists());
@@ -532,11 +533,92 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
         "failed pass must wait for the next tick: warned={warned} early_retry={early_retry} count_before_tick={count_before_tick} retried={retried}"
     );
     assert!(
-        matches!(result, Ok(Ok(Err(ref error))) if error.is_panic()),
-        "the first real blocking failure remains settlement evidence: {result:?}"
+        matches!(result, Ok(Ok(Err(())))),
+        "the real blocking failure remains payload-free settlement evidence: {result:?}"
     );
     drop(core);
     drop(home.0.take().unwrap());
+}
+
+struct DestructiveRefreshPayload(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for DestructiveRefreshPayload {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("fixture refresh payload destructor must never run");
+    }
+}
+struct TwoPoisonedRefreshPasses {
+    calls: std::sync::atomic::AtomicUsize,
+    payload_drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl SettingsExtension for TwoPoisonedRefreshPasses {
+    fn get(&self) -> Map<String, Value> {
+        Map::new()
+    }
+    fn set(&self, _: &str, _: &Value) -> Option<Result<(), String>> {
+        None
+    }
+    fn reclaim(&self) {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < 2 {
+            std::panic::panic_any(DestructiveRefreshPayload(self.payload_drops.clone()));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn destructive_refresh_payloads_do_not_stop_later_ticks_or_escape_settlement() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    let mut home = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settings = Arc::new(TwoPoisonedRefreshPasses {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        payload_drops: drops.clone(),
+    });
+    let (core, _) =
+        configured_core_with_settings(home.0.as_ref().unwrap().path(), settings.clone());
+    let _stop = StopOnDrop(core.clone());
+    let mut events = core.hub.subscribe();
+    let mut running = tokio::spawn(super::refresh::run(core.clone()));
+    let mut observations = Vec::new();
+    for pass in 1..=3 {
+        let reached = within(Duration::from_secs(5), async {
+            loop {
+                if pass < 3 {
+                    if let Ok(event) = events.try_recv() {
+                        if event.data["message"] == "A periodic refresh pass failed." {
+                            break;
+                        }
+                    }
+                } else if settings.calls.load(Ordering::SeqCst) >= pass {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        observations.push(reached);
+        if !reached || pass == 3 {
+            break;
+        }
+        tokio::time::advance(core.config.rediscover_every).await;
+    }
+    tokio::time::resume();
+    core.request_shutdown();
+    let exit = within(Duration::from_secs(5), &mut running).await;
+    assert_eq!(observations, vec![true, true, true]);
+    assert_eq!(settings.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "unknown payloads were never dropped"
+    );
+    assert!(
+        matches!(exit, Ok(Ok(Err(())))),
+        "failed health survives without payload: {exit:?}"
+    );
+    drop(core);
+    drop(home.0.take());
 }
 
 #[tokio::test]
@@ -631,7 +713,13 @@ async fn actual_greeted_bridge_observes_shutdown_before_held_refresh_finishes() 
         .unwrap()
         .unwrap()
         .unwrap();
-    let greeted = serde_json::from_str::<Value>(&hello).unwrap()["id"] == 1;
+    let hello: Value = serde_json::from_str(&hello).unwrap();
+    let greeted = hello["id"] == 1
+        && hello.get("error").is_none()
+        && serde_json::from_value::<crate::relay::contract::connection::HelloResult>(
+            hello["result"].clone(),
+        )
+        .is_ok_and(|reply| reply.bridge_version == crate::relay::protocol::BRIDGE_VERSION);
     let entered = super::lifecycle_probe::within(Duration::from_secs(5), async {
         while !gate.entered.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;

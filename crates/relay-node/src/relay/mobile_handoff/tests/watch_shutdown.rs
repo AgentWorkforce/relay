@@ -131,10 +131,6 @@ async fn actual_daemon_shutdown_ends_ready_watch_without_ring_or_client_disconne
     let exit = tokio::time::timeout(Duration::from_secs(5), &mut running).await;
     let settled = matches!(&exit, Ok(Ok(Ok(()))));
     let owned_socket_removed = !socket.exists();
-    if settled {
-        drop(core);
-        drop(retained.0.take());
-    }
     assert!(
         quiet_before_shutdown && listening_before && no_input_authority,
         "watch was held and silent before shutdown, not completed by an unrelated ring/disconnect"
@@ -152,6 +148,10 @@ async fn actual_daemon_shutdown_ends_ready_watch_without_ring_or_client_disconne
         owned_socket_removed,
         "owned session socket removed on orderly stop before fixture cleanup"
     );
+    // Consume the retained home only after every shutdown assertion passes.
+    // A settled daemon can still leave invalid state worth preserving.
+    drop(core);
+    drop(retained.0.take());
 }
 
 #[tokio::test]

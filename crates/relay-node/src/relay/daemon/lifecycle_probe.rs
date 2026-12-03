@@ -146,6 +146,52 @@ pub(crate) async fn within<F: Future>(
     }
 }
 
+/// Preserve a consumed join result even when its observation was late.
+/// The error result here means the task is still pending and may be joined
+/// again; a completed-but-late task returns its result with `false` health.
+pub(crate) async fn joined_within<T>(
+    duration: Duration,
+    task: &mut tokio::task::JoinHandle<T>,
+) -> (
+    bool,
+    Result<Result<T, tokio::task::JoinError>, &'static str>,
+) {
+    let mut joined = None;
+    let on_time = within(duration, async {
+        joined = Some(task.await);
+    })
+    .await
+    .is_ok();
+    (
+        on_time,
+        joined.ok_or("wall-clock watchdog expired before the task completed"),
+    )
+}
+
+#[tokio::test]
+async fn late_join_observation_retains_the_result_and_pending_observation_can_retry() {
+    let mut ready = tokio::spawn(async { 17 });
+    while !ready.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let (on_time, result) = joined_within(Duration::ZERO, &mut ready).await;
+    assert!(!on_time);
+    assert!(
+        matches!(result, Ok(Ok(17))),
+        "late completion remains consumed exactly once"
+    );
+    let (release, held) = tokio::sync::oneshot::channel();
+    let mut pending = tokio::spawn(async { held.await.unwrap() });
+    let (on_time, result) = joined_within(Duration::ZERO, &mut pending).await;
+    assert!(
+        !on_time && result.is_err(),
+        "only pending work has no consumed result"
+    );
+    release.send(23).unwrap();
+    let (on_time, result) = joined_within(Duration::from_secs(2), &mut pending).await;
+    assert!(on_time && matches!(result, Ok(Ok(23))));
+}
+
 pub(crate) fn refresh_workspace_finished(path: &Path) -> bool {
     if let Some(state) = registry().lock().unwrap().get(path).cloned() {
         state.refresh_completed.fetch_add(1, Ordering::AcqRel);

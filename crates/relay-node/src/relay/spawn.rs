@@ -119,6 +119,10 @@ impl SpawnStopScope {
         })
     }
 }
+pub(crate) fn same_observed_spawn_scope(a: &Registration, b: &Registration) -> bool {
+    SpawnStopScope::of(a).is_some_and(|scope| Some(scope) == SpawnStopScope::of(b))
+}
+
 fn same_absent_spawn_scope(a: &Registration, b: &Registration) -> bool {
     SpawnStopScope::of(a) == SpawnStopScope::of(b)
 }
@@ -155,6 +159,16 @@ fn session_ref(invocation_id: &str) -> String {
 }
 
 impl Core {
+    /// Exact production save/ledger/carryover path for the sibling alias
+    /// regression. No test can mutate memo identity or bypass its proof.
+    #[cfg(test)]
+    pub(crate) fn carry_spawn_node_for_alias_test(&self, node_id: &str, node_name: &str) {
+        self.carry_over_spawned(&node::NodeInfo {
+            node_id: node_id.into(),
+            node_name: node_name.into(),
+        });
+    }
+
     pub(crate) fn spawn_settings(&self) -> SpawnSettings {
         self.store.read(SpawnSettings::of)
     }
@@ -323,12 +337,22 @@ impl Core {
             {
                 continue;
             }
+            // Unstarted remote aliases retain their separate Gate-owned
+            // responsibility; finish those before local teardown is complete.
+            if self.has_absent_gate_alias_cleanup(&captured) {
+                continue;
+            }
             // The retained tuple is not an absence proof. This existing
             // boundary reads current disk + local launch identity every time.
             if !matches!(self.stop_absent_spawned(&captured), Ok(true)) {
                 continue;
             }
             self.forget_absent_spawn_cleanup(&captured);
+            // The remote launch release owns its own name serialization.
+            // Never retain action/target/delivery guards across that await.
+            drop(_delivery);
+            drop(_target);
+            drop(_action);
             if let (None, Some(spawn)) = (&captured.gate, &captured.spawn) {
                 self.release_launch_gate(&captured.name, &spawn.invocation_id)
                     .await;
@@ -755,6 +779,7 @@ mod tests {
     mod leader_approvals;
     mod lifecycle_failures;
     mod native_sender;
+    mod observed_scope;
     mod owner_credit;
     mod owner_framing;
     mod owner_turns;
@@ -3282,6 +3307,9 @@ mod tests {
         state
             .observed_spawn_scopes
             .insert("worker".into(), vec![SpawnStopScope::of(&old).unwrap()]);
+        state
+            .record_spawn_scopes
+            .insert("worker".into(), SpawnStopScope::of(&old).unwrap());
         assert!(
             state.captured_absent_spawn_matches(&old),
             "known exact old observation is supported"
@@ -3345,6 +3373,9 @@ mod tests {
             let ledger = core.ledger();
             let mut state = ledger.lock();
             state.agents.insert("worker".into(), Default::default());
+            state
+                .record_spawn_scopes
+                .insert("worker".into(), SpawnStopScope::of(&current).unwrap());
             state.observed_spawn_scopes.insert(
                 "worker".into(),
                 vec![

@@ -90,7 +90,7 @@ pub async fn accept_loop(
 /// Dispose only panic payload types whose destructors are known not to run
 /// extension code. Dropping arbitrary payloads under catch_unwind is unsafe:
 /// their own nested destructor panics can abort before that catch returns.
-fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) -> bool {
+pub(super) fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) -> bool {
     if payload.is::<String>() || payload.is::<&'static str>() {
         drop(payload);
         true
@@ -233,6 +233,7 @@ async fn connection(
     let mut frames = Frames::new(read, MAX_FRAME_BYTES);
     let mut closed = Closed::new(core.clone(), context);
     let mut session = session;
+    let mut close_hook_failed = false;
     // Keep both I/O task owners outside the admitted-handler unwind scope.
     // A failed handler must not detach a writer that still holds its socket.
     let outcome = std::panic::AssertUnwindSafe(async {
@@ -275,7 +276,10 @@ async fn connection(
                         // effect it admitted is still recorded.
                         let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
                         let response = handling.await;
-                        if let Err(payload) = hook { std::panic::resume_unwind(payload); }
+                        if let Err(payload) = hook {
+                            discard_panic_payload(payload);
+                            close_hook_failed = true;
+                        }
                         (response, Some(ending))
                     }
                 }
@@ -317,7 +321,10 @@ async fn connection(
                             // Only a failed writer makes its reply unusable.
                             let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
                             let response = handling.await;
-                            if let Err(payload) = hook { std::panic::resume_unwind(payload); }
+                            if let Err(payload) = hook {
+                                discard_panic_payload(payload);
+                                close_hook_failed = true;
+                            }
                             if writer_failed.load(Ordering::Acquire) || lines.is_closed() {
                                 None
                             } else { Some(response) }
@@ -354,17 +361,20 @@ async fn connection(
     // Hooks may also panic. Their once-only guard is retained, and neither
     // panic may bypass actual I/O task settlement.
     let closing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
-    let failed = outcome.is_err() || closing.is_err() || *child_failed.borrow();
     let stopping = *stop.borrow();
     // Only our deliberate abort during closing is expected cancellation.
     // Retain every other child failure until after the writer is settled.
-    let forwarder_result = finish_forwarder(forwarder, stopping && !failed).await;
+    // A hook/handler failure does not make healthy I/O unable to deliver the
+    // shutdown notice. Keep its bounded flush and report failed health later.
+    let flush_notice =
+        stopping && !*child_failed.borrow() && !writer_failed.load(Ordering::Acquire);
+    let forwarder_result = finish_forwarder(forwarder, flush_notice).await;
     drop(io_failure);
     drop(lines);
     let writer_result = finish_writer(writer, CLOSE_FLUSH).await;
     // Consume EVERY failure payload before propagating a safe marker. A
     // second arbitrary payload must not be dropped during another unwind.
-    let mut failure = false;
+    let mut failure = close_hook_failed;
     for payload in [outcome.err(), closing.err()].into_iter().flatten() {
         discard_panic_payload(payload);
         failure = true;

@@ -613,6 +613,13 @@ async fn a_reply_pass_adopts_another_handles_unsent_witness_before_selecting_row
         reads,
         "resume the frozen body without re-extraction"
     );
+    assert!(
+        h.core.activity_list(None).iter().any(|a| {
+            a.outcome == crate::relay::delivery::DeliveryOutcome::Answered
+                && a.preview == "frozen resumed answer"
+        }),
+        "actual parsed receipt must publish Answered for the frozen body"
+    );
     h.stop().await;
 }
 

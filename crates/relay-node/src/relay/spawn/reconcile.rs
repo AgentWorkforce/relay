@@ -37,12 +37,12 @@ impl Core {
     pub(crate) fn spawned_work(
         &self,
     ) -> std::collections::HashMap<String, crate::relay::state::WorkState> {
+        let registrations = self.spawned_registrations();
         let ledger = self.ledger();
         let state = ledger.lock();
-        state
-            .agents
+        registrations
             .iter()
-            .filter_map(|(name, record)| Some((name.clone(), record.work?.state)))
+            .filter_map(|r| Some((r.name.clone(), state.record_for(r)?.work?.state)))
             .collect()
     }
 
@@ -52,16 +52,15 @@ impl Core {
     /// one is due.
     pub(crate) fn spawned_live(&self) -> HashSet<Target> {
         self.schedule_spawn_observation(false);
+        let registrations = self.spawned_registrations();
         let ledger = self.ledger();
         let state = ledger.lock();
-        self.spawned_registrations()
+        registrations
             .into_iter()
-            .filter(
-                |r| match state.agents.get(&r.name).and_then(|a| a.process) {
-                    Some(seen) => seen.state != ProcessLiveness::Exited,
-                    None => r.missing_since.is_none(),
-                },
-            )
+            .filter(|r| match state.record_for(r).and_then(|a| a.process) {
+                Some(seen) => seen.state != ProcessLiveness::Exited,
+                None => r.missing_since.is_none(),
+            })
             .map(|r| r.target)
             .collect()
     }
@@ -69,13 +68,17 @@ impl Core {
     /// The spawned agents this core has seen end (a Codex thread ends when
     /// it is archived), by name.
     pub(crate) fn spawned_seen_ended(&self) -> HashSet<String> {
+        let registrations = self.spawned_registrations();
         let ledger = self.ledger();
         let state = ledger.lock();
-        state
-            .agents
+        registrations
             .iter()
-            .filter(|(_, record)| !record.holds_slot())
-            .map(|(name, _)| name.clone())
+            .filter(|r| {
+                state
+                    .record_for(r)
+                    .is_some_and(|record| !record.holds_slot())
+            })
+            .map(|r| r.name.clone())
             .collect()
     }
 
@@ -109,7 +112,16 @@ impl Core {
     /// unfinished. After a restart this is the reconciliation: nothing is
     /// reclaimed before it.
     pub(crate) async fn observe_spawned(&self) {
-        let registrations = self.spawned_registrations();
+        let mut registrations = self.spawned_registrations();
+        let ledger = self.ledger();
+        let (mut tickets, record_tickets) = {
+            let mut state = ledger.lock();
+            let tickets: Vec<_> = registrations
+                .iter()
+                .map(|r| super::SpawnStopScope::of(r).map(|scope| state.begin_observation(scope)))
+                .collect();
+            (tickets, state.record_tickets())
+        };
         // A core that started again takes up a spawned Claude's pending
         // requests, which its own output still holds.
         // And credits to the node's owner any agent not credited yet: one
@@ -135,7 +147,51 @@ impl Core {
         })
         .await
         .unwrap_or_default();
-        self.adopt(&adopted);
+        // A harness result must not adopt a process onto a replacement by name.
+        // The action excludes this Core's retirement; the fresh Store CAS also
+        // rejects another handle's changed scope. Advance only our own ticket.
+        for (name, process) in adopted {
+            let Some(index) = registrations.iter().position(|r| r.name == name) else {
+                continue;
+            };
+            let Some(ticket) = tickets[index].clone() else {
+                continue;
+            };
+            let Some(_action) = self.try_lock_spawn_action(&name) else {
+                continue;
+            };
+            if !self.spawn_observation_current(&registrations[index], &ticket, false) {
+                continue;
+            }
+            let changed = self
+                .store
+                .update_current(|store| {
+                    let current = store.registrations.iter_mut().find(|r| r.name == name)?;
+                    if !super::same_observed_spawn_scope(current, &registrations[index]) {
+                        return None;
+                    }
+                    current.spawn.as_mut()?.process = Some(process);
+                    Some(current.clone())
+                })
+                .ok()
+                .flatten();
+            if let Some(changed) = changed {
+                tickets[index] = super::SpawnStopScope::of(&changed)
+                    .and_then(|scope| ledger.lock().advance_observation(&ticket, scope));
+                registrations[index] = changed;
+            }
+        }
+        // Failed refresh cannot authorize publication or prune a record.
+        let current = match self
+            .store
+            .update_current(|store| store.registrations.clone())
+        {
+            Ok(current) => current,
+            Err(_) => {
+                ledger.lock().observing = false;
+                return;
+            }
+        };
         let now = Utc::now();
         // Read before the ledger lock: a turn mark is a file, and the lock
         // is only the clock. The stop below reads the file again.
@@ -143,6 +199,9 @@ impl Core {
             .iter()
             .map(|registration| self.grok_idle_sample(registration))
             .collect();
+        // Test-only handoff at the exact fresh-read -> publication gap.
+        #[cfg(test)]
+        publication_probe::wait(&self.store.path()).await;
         let ledger = self.ledger();
         let (mut ended, mut idle_leaders, mut places, mut shown) =
             (Vec::new(), Vec::new(), false, false);
@@ -151,20 +210,22 @@ impl Core {
             state.observing = false;
             state.observed = Some(Instant::now());
             if observed.len() == registrations.len() {
-                for ((registration, observation), sample) in
-                    registrations.iter().zip(observed).zip(idle_samples)
+                for (((registration, observation), sample), ticket) in registrations
+                    .iter()
+                    .zip(observed)
+                    .zip(idle_samples)
+                    .zip(&tickets)
                 {
-                    // Bind this actual observation and its record under
-                    // the SAME ledger lock. Retain every competing scope;
-                    // late stale observations cannot relabel a replacement.
-                    if let Some(scope) = super::SpawnStopScope::of(registration) {
-                        let scopes = state
-                            .observed_spawn_scopes
-                            .entry(registration.name.clone())
-                            .or_default();
-                        if !scopes.contains(&scope) {
-                            scopes.push(scope);
-                        }
+                    let Some(ticket) = ticket else {
+                        continue;
+                    };
+                    if !current.iter().any(|r| {
+                        r.name == registration.name
+                            && r.archived_at.is_none()
+                            && super::same_observed_spawn_scope(r, registration)
+                    }) || !state.bind_observation(ticket)
+                    {
+                        continue;
                     }
                     // The record borrow ends with this block. The match
                     // below borrows `state` again to record a reclaimed place.
@@ -208,7 +269,7 @@ impl Core {
                                 if since.is_some_and(|since| {
                                     lifecycle::grok_leader_idle_due(since, now)
                                 }) {
-                                    idle_leaders.push((registration.clone(), mark));
+                                    idle_leaders.push((registration.clone(), ticket.clone(), mark));
                                 }
                             }
                         } else {
@@ -226,19 +287,42 @@ impl Core {
                                 unfinished: unfinished.unwrap_or_default(),
                             });
                             state.reclaimed.truncate(RECLAIMED_KEPT);
-                            ended.push((registration.clone(), turn_in_progress));
+                            state
+                                .reclaimed_spawn_scopes
+                                .insert(registration.name.clone(), ticket.scope.clone());
+                            let retained: HashSet<_> =
+                                state.reclaimed.iter().map(|r| r.name.clone()).collect();
+                            state
+                                .reclaimed_spawn_scopes
+                                .retain(|name, _| retained.contains(name));
+                            ended.push((registration.clone(), ticket.clone(), turn_in_progress));
                             places = true;
                         }
                         Transition::Revived => {
-                            state.reclaimed.retain(|r| r.name != registration.name);
+                            if state.reclaimed_spawn_scopes.get(&registration.name)
+                                == Some(&ticket.scope)
+                            {
+                                state.reclaimed.retain(|r| r.name != registration.name);
+                                state.reclaimed_spawn_scopes.remove(&registration.name);
+                            }
                             places = true;
                         }
                         Transition::Unchanged => {}
                     }
                 }
             }
-            let names: HashSet<&str> = registrations.iter().map(|r| r.name.as_str()).collect();
-            state.agents.retain(|name, _| names.contains(name.as_str()));
+            // Prune only the exact known record captured before this pass.
+            // A fresh same-name replacement/unknown record is never by-name
+            // retirement authority, even if it arrived during the harness wait.
+            for ticket in record_tickets {
+                if !current.iter().any(|r| r.name == ticket.scope.name)
+                    && state.observation_current(&ticket)
+                    && state.record_spawn_scopes.get(&ticket.scope.name) == Some(&ticket.scope)
+                {
+                    state.agents.remove(&ticket.scope.name);
+                    state.record_spawn_scopes.remove(&ticket.scope.name);
+                }
+            }
         }
         if places {
             self.spawn_places_changed();
@@ -246,7 +330,10 @@ impl Core {
         if shown || places {
             self.hub.invalidated(Listing::Agents);
         }
-        for (registration, turn_in_progress) in ended {
+        for (registration, ticket, turn_in_progress) in ended {
+            if !self.spawn_observation_current(&registration, &ticket, true) {
+                continue;
+            }
             // What it was sent and never took stays in its Relaycast queue.
             let pending = self
                 .waiting_deliveries(&registration)
@@ -258,6 +345,9 @@ impl Core {
             // An answer it still owes goes out with that registration, so
             // it is kept until the agent leaves (`unregister_archived`,
             // after the answer or its wait), which releases it then.
+            if !self.spawn_observation_current(&registration, &ticket, true) {
+                continue;
+            }
             if let Some(spawn) = &registration.spawn {
                 self.release_ended_launch_gate(
                     &registration.name,
@@ -268,6 +358,11 @@ impl Core {
             }
             {
                 let mut state = ledger.lock();
+                if !state.observation_current(&ticket)
+                    || state.record_spawn_scopes.get(&registration.name) != Some(&ticket.scope)
+                {
+                    continue;
+                }
                 if let Some(unfinished) = state
                     .agents
                     .get_mut(&registration.name)
@@ -275,10 +370,12 @@ impl Core {
                 {
                     unfinished.pending_deliveries = pending;
                 }
+                let reclaimed_current =
+                    state.reclaimed_spawn_scopes.get(&registration.name) == Some(&ticket.scope);
                 for reclaimed in state
                     .reclaimed
                     .iter_mut()
-                    .filter(|r| r.name == registration.name)
+                    .filter(|r| r.name == registration.name && reclaimed_current)
                 {
                     reclaimed.unfinished.pending_deliveries = pending;
                 }
@@ -298,7 +395,7 @@ impl Core {
         // once before the early keep decision; failure keeps every candidate.
         let idle_store_current =
             idle_leaders.is_empty() || self.store.update_current(|_| ()).is_ok();
-        for (registration, mark) in idle_leaders {
+        for (registration, ticket, mark) in idle_leaders {
             if !idle_store_current {
                 continue;
             }
@@ -332,8 +429,16 @@ impl Core {
             // The queue read can take long enough for a turn to start, or
             // for Relaycast to accept another message. Ending checks the
             // turn and the queue again once it holds the delivery lock.
+            let Some(core) = self.arc() else {
+                continue;
+            };
+            let expected = registration.clone();
+            let observed = ticket.clone();
+            let check = std::sync::Arc::new(move || {
+                core.spawn_observation_current(&expected, &observed, true)
+            });
             if let Err(error) = self
-                .end_idle_grok_leader(&name, &registration.agent_id, mark)
+                .end_idle_grok_leader_checked(&registration, mark, check)
                 .await
             {
                 self.hub.activity(
@@ -345,6 +450,34 @@ impl Core {
                 );
             }
         }
+    }
+
+    /// A completed observation retains no permission across a later Store,
+    /// action-lock or network wait without this exact-generation decision.
+    fn spawn_observation_current(
+        &self,
+        registration: &crate::relay::store::Registration,
+        ticket: &super::ledger::ObservationTicket,
+        require_record: bool,
+    ) -> bool {
+        let present = self
+            .store
+            .update_current(|store| {
+                store.registrations.iter().any(|r| {
+                    r.name == registration.name
+                        && r.archived_at.is_none()
+                        && super::same_observed_spawn_scope(r, registration)
+                })
+            })
+            .unwrap_or(false);
+        if !present {
+            return false;
+        }
+        let ledger = self.ledger();
+        let state = ledger.lock();
+        state.observation_current(ticket)
+            && (!require_record
+                || state.record_spawn_scopes.get(&registration.name) == Some(&ticket.scope))
     }
 
     /// The session log of a spawned Grok leader. Other agents are absent:
@@ -374,4 +507,98 @@ fn is_grok_leader(registration: &crate::relay::store::Registration) -> bool {
             && spawn.taken_over_at.is_none()
             && registration.target.kind == crate::relay::store::SessionKind::Grok
     })
+}
+
+/// Test-owned pause after the actual Store snapshot and before ledger bind.
+#[cfg(test)]
+pub(super) mod publication_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
+    use tokio::sync::oneshot;
+    type Entry = (
+        PathBuf,
+        Arc<()>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+        Arc<AtomicUsize>,
+    );
+    static NEXT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    pub(in crate::relay::spawn) struct Guard {
+        path: PathBuf,
+        identity: Arc<()>,
+        release: Option<oneshot::Sender<()>>,
+        pub(in crate::relay::spawn) exited: Arc<AtomicUsize>,
+    }
+    impl Guard {
+        pub(in crate::relay::spawn) fn release(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+    pub(in crate::relay::spawn) fn arm(path: &Path) -> (Guard, oneshot::Receiver<()>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let identity = Arc::new(());
+        let exited = Arc::new(AtomicUsize::new(0));
+        let mut next = NEXT.lock().unwrap();
+        if next.iter().any(|held| held.0 == path) {
+            drop(next);
+            panic!("duplicate exact observation-publication probe");
+        }
+        next.push((
+            path.into(),
+            identity.clone(),
+            entered,
+            proceed,
+            exited.clone(),
+        ));
+        (
+            Guard {
+                path: path.into(),
+                identity,
+                release: Some(release),
+                exited,
+            },
+            waiting,
+        )
+    }
+    pub(in crate::relay::spawn) async fn wait(path: &Path) {
+        let entry = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|held| held.0 == path)
+                .map(|index| next.remove(index))
+        };
+        if let Some((_, _, entered, proceed, exited)) = entry {
+            let _ = entered.send(());
+            let released = matches!(
+                tokio::time::timeout(Duration::from_secs(10), proceed).await,
+                Ok(Ok(()))
+            );
+            exited.store(if released { 1 } else { 2 }, Ordering::Release);
+            assert!(
+                released,
+                "publication probe expiry/closed channel is failure, not progress"
+            );
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let removed = {
+                let mut next = NEXT.lock().unwrap();
+                next.iter()
+                    .position(|held| held.0 == self.path && Arc::ptr_eq(&held.1, &self.identity))
+                    .map(|index| next.remove(index))
+            };
+            self.release();
+            drop(removed);
+        }
+    }
 }

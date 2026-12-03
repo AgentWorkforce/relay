@@ -257,6 +257,25 @@ impl SharedActorLock {
     }
 }
 
+// A pre-open stat cannot exclude replacement with a writerless FIFO. The
+// actual opened descriptor must be nonblocking and regular before reading.
+fn open_regular_state(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "OP sender state is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 impl SenderStates {
     pub fn new(private_dir: &Path) -> SenderStates {
         SenderStates::with_sync(private_dir, sync_dir)
@@ -384,17 +403,7 @@ impl SenderStates {
         if !metadata.is_file() {
             return Err(unreadable());
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&path).map_err(|_| unreadable())?;
-        if !file.metadata().map_err(|_| unreadable())?.is_file() {
-            return Err(unreadable());
-        }
+        let mut file = open_regular_state(&path).map_err(|_| unreadable())?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| unreadable())?;
         serde_json::from_slice(&bytes).map_err(|_| unreadable())
@@ -2209,5 +2218,47 @@ mod ordinary_status_tests {
                 .file_type()
                 .is_symlink());
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod state_fifo_boundary_tests {
+    use super::*;
+    #[test]
+    fn state_post_stat_fifo_refuses_without_writer_and_regular_restore_loads() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = super::super::fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "state_post_stat_fifo_refuses_without_writer_and_regular_restore_loads"
+        )) else {
+            return;
+        };
+        let states = SenderStates::new(&home);
+        states
+            .set_approved_ref("state-actor", Some("state-ref"))
+            .unwrap();
+        let owner = states.lock("state-actor").unwrap();
+        let path = states.path("state-actor").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = states.load("state-actor").unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        // Exactly the production post-stat open boundary, after replacement.
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        super::super::fifo_test_child::loading(&home);
+        assert!(open_regular_state(&path).is_err());
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        assert!(matches!(states.lock("state-actor"), Err(EnrollError::Busy)));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(states.load("state-actor").unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(owner);
+        super::super::fifo_test_child::complete(&home);
     }
 }

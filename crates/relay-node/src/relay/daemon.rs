@@ -1255,9 +1255,7 @@ async fn background_settlement(
     core: &Core,
     delivery: &mut Option<tokio::task::JoinHandle<()>>,
     replies: &mut Option<tokio::task::JoinHandle<()>>,
-    refresher: &mut Option<
-        tokio::task::JoinHandle<std::result::Result<(), tokio::task::JoinError>>,
-    >,
+    refresher: &mut Option<tokio::task::JoinHandle<std::result::Result<(), ()>>>,
     pumps: impl std::future::Future<Output = bool>,
 ) -> std::result::Result<bool, tokio::time::error::Elapsed> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1278,28 +1276,40 @@ async fn background_settlement(
 async fn settle_background(
     delivery: &mut Option<tokio::task::JoinHandle<()>>,
     replies: &mut Option<tokio::task::JoinHandle<()>>,
-    refresher: &mut Option<
-        tokio::task::JoinHandle<std::result::Result<(), tokio::task::JoinError>>,
-    >,
+    refresher: &mut Option<tokio::task::JoinHandle<std::result::Result<(), ()>>>,
     pumps: impl std::future::Future<Output = bool>,
 ) -> bool {
     let mut joined = true;
     if let Some(task) = delivery.as_mut() {
-        joined &= task.await.is_ok();
+        joined &= background_joined(task.await).is_some();
         *delivery = None;
     }
     joined &= pumps.await;
     if let Some(handle) = replies.as_mut() {
-        joined &= handle.await.is_ok();
+        joined &= background_joined(handle.await).is_some();
         *replies = None;
     }
     if let Some(handle) = refresher.as_mut() {
         // Both a panic in the async wrapper and the actual blocking pass are
         // failed settlement; neither may be converted into a healthy exit.
-        joined &= matches!(handle.await, Ok(Ok(())));
+        joined &= matches!(background_joined(handle.await), Some(Ok(())));
         *refresher = None;
     }
     joined
+}
+
+// A failed wrapper may itself carry an extension's arbitrary panic payload.
+// Consume it safely before checking health or settling the remaining owners.
+fn background_joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            None
+        }
+    }
 }
 
 /// Serves the relay-send socket when the core is built with one; a socket
@@ -2096,11 +2106,20 @@ mod background_grace_tests {
     #[tokio::test]
     async fn a_join_error_preserves_other_workers_grace_and_reports_failure_after_their_completion()
     {
+        struct DestructivePayload(Arc<AtomicBool>);
+        impl Drop for DestructivePayload {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("fixture background payload destructor must never run");
+            }
+        }
         let pumped = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let payload_dropped = Arc::new(AtomicBool::new(false));
+        let failed_payload = payload_dropped.clone();
         let (release, held) = tokio::sync::oneshot::channel::<()>();
-        let mut delivery = Some(tokio::spawn(async {
-            panic!("owned synthetic delivery failure")
+        let mut delivery = Some(tokio::spawn(async move {
+            std::panic::panic_any(DestructivePayload(failed_payload))
         }));
         while !delivery.as_ref().unwrap().is_finished() {
             tokio::task::yield_now().await;
@@ -2150,6 +2169,10 @@ mod background_grace_tests {
             "held worker completes before error returns"
         );
         assert!(!result.3, "panic remains failed settlement");
+        assert!(
+            !payload_dropped.load(Ordering::SeqCst),
+            "settlement never drops arbitrary panic payloads"
+        );
         assert!(delivery.is_none() && replies.is_none() && refresher.is_none());
 
         let mut delivery = Some(tokio::spawn(async {}));

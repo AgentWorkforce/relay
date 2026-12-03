@@ -191,8 +191,25 @@ async fn unusable_key_directories_allow_cached_and_pending_receipts_but_no_new_d
                 ENROLL,
             ]
             .map(|path| requests(&seen, path, None).len());
+            let dm_before = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+                .count();
+            let other_origin_dm_before = h.fake.calls("POST", "/v1/dm").len();
             let recovered = socket_send(&h, body, &key).await.unwrap();
             assert_eq!(recovered["message_id"], original.as_str());
+            assert_eq!(
+                requests(&seen, "/v1/dm", None).len(),
+                dm_before,
+                "receipt recovery cannot POST under any key"
+            );
+            assert_eq!(
+                h.fake.calls("POST", "/v1/dm").len(),
+                other_origin_dm_before,
+                "receipt recovery cannot fall back to original origin"
+            );
             assert_eq!(
                 requests(&seen, "/v1/dm", Some(&key)).len(),
                 1,
@@ -214,13 +231,6 @@ async fn unusable_key_directories_allow_cached_and_pending_receipts_but_no_new_d
                 "no registration or binding"
             );
             let fresh_key = format!("cr15-fresh-{damage}-{phase}");
-            let dm_before = seen
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
-                .count();
-            let other_origin_dm_before = h.fake.calls("POST", "/v1/dm").len();
             let fresh =
                 socket_send(&h, json!({"to":"alice","text":"must not sign"}), &fresh_key).await;
             assert!(

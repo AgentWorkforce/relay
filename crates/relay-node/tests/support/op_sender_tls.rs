@@ -194,7 +194,7 @@ fn read_request_observed(
     let method = fields.next()?.to_string();
     let path = fields.next()?.to_string();
     let version = fields.next()?;
-    if method.is_empty()
+    if !field_name(&method)
         || !path.starts_with('/')
         || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
         || fields.next().is_some()
@@ -1183,16 +1183,19 @@ mod contract_tests {
             FixtureClock::Controlled(controlled.clone()),
         );
         let mut client = tls_client(&fake.url);
-        client.write_all(b"GET / HTTP/1.1\r\nX-Dribble: ").unwrap();
+        let prefix = b"GET / HTTP/1.1\r\nX-Dribble: ";
+        client.write_all(prefix).unwrap();
         client.flush().unwrap();
-        wait_until(|| fake.request_progress.load(Ordering::SeqCst) > 0);
+        let mut plaintext = prefix.len();
+        wait_until(|| fake.request_progress.load(Ordering::SeqCst) >= plaintext);
         for milliseconds in [100, 200, 390] {
             *controlled.lock().unwrap() = epoch + Duration::from_millis(milliseconds);
-            let before = fake.transport_progress.load(Ordering::SeqCst);
             client.write_all(b"x").unwrap();
             client.flush().unwrap();
-            // Actual server transport read, not a successful client write.
-            wait_until(|| fake.transport_progress.load(Ordering::SeqCst) > before);
+            plaintext += 1;
+            // Only parser-observed DECRYPTED bytes from this write satisfy the
+            // next boundary; leftover handshake/TLS-record traffic cannot.
+            wait_until(|| fake.request_progress.load(Ordering::SeqCst) >= plaintext);
             assert_eq!(*fake.io_error.lock().unwrap(), None);
         }
         // Only11ms since the witnessed final read, but401ms since acceptance.
@@ -2077,5 +2080,22 @@ mod contract_tests {
         drop(g);
         assert_eq!(model.answer(&request("POST")).unwrap().0, 405);
         assert_eq!(model.answer(&request("GET")).unwrap().0, 401);
+    }
+
+    #[test]
+    fn fixture_request_method_requires_http_token_and_keeps_extension_methods() {
+        for method in ["(", "GE(T", "PO:ST", "método"] {
+            let raw = format!("{method} /fixture HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            assert!(
+                read_request(&mut std::io::Cursor::new(raw.as_bytes())).is_none(),
+                "{method}"
+            );
+        }
+        for method in ["GET", "POST", "X-CUSTOM"] {
+            let raw = format!("{method} /fixture HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            let got = read_request(&mut std::io::Cursor::new(raw.as_bytes())).unwrap();
+            assert_eq!(got.method, method);
+            assert_eq!(got.path, "/fixture");
+        }
     }
 }

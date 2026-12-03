@@ -158,6 +158,9 @@ pub struct QueuedDelivery {
 pub struct StoredMessage {
     pub id: String,
     pub conversation: String,
+    /// Canonical channel retained from the send/first queued delivery, so
+    /// replies do not infer a private DM from their new sender/recipient pair.
+    pub channel_id: Option<String>,
     pub sender: String,
     pub recipient: String,
     pub text: String,
@@ -1016,6 +1019,7 @@ fn store_message(
     let message = StoredMessage {
         id: format!("m_{}", world.next),
         conversation: conversation_id(sender, recipient),
+        channel_id: None,
         sender: sender.into(),
         recipient: recipient.into(),
         text: text.into(),
@@ -1157,6 +1161,13 @@ fn queue(
         .flatten()
         .map(|id| format!("dmch_{id}"));
     let channel_id = channel_id.or(dm_channel.as_deref()).unwrap_or("dmch");
+    // Preserve the original message's route even after its delivery history
+    // is retired. A later explicit fixture override is delivery-local.
+    if let Some(stored) = world.messages.iter_mut().find(|m| m.id == message.id) {
+        if stored.channel_id.is_none() {
+            stored.channel_id = Some(channel_id.to_string());
+        }
+    }
     let mut payload = message_json(world, message, true);
     payload["channel_id"] = json!(channel_id);
     let item = json!({
@@ -1705,7 +1716,10 @@ fn route(
             let text = body["text"].as_str().unwrap_or_default().to_string();
             let mut message = store_message(world, &sender.name, name, &text, None);
             message.attachments = attachments;
-            world.messages.last_mut().unwrap().attachments = message.attachments.clone();
+            message.channel_id = Some(channel_id.clone());
+            let stored = world.messages.last_mut().unwrap();
+            stored.attachments = message.attachments.clone();
+            stored.channel_id = message.channel_id.clone();
             for member in members.iter().filter(|member| **member != sender.name) {
                 queue(
                     world,
@@ -1842,8 +1856,11 @@ fn route(
                 Some(root.id.clone()),
             );
             message.attachments = attachments;
-            world.messages.last_mut().unwrap().attachments = message.attachments.clone();
-            queue(world, &recipient, &message, "thread-reply", None);
+            message.channel_id = root.channel_id.clone();
+            let stored = world.messages.last_mut().unwrap();
+            stored.attachments = message.attachments.clone();
+            stored.channel_id = message.channel_id.clone();
+            queue(world, &recipient, &message, "thread-reply", root.channel_id.as_deref());
             ok(
                 json!({"id": message.id, "agent_name": sender.name, "agent_id": sender.id,
                 "text": text, "created_at": message.created_at, "metadata": {}}),
@@ -2259,5 +2276,96 @@ mod fixture_identity_tests {
             .find(|d| d.item["id"] == non_dm_id)
             .unwrap();
         assert_eq!(non_dm.item["channel_id"], "dmch");
+    }
+
+    #[test]
+    fn thread_reply_route_preserves_channel_and_dm_roots_after_delivery_history_retirement() {
+        for channel_root in [false, true] {
+            for retire_parent_delivery in [false, true] {
+                let mut shared = Shared::default();
+                let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+                let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+                shared.world.channels.insert(
+                    "general".into(),
+                    ("ch_general".into(), vec!["alice".into(), "bob".into()]),
+                );
+                let root_path = if channel_root {
+                    "/v1/channels/general/messages"
+                } else {
+                    "/v1/dm"
+                };
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    root_path,
+                    "",
+                    &alice.token,
+                    &json!({"to":"bob", "text":"root"}),
+                );
+                assert_eq!(
+                    status, 200,
+                    "channel={channel_root}/retired={retire_parent_delivery}: {answer}"
+                );
+                let parent = if channel_root {
+                    &answer["data"]["id"]
+                } else {
+                    &answer["data"]["message"]["id"]
+                }
+                .as_str()
+                .unwrap()
+                .to_string();
+                let root_delivery = &shared.world.deliveries["bob"][0].item;
+                let root_channel = root_delivery["channel_id"].as_str().unwrap().to_string();
+                let expected: String = if channel_root {
+                    "ch_general".into()
+                } else {
+                    "dmch_alice_bob".into()
+                };
+                assert_eq!(root_channel, expected);
+                assert_eq!(root_delivery["message"]["channel_id"], root_channel);
+                assert_eq!(
+                    shared
+                        .world
+                        .messages
+                        .iter()
+                        .find(|m| m.id == parent)
+                        .unwrap()
+                        .channel_id
+                        .as_deref(),
+                    Some(root_channel.as_str())
+                );
+                if retire_parent_delivery {
+                    shared.world.deliveries.get_mut("bob").unwrap().clear();
+                }
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    &format!("/v1/messages/{parent}/replies"),
+                    "",
+                    &bob.token,
+                    &json!({"text":"reply"}),
+                );
+                assert_eq!(
+                    status, 200,
+                    "channel={channel_root}/retired={retire_parent_delivery}: {answer}"
+                );
+                let reply_id = answer["data"]["id"].as_str().unwrap();
+                let replies = &shared.world.deliveries["alice"];
+                assert_eq!(replies.len(), 1);
+                let reply = &replies[0].item;
+                assert_eq!(reply["reason"], "thread-reply");
+                assert_eq!(reply["message_id"], reply_id);
+                assert_eq!(
+                    reply["channel_id"], root_channel,
+                    "channel={channel_root}/retired={retire_parent_delivery}"
+                );
+                assert_eq!(reply["message"]["channel_id"], root_channel);
+                assert_eq!(reply["message"]["thread_id"], parent);
+                assert_eq!(
+                    shared.world.messages.last().unwrap().channel_id.as_deref(),
+                    Some(root_channel.as_str())
+                );
+            }
+        }
     }
 }

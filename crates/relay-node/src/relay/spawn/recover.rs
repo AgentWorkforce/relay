@@ -210,14 +210,33 @@ impl Core {
         {
             return;
         }
-        let _ = self.store.update(|store| {
+        let carried = self.store.update_current(|store| {
+            let mut carried = Vec::new();
             for registration in store.registrations.iter_mut().filter(|r| elsewhere(r)) {
+                let before = registration.clone();
                 if let Some(spawn) = registration.spawn.as_mut() {
                     spawn.node_id = node.node_id.clone();
                     spawn.node_name = node.node_name.clone();
                 }
+                carried.push((before, registration.clone()));
             }
+            carried
         });
+        if let Ok(carried) = carried {
+            {
+                let ledger = self.ledger();
+                let mut state = ledger.lock();
+                for (before, after) in &carried {
+                    state.carry_observed_scope(before, after);
+                }
+            }
+            // Exact pairs were actually saved above. The separate alias memo
+            // retains its unstarted/started progress; do not nest its lock
+            // under the lifecycle ledger or reselect a replacement by name.
+            for (before, after) in &carried {
+                self.carryover_absent_gate_alias_cleanup(before, after);
+            }
+        }
         self.hub.invalidated(Listing::Agents);
     }
 

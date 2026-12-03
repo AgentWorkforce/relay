@@ -1,13 +1,13 @@
 //! Workspace, integration defaults and automatic MCP setup refresh.
 use super::*;
 
-pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task::JoinError> {
+pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), ()> {
     let mut ticks = tokio::time::interval(core.config.rediscover_every);
     // A slow verification delays the next refresh rather than queueing
     // missed ticks to fire back to back.
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stopping = core.shutdown_requested();
-    let mut failed_pass = None;
+    let mut failed_pass = false;
     while !*stopping.borrow() {
         tokio::select! {
             _ = ticks.tick() => {},
@@ -56,18 +56,21 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task:
         .await;
         if let Err(error) = pass {
             // Do not print callback panic payloads or provider values. Retain
-            // the first failure for shutdown while allowing the next tick to
-            // recover normal refresh service.
+            // a payload-free failure for shutdown while allowing the next
+            // tick to recover normal refresh service. An arbitrary panic
+            // payload's destructor must not run here or during settlement.
             core.hub
                 .activity(Level::Warning, "A periodic refresh pass failed.");
-            if failed_pass.is_none() {
-                failed_pass = Some(error);
+            failed_pass = true;
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
             }
         }
     }
-    match failed_pass {
-        Some(error) => Err(error),
-        None => Ok(()),
+    if failed_pass {
+        Err(())
+    } else {
+        Ok(())
     }
 }
 

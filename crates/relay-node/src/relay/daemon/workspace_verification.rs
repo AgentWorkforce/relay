@@ -4,17 +4,26 @@ use super::*;
 
 const WORKSPACE_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryOutcome {
+    Completed(Option<(Workspace, client::WorkspaceInfo)>),
+    Interrupted,
+}
+
 /// Bound only the existing account recovery await, without changing its
 /// credential scope or detaching work from the owned caller.
 async fn bounded_workspace_recovery(
     core: &Core,
     recovery: impl std::future::Future<Output = Option<(Workspace, client::WorkspaceInfo)>>,
-) -> Option<(Workspace, client::WorkspaceInfo)> {
+) -> RecoveryOutcome {
     let mut stopping = core.shutdown_requested();
     tokio::select! {
         biased;
-        _ = async { drop(stopping.wait_for(|stop| *stop).await); } => None,
-        result = tokio::time::timeout(WORKSPACE_RECOVERY_BUDGET, recovery) => result.ok().flatten(),
+        _ = async { drop(stopping.wait_for(|stop| *stop).await); } => RecoveryOutcome::Interrupted,
+        result = tokio::time::timeout(WORKSPACE_RECOVERY_BUDGET, recovery) => match result {
+            Ok(completed) => RecoveryOutcome::Completed(completed),
+            Err(_) => RecoveryOutcome::Interrupted,
+        },
     }
 }
 
@@ -54,6 +63,7 @@ impl Core {
             ));
         }
         let mut result = client::workspace_info(&workspace).await;
+        let mut recovery_interrupted = false;
         self.observe_relaycast_result(&scope, &result);
         // A refused node credential is revoked or expired at Control; it is
         // not an account key, so there is nothing to recover.
@@ -69,14 +79,23 @@ impl Core {
                 .workspace_id
                 .or_else(|| workspace.workspace_id.clone());
             if let (Some(account), Some(expected_id)) = (&self.plugins.account, expected_id) {
-                if let Some((replacement, info)) = bounded_workspace_recovery(
+                match bounded_workspace_recovery(
                     self,
                     account.recover_workspace_key(&workspace, &expected_id),
                 )
                 .await
                 {
-                    workspace = replacement;
-                    result = Ok(info);
+                    RecoveryOutcome::Completed(Some((replacement, info))) => {
+                        workspace = replacement;
+                        result = Ok(info);
+                    }
+                    RecoveryOutcome::Completed(None) => {}
+                    RecoveryOutcome::Interrupted => {
+                        // Only interrupted account-owned recovery is retryable;
+                        // a pasted key or node credential gains no new retry.
+                        recovery_interrupted =
+                            workspace.source == workspace::WorkspaceSource::Cloud;
+                    }
                 }
             }
         }
@@ -98,8 +117,20 @@ impl Core {
                 Ok(status.workspace)
             }
             Err(error) => {
-                let mapped = RpcError::from_relaycast_for(workspace.kind(), &error);
-                let verification = verification_after(workspace.kind(), &error);
+                let (mapped, verification) = if recovery_interrupted {
+                    (
+                        RpcError::new(
+                            ErrorKind::RelaycastUnreachable,
+                            "Account workspace-key recovery did not finish; a later refresh will try again.",
+                        ),
+                        Verification::Unreachable,
+                    )
+                } else {
+                    (
+                        RpcError::from_relaycast_for(workspace.kind(), &error),
+                        verification_after(workspace.kind(), &error),
+                    )
+                };
                 self.hub.update(|status| {
                     status.workspace.verification = verification;
                     status.workspace.checked_at_ms = checked_at_ms;
@@ -276,7 +307,7 @@ mod recovery_ownership_tests {
     }
     #[tokio::test(start_paused = true)]
     async fn a_pending_recovery_releases_its_real_owned_writer_on_deadline_or_stop() {
-        use crate::relay::daemon::lifecycle_probe::{core, within};
+        use crate::relay::daemon::lifecycle_probe::{core, joined_within, within};
         for stop in [false, true] {
             let home = tempfile::tempdir().unwrap();
             let (core, _signals) = core(home.path(), Plugins::default());
@@ -304,13 +335,18 @@ mod recovery_ownership_tests {
             } else {
                 tokio::time::advance(WORKSPACE_RECOVERY_BUDGET).await;
             }
-            let result = within(std::time::Duration::from_secs(1), &mut task).await;
-            // Failure cleanup may cancel this pending ASYNC callback, never
-            // an actual running blocking writer; always join its task.
-            if result.is_err() {
+            let (on_time, result) =
+                joined_within(std::time::Duration::from_secs(1), &mut task).await;
+            // Only Err means still pending: a late observed value is already
+            // consumed and must never be polled as a JoinHandle again.
+            let cleanup_settled = if result.is_err() {
                 task.abort();
-                let _ = within(std::time::Duration::from_secs(1), &mut task).await;
-            }
+                let (_, settled) =
+                    joined_within(std::time::Duration::from_secs(1), &mut task).await;
+                settled.is_ok()
+            } else {
+                true
+            };
             let health = within(
                 std::time::Duration::from_secs(1),
                 core.blocking_writes_stopped(),
@@ -318,7 +354,15 @@ mod recovery_ownership_tests {
             .await;
             assert!(actually_entered && owned_before);
             assert!(
-                matches!(result, Ok(Ok(None))),
+                on_time,
+                "owned recovery caller observed within its real wall deadline"
+            );
+            assert!(
+                cleanup_settled,
+                "any still-pending async callback was joined"
+            );
+            assert!(
+                matches!(result, Ok(Ok(RecoveryOutcome::Interrupted))),
                 "stop={stop}: no new recovery authority"
             );
             assert!(
@@ -352,7 +396,7 @@ mod recovery_ownership_tests {
         let expected = (replacement.clone(), info.clone());
         let recovered =
             bounded_workspace_recovery(&core, async { Some((replacement, info)) }).await;
-        assert_eq!(recovered, Some(expected));
+        assert_eq!(recovered, RecoveryOutcome::Completed(Some(expected)));
         core.request_shutdown();
         let polled = Arc::new(AtomicBool::new(false));
         let observed = polled.clone();
@@ -361,6 +405,480 @@ mod recovery_ownership_tests {
             None
         })
         .await;
-        assert!(rejected.is_none() && !polled.load(Ordering::Acquire));
+        assert!(
+            matches!(rejected, RecoveryOutcome::Interrupted) && !polled.load(Ordering::Acquire)
+        );
+    }
+}
+
+#[cfg(test)]
+mod recovery_retry_tests {
+    use super::*;
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within};
+    use crate::relay::op_sender::http::tests::{fake_engine, OwnedEngineSeen};
+    use crate::relay::outbound::{Outbound, OutboundError, Request};
+    use crate::relay::test_account::TestAccount;
+    use crate::relay::usage::UsageEvent;
+    use crate::relay::workspace::{Secret, WorkspaceSource};
+    use futures_util::future::BoxFuture;
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    };
+    use std::time::Duration;
+
+    const OLD: &str = "rk_fixture_recovery_original";
+    const NEW: &str = "rk_fixture_recovery_replacement";
+    const NODE: &str = "sh_wk_fixture_recovery_node";
+    const ID: &str = "rw_recovery_fixture";
+
+    struct Cancelled(Arc<AtomicBool>);
+    impl Drop for Cancelled {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct RecoveringAccount {
+        inner: TestAccount,
+        core: Mutex<Weak<Core>>,
+        calls: AtomicUsize,
+        entered: tokio::sync::Notify,
+        cancelled: Arc<AtomicBool>,
+        refuse: bool,
+        // Actual callbacks/writers retain their fixture storage and server.
+        _home: Arc<tempfile::TempDir>,
+        _server: OwnedEngineSeen,
+    }
+    impl RecoveringAccount {
+        async fn install(&self, expected: &Workspace, replacement: &Workspace) -> bool {
+            let Some(core) = self.core.lock().unwrap().upgrade() else {
+                return false;
+            };
+            let owned = core.clone();
+            let expected = expected.clone();
+            let replacement = replacement.clone();
+            core.spawn_blocking_write(move || {
+                let mut current = owned.workspace.lock().unwrap();
+                if current.as_ref() != Some(&expected) {
+                    return false;
+                }
+                let saved = owned
+                    .store
+                    .update_current(|store| {
+                        let Some(cloud) = &mut store.cloud else {
+                            return false;
+                        };
+                        if cloud.key != expected.key
+                            || cloud.base_url != expected.base_url
+                            || cloud.workspace_id != expected.workspace_id
+                        {
+                            return false;
+                        }
+                        cloud.key = replacement.key.clone();
+                        true
+                    })
+                    .unwrap_or(false);
+                if saved {
+                    *current = Some(replacement);
+                }
+                saved
+            })
+            .await
+            .unwrap_or(false)
+        }
+    }
+    impl AccountPlugin for RecoveringAccount {
+        fn attach(&self, core: &Arc<Core>) {
+            *self.core.lock().unwrap() = Arc::downgrade(core);
+        }
+        fn run(&self) -> BoxFuture<'static, ()> {
+            self.inner.run()
+        }
+        fn shutdown(&self) -> BoxFuture<'_, ()> {
+            self.inner.shutdown()
+        }
+        fn report(&self) -> Value {
+            self.inner.report()
+        }
+        fn maintain(&self) -> BoxFuture<'_, ()> {
+            self.inner.maintain()
+        }
+        fn recover_workspace_key<'a>(
+            &'a self,
+            refused: &'a Workspace,
+            workspace_id: &'a str,
+        ) -> BoxFuture<'a, Option<(Workspace, client::WorkspaceInfo)>> {
+            let attempt = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+            Box::pin(async move {
+                assert_eq!(refused.key, Secret::new(OLD));
+                assert_eq!(workspace_id, ID);
+                self.entered.notify_one();
+                if self.refuse {
+                    return None;
+                }
+                if attempt == 1 {
+                    let _cancelled = Cancelled(self.cancelled.clone());
+                    return std::future::pending().await;
+                }
+                assert_eq!(
+                    refused.source,
+                    WorkspaceSource::Cloud,
+                    "no pasted-key recovery authority"
+                );
+                let mut replacement = refused.clone();
+                replacement.key = Secret::new(NEW);
+                // A real successful workspace GET, not an invented info tuple.
+                let info = client::workspace_info(&replacement).await.ok()?;
+                if info.id != workspace_id || !self.install(refused, &replacement).await {
+                    return None;
+                }
+                Some((replacement, info))
+            })
+        }
+        fn agents_changed(&self, core: &Arc<Core>) {
+            self.inner.agents_changed(core)
+        }
+        fn mcp_linked_at(&self, id: &str) -> Option<String> {
+            self.inner.mcp_linked_at(id)
+        }
+        fn cloud_identity_sync(&self, core: &Core) -> Value {
+            self.inner.cloud_identity_sync(core)
+        }
+        fn refresh_tools(&self, core: &Core) -> Vec<String> {
+            self.inner.refresh_tools(core)
+        }
+        fn session_route<'a>(
+            &'a self,
+            outbound: &'a Outbound,
+            pid: i32,
+            uid: u32,
+            request: &'a Request,
+        ) -> Option<BoxFuture<'a, Result<Value, OutboundError>>> {
+            self.inner.session_route(outbound, pid, uid, request)
+        }
+        fn site_url(&self) -> String {
+            self.inner.site_url()
+        }
+        fn person_changed_settings(&self, changes: &serde_json::Map<String, Value>) {
+            self.inner.person_changed_settings(changes)
+        }
+        fn record_usage(&self, event: UsageEvent) {
+            self.inner.record_usage(event)
+        }
+        fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+    }
+
+    struct Fixture {
+        core: Arc<Core>,
+        account: Arc<RecoveringAccount>,
+        seen: OwnedEngineSeen,
+        workspace: Workspace,
+    }
+    fn fixture(pasted: bool, node: bool, refuse: bool) -> Fixture {
+        let home = Arc::new(tempfile::tempdir().unwrap());
+        let (url, seen) = fake_engine(Box::new(|request| {
+            assert!(request.path == "/v1/workspace" || request.path == "/relay-node/v1/workspace");
+            let authorization = request.header("authorization").unwrap_or_default();
+            if authorization == format!("Bearer {NEW}") {
+                Some((
+                    200,
+                    serde_json::json!({"ok": true, "data": {"id": ID, "name": "Recovered"}})
+                        .to_string(),
+                ))
+            } else {
+                assert!(
+                    authorization == format!("Bearer {OLD}")
+                        || authorization == format!("Bearer {NODE}")
+                );
+                Some((401, serde_json::json!({"ok": false, "error": {"code": "unauthorized", "message": "fixture refusal"}}).to_string()))
+            }
+        }));
+        let account = Arc::new(RecoveringAccount {
+            inner: TestAccount::new(),
+            core: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            refuse,
+            _home: home.clone(),
+            _server: seen.clone(),
+        });
+        let mut env = std::collections::BTreeMap::new();
+        if pasted {
+            env.insert("RELAY_API_KEY".into(), OLD.into());
+            env.insert("RELAY_BASE_URL".into(), url.clone());
+        } else if node {
+            let relay_home = home.path().join("relay-home");
+            std::fs::create_dir_all(&relay_home).unwrap();
+            std::fs::write(
+                relay_home.join("workspaces.json"),
+                serde_json::json!({"active": "fixture", "workspaces": {
+                    "fixture": {"key": NODE, "base_url": url, "control_url": url}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            env.insert(
+                "AGENT_RELAY_HOME".into(),
+                relay_home.to_string_lossy().into_owned(),
+            );
+        }
+        let config = Config {
+            paths: CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("app-data"),
+            env,
+            version: "test".into(),
+            host_name: "Recovery Fixture".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let (core, _signals) = Core::with_plugins(
+            config,
+            Plugins {
+                account: Some(account.clone()),
+                ..Default::default()
+            },
+        );
+        if !pasted && !node {
+            core.store
+                .update_current(|store| {
+                    store.cloud = Some(crate::relay::store::CloudWorkspace {
+                        key: Secret::new(OLD),
+                        base_url: url,
+                        workspace_id: Some(ID.into()),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+        }
+        let workspace = core
+            .discover()
+            .expect("fixture's actual discovery selects its own credential");
+        *core.workspace.lock().unwrap() = Some(workspace.clone());
+        core.publish_rediscovered_workspace(Some(&workspace));
+        // A previously known workspace ID allows recovery after this refusal.
+        core.hub
+            .update(|status| status.workspace.workspace_id = Some(ID.into()));
+        Fixture {
+            core,
+            account,
+            seen,
+            workspace,
+        }
+    }
+    fn gets(f: &Fixture, key: &str) -> usize {
+        let authorization = format!("Bearer {key}");
+        f.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.header("authorization") == Some(authorization.as_str()))
+            .count()
+    }
+    async fn expired_first(
+        f: &Fixture,
+        replace_current: bool,
+    ) -> Result<WorkspaceStatus, RpcError> {
+        let owned = f.core.clone();
+        let mut task = f
+            .core
+            .spawn_owned_write(async move { owned.verify_workspace().await });
+        let entered = within(Duration::from_secs(2), f.account.entered.notified())
+            .await
+            .is_ok();
+        let owned_before = {
+            let waiting = f.core.blocking_writes_stopped();
+            tokio::pin!(waiting);
+            futures_util::poll!(&mut waiting).is_pending()
+        };
+        let pending_before = !f.account.cancelled.load(Ordering::Acquire);
+        let mut replacement_verified = !replace_current;
+        if entered && replace_current {
+            let mut replacement = f.workspace.clone();
+            replacement.key = Secret::new(NEW);
+            if let Ok(Ok(info)) =
+                within(Duration::from_secs(2), client::workspace_info(&replacement)).await
+            {
+                if within(
+                    Duration::from_secs(2),
+                    f.account.install(&f.workspace, &replacement),
+                )
+                .await
+                    == Ok(true)
+                {
+                    f.core.hub.update(|status| {
+                        status.workspace.verification = Verification::Verified;
+                        status.workspace.workspace_id = Some(info.id);
+                        status.workspace.workspace_name = Some(info.name);
+                        status.workspace.checked_at_ms = Some(now_ms());
+                    });
+                    replacement_verified = true;
+                }
+            }
+        }
+        if entered {
+            // Real HTTP and the actual recovery entry have completed first.
+            // Only then control the unchanged production 30-second timer.
+            tokio::time::pause();
+            tokio::time::advance(WORKSPACE_RECOVERY_BUDGET).await;
+            tokio::time::resume();
+        } else {
+            f.core.request_shutdown();
+        }
+        let (on_time, result) = joined_within(Duration::from_secs(2), &mut task).await;
+        let cleanup_settled = if result.is_err() {
+            task.abort();
+            let (_, settled) = joined_within(Duration::from_secs(2), &mut task).await;
+            settled.is_ok()
+        } else {
+            true
+        };
+        let drained = within(Duration::from_secs(2), f.core.blocking_writes_stopped()).await;
+        assert!(on_time, "actual caller observed within the wall deadline");
+        assert!(
+            cleanup_settled,
+            "any still-pending caller joined before cleanup"
+        );
+        assert!(
+            replacement_verified,
+            "competing credential verified and saved before expiry"
+        );
+        assert!(
+            entered && owned_before && pending_before,
+            "actual recovery/owned permit were pending before deadline"
+        );
+        assert!(
+            f.account.cancelled.load(Ordering::Acquire),
+            "actual pending callback dropped"
+        );
+        assert!(
+            matches!(drained, Ok(true)),
+            "real owned writer settled before fixture cleanup"
+        );
+        result
+            .expect("deadline completed the caller")
+            .expect("caller did not panic")
+    }
+    async fn finish(f: &Fixture) {
+        f.core.request_shutdown();
+        f.core.stop().await;
+        assert!(matches!(
+            within(Duration::from_secs(2), f.core.blocking_writes_stopped()).await,
+            Ok(true)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_account_recovery_is_retried_by_unchanged_refresh_and_then_verified() {
+        let f = fixture(false, false, false);
+        let error = expired_first(&f, false).await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::RelaycastUnreachable);
+        assert!(error.data.retryable);
+        assert_eq!(
+            f.core.status().workspace.verification,
+            Verification::Unreachable
+        );
+        assert_eq!(f.core.workspace(), Some(f.workspace.clone()));
+        assert_eq!(f.account.calls.load(Ordering::Acquire), 1);
+        assert_eq!(gets(&f, OLD), 1);
+        let retried = within(Duration::from_secs(3), f.core.refresh_workspace()).await;
+        let drained = within(Duration::from_secs(2), f.core.blocking_writes_stopped()).await;
+        assert!(
+            matches!(drained, Ok(true)),
+            "replacement's actual saved write finished"
+        );
+        assert_eq!(retried.unwrap().verification, Verification::Verified);
+        assert_eq!(f.core.workspace().unwrap().key, Secret::new(NEW));
+        assert_eq!(f.account.calls.load(Ordering::Acquire), 2);
+        assert_eq!(gets(&f, OLD), 2);
+        assert_eq!(gets(&f, NEW), 1);
+        assert_eq!(
+            f.core.refresh_workspace().await.verification,
+            Verification::Verified
+        );
+        assert_eq!(
+            f.account.calls.load(Ordering::Acquire),
+            2,
+            "fresh verified state does not loop"
+        );
+        finish(&f).await;
+    }
+    #[tokio::test]
+    async fn a_completed_account_refusal_stays_rejected_without_generic_refresh_retry() {
+        let f = fixture(false, false, true);
+        let first = f.core.verify_workspace().await.unwrap_err();
+        assert_eq!(first.data.kind, ErrorKind::Unauthorized);
+        assert_eq!(
+            f.core.status().workspace.verification,
+            Verification::Rejected
+        );
+        assert_eq!(
+            f.core.refresh_workspace().await.verification,
+            Verification::Rejected
+        );
+        assert_eq!(f.account.calls.load(Ordering::Acquire), 1);
+        assert_eq!(gets(&f, OLD), 1);
+        finish(&f).await;
+    }
+    #[cfg(feature = "relay-cli")]
+    #[tokio::test]
+    async fn interrupted_pasted_recovery_and_refused_node_credentials_do_not_gain_generic_retries()
+    {
+        let pasted = fixture(true, false, false);
+        let error = expired_first(&pasted, false).await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::Unauthorized);
+        assert_eq!(
+            pasted.core.status().workspace.verification,
+            Verification::Rejected
+        );
+        assert_eq!(
+            pasted.core.refresh_workspace().await.verification,
+            Verification::Rejected
+        );
+        assert_eq!(pasted.account.calls.load(Ordering::Acquire), 1);
+        assert_eq!(gets(&pasted, OLD), 1);
+        finish(&pasted).await;
+        let node = fixture(false, true, false);
+        let error = node.core.verify_workspace().await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::Unauthorized);
+        assert_eq!(
+            node.core.status().workspace.verification,
+            Verification::Rejected
+        );
+        assert_eq!(
+            node.core.refresh_workspace().await.verification,
+            Verification::Rejected
+        );
+        assert_eq!(
+            node.account.calls.load(Ordering::Acquire),
+            0,
+            "node recovery never constructed"
+        );
+        let seen = node.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/relay-node/v1/workspace");
+        drop(seen);
+        finish(&node).await;
+    }
+    #[tokio::test]
+    async fn an_old_interrupted_recovery_never_downgrades_the_current_verified_workspace() {
+        let f = fixture(false, false, false);
+        let status = expired_first(&f, true).await.unwrap();
+        assert_eq!(status.verification, Verification::Verified);
+        assert_eq!(f.core.workspace().unwrap().key, Secret::new(NEW));
+        assert_eq!(f.account.calls.load(Ordering::Acquire), 1);
+        assert_eq!(gets(&f, OLD), 1);
+        assert_eq!(gets(&f, NEW), 1);
+        assert_eq!(
+            f.core.refresh_workspace().await.verification,
+            Verification::Verified
+        );
+        assert_eq!(f.account.calls.load(Ordering::Acquire), 1);
+        finish(&f).await;
     }
 }

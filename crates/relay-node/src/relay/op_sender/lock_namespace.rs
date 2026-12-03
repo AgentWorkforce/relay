@@ -7,7 +7,10 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
 type Identity = (u64, u64);
+#[cfg(windows)]
+type Identity = (u64, [u8; 16]);
 
 #[cfg(unix)]
 fn identity(file: &File) -> io::Result<Identity> {
@@ -20,16 +23,23 @@ fn identity(file: &File) -> io::Result<Identity> {
 fn identity(file: &File) -> io::Result<Identity> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
     };
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+    // ReFS does not guarantee uniqueness of the legacy 64-bit file index.
+    // Require full volume+128-bit identity; unsupported queries fail closed.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
-    Ok((
-        u64::from(info.dwVolumeSerialNumber),
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    ))
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -133,5 +143,36 @@ impl Namespace {
             Ok(identity(&lock)? == self.lock_id)
         };
         check().unwrap_or(false)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_identity_tests {
+    use super::*;
+    #[test]
+    fn full_file_identity_distinguishes_high_64_bits_and_volume() {
+        let low = [0u8; 16];
+        let mut high = low;
+        high[15] = 1;
+        let original: Identity = (1, low);
+        assert_ne!(
+            original,
+            (1, high),
+            "ReFS identity must retain upper 64 bits"
+        );
+        assert_ne!(
+            original,
+            (1u64 << 40, low),
+            "volume must retain all 64 bits"
+        );
+    }
+    #[test]
+    fn actual_windows_file_ids_are_stable_and_distinct_for_two_live_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = std::fs::File::create(dir.path().join("a")).unwrap();
+        let b = std::fs::File::create(dir.path().join("b")).unwrap();
+        let a_id = identity(&a).unwrap();
+        assert_eq!(identity(&a).unwrap(), a_id);
+        assert_ne!(identity(&b).unwrap(), a_id);
     }
 }

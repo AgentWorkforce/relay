@@ -65,6 +65,11 @@ pub(crate) struct GateRenewals {
     /// By gate origin: no agent `PATCH` is sent before then (a 429 or 503
     /// answered one, with its `Retry-After` or [`RENEW_RETRY`]).
     patch_not_before: HashMap<String, Instant>,
+    /// Frozen absent-owner Gate alias work, separate from local stop authority.
+    /// Memory only; while unfinished work is retained, another capture never
+    /// resets a completed pair. A fully settled memo is removed; a later fresh
+    /// cleanup capture must prove current ownership again.
+    pub(super) absent_alias_cleanups: Vec<super::removal::AbsentGateAliasCleanup>,
 }
 
 /// How a renewal ended.
@@ -367,12 +372,14 @@ impl Core {
         })
     }
 
-    /// Tries again each gate agent a removal could not delete yet, once its
-    /// wait is over, from where it stopped. Nothing is kept for an install
-    /// without a gate, so this does nothing there.
+    /// Retries retained absent-spawn teardown, including on installs without
+    /// Gate, then retries each pending Gate-agent removal whose wait is over.
+    /// Both resume the captured cleanup rather than adopting a new owner.
     pub(crate) async fn retry_gate_cleanups(&self) {
         // The same existing maintenance pass retries locally retained absent
         // spawn teardown, even on installs with no Gate cleanup to send.
+        // Remote alias responsibility must transfer before local spawn stop.
+        self.retry_absent_gate_alias_cleanups().await;
         self.retry_absent_spawn_cleanups().await;
         let due: Vec<GateCleanup> = {
             let mut cleanups = self.gate_cleanups.lock().unwrap();
@@ -439,12 +446,19 @@ impl Core {
                         .await?;
                     // True absence/no canonical token continues only to the
                     // caller's existing guarded captured teardown, never POST.
-                    if token()?.is_none() {
+                    let latest = token()?;
+                    if latest.is_none() {
                         return Ok(());
                     }
                     match outcome {
                         Renewal::Renewed => continue,
                         Renewal::Stopped => {
+                            // Failed renewal describes A, not a bearer saved
+                            // by another Store handle during that HTTP await.
+                            if latest.as_ref().is_some_and(|saved| saved != &current) {
+                                return Err(RpcError::new(ErrorKind::Busy,
+                                    "The Gate token changed during its failed renewal; the current registration and token were kept. Retry cleanup with the current credential."));
+                            }
                             self.gate_left_behind(name, &GateError::Unauthenticated);
                             return Ok(());
                         }

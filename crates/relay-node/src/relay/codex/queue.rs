@@ -189,6 +189,10 @@ fn cleanup_budget(connection: &Connection, deadline: std::time::Instant) -> bool
             .is_ok()
 }
 /// Deletes only unchanged full rows whose captured attribution `keep` accepts.
+/// Aggregate capture limits end this batch, not all cleanup: later calls can
+/// remove the remaining rows. Unrepresentable rows stay untouched and do not
+/// abort other representable rows. Scanning retains the absolute VM deadline;
+/// no fixed raw-prefix cutoff can strand work behind an unchanged foreign row.
 /// Expiry gets one attempt; one-shot cleanup may retry BUSY once within4s.
 fn remove(
     path: &Path,
@@ -240,7 +244,7 @@ fn remove(
     };
     let mut captured = Vec::<Vec<rusqlite::types::Value>>::new();
     let mut captured_bytes = 0usize;
-    loop {
+    'capture: loop {
         if !cleanup_budget(&connection, deadline) {
             return;
         }
@@ -255,28 +259,30 @@ fn remove(
         let mut bytes = 0usize;
         for index in 0..4 {
             let Ok(value) = row.get_ref(index) else {
-                return;
+                continue 'capture;
             };
             let count = match value {
                 rusqlite::types::ValueRef::Text(v) | rusqlite::types::ValueRef::Blob(v) => v.len(),
                 _ => 8,
             };
             if count > MAX_FIELD {
-                return;
+                // Do not copy/parse an oversized value or delete this row.
+                // It must not prevent later representable rows from progressing.
+                continue 'capture;
             }
             bytes = bytes.saturating_add(count);
         }
         let Ok(rusqlite::types::ValueRef::Text(id)) = row.get_ref(0) else {
-            return;
+            continue;
         };
         if std::str::from_utf8(id).is_err() {
-            return;
+            continue;
         }
         let Ok(rusqlite::types::ValueRef::Text(payload)) = row.get_ref(2) else {
-            return;
+            continue;
         };
         let Ok(payload) = std::str::from_utf8(payload) else {
-            return;
+            continue;
         };
         let selected = owned_ref(payload).is_some_and(|owned| keep(&owned));
         if std::time::Instant::now() >= deadline {
@@ -286,13 +292,16 @@ fn remove(
             if captured.len() >= MAX_ROWS || captured_bytes.saturating_add(bytes) > MAX_CAPTURE {
                 #[cfg(test)]
                 cleanup_busy_probe::capture_limit();
-                return;
+                // Each individual field is at most MAX_FIELD, so the first
+                // representable row fits MAX_CAPTURE. This nonempty captured
+                // prefix can be deleted without reselecting across a retry.
+                break;
             }
             let Ok(values) = (0..4)
                 .map(|index| row.get::<_, rusqlite::types::Value>(index))
                 .collect::<Result<Vec<_>, _>>()
             else {
-                return;
+                continue;
             };
             captured_bytes += bytes;
             captured.push(values);
@@ -305,8 +314,12 @@ fn remove(
     }
     // No persistent schema or queue mutation while constructing the selection.
     // Untyped columns preserve NULL/storage classes for exact IS comparison.
+    // The connection-private BINARY index keeps exact candidate lookup from
+    // rescanning all 4096 captured rows per DELETE candidate. Its bounded
+    // overhead is additional to MAX_CAPTURE, not part of that data-byte cap.
     if connection
-        .execute_batch("CREATE TEMP TABLE relay_cleanup_selection (id, thread, payload, created)")
+        .execute_batch("CREATE TEMP TABLE relay_cleanup_selection (id, thread, payload, created);
+            CREATE INDEX temp.relay_cleanup_selection_id ON relay_cleanup_selection(id COLLATE BINARY)")
         .is_err()
     {
         return;
@@ -994,53 +1007,290 @@ mod one_shot_cleanup_tests {
         }
     }
     #[test]
-    fn oversized_capture_is_refused_without_any_queue_deletion() {
+    fn bounded_capture_removes_one_exact_batch_and_later_passes_finish() {
+        // Both real public callers must progress beyond both aggregate caps.
+        for expiry in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let config = crate::relay::codex::threads::tests::config(home.path());
+            let path = queue_path(&config);
+            let mut db = setup(&path);
+            let tx = db.transaction().unwrap();
+            for i in 0..4097 {
+                tx.execute(
+                    "insert into queued_items values (?1,?2,?3,1)",
+                    (
+                        i.to_string(),
+                        THREAD,
+                        format!("[via Agent Relay — ref {REF}]\n\nowned"),
+                    ),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            let pass = || {
+                if expiry {
+                    cleanup_expired_owned(&config, 2_000_000_000_000);
+                } else {
+                    remove_owned(&config, THREAD, REF);
+                }
+            };
+            let count = || {
+                db.query_row("select count(*) from queued_items", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+            };
+            let hits = cleanup_busy_probe::limit_hits();
+            pass();
+            assert_eq!(
+                count(),
+                1,
+                "expiry={expiry}: actual4096row batch progresses"
+            );
+            assert_eq!(
+                cleanup_busy_probe::limit_hits(),
+                hits + 1,
+                "actual row cap was reached"
+            );
+            pass();
+            assert_eq!(
+                count(),
+                0,
+                "expiry={expiry}: fresh later pass removes remainder"
+            );
+            assert_eq!(cleanup_busy_probe::limit_hits(), hits + 1);
+
+            let payload = format!("[via Agent Relay — ref {REF}]\n\n{}", "x".repeat(990_000));
+            for i in 0..9 {
+                db.execute(
+                    "insert into queued_items values (?1,?2,?3,1)",
+                    (i.to_string(), THREAD, &payload),
+                )
+                .unwrap();
+            }
+            let hits = cleanup_busy_probe::limit_hits();
+            pass();
+            assert_eq!(
+                count(),
+                1,
+                "expiry={expiry}: eight sub1m fields fit, ninth exceeds8MiB aggregate"
+            );
+            assert_eq!(
+                cleanup_busy_probe::limit_hits(),
+                hits + 1,
+                "actual aggregate byte cap was reached"
+            );
+            pass();
+            assert_eq!(
+                count(),
+                0,
+                "expiry={expiry}: later byte-limited remainder progresses"
+            );
+            assert_eq!(cleanup_busy_probe::limit_hits(), hits + 1);
+        }
+    }
+
+    #[test]
+    fn unrepresentable_and_foreign_queue_rows_do_not_block_valid_cleanup() {
+        use rusqlite::types::Value;
         let home = tempfile::tempdir().unwrap();
         let config = crate::relay::codex::threads::tests::config(home.path());
-        let mut db = setup(&queue_path(&config));
+        let path = queue_path(&config);
+        let db = setup(&path);
+        let owned = format!("[via Agent Relay — ref {REF}]\n\nowned");
+        let oversized = format!("[via Agent Relay — ref {REF}]\n\n{}", "x".repeat(1_000_001));
+        // All of these satisfy expiry's coarse attribution substring. The
+        // first is too large to copy/parse; the others are unknown or foreign.
+        db.execute(
+            "insert into queued_items values ('oversized',?1,?2,1)",
+            (THREAD, &oversized),
+        )
+        .unwrap();
+        db.execute(
+            "insert into queued_items values (?1,?2,?3,1)",
+            rusqlite::params![Value::Blob(vec![0x80]), THREAD, &owned],
+        )
+        .unwrap();
+        db.execute(
+            "insert into queued_items values ('blob-payload',?1,?2,1)",
+            rusqlite::params![THREAD, Value::Blob(owned.as_bytes().to_vec())],
+        )
+        .unwrap();
+        db.execute(
+            "insert into queued_items values ('bad-utf8-id',?1,?2,1)",
+            (THREAD, &owned),
+        )
+        .unwrap();
+        db.execute(
+            "update queued_items set id=CAST(x'80' AS TEXT) where id='bad-utf8-id'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "insert into queued_items values ('foreign',?1,?2,1)",
+            (
+                THREAD,
+                format!("a person's quote, not relay attribution: {owned}"),
+            ),
+        )
+        .unwrap();
+        let snapshot = |db: &Connection| {
+            db.prepare(
+                "select id,thread_id,payload_json,created_at_ms from queued_items order by rowid",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                (0..4)
+                    .map(|i| row.get::<_, Value>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+        };
+        // Invalid UTF8 cannot be materialized as Value::Text: compare the
+        // exact SQLite storage class and bytes for every retained row instead.
+        let raw_snapshot = |db: &Connection| {
+            db.prepare("select typeof(id),hex(id),typeof(thread_id),hex(thread_id),typeof(payload_json),hex(payload_json),typeof(created_at_ms),hex(created_at_ms) from queued_items order by rowid").unwrap()
+                .query_map([], |row| (0..8).map(|i| row.get::<_, String>(i)).collect::<Result<Vec<_>, _>>()).unwrap()
+                .collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert!(
+            snapshot(&db).is_err(),
+            "fixture really contains invalidUTF8, not a representable surrogate"
+        );
+        let unknown = raw_snapshot(&db);
+        db.execute(
+            "insert into queued_items values ('valid-json',?1,?2,1)",
+            (THREAD, serde_json::json!({"text":owned}).to_string()),
+        )
+        .unwrap();
+        db.execute(
+            "insert into queued_items values ('valid-raw',?1,?2,1)",
+            (
+                THREAD,
+                format!("[via Agent Relay — ref {REF}]\n\nraw fallback"),
+            ),
+        )
+        .unwrap();
+        cleanup_expired_owned(&config, 2_000_000_000_000);
+        assert_eq!(
+            raw_snapshot(&db),
+            unknown,
+            "unknown/oversized/foreign full rows retained; both later valid rows deleted"
+        );
+        cleanup_expired_owned(&config, 2_000_000_000_000);
+        assert_eq!(
+            raw_snapshot(&db),
+            unknown,
+            "later passes never acquire authority over skipped rows"
+        );
+    }
+
+    #[test]
+    fn a_capped_batch_retry_keeps_rewritten_rows_and_does_not_reselect_the_tail() {
+        let home = Arc::new(tempfile::tempdir().unwrap());
+        let config = crate::relay::codex::threads::tests::config(home.path());
+        let path = queue_path(&config);
+        let mut db = setup(&path);
         let tx = db.transaction().unwrap();
         for i in 0..4097 {
             tx.execute(
                 "insert into queued_items values (?1,?2,?3,1)",
                 (
-                    i.to_string(),
+                    format!("{i:04}"),
                     THREAD,
-                    format!("[via Agent Relay — ref {REF}]\n\nowned"),
+                    format!("[via Agent Relay — ref {REF}]\n\ncopy{i}"),
                 ),
             )
             .unwrap();
         }
         tx.commit().unwrap();
-        let hits = cleanup_busy_probe::limit_hits();
-        remove_owned(&config, THREAD, REF);
-        let count: i64 = db
-            .query_row("select count(*) from queued_items", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 4097);
-        assert_eq!(
-            cleanup_busy_probe::limit_hits(),
-            hits + 1,
-            "actual row-cap branch, not an unrelated read/deadline error"
+        drop(db);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (release_tx, release_rx) = mpsc::channel();
+        let signal = release_tx.clone();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let retained = home.clone();
+        let mut controller = Controller {
+            release: Some(release_tx),
+            join: Some(std::thread::spawn(move || {
+                let _retained = retained;
+                let released = release_rx.recv_timeout(Duration::from_secs(6)).is_ok();
+                let changed = writer.execute("update queued_items set payload_json='person replacement, quoting ref abcdef123456]' where id='0000'", []).is_ok();
+                let committed = writer.execute_batch("COMMIT").is_ok();
+                let _ = ack_tx.send(committed);
+                released && changed && committed
+            })),
+        };
+        let hit = Arc::new(AtomicBool::new(false));
+        let seen = hit.clone();
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let ack = acknowledged.clone();
+        let hook = cleanup_busy_probe::arm(move || {
+            seen.store(true, Ordering::SeqCst);
+            let _ = signal.send(());
+            ack.store(
+                matches!(ack_rx.recv_timeout(Duration::from_secs(2)), Ok(true)),
+                Ordering::SeqCst,
+            );
+        });
+        let caps = cleanup_busy_probe::limit_hits();
+        let busy = cleanup_busy_probe::busy_hits();
+        let start = std::time::Instant::now();
+        // Deterministic fixture ordering proves4096 was NOT captured. The
+        // same production remove primitive still owns the frozen selection.
+        remove(&path, "select id,thread_id,payload_json,created_at_ms from queued_items where thread_id=?1 and instr(payload_json,?2)>0 order by id collate binary",
+            (THREAD, format!("ref {REF}]")), |r| r==REF, true);
+        let elapsed = start.elapsed();
+        drop(hook);
+        let joined = controller.finish();
+        let check = Connection::open(&path).unwrap();
+        let rows = || {
+            check
+                .prepare("select id,payload_json from queued_items order by id")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let after = rows();
+        assert!(
+            matches!(joined, Ok(true))
+                && hit.load(Ordering::SeqCst)
+                && acknowledged.load(Ordering::SeqCst)
         );
-        db.execute("delete from queued_items", []).unwrap();
-        let payload = format!("[via Agent Relay — ref {REF}]\n\n{}", "x".repeat(990_000));
-        for i in 0..9 {
-            db.execute(
-                "insert into queued_items values (?1,?2,?3,1)",
-                (i.to_string(), THREAD, &payload),
-            )
-            .unwrap();
-        }
-        let hits = cleanup_busy_probe::limit_hits();
-        remove_owned(&config, THREAD, REF);
-        let count: i64 = db
-            .query_row("select count(*) from queued_items", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 9);
         assert_eq!(
             cleanup_busy_probe::limit_hits(),
-            hits + 1,
-            "actual aggregate captured-byte cap, every field below1m"
+            caps + 1,
+            "actual cap before actual SQLcontention"
+        );
+        assert_eq!(
+            cleanup_busy_probe::busy_hits(),
+            busy + 1,
+            "one real BUSY, then retry same captured batch"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "existing4s total budget retained: {elapsed:?}"
+        );
+        assert_eq!(after.len(), 2);
+        assert_eq!(
+            after[0],
+            (
+                "0000".into(),
+                "person replacement, quoting ref abcdef123456]".into()
+            )
+        );
+        assert_eq!(after[1].0, "4096", "uncaptured tail not adopted by retry");
+        remove_owned(&config, THREAD, REF);
+        assert_eq!(
+            rows(),
+            vec![after[0].clone()],
+            "fresh later call removes owned tail, never foreign replacement"
         );
     }
     #[test]

@@ -424,6 +424,21 @@ impl Store {
             .flatten()
             .map(|r| (r.agent_id.clone(), r.message_id.clone()))
             .collect();
+        // Actual retirement of a known parent ends its automatic reservation
+        // on full and fast merges alike. Missing from every input is unknown,
+        // not evidence that an orphan attempt has been deliberately retired.
+        let retired: HashSet<_> = inputs
+            .iter()
+            .flat_map(|store| store.replies.iter().flatten())
+            .map(|row| (row.agent_id.clone(), row.message_id.clone()))
+            .filter(|parent| !live.contains(parent))
+            .collect();
+        if let Some(mut attempts) = self.automatic_reply_attempts.take() {
+            attempts.retain(|attempt| {
+                !retired.contains(&(attempt.agent_id.clone(), attempt.message_id.clone()))
+            });
+            self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
+        }
         // Preserve ordered OCCURRENCES, not just first-seen distinct tuples.
         // A legacy subset of [A,B,A,C] must not reconstruct [A,A,B,C].
         let mut wanted = HashMap::new();

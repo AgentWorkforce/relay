@@ -127,6 +127,40 @@ fn same_archived_removal_after_alias_cleanup(
         })
 }
 
+// Remote alias work is distinct from the ledger's local stop authority. A
+// normal retirement may invalidate a stop without erasing unstarted resources.
+// Nothing here is serialized, nor is a restart/crash recovery claimed.
+#[derive(Clone)]
+pub(super) struct AbsentGateAliasCleanup {
+    // Completion bookkeeping only, never permission for another effect.
+    // A verified node carryover can relabel owner during an admitted await.
+    identity: std::sync::Arc<()>,
+    owner: Registration,
+    pending: Vec<crate::relay::store::AgentAlias>,
+    started: Vec<(String, String)>,
+}
+
+fn same_absent_gate_alias_scope(a: &Registration, b: &Registration) -> bool {
+    same_archived_removal_owner_scope(a, b)
+        && a.spawn.as_ref().map(|s| {
+            (
+                &s.node_id,
+                &s.node_name,
+                &s.harness,
+                s.process,
+                &s.taken_over_at,
+            )
+        }) == b.spawn.as_ref().map(|s| {
+            (
+                &s.node_id,
+                &s.node_name,
+                &s.harness,
+                s.process,
+                &s.taken_over_at,
+            )
+        })
+}
+
 impl Core {
     /// Takes the agent off the relay: after any delivery in flight finishes,
     /// its webhook, integration channel and Relaycast identity are removed,
@@ -173,6 +207,25 @@ impl Core {
             .await
     }
 
+    pub(crate) async fn end_idle_grok_leader_checked(
+        &self,
+        expected: &Registration,
+        mark: Option<u64>,
+        check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), RpcError> {
+        let _agent = self.lock_spawn_action(&expected.name).await;
+        if !check() {
+            return Ok(());
+        }
+        self.unregister_with_integrations_expected(
+            &expected.name,
+            RemovalMode::IdleGrok { mark },
+            Some(expected),
+            Some(check),
+        )
+        .await
+    }
+
     pub(super) async fn unregister_archived(&self, name: &str) -> Result<(), RpcError> {
         self.unregister_with_integrations(name, RemovalMode::Archived)
             .await
@@ -193,7 +246,23 @@ impl Core {
         name: &str,
         mode: RemovalMode,
     ) -> Result<(), RpcError> {
+        self.unregister_with_integrations_expected(name, mode, None, None)
+            .await
+    }
+
+    async fn unregister_with_integrations_expected(
+        &self,
+        name: &str,
+        mode: RemovalMode,
+        expected: Option<&Registration>,
+        before_end: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<(), RpcError> {
         let registration = self.registration_named(name)?;
+        if expected.is_some_and(|captured| {
+            !crate::relay::spawn::same_observed_spawn_scope(captured, &registration)
+        }) {
+            return Ok(());
+        }
         // Spawn/release/take-over hold agent/<name>. Ordinary cleanup did
         // not, so a new invocation could replace its ledger during stop.
         // Acquire without waiting BEFORE delivery locks: no reverse-order
@@ -240,6 +309,7 @@ impl Core {
                 // owner. Keep exact local teardown before any alias wait;
                 // stop still makes a fresh file/invocation decision afterward.
                 self.remember_absent_spawn_cleanup(&locked_registration);
+                self.remember_absent_gate_alias_cleanup(&locked_registration);
                 let mut _aliases = Vec::new();
                 for alias in locked_registration.names().into_iter().skip(1) {
                     _aliases.push(self.agent_locks.get(&alias).lock_owned().await);
@@ -249,6 +319,11 @@ impl Core {
             None => return Err(RpcError::new(ErrorKind::Busy,
                 "This captured removal owner is absent or replaced; no canonical DELETE was attempted. Inspect the current identity before retrying.")),
         };
+        if expected.is_some_and(|captured| {
+            !crate::relay::spawn::same_observed_spawn_scope(captured, &registration)
+        }) {
+            return Ok(());
+        }
         // These guards belong to the originally captured subject/target. Do
         // not turn a fresh read into permission to clean up a replacement.
         // A newly attached spawn is supported only through the nonwaiting
@@ -304,7 +379,10 @@ impl Core {
                     "Removal ownership changed during the alias delivery wait; the current registration was kept.")),
             }
         }
-        if !self.prepare_removal(&registration, name, mode).await? {
+        if !self
+            .prepare_removal(&registration, name, mode, before_end)
+            .await?
+        {
             return Ok(());
         }
         if mode.removes_integrations() {
@@ -416,27 +494,232 @@ impl Core {
         Ok(())
     }
 
+    /// Captured only after a fresh absence decision while removal's guards
+    /// are owned. A new capture may add exact pairs for this same immutable
+    /// subject, but never resets a pair already handed to Gate cleanup while
+    /// this memo has unfinished work. Once fully settled, a later fresh
+    /// capture is a new cleanup request with fresh ownership checks.
+    fn remember_absent_gate_alias_cleanup(&self, registration: &Registration) {
+        if registration.gate.is_none() {
+            return;
+        }
+        let aliases: Vec<_> = registration
+            .alias
+            .iter()
+            .chain(registration.retired())
+            .cloned()
+            .collect();
+        if aliases.is_empty() {
+            return;
+        }
+        let mut renewals = self.gate_renewals.lock().unwrap();
+        let index = match renewals
+            .absent_alias_cleanups
+            .iter()
+            .position(|held| same_absent_gate_alias_scope(&held.owner, registration))
+        {
+            Some(index) => index,
+            None => {
+                renewals.absent_alias_cleanups.push(AbsentGateAliasCleanup {
+                    identity: std::sync::Arc::new(()),
+                    owner: registration.clone(),
+                    pending: Vec::new(),
+                    started: Vec::new(),
+                });
+                renewals.absent_alias_cleanups.len() - 1
+            }
+        };
+        let held = &mut renewals.absent_alias_cleanups[index];
+        for alias in aliases {
+            let pair = (alias.name.clone(), alias.agent_id.clone());
+            if !held.started.contains(&pair)
+                && !held.pending.iter().any(|a| {
+                    (a.name.as_str(), a.agent_id.as_str())
+                        == (alias.name.as_str(), alias.agent_id.as_str())
+                })
+            {
+                held.pending.push(alias);
+            }
+        }
+    }
+
+    pub(super) fn pending_absent_gate_aliases(
+        &self,
+        registration: &Registration,
+    ) -> Option<Vec<crate::relay::store::AgentAlias>> {
+        self.gate_renewals
+            .lock()
+            .unwrap()
+            .absent_alias_cleanups
+            .iter()
+            .find(|held| same_absent_gate_alias_scope(&held.owner, registration))
+            .map(|held| held.pending.clone())
+    }
+
+    pub(crate) fn has_absent_gate_alias_cleanup(&self, registration: &Registration) -> bool {
+        self.pending_absent_gate_aliases(registration)
+            .is_some_and(|pending| !pending.is_empty())
+    }
+
+    /// Called only for the exact before/after pair actually saved by carryover.
+    /// No reselect/adoption: only node labels may differ, and pending/started
+    /// alias metadata is left intact. Never hold the ledger lock here.
+    pub(crate) fn carryover_absent_gate_alias_cleanup(
+        &self,
+        before: &Registration,
+        after: &Registration,
+    ) {
+        let (Some(_), Some(next)) = (&before.spawn, &after.spawn) else {
+            return;
+        };
+        let mut justified = before.clone();
+        let spawn = justified.spawn.as_mut().unwrap();
+        spawn.node_id = next.node_id.clone();
+        spawn.node_name = next.node_name.clone();
+        if justified != *after {
+            return;
+        }
+        let mut renewals = self.gate_renewals.lock().unwrap();
+        for held in &mut renewals.absent_alias_cleanups {
+            if same_absent_gate_alias_scope(&held.owner, before) {
+                let spawn = held.owner.spawn.as_mut().unwrap();
+                spawn.node_id = next.node_id.clone();
+                spawn.node_name = next.node_name.clone();
+            }
+        }
+    }
+
+    async fn resume_absent_gate_alias_cleanup(
+        &self,
+        registration: &Registration,
+    ) -> Result<(), RpcError> {
+        let (identity, pending) = {
+            let renewals = self.gate_renewals.lock().unwrap();
+            let held = renewals.absent_alias_cleanups.iter()
+                .find(|held| same_absent_gate_alias_scope(&held.owner, registration))
+                .ok_or_else(|| RpcError::new(ErrorKind::Busy,
+                    "This captured Gate alias cleanup is no longer retained; no alias work was started."))?;
+            (held.identity.clone(), held.pending.clone())
+        };
+        for alias in pending {
+            // Keep the original complete Store/launch/observed-scope fence.
+            let absent = self.absent_spawn_owner_current(registration).map_err(|_| RpcError::new(ErrorKind::StoreFailed,
+                "The absent owner's current state could not be read before alias cleanup; every unstarted exact alias remains retained."))?;
+            if !absent {
+                return Err(RpcError::new(ErrorKind::Busy,
+                "A current registration, launch or observed owner holds this captured subject; its remaining aliases were kept."));
+            }
+            self.delete_gate_alias(&registration.base_url, &alias).await;
+            // This helper completed or transferred the exact alias to its
+            // existing owned retry queue. Do not retry it from this memo too.
+            let pair = (alias.name.clone(), alias.agent_id.clone());
+            let mut renewals = self.gate_renewals.lock().unwrap();
+            // A real saved carryover may have changed only this memo's node
+            // labels while the request was in flight. Complete this exact
+            // already-admitted pair by its stable memo identity. Every NEXT
+            // effect still requires the full fresh scope check above.
+            let held = renewals.absent_alias_cleanups.iter_mut()
+                .find(|held| std::sync::Arc::ptr_eq(&held.identity, &identity))
+                .ok_or_else(|| RpcError::new(ErrorKind::Busy,
+                    "This completed alias request lost its retained cleanup identity; local teardown remains deferred."))?;
+            held.pending.retain(|a| {
+                (a.name.as_str(), a.agent_id.as_str())
+                    != (alias.name.as_str(), alias.agent_id.as_str())
+            });
+            if !held.started.contains(&pair) {
+                held.started.push(pair);
+            }
+        }
+        let mut renewals = self.gate_renewals.lock().unwrap();
+        let index = renewals.absent_alias_cleanups.iter()
+            .position(|held| std::sync::Arc::ptr_eq(&held.identity, &identity))
+            .ok_or_else(|| RpcError::new(ErrorKind::Busy,
+                "This captured cleanup identity is no longer retained; local teardown remains deferred."))?;
+        if !renewals.absent_alias_cleanups[index].pending.is_empty() {
+            return Err(RpcError::new(
+                ErrorKind::Busy,
+                "A fresh captured alias was added during cleanup; its work remains retained.",
+            ));
+        }
+        renewals.absent_alias_cleanups.remove(index);
+        Ok(())
+    }
+
+    /// One finite, nonwaiting guard attempt per retained subject on the
+    /// existing Gate maintenance pass. No mutex spans a Gate request.
+    pub(crate) async fn retry_absent_gate_alias_cleanups(&self) {
+        if self.stopping() {
+            return;
+        }
+        let pending: Vec<_> = self
+            .gate_renewals
+            .lock()
+            .unwrap()
+            .absent_alias_cleanups
+            .iter()
+            .map(|held| held.owner.clone())
+            .collect();
+        for captured in pending {
+            if self.stopping() {
+                return;
+            }
+            let Some(_action) = self.try_lock_spawn_action(&captured.name) else {
+                continue;
+            };
+            let Ok(_target) = self
+                .target_locks
+                .get(&captured.target.key())
+                .try_lock_owned()
+            else {
+                continue;
+            };
+            let Ok(_delivery) = self.agent_locks.get(&captured.name).try_lock_owned() else {
+                continue;
+            };
+            let Some(aliases) = self.pending_absent_gate_aliases(&captured) else {
+                continue;
+            };
+            let mut _aliases = Vec::new();
+            let mut available = true;
+            // Pair identity is (name, agent ID), but delivery serialization
+            // is by name. A fresh capture may retain two IDs for one name;
+            // acquire that guard once, and never reacquire our canonical one.
+            let mut delivery_names = std::collections::HashSet::from([captured.name.clone()]);
+            for alias in &aliases {
+                if !delivery_names.insert(alias.name.clone()) {
+                    continue;
+                }
+                match self.agent_locks.get(&alias.name).try_lock_owned() {
+                    Ok(held) => _aliases.push(held),
+                    Err(_) => {
+                        available = false;
+                        break;
+                    }
+                }
+            }
+            if !available || self.stopping() {
+                continue;
+            }
+            let _ = self.resume_absent_gate_alias_cleanup(&captured).await;
+        }
+    }
+
     /// Called only after a fresh complete absence decision, with this
     /// captured owner's action/target/delivery (including alias) guards held.
     /// The memo precedes all later awaits/fallible checks, and never becomes
     /// permission to stop a current/reattached registration.
     async fn finish_absent_removal(&self, registration: &Registration) -> Result<(), RpcError> {
         self.remember_absent_spawn_cleanup(registration);
-        if registration.gate.is_some() {
-            for alias in registration.alias.iter().chain(registration.retired()) {
-                // Alias delivery waits and earlier DELETEs may have let
-                // another StoreHandle reattach this captured subject. Refresh
-                // before the next effect, never only after all alias I/O.
-                let absent = self.absent_spawn_owner_current(registration).map_err(|_| RpcError::new(
-                    ErrorKind::StoreFailed,
-                    "The already absent owner's current state could not be read before alias cleanup; exact local teardown remains deferred.",
-                ))?;
-                if !absent {
-                    return Err(RpcError::new(ErrorKind::Busy,
-                        "A current registration or launch holds this captured subject; no next alias DELETE or old teardown was attempted."));
-                }
-                self.delete_gate_alias(&registration.base_url, alias).await;
-            }
+        if registration.gate.is_some()
+            && registration
+                .alias
+                .iter()
+                .chain(registration.retired())
+                .next()
+                .is_some()
+        {
+            self.remember_absent_gate_alias_cleanup(registration);
+            self.resume_absent_gate_alias_cleanup(registration).await?;
         }
         let stopped = self.stop_absent_spawned(registration).map_err(|_| RpcError::new(
             ErrorKind::StoreFailed,
@@ -620,6 +903,11 @@ impl Core {
         self.store.update_current(|store| {
             if let Some(current)=store.registration_named(&expected.name) {
                 if same_archived_removal_identity(current,expected)
+                    && current.workspace_key == expected.workspace_key
+                    && current.webhook == expected.webhook
+                    && current.integration_channel_id == expected.integration_channel_id
+                    && current.integration_channel_name == expected.integration_channel_name
+                    && current.integrations == expected.integrations
                     && (!archived || (!store.has_pending_refusal_for(current)
                         && super::roster_publication::current_removal_due(store,current,&ended,now))) {
                     return store.tokens.get(&expected.name).cloned().map(Some).ok_or_else(||
@@ -927,6 +1215,7 @@ impl Core {
         registration: &Registration,
         name: &str,
         mode: RemovalMode,
+        before_end: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<bool, RpcError> {
         if mode == RemovalMode::Archived {
             let ended = self.spawned_seen_ended();
@@ -1015,14 +1304,23 @@ impl Core {
             }
             // Drop before keep_spawn_receipt/end_spawned or any remote await.
         }
+        if before_end.as_ref().is_some_and(|check| !check()) {
+            return Ok(false);
+        }
         self.keep_spawn_receipt(registration)?;
         if mode.ends_owned_spawn() {
-            self.end_spawned(registration).await.map_err(|reason| {
-                RpcError::new(
-                    ErrorKind::Internal,
-                    format!("Could not end @{name}: {reason}. The agent was kept; try again."),
-                )
-            })?;
+            let ended = self
+                .end_spawned_if(registration, before_end)
+                .await
+                .map_err(|reason| {
+                    RpcError::new(
+                        ErrorKind::Internal,
+                        format!("Could not end @{name}: {reason}. The agent was kept; try again."),
+                    )
+                })?;
+            if !ended {
+                return Ok(false);
+            }
         }
         Ok(true)
     }

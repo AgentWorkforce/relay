@@ -524,24 +524,30 @@ impl Harness {
         path: &str,
         body: Value,
     ) -> Result<Value, OutboundError> {
-        let (path, query) = match path.split_once('?') {
-            Some((path, query)) => (path, query),
-            None => (path, ""),
-        };
-        let request = Request {
+        let request = Self::json_request(method, path, body, Default::default());
+        self.outbound.handle(pid, uid, &request).await
+    }
+
+    fn json_request(
+        method: &str,
+        path: &str,
+        body: Value,
+        headers: std::collections::HashMap<String, String>,
+    ) -> Request {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        Request {
             method: method.into(),
             path: path.into(),
+            headers,
             query: url::form_urlencoded::parse(query.as_bytes())
                 .into_owned()
                 .collect(),
-            headers: Default::default(),
             body: if body.is_null() {
                 Vec::new()
             } else {
                 body.to_string().into_bytes()
             },
-        };
-        self.outbound.handle(pid, uid, &request).await
+        }
     }
 
     /// `call` with an `Idempotency-Key` header.
@@ -553,26 +559,14 @@ impl Harness {
         body: Value,
         key: &str,
     ) -> Result<Value, OutboundError> {
-        // The same query handling as `call`.
-        let (path, query) = match path.split_once('?') {
-            Some((path, query)) => (path, query),
-            None => (path, ""),
-        };
-        let request = Request {
-            method: method.into(),
-            path: path.into(),
-            query: url::form_urlencoded::parse(query.as_bytes())
-                .into_owned()
-                .collect(),
-            headers: [("idempotency-key".to_string(), key.to_string())]
+        let request = Self::json_request(
+            method,
+            path,
+            body,
+            [("idempotency-key".to_string(), key.to_string())]
                 .into_iter()
                 .collect(),
-            body: if body.is_null() {
-                Vec::new()
-            } else {
-                body.to_string().into_bytes()
-            },
-        };
+        );
         self.outbound.handle(pid, self.me, &request).await
     }
 
@@ -642,7 +636,11 @@ impl Harness {
                 // sticky failure separately, including after a caught panic.
                 self.task.take();
                 match result {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        // Actual settlement permits cleanup even if the following
+                        // edit callback panics before a replacement exists.
+                        self._temp.disable_cleanup(false);
+                    }
                     Ok(Err(error)) => {
                         self.runner_failed = true;
                         panic!("old daemon must settle its work before restart: {error}");
@@ -684,6 +682,8 @@ impl Harness {
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(self.config.clone(), plugins);
+        // From launch onward cancellation must preserve the replacement home.
+        self._temp.disable_cleanup(true);
         self.task = Some(tokio::spawn((self.runner)(core.clone(), bound, signals)));
         self.core = core.clone();
         let ticking = self.clock.clone();

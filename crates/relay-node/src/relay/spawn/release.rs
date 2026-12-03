@@ -92,16 +92,31 @@ impl Core {
     /// Ends the agent and waits for its harness to confirm it. A session
     /// taken over runs in the person's own client: left alone.
     pub(crate) async fn end_spawned(&self, registration: &Registration) -> Result<(), String> {
+        self.end_spawned_if(registration, None).await.map(drop)
+    }
+
+    /// Observation-driven cleanup rechecks its captured generation INSIDE the
+    /// actual harness worker, after any blocking-pool queue delay.
+    pub(crate) async fn end_spawned_if(
+        &self,
+        registration: &Registration,
+        check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<bool, String> {
         let Some(spawn) = registration.spawn.as_ref() else {
-            return Ok(());
+            return Ok(true);
         };
         if spawn.taken_over_at.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let spawner = self.plugins.spawner.clone();
         let (target, process) = (registration.target.clone(), spawn.process);
-        tokio::task::spawn_blocking(move || spawner.release(&target, process.as_ref()))
-            .await
-            .unwrap_or_else(|_| Err("ending it stopped unexpectedly".into()))
+        tokio::task::spawn_blocking(move || {
+            if check.as_ref().is_some_and(|check| !check()) {
+                return Ok(false);
+            }
+            spawner.release(&target, process.as_ref()).map(|()| true)
+        })
+        .await
+        .unwrap_or_else(|_| Err("ending it stopped unexpectedly".into()))
     }
 }

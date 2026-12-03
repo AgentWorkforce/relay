@@ -288,20 +288,16 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
         .is_ok();
     let timed_out = completed.0.load(Ordering::Acquire);
     let all_held = names.workers.available_permits() == 0;
+    assert!(
+        completed_while_held && timed_out && all_held,
+        "the abandoned waiter exited while every worker permit was still held"
+    );
     drop(permits);
-    // The abandoned lookup timed out on its own, so every slot is free again
-    // without anyone polling "/abandoned".
-    let free = tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            match names.workers.clone().try_acquire_many_owned(WORKERS as u32) {
-                Ok(permits) => break permits,
-                Err(tokio::sync::TryAcquireError::NoPermits) => tokio::task::yield_now().await,
-                Err(error) => panic!("worker semaphore unexpectedly closed: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("abandoned lookup must release every worker slot");
+    let free = names
+        .workers
+        .clone()
+        .try_acquire_many_owned(WORKERS as u32)
+        .expect("the first acquisition after release must own every freed slot without yielding");
     assert_eq!(free.num_permits(), WORKERS);
     assert_eq!(
         calls.load(Ordering::SeqCst),

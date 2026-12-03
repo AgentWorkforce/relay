@@ -2782,8 +2782,8 @@ impl Store {
         }
         integration::normalize_removal_ready(&mut store);
         store.remember_reply_channel_evidence(&[]);
-        store.collapse_duplicate_reply_rows();
         store.drop_legacy_thread_replies();
+        store.collapse_duplicate_reply_rows();
         store.remember_reply_channel_evidence(&[]);
         store.ensure_desktop_sync_source_id();
         crate::relay::settings_policy::keep_question_escalation_off(&mut store);

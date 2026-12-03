@@ -148,26 +148,43 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
             .is_ok();
         // Only AFTER the actual store writer is held do we expire its await.
         tokio::time::advance(Duration::from_secs(2)).await;
-        let timed =
-            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), &mut saving)
-                .await;
+        let (timed_on_time, timed) = crate::relay::daemon::lifecycle_probe::joined_within(
+            Duration::from_secs(5),
+            &mut saving,
+        )
+        .await;
         let deadline_expired_while_held =
             entered && !*gate.released.lock().unwrap() && !gate.finished.load(Ordering::SeqCst);
         tokio::time::resume();
-        let was_timeout = matches!(&timed,Ok(Ok(Err(reason))) if reason=="timed out");
+        let was_timeout = timed_on_time && matches!(&timed,Ok(Ok(Err(reason))) if reason=="timed out");
         let outer = InstanceLock::acquire(&core.config.paths).unwrap();
         let owner_core = core.clone();
         let saved_path = path.clone();
+        let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
         let mut owner = tokio::spawn(async move {
             // Actual owned-writer wait+EXPLICIT outer lock, not full serve_with.
-            let healthy = owner_core.blocking_writes_stopped().await;
+            let waiting = owner_core.blocking_writes_stopped();
+            tokio::pin!(waiting);
+            let first = futures_util::poll!(&mut waiting);
+            let _ = observed_tx.send(first.is_pending());
+            let healthy = match first {
+                std::task::Poll::Ready(healthy) => healthy,
+                std::task::Poll::Pending => waiting.await,
+            };
             let written = std::fs::read(saved_path).ok().as_deref() == Some(b"abc".as_slice());
             drop(outer);
             (healthy, written)
         });
+        let fence_observed_pending = matches!(
+            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), observed_rx)
+                .await,
+            Ok(Ok(true))
+        );
         let waited = tokio::time::timeout(Duration::from_millis(50), &mut owner).await;
-        let still_owned =
-            waited.is_err() && InstanceLock::acquire(&core.config.paths).is_err() && !path.exists();
+        let still_owned = fence_observed_pending
+            && waited.is_err()
+            && InstanceLock::acquire(&core.config.paths).is_err()
+            && !path.exists();
         drop(release);
         let real_writer_finished = tokio::time::timeout(Duration::from_secs(5), async {
             while !gate.finished.load(Ordering::SeqCst) {

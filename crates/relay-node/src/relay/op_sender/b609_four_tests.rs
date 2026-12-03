@@ -808,6 +808,8 @@ async fn b609_same_socket_call_cannot_restore_denied_approval_through_outcome_40
         ["/v1/agent/sender-incarnation/challenge", ENROLL].map(|p| requests(&seen, p, None).len());
     let outcomes = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
     let privacy = ["/v1/agent", "/v1/dm/conversations"].map(|p| requests(&seen, p, None).len());
+    let all_dm_before = requests(&seen, "/v1/dm", None).len();
+    let original_origin_dm_before = h.fake.calls("POST", "/v1/dm").len();
     assert_eq!(
         code(socket_send(&h, body.clone(), key).await),
         (504, "send_in_doubt".into())
@@ -828,6 +830,16 @@ async fn b609_same_socket_call_cannot_restore_denied_approval_through_outcome_40
     assert!(
         requests(&seen, "/v1/dm", Some(key)).is_empty(),
         "same call cannot upgrade B-denied original after A returns"
+    );
+    assert_eq!(
+        requests(&seen, "/v1/dm", None).len(),
+        all_dm_before,
+        "denied recovery cannot POST under any replacement key"
+    );
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        original_origin_dm_before,
+        "denied recovery cannot fall back to the original origin"
     );
     assert_eq!(
         ["/v1/agent/sender-incarnation/challenge", ENROLL].map(|p| requests(&seen, p, None).len()),
@@ -880,11 +892,21 @@ async fn n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_r
         return;
     }
     use super::super::{KeyStore, SenderStates};
-    use std::io::Write as _;
-    use std::os::unix::{
-        ffi::OsStrExt as _,
-        fs::{FileTypeExt as _, OpenOptionsExt as _},
+    use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+    // The owned child bounds this entire two-cell HTTP scenario, not a
+    // two-second key-open operation. Existing per-call10s/writer5s budgets
+    // remain below; no safety writer can turn a blocked load into success.
+    let Some(fifo_home) = super::super::fifo_test_child::home_with_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_real_socket"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
     };
+    super::super::fifo_test_child::loading(&fifo_home);
     for accepted in [true, false] {
         let (mut h, model, private, seen, actor, _fake) =
             gate_over_https_with_reply_driver(true).await;
@@ -928,59 +950,6 @@ async fn n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_r
         std::fs::remove_file(&key_path).unwrap();
         let name = std::ffi::CString::new(key_path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let rescued = Arc::new(AtomicBool::new(false));
-        let rescue = rescued.clone();
-        let fifo = key_path.clone();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        struct Watchdog {
-            done: Option<std::sync::mpsc::Sender<()>>,
-            task: Option<std::thread::JoinHandle<()>>,
-        }
-        impl Watchdog {
-            fn finish(&mut self) -> bool {
-                if let Some(done) = self.done.take() {
-                    let _ = done.send(());
-                }
-                self.task.take().map_or(false, |task| task.join().is_ok())
-            }
-            fn rescue_and_join(&mut self) -> bool {
-                drop(self.done.take());
-                self.task.take().map_or(false, |task| task.join().is_ok())
-            }
-        }
-        impl Drop for Watchdog {
-            fn drop(&mut self) {
-                // Disconnect is a cleanup failure boundary: rescue any blocked key
-                // reader before joining; never detach it against a removed home.
-                drop(self.done.take());
-                if let Some(task) = self.task.take() {
-                    let _ = task.join();
-                }
-            }
-        }
-        let mut watchdog = Watchdog {
-            done: Some(done_tx),
-            task: Some(std::thread::spawn(move || {
-                if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-                    rescue.store(true, Ordering::SeqCst);
-                    // O_RDWR|NONBLOCK supplies a real FIFO writer even if a reader
-                    // is blocked in open. Keep it until the future path is a safe
-                    // malformed regular file, then close so any read gets EOF.
-                    let mut writer = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open(&fifo)
-                        .ok();
-                    if let Some(writer) = writer.as_mut() {
-                        let _ = writer.write_all(b"test rescue is not a key");
-                    }
-                    let _ = std::fs::remove_file(&fifo);
-                    let _ = std::fs::write(&fifo, b"test rescue is not a key");
-                    drop(writer);
-                }
-            })),
-        };
         {
             let mut gate = model.state.lock().unwrap();
             gate.outcome_down = false;
@@ -1014,11 +983,6 @@ async fn n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_r
         let writer_health =
             tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
         let initial_writers_settled = matches!(writer_health, Ok(true));
-        let watchdog_joined = if initial_writers_settled {
-            watchdog.finish()
-        } else {
-            watchdog.rescue_and_join()
-        };
         let cleanup_health =
             tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
         let may_restore = matches!(cleanup_health, Ok(true));
@@ -1035,9 +999,9 @@ async fn n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_r
         ]
         .map(|path| requests(&seen, path, None).len());
         let lookups = requests(&seen, "/v1/agent/sender-incarnation/outcome", None);
-        // Restore only after real writers/watchdog have settled, before any
-        // assertion. A safety rescue always fails the test, never counts as
-        // outcome recovery or matching-key resend authority.
+        // Restore only after actual tracked writers have settled, before any
+        // assertion. A stuck FIFO read is killed/reaped only by the process
+        // owner; it never receives a writer or counts as successful recovery.
         let (restored, fresh_restored) = if may_restore {
             std::fs::remove_file(&key_path).unwrap();
             std::fs::write(&key_path, &bytes).unwrap();
@@ -1056,10 +1020,6 @@ async fn n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_r
         };
         let restored_posts = requests(&seen, "/v1/dm", Some(key));
         h.stop().await;
-        assert!(
-            watchdog_joined && !rescued.load(Ordering::SeqCst),
-            "actual key read must not need a FIFO writer/watchdog rescue"
-        );
         assert!(still_fifo && unchanged && initial_writers_settled && may_restore,
             "no key recreation/binding/state mutation while recovering; actual writers settle before restore");
         assert_eq!(
@@ -1106,4 +1066,5 @@ async fn n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_r
             }
         }
     }
+    super::super::fifo_test_child::complete(&fifo_home);
 }

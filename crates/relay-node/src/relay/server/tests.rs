@@ -1,5 +1,6 @@
 use super::*;
 use crate::relay::contract::{Availability, Done, Method, MethodSpec, NoParams};
+use crate::relay::daemon::lifecycle_probe::joined_within;
 use crate::relay::daemon::{Config, MethodExtension, Plugins};
 use crate::relay::delivery::DeliveryTiming;
 use crate::relay::paths::CorePaths;
@@ -818,7 +819,8 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
         served.core.request_shutdown();
         served.stop.send_replace(true);
         let started = Instant::now();
-        let result = within(Duration::from_secs(5), &mut served.server).await;
+        let (joined_on_time, result) =
+            joined_within(Duration::from_secs(5), &mut served.server).await;
         let active_at_return = tasks.active();
         let elapsed = started.elapsed();
         // Begin reading only AFTER the owner reported settled; a stuck
@@ -837,10 +839,10 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
         drop(write);
         drop(lines);
         if result.is_err() {
-            let _ = within(Duration::from_secs(5), &mut served.server).await;
+            let _ = joined_within(Duration::from_secs(5), &mut served.server).await;
         }
         assert!(
-            blocked && held,
+            joined_on_time && blocked && held,
             "real write_all was Pending with both tasks owned before failure/shutdown"
         );
         assert_eq!(targeted_panic_entered,panics,"the requested admitted extension panic, not an unrelated child failure, must be observed before shutdown");
@@ -928,12 +930,13 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
         .await;
         let closed = matches!(&closure, Ok(Ok(_)));
         served.stop.send_replace(true);
-        let result = within(Duration::from_secs(5), &mut served.server).await;
+        let (joined_on_time, result) =
+            joined_within(Duration::from_secs(5), &mut served.server).await;
         let active = tasks.active();
         drop((lines, write));
         if result.is_err() {
             served.core.request_shutdown();
-            let settled = within(Duration::from_secs(5), &mut served.server).await;
+            let (_, settled) = joined_within(Duration::from_secs(5), &mut served.server).await;
             if settled.is_err() {
                 let _ = served._home.keep();
                 panic!("released child-failure fixture did not settle");
@@ -941,7 +944,7 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
         }
         assert!(subscription.get("error").is_none());
         assert!(
-            admitted && observed && retained && closed,
+            joined_on_time && admitted && observed && retained && closed,
             "writer_panics={writer_panics} admitted={admitted} observed={observed} retained={retained} closure={closure:?} closed_hooks={} recorded={} active={active:?} forwarder_panics={} writer_panics_observed={}",
             served.probe.closed_count(), served.probe.recorded.load(Ordering::SeqCst),
             tasks.forwarder_panics(), tasks.writer_panics()
@@ -981,49 +984,86 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
 #[tokio::test]
 async fn close_hook_panic_does_not_cancel_actual_admitted_effect() {
     use crate::relay::daemon::lifecycle_probe::within;
-    let mut served = serve();
-    let tasks = task_probe::Probe::new(&served.core.store.path());
-    let (mut lines, mut write) = greeted(&served.socket).await;
-    send(&mut write, 2, Effect::NAME, json!({})).await;
-    let admitted = within(
-        Duration::from_secs(5),
-        served.probe.effect_admitted.notified(),
-    )
-    .await
-    .is_ok();
-    served.probe.panic_closed.store(true, Ordering::SeqCst);
-    served.core.request_shutdown();
-    served.stop.send_replace(true);
-    let closed = within(Duration::from_secs(5), async {
-        while served.probe.closed_count() == 0 {
-            tokio::task::yield_now().await;
+    // Windows retains the existing shutdown case; Unix also proves a client
+    // that half-closes can still read the admitted reply after its hook fails.
+    for half_close in if cfg!(unix) {
+        vec![false, true]
+    } else {
+        vec![false]
+    } {
+        let mut served = serve();
+        let tasks = task_probe::Probe::new(&served.core.store.path());
+        let (mut lines, mut write) = greeted(&served.socket).await;
+        send(&mut write, 2, Effect::NAME, json!({})).await;
+        let admitted = within(
+            Duration::from_secs(5),
+            served.probe.effect_admitted.notified(),
+        )
+        .await
+        .is_ok();
+        served.probe.panic_closed.store(true, Ordering::SeqCst);
+        if half_close {
+            write.shutdown().await.unwrap();
+        } else {
+            served.core.request_shutdown();
+            served.stop.send_replace(true);
         }
-    })
-    .await
-    .is_ok();
-    let retained = !served.probe.effect_finished.load(Ordering::SeqCst)
-        && served.probe.recorded.load(Ordering::SeqCst) == 0
-        && !served.server.is_finished();
-    served.probe.effect_gate.notify_one();
-    let result = within(Duration::from_secs(5), &mut served.server).await;
-    let active = tasks.active();
-    drop((lines, write));
-    if result.is_err() {
-        let settled = within(Duration::from_secs(5), &mut served.server).await;
-        if settled.is_err() {
-            let _ = served._home.keep();
-            panic!("released close-hook fixture did not settle");
+        let closed = within(Duration::from_secs(5), async {
+            while served.probe.closed_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let retained = !served.probe.effect_finished.load(Ordering::SeqCst)
+            && served.probe.recorded.load(Ordering::SeqCst) == 0
+            && !served.server.is_finished();
+        served.probe.effect_gate.notify_one();
+        let answer = within(Duration::from_secs(5), async {
+            let mut observed = Vec::new();
+            loop {
+                let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? else {
+                    return Ok::<_, String>(observed);
+                };
+                let value: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                observed.push(value);
+            }
+        })
+        .await;
+        let delivered = matches!(&answer, Ok(Ok(values)) if values.iter().filter(|v| v["id"] == 2 && v.get("error").is_none()).count() == 1
+            && values.iter().all(|v| v.get("id").is_none() || v["id"] == 2)
+            && (half_close || values.iter().any(|v| v["params"]["topic"] == "shutdown")));
+        if half_close {
+            // EOF proves the connection ended; the fixture accept loop still
+            // needs its own stop before its JoinHandle can complete.
+            served.core.request_shutdown();
+            served.stop.send_replace(true);
         }
+        let (joined_on_time, result) =
+            joined_within(Duration::from_secs(5), &mut served.server).await;
+        let active = tasks.active();
+        drop((lines, write));
+        if result.is_err() {
+            let (_, settled) = joined_within(Duration::from_secs(5), &mut served.server).await;
+            if settled.is_err() {
+                let _ = served._home.keep();
+                panic!("released close-hook fixture did not settle");
+            }
+        }
+        assert!(joined_on_time && admitted && closed && retained);
+        assert!(
+            delivered,
+            "admitted RPC reply precedes failed-hook health: {answer:?}"
+        );
+        assert!(
+            matches!(result, Ok(Ok(false))),
+            "hook panic health retained: {result:?}"
+        );
+        assert_eq!(active, (0, 0));
+        assert_eq!(served.probe.recorded.load(Ordering::SeqCst), 1);
+        assert!(!served.probe.slow_dropped.load(Ordering::SeqCst));
+        assert_eq!(served.probe.closed_count(), 1);
     }
-    assert!(admitted && closed && retained);
-    assert!(
-        matches!(result, Ok(Ok(false))),
-        "hook panic health retained: {result:?}"
-    );
-    assert_eq!(active, (0, 0));
-    assert_eq!(served.probe.recorded.load(Ordering::SeqCst), 1);
-    assert!(!served.probe.slow_dropped.load(Ordering::SeqCst));
-    assert_eq!(served.probe.closed_count(), 1);
 }
 
 #[tokio::test]
@@ -1106,21 +1146,23 @@ async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_i
             .is_ok();
         served.core.request_shutdown();
         served.stop.send_replace(true);
-        let result = within(Duration::from_secs(5), &mut served.server).await;
+        let (joined_on_time, result) =
+            joined_within(Duration::from_secs(5), &mut served.server).await;
         // Always release and drain the actual owner before any assertion,
         // including the old skipped-hook failure path.
         served.probe.release_slow.notify_one();
         drop((lines, write));
         if result.is_err() {
-            if within(Duration::from_secs(5), &mut served.server)
+            if joined_within(Duration::from_secs(5), &mut served.server)
                 .await
+                .1
                 .is_err()
             {
                 let _ = served._home.keep();
                 panic!("released close-chain fixture did not settle");
             }
         }
-        assert!(admitted);
+        assert!(joined_on_time && admitted);
         assert!(
             matches!(result,Ok(Ok(healthy)) if healthy==!panics),
             "close-chain health {result:?}"
@@ -1256,15 +1298,16 @@ async fn lagged_greeted_forwarders_replay_the_original_shutdown_exactly_once() {
             let mut forwarding =
                 tokio::spawn(forward_events(core.clone(), events, topics, greeted, lines));
             let line = within(Duration::from_secs(2), received.recv()).await;
-            let joined = within(Duration::from_secs(2), &mut forwarding).await;
+            let (joined_on_time, joined) =
+                joined_within(Duration::from_secs(2), &mut forwarding).await;
             if joined.is_err() {
                 forwarding.abort();
-                let _ = within(Duration::from_secs(2), &mut forwarding).await;
+                let _ = joined_within(Duration::from_secs(2), &mut forwarding).await;
             }
             let extra = received.try_recv().ok();
             assert!(actual_lag);
             assert!(
-                matches!(joined, Ok(Ok(()))),
+                joined_on_time && matches!(joined, Ok(Ok(()))),
                 "terminal forwarder exits normally: {joined:?}"
             );
             let notification: Value =
@@ -1344,12 +1387,12 @@ async fn an_extension_panic_payload_cannot_stop_the_bridge_accept_loop() {
     .await;
     served.core.request_shutdown();
     let _ = served.stop.send(true);
-    let settled = within(Duration::from_secs(5), &mut served.server).await;
+    let (joined_on_time, settled) = joined_within(Duration::from_secs(5), &mut served.server).await;
     if settled.is_err() {
         let _ = served._home.keep();
         panic!("server fixture did not settle");
     }
-    assert!(first_ended);
+    assert!(joined_on_time && first_ended);
     assert!(
         matches!(settled, Ok(Ok(false))),
         "failure sticky after actual task cleanup: {settled:?}"
