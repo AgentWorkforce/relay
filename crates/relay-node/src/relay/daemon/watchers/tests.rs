@@ -449,6 +449,13 @@ async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_sta
     let socket_done = matches!(stopped, Ok(true));
     let core_kept_serving = !core.stopping();
     let listener_freed = !crate::relay::transport::is_served(&socket_path) && !pointer.exists();
+    // Observe the actual producer fence BEFORE requesting Core shutdown.
+    let producer_live_after_stop = within(
+        Duration::from_millis(50),
+        core.blocking_write_producers_stopped(),
+    )
+    .await
+    .is_err();
     core.request_shutdown();
     assert!(within(Duration::from_secs(5), watchers.stop())
         .await
@@ -465,7 +472,7 @@ async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_sta
             .expect("actual writer fence real-wall deadline")
     );
     assert!(
-        socket_done && core_kept_serving && listener_freed,
+        socket_done && core_kept_serving && listener_freed && producer_live_after_stop,
         "socket drain must exclude live daemon-maintenance leases"
     );
     home.finish();

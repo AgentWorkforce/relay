@@ -410,8 +410,7 @@ impl Core {
                 "Gate removal name no longer matches its captured identity.",
             ));
         }
-        let token =
-            || self.removal_current(registration, archived, |s| s.tokens.get(name).cloned());
+        let token = || self.removal_gate_token(registration, archived);
         let mut renewed = false;
         loop {
             // Token and exact identity come from the SAME fresh file decision.
@@ -425,7 +424,22 @@ impl Core {
                     // Recheck after the401 await, before renewal can reuse a
                     // different saved token. This remains a local preflight.
                     let _ = token()?;
-                    match self.renew_gate_locked(name, Some(&current)).await {
+                    let mut attempted = false;
+                    let before_dispatch = || token().map(|token| token.is_some());
+                    let outcome = self
+                        .renew_gate_locked_counted_checked(
+                            name,
+                            Some(&current),
+                            &mut attempted,
+                            Some(&before_dispatch),
+                        )
+                        .await?;
+                    // True absence/no canonical token continues only to the
+                    // caller's existing guarded captured teardown, never POST.
+                    if token()?.is_none() {
+                        return Ok(());
+                    }
+                    match outcome {
                         Renewal::Renewed => continue,
                         Renewal::Stopped => {
                             self.gate_left_behind(name, &GateError::Unauthenticated);
@@ -640,14 +654,28 @@ impl Core {
         failed: Option<&Secret>,
         attempted: &mut bool,
     ) -> Renewal {
+        // Ordinary renewal callers have no removal preflight and retain their
+        // existing API/result behavior. Only checked removal can return Busy.
+        self.renew_gate_locked_counted_checked(name, failed, attempted, None)
+            .await
+            .unwrap_or(Renewal::NotRenewed)
+    }
+
+    async fn renew_gate_locked_counted_checked(
+        &self,
+        name: &str,
+        failed: Option<&Secret>,
+        attempted: &mut bool,
+        before_dispatch: Option<&(dyn Fn() -> Result<bool, RpcError> + Sync)>,
+    ) -> Result<Renewal, RpcError> {
         let Some((registration, token, alias)) = self.store.read(|s| {
             let (registration, token) = s.credential_named(name)?;
             Some((registration, token, s.registration_named(name).is_none()))
         }) else {
-            return Renewal::NotRenewed;
+            return Ok(Renewal::NotRenewed);
         };
         let Some(mut gate) = registration.gate.clone() else {
-            return Renewal::NotRenewed;
+            return Ok(Renewal::NotRenewed);
         };
         if alias {
             // Its own proof, never the agent's it is an alias of.
@@ -656,19 +684,19 @@ impl Core {
                 .read(|s| s.gate_recovery(&registration.base_url, name))
             {
                 Some(recovery) => gate.recovery = Some(recovery),
-                None => return Renewal::NotRenewed,
+                None => return Ok(Renewal::NotRenewed),
             }
         }
         match failed {
-            Some(failed) if *failed != token => return Renewal::Renewed,
-            None if !gate.due(chrono::Utc::now()) => return Renewal::NotRenewed,
+            Some(failed) if *failed != token => return Ok(Renewal::Renewed),
+            None if !gate.due(chrono::Utc::now()) => return Ok(Renewal::NotRenewed),
             _ => {}
         }
         if self.gate_renewals.lock().unwrap().stopped.contains(name) {
-            return Renewal::Stopped;
+            return Ok(Renewal::Stopped);
         }
         if !self.may_renew(name) {
-            return Renewal::NotRenewed;
+            return Ok(Renewal::NotRenewed);
         }
         self.gate_renewals
             .lock()
@@ -678,17 +706,44 @@ impl Core {
         // A launched agent's registration has no recovery proof: it is
         // refreshed with its own token instead.
         let Some(recovery) = gate.recovery.clone() else {
-            return self
+            if let Some(check) = before_dispatch {
+                if !check()? {
+                    return Ok(Renewal::NotRenewed);
+                }
+            }
+            return Ok(self
                 .refresh_launch_gate_counted(name, &registration.base_url, &token, &gate, attempted)
-                .await;
+                .await);
         };
         let device = match self.device_token().await {
             Ok(device) => device,
             Err(error) => {
                 self.renewal_failed(name, error.message, Some(RENEW_RETRY), false);
-                return Renewal::NotRenewed;
+                return Ok(Renewal::NotRenewed);
             }
         };
+        if let Some(check) = before_dispatch {
+            // device_token may refresh/await. Re-run the fresh removal scope
+            // AFTER it returns, immediately before registration can revoke a
+            // currently held agent bearer. No guard spans the remote effect.
+            if !check()? {
+                return Ok(Renewal::NotRenewed);
+            }
+            let fresh = self.store.read(|s| s.credential_named(name));
+            let Some((current, current_token)) = fresh else {
+                return Ok(Renewal::NotRenewed);
+            };
+            if current.agent_id != registration.agent_id
+                || current.target != registration.target
+                || current.base_url != registration.base_url
+                || current.control_url != registration.control_url
+            {
+                return Err(RpcError::new(ErrorKind::Busy,"The Gate renewal subject changed before registration; current credentials were kept."));
+            }
+            if current_token != token {
+                return Ok(Renewal::Renewed);
+            }
+        }
         let result = crate::relay::sdk_gaps::gate_register_counted(
             &registration.base_url,
             &device,
@@ -710,11 +765,11 @@ impl Core {
                     _ => (Some(RENEW_RETRY), false),
                 };
                 self.renewal_failed(name, message, wait, stop);
-                return if stop {
+                return Ok(if stop {
                     Renewal::Stopped
                 } else {
                     Renewal::NotRenewed
-                };
+                });
             }
         };
         if issued.agent_id != registration.agent_id {
@@ -726,7 +781,7 @@ impl Core {
                 None,
                 true,
             );
-            return Renewal::Stopped;
+            return Ok(Renewal::Stopped);
         }
         let enrolment = GateEnrolment::issued(recovery, chrono::Utc::now(), issued.expires_at);
         let saved = self.store.update(|store| {
@@ -771,7 +826,7 @@ impl Core {
                     )
                     .await;
                 }
-                return Renewal::NotRenewed;
+                return Ok(Renewal::NotRenewed);
             }
             Err(error) => {
                 // The old token is revoked now: registering again after
@@ -782,7 +837,7 @@ impl Core {
                     Some(RENEW_RETRY),
                     false,
                 );
-                return Renewal::NotRenewed;
+                return Ok(Renewal::NotRenewed);
             }
         }
         {
@@ -792,7 +847,7 @@ impl Core {
         // The push channel restarts with the new token.
         self.sync_agents().await;
         self.hub.invalidated(Listing::Agents);
-        Renewal::Renewed
+        Ok(Renewal::Renewed)
     }
 
     /// Tells relaygate what gate agent `registration` is (`PATCH

@@ -607,6 +607,9 @@ impl Core {
     }
 
     pub fn request_shutdown(&self) {
+        // Every greeted connection can observe this stop immediately. Queue
+        // its once-only notice BEFORE waking it, independent of runner delay.
+        self.hub.shutting_down();
         // A runner may not have subscribed yet. Keep the request for future
         // receivers too; watch::Sender::send discards it when none exist.
         self.shutdown.send_replace(true);

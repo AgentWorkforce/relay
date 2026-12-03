@@ -732,15 +732,38 @@ pub(crate) mod tests {
                 .trim_end_matches("\r\n")
                 .split_once(':')
                 .ok_or_else(invalid)?;
-            headers.push((name.trim().to_string(), value.trim().to_string()));
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+            {
+                return Err(invalid());
+            }
+            headers.push((
+                name.to_string(),
+                value.trim_matches([' ', '\t']).to_string(),
+            ));
         }
-        let length = headers
+        if headers
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .map(|(_, value)| value.parse::<usize>().map_err(|_| invalid()))
-            .transpose()?
-            .unwrap_or(0);
-        if length > 1_000_000 {
+            .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            return Err(invalid());
+        }
+        let mut lengths = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        let length = match lengths.next() {
+            Some((_, value)) => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                value.parse::<usize>().map_err(|_| invalid())?
+            }
+            None => 0,
+        };
+        if lengths.next().is_some() || length > 1_000_000 {
             return Err(invalid());
         }
         let mut body = vec![0; length];
@@ -912,6 +935,12 @@ pub(crate) mod tests {
             "GET /missing-version",
             "GET /bad-version HTTP/2",
             "GET /extra HTTP/1.1 extra",
+            "POST /bad HTTP/1.1\r\nContent-Length: 0\r\ncontent-length: 2",
+            "POST /bad HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 0",
+            "POST /bad HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0",
+            "POST /bad HTTP/1.1\r\nContent-Length:+0",
+            "POST /bad HTTP/1.1\r\nTransfer-Encoding:chunked",
+            "POST /bad HTTP/1.1\r\nX-Fixture:a\0b",
         ] {
             let (url, seen) = fake_engine(Box::new(|r| {
                 assert_eq!(r.path, "/complete");

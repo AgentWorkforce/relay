@@ -13,6 +13,7 @@ use std::{
 struct State {
     started: AtomicBool,
     outbound_started: AtomicBool,
+    outbound_draining: AtomicBool,
     refresh_next_tick: Mutex<Option<tokio::time::Instant>>,
     outbound: Mutex<Option<bool>>,
     retained: AtomicUsize,
@@ -47,6 +48,10 @@ impl SyncProbe {
     }
     pub(crate) fn outbound_started(&self) -> bool {
         self.1.outbound_started.load(Ordering::Acquire)
+    }
+    /// The actual session-socket accept loop stopped admitting connections.
+    pub(crate) fn outbound_draining(&self) -> bool {
+        self.1.outbound_draining.load(Ordering::Acquire)
     }
     pub(crate) fn refresh_next_tick(&self) -> Option<tokio::time::Instant> {
         *self.1.refresh_next_tick.lock().unwrap()
@@ -285,4 +290,12 @@ fn duplicate_lifecycle_probes_keep_the_original_and_leave_registries_usable() {
     assert_eq!(pump.hits(), 1);
     drop(pump);
     drop(PumpPanic::new(&path));
+}
+
+/// Exact-Core/store-path witness from inside the actual session accept loop,
+/// after listener drop and before joining its admitted connections.
+pub(crate) fn outbound_draining(path: &Path) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        state.outbound_draining.store(true, Ordering::Release);
+    }
 }

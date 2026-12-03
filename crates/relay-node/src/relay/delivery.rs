@@ -57,6 +57,8 @@ pub use timing::DeliveryTiming;
 
 #[cfg(test)]
 pub(crate) mod drain_probe;
+#[cfg(test)]
+pub(crate) mod requester_wait_probe;
 
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::claude_delivery_policy::{Decision as ClaudeConsent, PriorOutcome};
@@ -1345,8 +1347,22 @@ impl Core {
         endpoint: &Endpoint,
         reply_to: Option<&str>,
     ) -> Result<(), RpcError> {
+        self.claim_socket_reply_if(agent, endpoint, reply_to, || true)
+            .map(drop)
+    }
+
+    /// The ordinary socket send owns its initial send only if `admit` wins
+    /// while its request is live, under the fresh Store lock. A cancellation
+    /// that won while queued/blocked leaves automatic-answer state unchanged.
+    pub(crate) fn claim_socket_reply_if(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, RpcError> {
         let Some((registration, _)) = self.agent_credential(agent) else {
-            return Ok(());
+            return Ok(admit());
         };
         // Tests only: this core's claim saves fail, as a full disk would.
         #[cfg(test)]
@@ -1367,7 +1383,11 @@ impl Core {
                         "An unfinished automatic attempt owns this answer; nothing was sent.",
                     ));
                 }
-                Ok(store.claim_socket_reply(&owner, endpoint, reply_to))
+                if !admit() {
+                    return Ok(false);
+                }
+                store.claim_socket_reply(&owner, endpoint, reply_to);
+                Ok(true)
             })
             .map_err(|error| {
                 RpcError::new(
@@ -1375,7 +1395,6 @@ impl Core {
                     format!("Could not save reply state, so nothing was sent. {error}"),
                 )
             })?
-            .map(drop)
     }
 
     /// [`crate::relay::store::Store::socket_reply_target`] for `agent`,
@@ -2734,9 +2753,9 @@ impl Core {
         let releases = self.store.read(|s| s.automatic_reply_releases.0.clone());
         let releasing: std::collections::HashSet<_> = releases
             .iter()
-            .map(|m| (m.attempt.agent_id.clone(), m.attempt.message_id.clone()))
+            .map(|m| (m.attempt.agent_id.as_str(), m.attempt.message_id.as_str()))
             .collect();
-        for memo in releases {
+        for memo in &releases {
             let reply = Reply {
                 agent_id: memo.attempt.agent_id.clone(),
                 message_id: memo.attempt.message_id.clone(),
@@ -2751,7 +2770,36 @@ impl Core {
                 self.cleanup_automatic_release(&reply);
             }
         }
-        let pending: Vec<(Reply, bool)> = self.store.read(|s| {
+        let pending: Vec<(Reply, bool, bool)> = self.store.read(|s| {
+            let channels: std::collections::HashSet<_> = s
+                .registrations
+                .iter()
+                .filter_map(|r| {
+                    r.integration_channel_id
+                        .as_deref()
+                        .map(|c| (r.agent_id.as_str(), c))
+                })
+                .collect();
+            let integration_parents: std::collections::HashSet<_> = s
+                .replies
+                .iter()
+                .flatten()
+                .filter(|r| {
+                    r.channel_id
+                        .as_deref()
+                        .is_some_and(|c| channels.contains(&(r.agent_id.as_str(), c)))
+                })
+                .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+                .chain(
+                    s.reply_channel_evidence
+                        .iter()
+                        .flatten()
+                        .filter(|e| {
+                            channels.contains(&(e.agent_id.as_str(), e.channel_id.as_str()))
+                        })
+                        .map(|e| (e.agent_id.as_str(), e.message_id.as_str())),
+                )
+                .collect();
             // Index once: possibly-sent retained attempts never grant an
             // automatic send right, even when many claimed rows are owed.
             let attempts: std::collections::HashSet<_> = s
@@ -2771,7 +2819,7 @@ impl Core {
                 .iter()
                 .flatten()
                 .filter(|r| {
-                    !releasing.contains(&(r.agent_id.clone(), r.message_id.clone()))
+                    !releasing.contains(&(r.agent_id.as_str(), r.message_id.as_str()))
                         && (r.claimed != Some(true)
                             || known_unsent.contains(&(r.agent_id.as_str(), r.message_id.as_str())))
                 })
@@ -2779,17 +2827,25 @@ impl Core {
                     (
                         reply.clone(),
                         attempts.contains(&(reply.agent_id.as_str(), reply.message_id.as_str())),
+                        integration_parents
+                            .contains(&(reply.agent_id.as_str(), reply.message_id.as_str())),
                     )
                 })
                 .collect()
         });
-        for (reply, had_attempt) in pending {
-            self.check_reply(&reply, had_attempt).await;
+        for (reply, had_attempt, integration_parent) in pending {
+            self.check_reply(&reply, had_attempt, integration_parent)
+                .await;
         }
         let _ = self.store.update(|store| store.prune_replies());
     }
 
-    async fn check_reply(self: &Arc<Core>, reply: &Reply, had_attempt: bool) {
+    async fn check_reply(
+        self: &Arc<Core>,
+        reply: &Reply,
+        had_attempt: bool,
+        integration_parent: bool,
+    ) {
         let Some(_automatic_guard) = self.automatic_reply_lock(reply) else {
             return;
         };
@@ -2822,10 +2878,7 @@ impl Core {
         let Some((registration, token, captured_sender)) = owner else {
             return;
         };
-        if self
-            .store
-            .read(|s| s.reply_parent_targets_integration(&registration, &reply.message_id))
-        {
+        if integration_parent {
             // Non-routable facts may veto the primary row. They never become
             // cleanup/dispatch work. Only an actual integration routing row
             // may use the existing exact-row retirement boundary.
@@ -2879,7 +2932,11 @@ impl Core {
         // A renamed one sends as its alias, which renews under its own name.
         let sender = registration.display_name();
         let _renewals = match &registration.gate {
-            Some(_) => Some(self.gate_locks.get(sender).lock_owned().await),
+            Some(_) => {
+                #[cfg(test)]
+                requester_wait_probe::observe(&self.store.path());
+                Some(self.gate_locks.get(sender).lock_owned().await)
+            }
             None => None,
         };
         let token = match &registration.gate {
@@ -2906,6 +2963,16 @@ impl Core {
             }
             None => token,
         };
+        // A name can change owners while this request waits for renewal.
+        // Recheck under the acquired lock before reserving the frozen answer.
+        // This lookup does not renew or take the sender's Gate lock itself.
+        if registration.gate.is_some()
+            && !self
+                .requester_still_named(reply, &registration, &captured_sender.identity())
+                .await
+        {
+            return;
+        }
         let attempt =
             match self.reserve_automatic_reply(reply, &registration, &answer, &captured_sender) {
                 Ok(Some(attempt)) => attempt,

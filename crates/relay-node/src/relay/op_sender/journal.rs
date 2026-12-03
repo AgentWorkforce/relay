@@ -98,6 +98,8 @@ impl Entry {
         self.intent.incarnation_id == self.incarnation_id
             && self.incarnation_header == self.incarnation_id
             && self.intent.path == self.path
+            && !(self.may_have_sent == Some(false)
+                && self.dispatch_revision.is_some_and(|revision| revision > 0))
             && body.is_some_and(|b| sha256_hex(&b) == self.intent.body_sha256)
     }
 
@@ -911,10 +913,24 @@ impl Outbox {
                         entry.may_have_sent = Some(true);
                         self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
                         match frozen.send(client) {
-                            Err(SendError::Refused(Refusal::Forbidden | Refusal::RateLimited))
-                                if earlier_dispatch_possible =>
-                            {
+                            Err(SendError::Refused(
+                                refusal @ (Refusal::Forbidden
+                                | Refusal::RateLimited
+                                | Refusal::Unauthorized
+                                | Refusal::Invalid),
+                            )) if earlier_dispatch_possible => {
+                                // A present-bearer/proof refusal says nothing
+                                // about the earlier exact operation's acceptance.
+                                // Confirm its original receipt/deletion first.
                                 match frozen.outcome(client) {
+                                    accepted @ Ok(_) => accepted,
+                                    deleted @ Err(SendError::OriginalUnavailable) => deleted,
+                                    // Keep a failed current bearer available to
+                                    // Gate's one renewal path when lookup cannot
+                                    // settle the original. Never terminalize it.
+                                    Err(_) if refusal == Refusal::Unauthorized => {
+                                        Err(SendError::Refused(Refusal::Unauthorized))
+                                    }
                                     Err(SendError::NotAccepted) => Err(SendError::InDoubt),
                                     other => other,
                                 }
@@ -3551,6 +3567,207 @@ mod tests {
             seen.lock().unwrap().len(),
             before,
             "known identity denial performs no outcome or send"
+        );
+    }
+    #[test]
+    fn n10_prior_401_or_invalid_post_resolves_only_the_exact_original() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for refusal in [Refusal::Unauthorized, Refusal::Invalid] {
+            for outcome in ["accepted", "deleted", "missing", "unavailable"] {
+                let phase = Arc::new(AtomicUsize::new(0));
+                let serving = phase.clone();
+                let (status, code) = if refusal == Refusal::Unauthorized {
+                    (401, "unauthorized")
+                } else {
+                    (403, "sender_incarnation_invalid")
+                };
+                let (url, seen) = fake_engine(Box::new(move |request| {
+                    match request.path.as_str() {
+                    "/v1/dm" if serving.load(Ordering::SeqCst) == 0 => None, // accepted answer lost
+                    "/v1/dm" => fail(status, code),
+                    "/v1/agent/sender-incarnation/outcome" if serving.load(Ordering::SeqCst) == 0 => fail(503, "unavailable"),
+                    "/v1/agent/sender-incarnation/outcome" => match outcome {
+                        "accepted" => Some((200, r#"{"ok":true,"data":{"status":"accepted","message_id":"91","outcome":{"id":"91"}}}"#.into())),
+                        "deleted" => fail(410, "sender_original_unavailable"),
+                        "missing" => Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into())),
+                        _ => fail(503, "unavailable"),
+                    },
+                    _ => enrollment_answer(request),
+                }
+                }));
+                let (folder, states, keys, client) = enrolled(&url);
+                let outbox = Outbox::new(folder.path());
+                let key = "n10-prior-refusal";
+                assert_eq!(
+                    outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), key, &client),
+                    Err(SendError::InDoubt)
+                );
+                let file = outbox.path("local-1", key).unwrap();
+                let original: Entry =
+                    serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                assert!(matches!(original.status, Status::Pending));
+                assert_eq!(original.may_have_sent, Some(true));
+                assert_eq!(original.dispatch_revision, Some(1));
+                let before = seen.lock().unwrap().len();
+                phase.store(1, Ordering::SeqCst);
+                let result = outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), key, &client);
+                let calls = seen.lock().unwrap()[before..].to_vec();
+                assert_eq!(
+                    calls.len(),
+                    2,
+                    "one retry POST then its exact original outcome: {refusal:?}/{outcome}"
+                );
+                assert_eq!(calls[0].path, "/v1/dm");
+                assert_eq!(calls[1].path, "/v1/agent/sender-incarnation/outcome");
+                let lookup: Value = serde_json::from_slice(&calls[1].body).unwrap();
+                assert_eq!(
+                    lookup,
+                    serde_json::json!({"request_key":key,
+                    "incarnation_id":original.incarnation_id,"original_proof_sha256":original.intent.digest()})
+                );
+                let posts = dm_requests(&seen);
+                assert_eq!(posts.len(), 2);
+                assert_eq!(posts[0].body, posts[1].body);
+                for header in [
+                    super::super::INCARNATION_HEADER,
+                    super::super::PROOF_HEADER,
+                    "Idempotency-Key",
+                ] {
+                    assert_eq!(posts[0].header(header), posts[1].header(header));
+                }
+                let stored: Entry = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                assert_eq!(stored.dispatch_revision, Some(2));
+                match outcome {
+                    "accepted" => {
+                        assert_eq!(result.unwrap().message_id, "91");
+                        assert!(matches!(stored.status, Status::Accepted { .. }));
+                    }
+                    "deleted" => {
+                        assert_eq!(result, Err(SendError::OriginalUnavailable));
+                        assert!(matches!(stored.status, Status::Refused { .. }));
+                    }
+                    _ => {
+                        assert_eq!(
+                            result,
+                            Err(if refusal == Refusal::Unauthorized {
+                                SendError::Refused(Refusal::Unauthorized)
+                            } else {
+                                SendError::InDoubt
+                            })
+                        );
+                        assert!(
+                            matches!(stored.status, Status::Pending),
+                            "unresolved earlier original never terminalizes current refusal"
+                        );
+                    }
+                }
+                if matches!(outcome, "accepted" | "deleted") {
+                    let count = seen.lock().unwrap().len();
+                    let _ = outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), key, &client);
+                    assert_eq!(
+                        seen.lock().unwrap().len(),
+                        count,
+                        "settled original is cached"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn n10_fresh_401_or_invalid_post_does_not_lookup_a_nonexistent_earlier_attempt() {
+        for (status, code, refusal) in [
+            (401, "unauthorized", Refusal::Unauthorized),
+            (403, "sender_incarnation_invalid", Refusal::Invalid),
+        ] {
+            let (url, seen) = fake_engine(Box::new(move |request| {
+                if request.path == "/v1/dm" {
+                    fail(status, code)
+                } else {
+                    enrollment_answer(request)
+                }
+            }));
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            assert_eq!(
+                outbox.send(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "n10-fresh-refusal",
+                    &client
+                ),
+                Err(SendError::Refused(refusal))
+            );
+            assert_eq!(dm_requests(&seen).len(), 1);
+            assert!(!seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/v1/agent/sender-incarnation/outcome"));
+            let stored: Entry = serde_json::from_slice(
+                &std::fs::read(outbox.path("local-1", "n10-fresh-refusal").unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stored.dispatch_revision, Some(1));
+            assert_eq!(stored.may_have_sent, Some(true));
+            if refusal == Refusal::Unauthorized {
+                assert!(matches!(stored.status, Status::Pending));
+            } else {
+                assert!(matches!(stored.status, Status::Refused { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn n10_contradictory_false_dispatch_witness_is_storage_but_absent_legacy_witness_recovers() {
+        let (url, seen, _) = engine(Arc::new(Mutex::new(false)), false);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let key = "n10-damaged-witness";
+        let receipt = outbox
+            .send(&states, &keys, "local-1", "/v1/dm", &dm(), key, &client)
+            .unwrap();
+        let file = outbox.path("local-1", key).unwrap();
+        let original: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let count = seen.lock().unwrap().len();
+        for revision in [1, u64::MAX] {
+            let mut damaged = original.clone();
+            damaged["dispatch_revision"] = serde_json::json!(revision);
+            damaged["may_have_sent"] = serde_json::json!(false);
+            let bytes = serde_json::to_vec(&damaged).unwrap();
+            std::fs::write(&file, &bytes).unwrap();
+            assert_eq!(
+                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), key, &client),
+                Err(SendError::Storage)
+            );
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                bytes,
+                "no terminal verdict or revision rewrite"
+            );
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                count,
+                "no POST or lookup from contradictory recovery source"
+            );
+        }
+        let mut legacy = original;
+        legacy.as_object_mut().unwrap().remove("may_have_sent");
+        legacy.as_object_mut().unwrap().remove("dispatch_revision");
+        std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            outbox
+                .send(&states, &keys, "local-1", "/v1/dm", &dm(), key, &client)
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            count,
+            "legacy absence keeps cached recovery"
         );
     }
 }

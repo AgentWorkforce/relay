@@ -551,8 +551,13 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
                 witness.store(true, Ordering::SeqCst);
             }));
         }
-        let reply_path = format!("/v1/messages/{parent}/replies");
         let retry_log_start = seen.lock().unwrap().len();
+        let old_origin_posts = h
+            .fake
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies")))
+            .count();
         let lookups = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
         let binds = [
             "/v1/register",
@@ -573,10 +578,21 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
             assert_eq!(code(result), (504, "send_in_doubt".into()));
         }
         assert!(
-            !seen.lock().unwrap()[retry_log_start..]
+            !seen.lock().unwrap()[retry_log_start..].iter().any(|r| {
+                r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
+            }),
+            "route-failed recovery sends no message under ANY key"
+        );
+        assert_eq!(
+            h.fake
+                .requests()
                 .iter()
-                .any(|r| { r.method == "POST" && r.path == reply_path }),
-            "route-failed recovery sends no reply under ANY key"
+                .filter(
+                    |r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
+                )
+                .count(),
+            old_origin_posts,
+            "route-failed recovery cannot escape to original origin"
         );
         assert_eq!(
             requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
@@ -604,15 +620,32 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
             }));
         }
         let fresh_log_start = seen.lock().unwrap().len();
+        let fresh_old_origin_posts = h
+            .fake
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies")))
+            .count();
         let fresh = socket_send(&h, body, &fresh_key).await.unwrap_err();
         assert!(fresh_damage.load(Ordering::SeqCst));
         assert_eq!((fresh.status, fresh.code.as_str()), (503, "save_failed"));
         assert!(!Outbox::new(&private).has_entry(&actor, &fresh_key).unwrap());
         assert!(
-            !seen.lock().unwrap()[fresh_log_start..]
+            !seen.lock().unwrap()[fresh_log_start..].iter().any(|r| {
+                r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
+            }),
+            "fresh route failure sends no message under ANY key"
+        );
+        assert_eq!(
+            h.fake
+                .requests()
                 .iter()
-                .any(|r| { r.method == "POST" && r.path == reply_path }),
-            "fresh route failure sends no reply under ANY key"
+                .filter(
+                    |r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
+                )
+                .count(),
+            fresh_old_origin_posts,
+            "fresh route failure cannot escape to original origin"
         );
         std::fs::write(&path, &valid).unwrap();
         h.stop().await;
@@ -707,6 +740,7 @@ async fn new18_callback_dispatch_revision_resolves_original_without_second_post(
                 }
             }
             let before = requests(&seen, "/v1/dm", Some(&key)).len();
+            let all_before = requests(&seen, "/v1/dm", None).len();
             let frozen_entry: Value =
                 serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
             let frozen_intent: super::super::Intent =
@@ -764,6 +798,12 @@ async fn new18_callback_dispatch_revision_resolves_original_without_second_post(
                 requests(&seen, "/v1/dm", Some(&key)).len(),
                 before + 1,
                 "only nested POST, never outer second POST: {initial}/{lookup}"
+            );
+            let all_posts = requests(&seen, "/v1/dm", None);
+            assert_eq!(all_posts.len(), all_before + 1, "no outer DM under ANY key");
+            assert_eq!(
+                all_posts[all_before].header("Idempotency-Key"),
+                Some(key.as_str())
             );
             let outcomes = requests(&seen, "/v1/agent/sender-incarnation/outcome", None);
             assert_eq!(

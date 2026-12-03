@@ -211,7 +211,17 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
             .local
             .as_ref()
             .is_some_and(Result::is_ok));
-        core.blocking_writes_stopped().await;
+        assert!(
+            matches!(
+                crate::relay::daemon::lifecycle_probe::within(
+                    Duration::from_secs(5),
+                    core.blocking_writes_stopped()
+                )
+                .await,
+                Ok(true)
+            ),
+            "healthy actual writer must settle successfully within its watchdog"
+        );
         let fetched = fetch_by_id_owned(
             &core,
             &MemoryFile,
@@ -222,7 +232,17 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
         .await
         .unwrap();
         assert!(fetched.local.as_ref().is_some_and(Result::is_ok));
-        core.blocking_writes_stopped().await;
+        assert!(
+            matches!(
+                crate::relay::daemon::lifecycle_probe::within(
+                    Duration::from_secs(5),
+                    core.blocking_writes_stopped()
+                )
+                .await,
+                Ok(true)
+            ),
+            "healthy actual writer must settle successfully within its watchdog"
+        );
         drop(core);
         drop(home.0.take().unwrap());
     }

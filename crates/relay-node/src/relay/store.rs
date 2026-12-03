@@ -3495,13 +3495,15 @@ impl StoreHandle {
     /// which tolerates an unsynced directory, a failure is reported (a
     /// protected send's answer claim must be durable before it sends).
     pub fn settle_durable(&self) -> std::io::Result<()> {
-        let _guard = self.inner.lock().unwrap();
-        let mut file = fs::OpenOptions::new();
-        file.read(true);
-        #[cfg(windows)]
-        file.write(true); // FlushFileBuffers requires write access; never truncate.
-        file.open(&self.path)?.sync_all()?;
-        crate::platform::fs::sync_dir(self.path.parent().unwrap_or(Path::new(".")))
+        blocking(|| {
+            let _guard = self.inner.lock().unwrap();
+            let mut file = fs::OpenOptions::new();
+            file.read(true);
+            #[cfg(windows)]
+            file.write(true); // FlushFileBuffers requires write access; never truncate.
+            file.open(&self.path)?.sync_all()?;
+            crate::platform::fs::sync_dir(self.path.parent().unwrap_or(Path::new(".")))
+        })
     }
 
     /// Settles one protected answer only while the current durable file
@@ -3830,7 +3832,7 @@ impl StoreHandle {
         &self,
         change: impl FnOnce(&mut AutomaticReplyReleases) -> T,
     ) -> T {
-        change(&mut self.inner.lock().unwrap().store.automatic_reply_releases)
+        blocking(|| change(&mut self.inner.lock().unwrap().store.automatic_reply_releases))
     }
 
     /// Why the store could not be saved last time, or could not be read.

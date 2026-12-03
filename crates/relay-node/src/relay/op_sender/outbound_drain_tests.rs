@@ -113,7 +113,7 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             core.request_shutdown();
             let quick_drain_entered_while_held = if !delayed && entered {
                 crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), async {
-                    while !drain_probe.outbound_started() {
+                    while !drain_probe.outbound_draining() {
                         tokio::task::yield_now().await;
                     }
                 })

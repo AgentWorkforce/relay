@@ -218,8 +218,32 @@ async fn runtime5_prior_429_recovers_original_but_fresh_429_stays_refused() {
         );
         let requested: Value = serde_json::from_slice(&lookups.last().unwrap().body).unwrap();
         assert_eq!(requested["request_key"], key);
-        assert_eq!(requests(&seen, "/v1/dm", Some(&key)).len(), 2);
+        let posts = requests(&seen, "/v1/dm", Some(&key));
+        assert_eq!(posts.len(), 2);
+        assert_eq!(
+            posts[0].body, posts[1].body,
+            "429 retry keeps exact original body"
+        );
+        for header in [
+            "Idempotency-Key",
+            "Relay-Sender-Proof",
+            "Relay-Sender-Incarnation",
+        ] {
+            assert_eq!(
+                posts[0].header(header),
+                posts[1].header(header),
+                "original {header}"
+            );
+        }
         let retry_segment = seen.lock().unwrap()[retry_start..].to_vec();
+        assert_eq!(
+            retry_segment
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+                .count(),
+            1,
+            "429 recovery cannot send another key"
+        );
         let retry_post = retry_segment
             .iter()
             .position(|r| {

@@ -7241,7 +7241,10 @@ fn gate_identity_clean_roots(full_name: &str) -> bool {
     output.rewind().unwrap();
     let mut text = String::new();
     output.read_to_string(&mut text).unwrap();
-    assert!(status.success(), "exact Gate identity fixture child failed");
+    assert!(
+        status.success(),
+        "exact Gate identity fixture child failed ({status}):\n{text}"
+    );
     assert!(
         text.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
         "exact Gate identity child must really execute"

@@ -2,6 +2,22 @@
 
 use super::*;
 
+const WORKSPACE_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Bound only the existing account recovery await, without changing its
+/// credential scope or detaching work from the owned caller.
+async fn bounded_workspace_recovery(
+    core: &Core,
+    recovery: impl std::future::Future<Output = Option<(Workspace, client::WorkspaceInfo)>>,
+) -> Option<(Workspace, client::WorkspaceInfo)> {
+    let mut stopping = core.shutdown_requested();
+    tokio::select! {
+        biased;
+        _ = async { drop(stopping.wait_for(|stop| *stop).await); } => None,
+        result = tokio::time::timeout(WORKSPACE_RECOVERY_BUDGET, recovery) => result.ok().flatten(),
+    }
+}
+
 impl Core {
     /// The Relaycast workspace id (`rw_…`) of the current key: the one its
     /// source records, else the one Relaycast reported when this key was
@@ -53,9 +69,11 @@ impl Core {
                 .workspace_id
                 .or_else(|| workspace.workspace_id.clone());
             if let (Some(account), Some(expected_id)) = (&self.plugins.account, expected_id) {
-                if let Some((replacement, info)) = account
-                    .recover_workspace_key(&workspace, &expected_id)
-                    .await
+                if let Some((replacement, info)) = bounded_workspace_recovery(
+                    self,
+                    account.recover_workspace_key(&workspace, &expected_id),
+                )
+                .await
                 {
                     workspace = replacement;
                     result = Ok(info);
@@ -242,5 +260,107 @@ mod tests {
             verification_after(kind, &api(502, "relaycast_unavailable")),
             Verification::Unreachable
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_ownership_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_recovery_releases_its_real_owned_writer_on_deadline_or_stop() {
+        use crate::relay::daemon::lifecycle_probe::{core, within};
+        for stop in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (core, _signals) = core(home.path(), Plugins::default());
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let dropped = Arc::new(AtomicBool::new(false));
+            let entered_by_callback = entered.clone();
+            let was_dropped = dropped.clone();
+            let owned = core.clone();
+            let mut task = core.spawn_owned_write(async move {
+                bounded_workspace_recovery(&owned, async move {
+                    let _guard = Dropped(was_dropped);
+                    entered_by_callback.notify_one();
+                    std::future::pending::<Option<(Workspace, client::WorkspaceInfo)>>().await
+                })
+                .await
+            });
+            let actually_entered = within(std::time::Duration::from_secs(1), entered.notified())
+                .await
+                .is_ok();
+            let draining = core.blocking_writes_stopped();
+            tokio::pin!(draining);
+            let owned_before = futures_util::poll!(&mut draining).is_pending();
+            if stop {
+                core.request_shutdown();
+            } else {
+                tokio::time::advance(WORKSPACE_RECOVERY_BUDGET).await;
+            }
+            let result = within(std::time::Duration::from_secs(1), &mut task).await;
+            // Failure cleanup may cancel this pending ASYNC callback, never
+            // an actual running blocking writer; always join its task.
+            if result.is_err() {
+                task.abort();
+                let _ = within(std::time::Duration::from_secs(1), &mut task).await;
+            }
+            let health = within(
+                std::time::Duration::from_secs(1),
+                core.blocking_writes_stopped(),
+            )
+            .await;
+            assert!(actually_entered && owned_before);
+            assert!(
+                matches!(result, Ok(Ok(None))),
+                "stop={stop}: no new recovery authority"
+            );
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "actual pending callback future dropped"
+            );
+            assert!(
+                matches!(health, Ok(true)),
+                "real writer permit released after callback stops"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn healthy_workspace_recovery_is_preserved_and_stopped_core_never_polls_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _signals) =
+            crate::relay::daemon::lifecycle_probe::core(home.path(), Plugins::default());
+        let replacement = Workspace {
+            key: crate::relay::workspace::Secret::new("rk_fixture_replacement"),
+            base_url: "https://relay.test".into(),
+            workspace_id: Some("rw_fixture".into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        let info = client::WorkspaceInfo {
+            id: "rw_fixture".into(),
+            name: "fixture".into(),
+            plan: None,
+        };
+        let expected = (replacement.clone(), info.clone());
+        let recovered =
+            bounded_workspace_recovery(&core, async { Some((replacement, info)) }).await;
+        assert_eq!(recovered, Some(expected));
+        core.request_shutdown();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = polled.clone();
+        let rejected = bounded_workspace_recovery(&core, async move {
+            observed.store(true, Ordering::Release);
+            None
+        })
+        .await;
+        assert!(rejected.is_none() && !polled.load(Ordering::Acquire));
     }
 }

@@ -451,13 +451,22 @@ fn bind_locked(
     keys.settle_io().map_err(|_| SendError::Storage)?;
     let key = keys
         .load(agent)
-        .map_err(|error| bind_failure(&EnrollError::Proof(error), Some(None)))?
-        .ok_or(SendError::Unconfigured)?;
+        .map_err(|error| bind_failure(&EnrollError::Proof(error), Some(state.pending.as_ref())))?
+        .ok_or_else(|| {
+            bind_failure(
+                &EnrollError::State("runtime key is missing"),
+                Some(state.pending.as_ref()),
+            )
+        })?;
     let Some(incarnation) = state.incarnation.as_ref() else {
         return Err(SendError::Unconfigured);
     };
     if key.public_key() != incarnation.runtime_public_key {
-        return Err(SendError::Unconfigured);
+        return Err(state
+            .pending
+            .as_ref()
+            .map(super::http::lifecycle_error)
+            .unwrap_or(SendError::Unconfigured));
     }
     match run_locked(states, keys, agent, Operation::Renew, client, owner) {
         Ok(_) => Ok(()),
@@ -1558,5 +1567,93 @@ mod tests {
         .unwrap();
         assert_eq!(renewed.id, issued.id);
         assert_eq!(renewed.approved_enrollment_ref, "new-configured-approval");
+    }
+    #[test]
+    fn n10_lost_key_preserves_unsigned_or_signed_renewal_guidance_without_transport() {
+        use super::super::http::tests::fail;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for signed in [false, true] {
+            for damage in ["missing", "corrupt", "wrong"] {
+                let phase = Arc::new(AtomicUsize::new(0));
+                let active = phase.clone();
+                let (url, seen) = fake_engine(Box::new(move |request| {
+                    if active.load(Ordering::SeqCst) != 0
+                        && ((!signed && request.path.ends_with("/challenge"))
+                            || (signed && request.path.ends_with("/enroll")))
+                    {
+                        return fail(503, "unavailable");
+                    }
+                    enrollment_answer(request)
+                }));
+                let (folder, states, keys, _client) = enrolled(&url);
+                phase.store(1, Ordering::SeqCst);
+                let changed = || Client::loopback_for_tests(&url, "at_new_bearer");
+                let expected = if signed {
+                    SendError::LifecyclePending
+                } else {
+                    SendError::LifecycleUnsigned
+                };
+                let first = prepare_with(
+                    admit(folder.path(), "local-1", Some("n10-renew-one")).unwrap(),
+                    changed(),
+                    &Target::Name("w"),
+                    "hi",
+                    "n10-renew-one",
+                    true,
+                );
+                assert!(matches!(first, Err(ref error) if error == &expected));
+                let prior = states.load("local-1").unwrap();
+                assert_eq!(prior.pending.as_ref().unwrap().signature.is_some(), signed);
+                assert!(!prior.pending.as_ref().unwrap().terminal);
+                let path = folder.path().join("op-sender-keys/local-1.pkcs8");
+                match damage {
+                    "missing" => keys.remove("local-1").unwrap(),
+                    "corrupt" => std::fs::write(&path, b"not a pkcs8 key").unwrap(),
+                    _ => {
+                        keys.remove("local-1").unwrap();
+                        keys.create("local-1").unwrap();
+                    }
+                }
+                let bytes = std::fs::read(&path).ok();
+                let count = seen.lock().unwrap().len();
+                let next = prepare_with(
+                    admit(folder.path(), "local-1", Some("n10-renew-two")).unwrap(),
+                    changed(),
+                    &Target::Name("w"),
+                    "hi",
+                    "n10-renew-two",
+                    true,
+                );
+                assert!(
+                    matches!(next, Err(ref error) if error == &expected),
+                    "{damage}/signed={signed}"
+                );
+                assert_eq!(
+                    seen.lock().unwrap().len(),
+                    count,
+                    "no challenge, binding, outcome or POST on lost-key classification"
+                );
+                assert_eq!(states.load("local-1").unwrap(), prior);
+                assert_eq!(
+                    std::fs::read(&path).ok(),
+                    bytes,
+                    "no key creation/replacement"
+                );
+                if signed {
+                    assert!(
+                        states.abandon_pending("local-1").is_err(),
+                        "signed uncertain renewal cannot be abandoned"
+                    );
+                } else {
+                    assert_eq!(
+                        states.abandon_pending("local-1").unwrap(),
+                        Some(super::super::Operation::Renew)
+                    );
+                }
+            }
+        }
     }
 }

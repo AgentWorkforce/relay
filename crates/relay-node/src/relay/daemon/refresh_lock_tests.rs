@@ -486,9 +486,7 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
     let warned = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(event) = events.recv().await {
-                if event.data["message"]
-                    == "A periodic refresh pass failed; Agent Relay will retry on the next tick."
-                {
+                if event.data["message"] == "A periodic refresh pass failed." {
                     break;
                 }
             }

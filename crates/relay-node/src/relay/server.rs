@@ -23,6 +23,7 @@ use crate::relay::{local_methods, methods};
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -119,6 +120,10 @@ async fn connection(
     #[cfg(test)]
     let writer_probe = task_probe::running(&core.store.path(), "writer");
     let (io_failure, mut child_failed) = watch::channel(false);
+    // Notification service may fail while the independent reply writer is
+    // still healthy. Stop admission for either failure, but retain that distinction.
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let report_writer_failed = writer_failed.clone();
     let report_writer_failure = io_failure.clone();
     let writer = tokio::spawn(async move {
         let result = std::panic::AssertUnwindSafe(async move {
@@ -157,6 +162,7 @@ async fn connection(
         .catch_unwind()
         .await;
         if let Err(payload) = result {
+            report_writer_failed.store(true, Ordering::Release);
             report_writer_failure.send_replace(true);
             std::panic::resume_unwind(payload);
         }
@@ -258,10 +264,11 @@ async fn connection(
             }
             // With the writer gone the answer has nowhere to go. A read EOF is
             // not that: a client may close only its sending side and still read.
-            if matches!(ending, Some(Ending::Gone | Ending::ChildFailed)) || lines.is_closed() {
+            if matches!(ending, Some(Ending::Gone)) || lines.is_closed()
+                || writer_failed.load(Ordering::Acquire) {
                 break;
             }
-            if !answer_line(&lines, &mut stop, &mut child_failed, response).await {
+            if !answer_line(&lines, &mut stop, &mut child_failed, &writer_failed, response).await {
                 break;
             }
             let Some(ending) = ending else {
@@ -282,19 +289,21 @@ async fn connection(
                             None
                         }
                         _ = wait_for_child_failure(&mut child_failed) => {
-                            // Already admitted work still owns its bookkeeping;
-                            // only the unusable response queue is abandoned.
+                            // Already admitted work still owns its bookkeeping.
+                            // Only a failed writer makes its reply unusable.
                             let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
-                            let _ = handling.await;
+                            let response = handling.await;
                             if let Err(payload) = hook { std::panic::resume_unwind(payload); }
-                            None
+                            if writer_failed.load(Ordering::Acquire) || lines.is_closed() {
+                                None
+                            } else { Some(response) }
                         }
                     }
                 };
                 let Some(response) = response else {
                     break;
                 };
-                if !answer_line(&lines, &mut stop, &mut child_failed, response).await {
+                if !answer_line(&lines, &mut stop, &mut child_failed, &writer_failed, response).await {
                     break;
                 }
             }
@@ -312,7 +321,7 @@ async fn connection(
                 )),
                 Ending::Read(HungUp::Eof) | Ending::Stopping | Ending::Gone | Ending::ChildFailed => None,
             };
-            let _ = answer_line(&lines, &mut stop, &mut child_failed, error).await;
+            let _ = answer_line(&lines, &mut stop, &mut child_failed, &writer_failed, error).await;
             break;
         }
     })
@@ -374,17 +383,27 @@ async fn answer_line(
     lines: &mpsc::Sender<String>,
     stop: &mut watch::Receiver<bool>,
     child_failed: &mut watch::Receiver<bool>,
+    writer_failed: &AtomicBool,
     response: Option<Response>,
 ) -> bool {
     let Some(response) = response else {
         return true;
     };
+    let sending = lines.send(to_line(&response));
+    tokio::pin!(sending);
     tokio::select! {
         // The reply to `daemon.shutdown` itself still goes out.
         biased;
-        sent = lines.send(to_line(&response)) => sent.is_ok(),
-        _ = stop.wait_for(|stop| *stop) => false,
-        _ = wait_for_child_failure(child_failed) => false,
+        sent = &mut sending => sent.is_ok(),
+        _ = async { drop(stop.wait_for(|stop| *stop).await); } => false,
+        _ = wait_for_child_failure(child_failed) => {
+            if writer_failed.load(Ordering::Acquire) { false }
+            else {
+                // A failed forwarder must not discard an admitted RPC reply.
+                // Keep the healthy writer's queue bounded for a nonreader.
+                matches!(tokio::time::timeout(CLOSE_FLUSH, &mut sending).await, Ok(Ok(())))
+            }
+        },
     }
 }
 

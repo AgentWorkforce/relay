@@ -993,7 +993,13 @@ mod tests {
             let reply = Reply {
                 agent_id: owner.agent_id.clone(),
                 message_id: "parent-id-is-not-channel-id".into(),
-                destination: Destination::thread("parent-id-is-not-channel-id"),
+                destination: if phase == "dm-control" {
+                    Destination::Dm(crate::relay::store::Payload {
+                        value: "alice".into(),
+                    })
+                } else {
+                    Destination::thread("parent-id-is-not-channel-id")
+                },
                 claimed: None,
                 sender_name: Some("alice".into()),
                 sender_address: None,
@@ -1054,6 +1060,14 @@ mod tests {
                 .expect("ordinary other-channel/DM and pre-retarget reservation remain valid");
             if phase == "before-admit" {
                 retarget();
+            }
+            if phase == "dm-control" {
+                assert_eq!(
+                    attempt.destination,
+                    Destination::Dm(crate::relay::store::Payload {
+                        value: "alice".into()
+                    })
+                );
             }
             let admitted = core.admit_automatic_reply(&attempt, &captured_registration);
             assert_eq!(admitted, phase != "before-admit");

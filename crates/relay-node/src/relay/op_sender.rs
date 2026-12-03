@@ -455,11 +455,47 @@ impl KeyStore {
 
     /// The actor's key, if one was created.
     pub fn load(&self, agent_id: &str) -> Result<Option<RuntimeKey>, ProofError> {
-        match std::fs::read(self.path(agent_id)?) {
-            Ok(bytes) => RuntimeKey::from_pkcs8(&bytes).map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(ProofError::Key("runtime key could not be read")),
+        use std::io::Read as _;
+        let path = self.path(agent_id)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(ProofError::Key("runtime key is not a regular file"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ProofError::Key("runtime key could not be read")),
         }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Reject a symlink replacement, and never block opening a FIFO
+            // swapped in after lstat. The opened descriptor is checked again.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ProofError::Key("runtime key could not be read")),
+        };
+        if !file
+            .metadata()
+            .map_err(|_| ProofError::Key("runtime key could not be read"))?
+            .is_file()
+        {
+            return Err(ProofError::Key("runtime key is not a regular file"));
+        }
+        // Ed25519 PKCS#8 is small; malformed regular files cannot force an
+        // unbounded allocation while receipt recovery owns the actor lock.
+        let mut bytes = Vec::new();
+        file.take(65537)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ProofError::Key("runtime key could not be read"))?;
+        if bytes.len() > 65536 {
+            return Err(ProofError::Key("runtime key is too large"));
+        }
+        RuntimeKey::from_pkcs8(&bytes).map(Some)
     }
 
     /// A fresh key for an explicit enrollment or replacement, durable (file
@@ -931,5 +967,101 @@ mod tests {
         let shown = format!("{replacement:?}");
         assert!(shown.contains(&replacement.public_key()));
         assert!(!shown.to_lowercase().contains("pkcs8"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn n10_runtime_key_fifo_is_rejected_without_a_writer_and_regular_restore_still_loads() {
+        use std::io::Write as _;
+        use std::os::unix::{
+            ffi::OsStrExt as _,
+            fs::{FileTypeExt as _, OpenOptionsExt as _},
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let keys = KeyStore::new(folder.path());
+        let public = keys.create("n10-actor").unwrap().public_key();
+        let path = keys.path("n10-actor").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            keys.load("n10-actor").unwrap().unwrap().public_key(),
+            public
+        );
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // If load regresses to a blocking FIFO open/read, an independent owned
+        // OS watchdog supplies bytes and closes, so this regression fails
+        // finitely instead of hanging the shared queue. Rescue is NOT success.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let rescued = Arc::new(AtomicBool::new(false));
+        let rescue = rescued.clone();
+        let unblock = path.clone();
+        let controller = std::thread::spawn(move || {
+            if done_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_err()
+            {
+                rescue.store(true, Ordering::SeqCst);
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(unblock)
+                {
+                    let _ = file.write_all(b"not-key");
+                }
+            }
+        });
+        let result = keys.load("n10-actor");
+        let _ = done_tx.send(());
+        let cleanup = controller.join();
+        let still_fifo = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let restored = keys.load("n10-actor").unwrap().unwrap().public_key();
+        assert!(cleanup.is_ok());
+        assert!(
+            !rescued.load(Ordering::SeqCst),
+            "load must finish before any FIFO writer/rescue"
+        );
+        assert!(
+            result.is_err() && still_fifo,
+            "nonregular key refused and not replaced"
+        );
+        assert_eq!(restored, public);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n10_runtime_key_symlink_and_oversized_regular_file_are_not_accepted_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let keys = KeyStore::new(folder.path());
+        let public = keys.create("n10-actor").unwrap().public_key();
+        let path = keys.path("n10-actor").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let target = folder.path().join("other.pkcs8");
+        std::fs::write(&target, &bytes).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(
+            keys.load("n10-actor").is_err(),
+            "do not read a matching key through a symlink"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, vec![0; 131072]).unwrap();
+        assert!(matches!(
+            keys.load("n10-actor"),
+            Err(ProofError::Key("runtime key is too large"))
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            keys.load("n10-actor").unwrap().unwrap().public_key(),
+            public
+        );
     }
 }

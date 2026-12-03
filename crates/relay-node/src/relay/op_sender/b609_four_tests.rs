@@ -292,6 +292,8 @@ async fn b609_unchanged_bearer_pending_key_loss_is_outcome_only_and_restoration_
         ]
         .map(|p| requests(&seen, p, None).len());
         let outcomes = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+        let all_posts_before = requests(&seen, "/v1/dm", None).len();
+        let old_origin_posts_before = h.fake.calls("POST", "/v1/dm").len();
         let result = socket_send(&h, body.clone(), &key).await;
         if outcome == "accepted" {
             assert_eq!(
@@ -322,6 +324,16 @@ async fn b609_unchanged_bearer_pending_key_loss_is_outcome_only_and_restoration_
             1,
             "no resend with unchanged bearer but unusable key"
         );
+        assert_eq!(
+            requests(&seen, "/v1/dm", None).len(),
+            all_posts_before,
+            "receipt recovery never emits any DM key at current origin"
+        );
+        assert_eq!(
+            h.fake.calls("POST", "/v1/dm").len(),
+            old_origin_posts_before,
+            "receipt recovery never emits an unsigned DM at old origin"
+        );
         let fresh_key = format!("b609-fresh-{damage}-{outcome}");
         assert!(socket_send(
             &h,
@@ -331,6 +343,16 @@ async fn b609_unchanged_bearer_pending_key_loss_is_outcome_only_and_restoration_
         .await
         .is_err());
         assert!(requests(&seen, "/v1/dm", Some(&fresh_key)).is_empty());
+        assert_eq!(
+            requests(&seen, "/v1/dm", None).len(),
+            all_posts_before,
+            "fresh refusal cannot hide a DM under a different key"
+        );
+        assert_eq!(
+            h.fake.calls("POST", "/v1/dm").len(),
+            old_origin_posts_before,
+            "fresh refusal cannot hide a DM at the old origin"
+        );
         assert_eq!(
             [
                 "/v1/register",
@@ -846,4 +868,242 @@ async fn b609_same_socket_call_cannot_restore_denied_approval_through_outcome_40
         "si_tls_1"
     );
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_real_socket() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n10_fifo_runtime_key_recovers_original_without_binding_or_resend_over_real_socket"
+    )) {
+        return;
+    }
+    use super::super::{KeyStore, SenderStates};
+    use std::io::Write as _;
+    use std::os::unix::{
+        ffi::OsStrExt as _,
+        fs::{FileTypeExt as _, OpenOptionsExt as _},
+    };
+    for accepted in [true, false] {
+        let (mut h, model, private, seen, actor, _fake) =
+            gate_over_https_with_reply_driver(true).await;
+        h._temp.disable_cleanup(true);
+        struct Shutdown(Arc<crate::relay::daemon::Core>);
+        impl Drop for Shutdown {
+            fn drop(&mut self) {
+                self.0.request_shutdown();
+            }
+        }
+        let _shutdown = Shutdown(h.core.clone());
+        let key = if accepted {
+            "n10-fifo-accepted"
+        } else {
+            "n10-fifo-missing"
+        };
+        let body = json!({"to":"alice","text":"frozen FIFO original"});
+        {
+            let mut gate = model.state.lock().unwrap();
+            if accepted {
+                gate.drop_answer.insert(key.into());
+                gate.outcome_down = true;
+            } else {
+                gate.forbid.insert(key.into());
+            }
+        }
+        let first = socket_send(&h, body.clone(), key).await;
+        let original = model.state.lock().unwrap().accepted.get(key).cloned();
+        assert_eq!(code(first), (504, "send_in_doubt".into()));
+        assert_eq!(
+            original.is_some(),
+            accepted,
+            "fake accepted original is explicit"
+        );
+        let states = SenderStates::new(&private);
+        let prior_state = states.load(&actor).unwrap();
+        let key_path = private
+            .join("op-sender-keys")
+            .join(format!("{actor}.pkcs8"));
+        let bytes = std::fs::read(&key_path).unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+        let name = std::ffi::CString::new(key_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let rescued = Arc::new(AtomicBool::new(false));
+        let rescue = rescued.clone();
+        let fifo = key_path.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        struct Watchdog {
+            done: Option<std::sync::mpsc::Sender<()>>,
+            task: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Watchdog {
+            fn finish(&mut self) -> bool {
+                if let Some(done) = self.done.take() {
+                    let _ = done.send(());
+                }
+                self.task.take().map_or(false, |task| task.join().is_ok())
+            }
+            fn rescue_and_join(&mut self) -> bool {
+                drop(self.done.take());
+                self.task.take().map_or(false, |task| task.join().is_ok())
+            }
+        }
+        impl Drop for Watchdog {
+            fn drop(&mut self) {
+                // Disconnect is a cleanup failure boundary: rescue any blocked key
+                // reader before joining; never detach it against a removed home.
+                drop(self.done.take());
+                if let Some(task) = self.task.take() {
+                    let _ = task.join();
+                }
+            }
+        }
+        let mut watchdog = Watchdog {
+            done: Some(done_tx),
+            task: Some(std::thread::spawn(move || {
+                if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    rescue.store(true, Ordering::SeqCst);
+                    // O_RDWR|NONBLOCK supplies a real FIFO writer even if a reader
+                    // is blocked in open. Keep it until the future path is a safe
+                    // malformed regular file, then close so any read gets EOF.
+                    let mut writer = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                        .ok();
+                    if let Some(writer) = writer.as_mut() {
+                        let _ = writer.write_all(b"test rescue is not a key");
+                    }
+                    let _ = std::fs::remove_file(&fifo);
+                    let _ = std::fs::write(&fifo, b"test rescue is not a key");
+                    drop(writer);
+                }
+            })),
+        };
+        {
+            let mut gate = model.state.lock().unwrap();
+            gate.outcome_down = false;
+            gate.forbid.remove(key);
+        }
+        let before_all = requests(&seen, "/v1/dm", None).len();
+        let before_old_origin = h.fake.calls("POST", "/v1/dm").len();
+        let before_control = [
+            "/v1/register",
+            "/v1/agent/sender-incarnation/challenge",
+            ENROLL,
+        ]
+        .map(|path| requests(&seen, path, None).len());
+        let before_lookup = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+        let recovered =
+            tokio::time::timeout(Duration::from_secs(10), socket_send(&h, body.clone(), key)).await;
+        let fresh_key = if accepted {
+            "n10-fifo-fresh-accepted"
+        } else {
+            "n10-fifo-fresh-missing"
+        };
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(10),
+            socket_send(
+                &h,
+                json!({"to":"alice","text":"fresh FIFO refused"}),
+                fresh_key,
+            ),
+        )
+        .await;
+        let writer_health =
+            tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
+        let initial_writers_settled = matches!(writer_health, Ok(true));
+        let watchdog_joined = if initial_writers_settled {
+            watchdog.finish()
+        } else {
+            watchdog.rescue_and_join()
+        };
+        let cleanup_health =
+            tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
+        let may_restore = matches!(cleanup_health, Ok(true));
+        let still_fifo = std::fs::symlink_metadata(&key_path)
+            .map(|m| m.file_type().is_fifo())
+            .unwrap_or(false);
+        let unchanged = states.load(&actor).ok() == Some(prior_state);
+        let all_after = requests(&seen, "/v1/dm", None).len();
+        let old_origin_after = h.fake.calls("POST", "/v1/dm").len();
+        let control_after = [
+            "/v1/register",
+            "/v1/agent/sender-incarnation/challenge",
+            ENROLL,
+        ]
+        .map(|path| requests(&seen, path, None).len());
+        let lookups = requests(&seen, "/v1/agent/sender-incarnation/outcome", None);
+        // Restore only after real writers/watchdog have settled, before any
+        // assertion. A safety rescue always fails the test, never counts as
+        // outcome recovery or matching-key resend authority.
+        let (restored, fresh_restored) = if may_restore {
+            std::fs::remove_file(&key_path).unwrap();
+            std::fs::write(&key_path, &bytes).unwrap();
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            KeyStore::new(&private).settle().unwrap();
+            let restored = socket_send(&h, body.clone(), key).await;
+            let fresh = socket_send(
+                &h,
+                json!({"to":"alice","text":"fresh FIFO refused"}),
+                fresh_key,
+            )
+            .await;
+            (Some(restored), Some(fresh))
+        } else {
+            (None, None)
+        };
+        let restored_posts = requests(&seen, "/v1/dm", Some(key));
+        h.stop().await;
+        assert!(
+            watchdog_joined && !rescued.load(Ordering::SeqCst),
+            "actual key read must not need a FIFO writer/watchdog rescue"
+        );
+        assert!(still_fifo && unchanged && initial_writers_settled && may_restore,
+            "no key recreation/binding/state mutation while recovering; actual writers settle before restore");
+        assert_eq!(
+            all_after, before_all,
+            "no DM under ANY key while the key is unusable"
+        );
+        assert_eq!(
+            old_origin_after, before_old_origin,
+            "no unsigned fallback at original fixture origin"
+        );
+        assert_eq!(
+            control_after, before_control,
+            "no renewal/enrollment/challenge"
+        );
+        assert_eq!(lookups.len(), before_lookup + 1, "one original lookup only");
+        let lookup: Value = serde_json::from_slice(&lookups.last().unwrap().body).unwrap();
+        assert_eq!(lookup["request_key"], key);
+        let recovered = recovered.expect("real socket recovery completed without FIFO writer");
+        if accepted {
+            assert_eq!(recovered.unwrap()["message_id"], original.unwrap());
+        } else {
+            assert_eq!(code(recovered), (504, "send_in_doubt".into()));
+        }
+        assert!(
+            matches!(fresh, Ok(Err(_))),
+            "fresh send has no resend authority"
+        );
+        assert!(
+            matches!(restored, Some(Ok(_))) && matches!(fresh_restored, Some(Ok(_))),
+            "separate matching-regular-key caller controls work"
+        );
+        assert_eq!(restored_posts.len(), if accepted { 1 } else { 2 });
+        if !accepted {
+            assert_eq!(restored_posts[0].body, restored_posts[1].body);
+            for name in [
+                "Idempotency-Key",
+                "Relay-Sender-Proof",
+                "Relay-Sender-Incarnation",
+            ] {
+                assert_eq!(
+                    restored_posts[0].header(name),
+                    restored_posts[1].header(name)
+                );
+            }
+        }
+    }
 }

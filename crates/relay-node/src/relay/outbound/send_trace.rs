@@ -81,6 +81,9 @@ struct Marks {
     /// accepted (`earlier_attempt`): running out of time before writing
     /// says nothing about that one.
     earlier_attempt: bool,
+    /// Fresh ordinary admission won before request cancellation. Its retained
+    /// owner may finish the initial send even before HTTP has started.
+    retained_dispatch: bool,
 }
 
 /// A send being traced. Cheap to clone: the clones share their marks.
@@ -130,6 +133,18 @@ impl Trace {
         outcome
     }
 
+    pub(super) fn capture() -> Option<Self> {
+        TRACE.try_with(Clone::clone).ok()
+    }
+
+    pub(super) fn admit_retained(&self) {
+        self.marks().retained_dispatch = true;
+    }
+
+    pub(super) fn writing(&self) {
+        self.marks().stages.push((Stage::Writing, Instant::now()));
+    }
+
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -155,6 +170,20 @@ impl Trace {
             return refused;
         }
         let seconds = deadline.as_secs();
+        if self.marks().retained_dispatch {
+            let retry = if self.key.is_some() {
+                "Preserve the same key and inspect the conversation before any retry."
+            } else {
+                "Inspect the conversation and confirm its result before deciding whether to send again; this request had no idempotency key."
+            };
+            return OutboundError::new(
+                504,
+                "send_in_doubt",
+                format!(
+                    "Agent Relay did not finish within {seconds} seconds. This send was admitted while the request was live and its result is still settling; it may be delivered. {retry}"
+                ),
+            );
+        }
         if self.stage() < Stage::Writing && self.marks().earlier_attempt {
             return OutboundError::new(
                 504,
@@ -440,5 +469,31 @@ mod tests {
             })
             .await;
         assert_eq!(outcome.unwrap_err().code, "send_in_doubt");
+    }
+    #[test]
+    fn retained_keyless_admission_is_uncertain_before_writing() {
+        let trace = Trace::start(None);
+        assert!(trace.stage() < Stage::Writing);
+        assert_eq!(
+            trace.timed_out(Duration::from_secs(1)).code,
+            "send_timed_out"
+        );
+        trace.admit_retained();
+        assert!(
+            trace.stage() < Stage::Writing,
+            "not a claim that HTTP began"
+        );
+        let error = trace.timed_out(Duration::from_secs(1));
+        assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+        assert!(error
+            .message
+            .contains("admitted while the request was live"));
+        assert!(!error.message.contains("nothing was sent"));
+        assert!(!error.message.contains("Preserve the same key"));
+        assert!(error.message.contains("had no idempotency key"));
+        let keyed = Trace::start(Some("known-key"));
+        keyed.admit_retained();
+        let error = keyed.timed_out(Duration::from_secs(1));
+        assert!(error.message.contains("Preserve the same key"));
     }
 }

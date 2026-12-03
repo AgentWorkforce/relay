@@ -240,7 +240,9 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
     use early_stop_relaycast::{Behaviour, FakeRelaycast};
     // Both results retain actual callback/write ownership. A later writer
     // panic remains Err, even though every effect really completed first.
-    for writer_panics in [false, true] {
+    for (writer_panics, native_first) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let home = crate::relay::daemon::watcher_write_probe::RetainedHome::new();
         let native = Arc::new(NativeGate::default());
@@ -366,10 +368,44 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
             && !native.finished.load(Ordering::Acquire)
             && !writer_gate.finished.load(Ordering::Acquire)
             && !marker.exists();
-        // Always explicitly release both real callbacks before assertions.
+        // Independently finish one effect while the other is still held.
+        // Both release orders distinguish a missing pump fence from a missing
+        // writer fence. Always release both before reporting an assertion.
+        if native_first {
+            native.release();
+        } else {
+            writer_gate.release();
+        }
+        let first_finished = within(Duration::from_secs(5), async {
+            while !(if native_first {
+                native.finished.load(Ordering::Acquire)
+            } else {
+                writer_gate.finished.load(Ordering::Acquire)
+            }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let premature = within(Duration::from_millis(100), &mut owner).await;
+        let separately_held = first_finished
+            && premature.is_err()
+            && InstanceLock::acquire(&core.config.paths).is_err()
+            && !(if native_first {
+                writer_gate.finished.load(Ordering::Acquire)
+            } else {
+                native.finished.load(Ordering::Acquire)
+            });
         drop(native_release);
         drop(writer_release);
-        let result = within(Duration::from_secs(10), &mut owner).await;
+        let result = match premature {
+            Ok(result) => Ok(result),
+            Err(_) => within(Duration::from_secs(10), &mut owner).await,
+        };
+        assert!(
+            separately_held,
+            "each live effect retains the actual runner/instance lock, native_first={native_first}"
+        );
         let actual_finished =
             native.finished.load(Ordering::Acquire) && writer_gate.finished.load(Ordering::Acquire);
         let lock_available = InstanceLock::acquire(&core.config.paths).is_ok();

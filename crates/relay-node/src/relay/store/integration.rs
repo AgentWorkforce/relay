@@ -352,6 +352,30 @@ pub(super) fn reconcile_removal_cleanup(
                 } else {
                     old
                 };
+                if old == Some(true) && entry.removal_cleanup == Some(false) {
+                    // Clearing an observed hold restores the clearing side's
+                    // readiness too. A stale true/ready=false row selected for
+                    // an unrelated edit cannot turn an active rollback into
+                    // ordinary unsubscribe work. Known simultaneous clears
+                    // keep the existing ours-first field conflict rule.
+                    if let Some(cleared) = sides
+                        .iter()
+                        .flatten()
+                        .flat_map(|r| r.integrations.iter().flatten())
+                        .find(|i| same_entry(i, entry) && i.removal_cleanup == Some(false))
+                    {
+                        entry.ready = cleared.ready;
+                    }
+                    // A separately delivered terminal event still converges.
+                    if sides
+                        .iter()
+                        .flatten()
+                        .flat_map(|r| r.integrations.iter().flatten())
+                        .any(|i| same_entry(i, entry) && i.terminal == Some(true))
+                    {
+                        entry.terminal = Some(true);
+                    }
+                }
                 // Retaining unfinished removal provenance must also retain
                 // its existing admission hold, even if a stale row was ready.
                 if entry.removal_cleanup == Some(true) {
@@ -529,6 +553,80 @@ mod removal_marker_decode_tests {
                 assert_eq!(e.removal_cleanup, marker);
                 assert_eq!(e.ready, Some(marker != Some(true)));
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod n10_restored_readiness_tests {
+    use super::super::{Registration, Store, StoreHandle};
+    use super::*;
+    #[test]
+    fn n10_observed_cleanup_clear_carries_readiness_past_actual_stale_handle_save() {
+        for ready in [false, true] {
+            for terminal in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("store.json");
+                let first = StoreHandle::open(path.clone(), "fixture");
+                let mut row:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+                let mut e = Integration::new("github", "owner/repo", "rw_fixture");
+                e.ready = Some(false);
+                e.removal_cleanup = Some(true);
+                row.integrations = Some(vec![e]);
+                first.update_current(|s| s.registrations.push(row)).unwrap();
+                let stale = StoreHandle::open(path.clone(), "fixture");
+                let base = stale.read(Clone::clone);
+                first
+                    .update_current(|s| {
+                        let e = &mut s.registrations[0].integrations.as_mut().unwrap()[0];
+                        e.removal_cleanup = Some(false);
+                        e.ready = Some(ready);
+                    })
+                    .unwrap();
+                let cleared = first.read(Clone::clone);
+                stale
+                    .update(|s| {
+                        s.registrations[0].title = "stale metadata".into();
+                        if terminal {
+                            s.registrations[0].integrations.as_mut().unwrap()[0].terminal =
+                                Some(true);
+                        }
+                    })
+                    .unwrap();
+                let after = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                let e = &after.registrations[0].integrations.as_ref().unwrap()[0];
+                assert_eq!(e.removal_cleanup, Some(false));
+                assert_eq!(e.ready, Some(ready));
+                assert_eq!(e.terminal, terminal.then_some(true));
+                assert_eq!(after.registrations[0].title, "stale metadata");
+                let mut stale_row = base.clone();
+                stale_row.registrations[0].title = "other side".into();
+                if terminal {
+                    stale_row.registrations[0].integrations.as_mut().unwrap()[0].terminal =
+                        Some(true);
+                }
+                for fast in [false, true] {
+                    for reverse in [false, true] {
+                        let unchanged = base.clone();
+                        let other = if fast { &unchanged } else { &stale_row };
+                        let merged = if reverse {
+                            Store::merged(&base, &cleared, other)
+                        } else {
+                            Store::merged(&base, other, &cleared)
+                        };
+                        let e = &merged.registrations[0].integrations.as_ref().unwrap()[0];
+                        assert_eq!((e.removal_cleanup, e.ready), (Some(false), Some(ready)));
+                        if terminal && !fast {
+                            assert_eq!(e.terminal, Some(true));
+                        }
+                        let mut retired = cleared.clone();
+                        retired.registrations[0].integrations = None;
+                        assert!(Store::merged(&base, &retired, other).registrations[0]
+                            .integrations
+                            .is_none());
+                    }
+                }
+            }
         }
     }
 }

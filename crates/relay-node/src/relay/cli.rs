@@ -931,7 +931,23 @@ pub(crate) fn socket_send_exchange(
     timeout: Duration,
     idempotency_key: Option<&str>,
 ) -> Result<()> {
-    let (status, response) = socket_send_response(socket, path, body, timeout, idempotency_key)?;
+    // Local validation is known-unsent; only transport/response loss after
+    // this boundary needs recovery advice. Never echo the secret key/body.
+    if path.split('?').next() != Some("/send") || path.contains('\r') || path.contains('\n') {
+        return Err(SafeError("The send transport uses only POST /send.".into()).into());
+    }
+    if let Some(key) = idempotency_key {
+        crate::relay::session_cli::parse_idempotency_key(key).map_err(SafeError)?;
+    }
+    let (status, response) = socket_send_response(socket, path, body, timeout, idempotency_key)
+        .map_err(|error| {
+            if error.downcast_ref::<SocketSetupFailure>().is_some() {return error;}
+            SafeError(if idempotency_key.is_some() {
+                "The send receipt was lost. Retry the exact original destination and message with the same Idempotency-Key; an earlier send may have been accepted."
+            } else {
+                "The send receipt was lost. Check the conversation before resending; the original send may have been accepted."
+            }.into()).into()
+        })?;
     print_socket_result(status, &response)
 }
 
@@ -1154,6 +1170,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("only POST /send"));
+    }
+
+    #[test]
+    fn n10_cli_lost_send_receipt_preserves_keyed_recovery_and_setup_refusal() {
+        for keyed in [false, true] {
+            let (_directory, socket, served) = serve_once(|mut stream| async move {
+                use tokio::io::AsyncReadExt;
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert!(head.len() < 8192);
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let mut body = [0; 2];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"hi");
+                // Deliberately lose the receipt after the complete request.
+                String::from_utf8(head).unwrap()
+            });
+            let error = socket_send_exchange(
+                &socket,
+                "/send?to=alice",
+                b"hi",
+                Duration::from_secs(2),
+                keyed.then_some("original-private-key"),
+            )
+            .unwrap_err();
+            let head = served.join().unwrap();
+            assert!(head.starts_with("POST /send?to=alice "));
+            let advice = error.to_string();
+            assert!(!advice.contains("original-private-key"));
+            assert!(advice.contains(if keyed {
+                "same Idempotency-Key"
+            } else {
+                "Check the conversation"
+            }));
+            assert!(error.downcast_ref::<SocketSetupFailure>().is_none());
+        }
+        let error = socket_send_exchange(
+            Path::new("/does-not-exist"),
+            "/send?to=alice",
+            b"hi",
+            Duration::from_secs(1),
+            Some("original-private-key"),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
+        assert!(!error.to_string().contains("receipt was lost"));
     }
 
     #[test]

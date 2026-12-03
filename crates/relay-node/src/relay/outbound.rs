@@ -67,6 +67,7 @@ mod http;
 mod mobile_handoff;
 mod mobile_handoff_permission;
 mod mobile_handoff_result;
+mod ordinary_send;
 mod question;
 mod send_files;
 pub(crate) mod send_trace;
@@ -2358,60 +2359,24 @@ impl Outbound {
         // claims inside its dispatch, exactly the answer its journal fixed,
         // and only immediately before an actual send: never for a cached
         // answer or an outcome lookup, never a newer answer on a retry.
-        if let (Some(endpoint), None) = (&endpoint, &protected_op) {
-            let (core, name, endpoint, parent, renewals, admission) = (
+        let ordinary_send = if let (Some(endpoint), None) = (&endpoint, &protected_op) {
+            Some(ordinary_send::start(
                 self.core.clone(),
                 registration.name.clone(),
                 endpoint.clone(),
                 reply_to.clone(),
+                registration.base_url.clone(),
+                token.clone(),
+                text.to_string(),
+                attachments.clone(),
+                owner_approval.clone(),
+                idempotency_key.clone(),
                 renewals.clone(),
                 _ordinary_admission.take(),
-            );
-            let (claim, retained_admission) = self
-                .core
-                .spawn_blocking_write(move || {
-                    // A request deadline may drop this await. Both guards stay
-                    // with the actual Store claim until it finishes; successful
-                    // admission then returns to protect the subsequent HTTP send.
-                    let _renewals = renewals;
-                    #[cfg(test)]
-                    ordinary_claim_probe::observe(&core.store.path());
-                    let claim = core.claim_socket_reply(&name, &endpoint, parent.as_deref());
-                    (claim, admission)
-                })
-                .await
-                .map_err(|_| {
-                    op_admission_error(
-                        crate::relay::op_sender::http::SendError::Storage,
-                        idempotency_key.as_deref(),
-                        idempotency_key.is_some(),
-                    )
-                })?;
-            _ordinary_admission = retained_admission;
-            claim.map_err(|error| {
-                    if error.data.kind == ErrorKind::Conflict && idempotency_key.is_some() {
-                        OutboundError::new(
-                            504,
-                            "send_in_doubt",
-                            "This attempt was blocked by an unfinished automatic answer. Earlier delivery with this Idempotency-Key remains uncertain; retry with the same key to recover it.",
-                        )
-                    } else if error.data.kind == ErrorKind::Conflict {
-                        OutboundError::new(
-                            409,
-                            "reply_answer_pending",
-                            "This attempt did not send because an unfinished automatic answer reserves the message. Wait for that answer to settle, then retry.",
-                        )
-                    } else if error.data.kind == ErrorKind::StoreFailed && idempotency_key.is_some() {
-                        OutboundError::new(
-                            500,
-                            "save_failed",
-                            "This attempt did not send because its reply state could not be saved. Prior use of this Idempotency-Key may have delivered; preserve the same key for any retry. Earlier delivery remains uncertain.",
-                        )
-                    } else {
-                        OutboundError::from_rpc(&error, "save_failed")
-                    }
-                })?;
-        }
+            ))
+        } else {
+            None
+        };
         let base = &registration.base_url;
         let (channel, endpoint, reply_to, attachments, registration) =
             (&channel, &endpoint, &reply_to, &attachments, &registration);
@@ -2476,7 +2441,9 @@ impl Outbound {
                 }
             }
         };
-        send_trace::mark(send_trace::Stage::Writing);
+        if ordinary_send.is_none() {
+            send_trace::mark(send_trace::Stage::Writing);
+        }
         let was_protected = protected_op.is_some();
         let attempted_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dispatch_recovery_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2700,8 +2667,54 @@ impl Outbound {
                         Err(error) => return Err(op_send_error(error, true)),
                     }
                 }
-                None => send(idempotency_key.clone(), token.clone()).await,
+                None => match ordinary_send {
+                    Some(pending) => {
+                        let (result, admission) = pending.finish().await?;
+                        _ordinary_admission = admission;
+                        result
+                    }
+                    None => send(idempotency_key.clone(), token.clone()).await,
+                },
             };
+        // Preserve the pinned SDK's finite live-request retry policy (three
+        // total attempts): keyed 5xx or a known pre-handler admission denial.
+        // Only this still-live request owns retries, never the retained owner.
+        if !was_protected && endpoint.is_some() {
+            for (attempt, backoff_ms) in [200, 400].into_iter().enumerate() {
+                let delay_ms = match &first {
+                    Err(relaycast::RelayError::Api {
+                        status,
+                        code,
+                        retry_after_ms,
+                        ..
+                    }) if ((500..=599).contains(status) && idempotency_key.is_some())
+                        || matches!(
+                            code.as_str(),
+                            "workspace_busy" | "workspace_admission_unavailable"
+                        ) =>
+                    {
+                        retry_after_ms.unwrap_or(backoff_ms).min(5000)
+                    }
+                    _ => break,
+                };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                first = client::send_ordinary_once(
+                    base,
+                    &token,
+                    endpoint.as_ref().expect("ordinary direct send"),
+                    reply_to.as_deref(),
+                    text,
+                    attachments,
+                    owner_approval.as_ref(),
+                    idempotency_key.clone(),
+                    attempt == 0 && idempotency_key.is_some(),
+                )
+                .await;
+                if let Err(relaycast::RelayError::Api { attempts, .. }) = &mut first {
+                    *attempts = (attempt + 2) as u32;
+                }
+            }
+        }
         // relaygate refused the gate agent's token (it expired): nothing was
         // sent, so it registers again, once, under the lock held above, and
         // the send is repeated with the new token. A second refusal stands.
@@ -3723,6 +3736,8 @@ async fn accept_loop(
         }
     }
     drop(listener);
+    #[cfg(test)]
+    crate::relay::daemon::lifecycle_probe::outbound_draining(&outbound.core.store.path());
     {
         let mut drain = std::pin::pin!(async {
             while let Some(result) = connections.join_next().await {

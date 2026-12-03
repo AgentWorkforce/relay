@@ -53,6 +53,18 @@ fn registry() -> &'static Mutex<HashMap<Key, Arc<State>>> {
     static REGISTRY: OnceLock<Mutex<HashMap<Key, Arc<State>>>> = OnceLock::new();
     REGISTRY.get_or_init(Default::default)
 }
+// Duplicate registration must neither replace a live owner nor poison the
+// registry mutex when the caller reports the failed arm.
+fn insert_unique(values: &Mutex<HashMap<Key, Arc<State>>>, key: Key, state: Arc<State>) -> bool {
+    let mut values = values.lock().unwrap();
+    match values.entry(key) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(state);
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(_) => false,
+    }
+}
 pub(crate) struct Probe {
     key: Key,
     state: Arc<State>,
@@ -74,11 +86,8 @@ impl Probe {
             arms: AtomicUsize::new(0),
             _home: home,
         });
-        let previous = registry()
-            .lock()
-            .unwrap()
-            .insert(key.clone(), state.clone());
-        assert!(previous.is_none());
+        let inserted = insert_unique(registry(), key.clone(), state.clone());
+        assert!(inserted, "duplicate exact-path watcher write probe");
         Self { key, state }
     }
     pub(crate) fn started(&self) -> usize {
@@ -143,5 +152,46 @@ pub(crate) fn armed(path: &Path, kind: &'static str, next: tokio::time::Instant)
     if let Some(state) = state {
         *state.armed.lock().unwrap() = Some((tokio::time::Instant::now(), next));
         state.arms.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    #[test]
+    fn duplicate_arm_keeps_the_original_probe_and_registry_usable() {
+        let home = RetainedHome::new();
+        let key = (home.path().join("fixture"), "codex-cleanup");
+        let state = || {
+            Arc::new(State {
+                started: AtomicUsize::new(0),
+                finished: AtomicUsize::new(0),
+                released: Mutex::new(false),
+                changed: Condvar::new(),
+                armed: Mutex::new(None),
+                arms: AtomicUsize::new(0),
+                _home: home.clone(),
+            })
+        };
+        let original = state();
+        let replacement = state();
+        let local = Mutex::new(HashMap::new());
+        assert!(insert_unique(&local, key.clone(), original.clone()));
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(insert_unique(&local, key.clone(), replacement));
+        }));
+        assert!(rejected.is_err());
+        assert!(
+            !local.is_poisoned(),
+            "duplicate rejection happens after releasing registry lock"
+        );
+        assert!(Arc::ptr_eq(
+            local.lock().unwrap().get(&key).unwrap(),
+            &original
+        ));
+        // An independent registration still works after duplicate rejection.
+        let other = (key.0.with_extension("other"), key.1);
+        assert!(insert_unique(&local, other, state()));
+        home.finish();
     }
 }

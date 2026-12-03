@@ -27,6 +27,8 @@ pub struct Names {
     deadline: Duration,
     ttl: Duration,
     capacity: usize,
+    #[cfg(test)]
+    lookup_completed: Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>,
 }
 
 #[derive(Default)]
@@ -45,6 +47,8 @@ impl Names {
             deadline: DEADLINE,
             ttl: TTL,
             capacity: CAPACITY,
+            #[cfg(test)]
+            lookup_completed: None,
         }
     }
 
@@ -103,6 +107,8 @@ impl Names {
         let workers = self.workers.clone();
         let resolver = self.resolver.clone();
         let relay_home = self.relay_home.clone();
+        #[cfg(test)]
+        let completed = self.lookup_completed.clone();
         async move {
             let fallback = file_name(Path::new(&directory));
             let work = async move {
@@ -129,8 +135,20 @@ impl Names {
             // when every caller is cancelled: an unpolled shared lookup would
             // keep its place in the semaphore queue and take the next free
             // worker slot from everyone else.
-            tokio::spawn(tokio::time::timeout_at(deadline, work))
-                .await
+            #[cfg(test)]
+            let task = tokio::spawn(async move {
+                let result = tokio::time::timeout_at(deadline, work).await;
+                if let Some(completed) = completed {
+                    completed
+                        .0
+                        .store(result.is_err(), std::sync::atomic::Ordering::Release);
+                    completed.1.notify_one();
+                }
+                result
+            });
+            #[cfg(not(test))]
+            let task = tokio::spawn(tokio::time::timeout_at(deadline, work));
+            task.await
                 .ok()
                 .and_then(Result::ok)
                 .flatten()

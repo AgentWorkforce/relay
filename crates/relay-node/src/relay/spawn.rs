@@ -219,11 +219,15 @@ impl Core {
             return Ok(true);
         };
         let absent = self.store.update_current(|s| {
-            s.registration_named(&registration.name).is_none()
-                && s.launch_gates
-                    .0
-                    .get(&registration.name)
-                    .is_none_or(|gate| gate.invocation_id == spawn.invocation_id)
+            !s.registrations.iter().any(|current| {
+                current.name == registration.name
+                    || current.agent_id == registration.agent_id
+                    || current.target == registration.target
+            }) && s
+                .launch_gates
+                .0
+                .get(&registration.name)
+                .is_none_or(|gate| gate.invocation_id == spawn.invocation_id)
         })?;
         if !absent {
             return Ok(false);
@@ -269,26 +273,27 @@ impl Core {
 mod before_forget_probe {
     use std::{
         path::{Path, PathBuf},
-        sync::Mutex,
+        sync::{Arc, Mutex},
     };
     type Hook = Box<dyn FnOnce() + Send>;
-    static NEXT: Mutex<Vec<(PathBuf, String, Hook)>> = Mutex::new(Vec::new());
-    pub(super) struct Guard(PathBuf, String);
+    static NEXT: Mutex<Vec<(PathBuf, String, Arc<()>, Hook)>> = Mutex::new(Vec::new());
+    pub(super) struct Guard(PathBuf, String, Arc<()>);
     pub(super) fn once(path: &Path, name: &str, hook: Hook) -> Guard {
         let mut next = NEXT.lock().unwrap();
-        if next.iter().any(|(p, n, _)| p == path && n == name) {
+        if next.iter().any(|(p, n, _, _)| p == path && n == name) {
             drop(next);
             panic!("duplicate exact before-forget probe");
         }
-        next.push((path.into(), name.into(), hook));
-        Guard(path.into(), name.into())
+        let identity = Arc::new(());
+        next.push((path.into(), name.into(), identity.clone(), hook));
+        Guard(path.into(), name.into(), identity)
     }
     pub(super) fn run(path: &Path, name: &str) {
         let hook = {
             let mut next = NEXT.lock().unwrap();
             next.iter()
-                .position(|(p, n, _)| p == path && n == name)
-                .map(|i| next.remove(i).2)
+                .position(|(p, n, _, _)| p == path && n == name)
+                .map(|i| next.remove(i).3)
         };
         if let Some(hook) = hook {
             hook();
@@ -296,10 +301,61 @@ mod before_forget_probe {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            NEXT.lock()
-                .unwrap()
-                .retain(|(p, n, _)| p != &self.0 || n != &self.1);
+            let removed = {
+                let mut next = NEXT.lock().unwrap();
+                next.iter()
+                    .position(|(p, n, id, _)| {
+                        p == &self.0 && n == &self.1 && Arc::ptr_eq(id, &self.2)
+                    })
+                    .map(|i| next.remove(i))
+            };
+            drop(removed);
         }
+    }
+    #[test]
+    fn n10_old_before_forget_guard_keeps_new_hook_and_drops_callbacks_outside_registry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("store");
+        let old = once(&path, "worker", Box::new(|| {}));
+        run(&path, "worker");
+        let hit = Arc::new(AtomicBool::new(false));
+        let called = hit.clone();
+        let new = once(
+            &path,
+            "worker",
+            Box::new(move || {
+                called.store(true, Ordering::SeqCst);
+            }),
+        );
+        drop(old);
+        run(&path, "worker");
+        assert!(hit.load(Ordering::SeqCst));
+        drop(new);
+        struct OnDrop(Arc<AtomicBool>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                let outside = loop {
+                    if NEXT.try_lock().is_ok() {
+                        break true;
+                    }
+                    if std::time::Instant::now() >= until {
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                };
+                self.0.store(outside, Ordering::SeqCst);
+            }
+        }
+        let outside = Arc::new(AtomicBool::new(false));
+        let owned = OnDrop(outside.clone());
+        let unused = once(&path, "worker", Box::new(move || drop(owned)));
+        drop(unused);
+        assert!(
+            outside.load(Ordering::SeqCst),
+            "captured destructor observes registry unlocked; run focused controls serially"
+        );
     }
 }
 
@@ -2754,7 +2810,7 @@ mod tests {
                     .expect("controller must release the actual pre-forget boundary");
             }),
         );
-        let removing = {
+        let mut removing = {
             let running = core.clone();
             tokio::spawn(
                 async move { running.unregister_archived_for_spawn_fence_test("w1").await },
@@ -2779,7 +2835,13 @@ mod tests {
         let only_old_launch_at_forget = spawner.launched.lock().unwrap().len() == 1;
         let old_record_at_forget = core.ledger().lock().agents.contains_key("w1");
         drop(forget_release);
-        let removed = tokio::time::timeout(Duration::from_secs(10), removing).await;
+        let removed = tokio::time::timeout(Duration::from_secs(10), &mut removing).await;
+        if removed.is_err() {
+            removing.abort();
+            let _ = removing.await;
+            core.stop().await;
+            panic!("old removal task did not settle before replacement assertions");
+        }
         let old_record_forgotten = !core.ledger().lock().agents.contains_key("w1");
         // If the action fence is removed as a mutation, register may already
         // be queued. Answer it so failure cleanup still completes normally.

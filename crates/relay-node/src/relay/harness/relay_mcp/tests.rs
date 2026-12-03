@@ -377,10 +377,10 @@ fn lost_socket_receipts_are_unknown_and_keyed_retries_keep_exact_wire_bytes() {
 }
 
 #[test]
-fn socket_setup_is_not_a_lost_receipt_and_504_is_not_a_refusal() {
+fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
     use crate::relay::transport::CoreListener;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    struct OwnedResponseWorker(Option<std::thread::JoinHandle<String>>);
+    struct OwnedResponseWorker(Option<std::thread::JoinHandle<Vec<String>>>);
     impl Drop for OwnedResponseWorker {
         fn drop(&mut self) {
             if let Some(worker) = self.0.take() {
@@ -413,6 +413,21 @@ fn socket_setup_is_not_a_lost_receipt_and_504_is_not_a_refusal() {
             ),
             (504, "gateway timed out", true),
             (
+                504,
+                r#"{"ok":false,"error":{"code":"other_gateway_timeout","message":"private backend detail"}}"#,
+                true,
+            ),
+            (
+                503,
+                r#"{"ok":false,"error":{"code":"send_in_doubt","message":"private backend detail"}}"#,
+                true,
+            ),
+            (
+                504,
+                r#"{"ok":false,"error":{"code":"send_timed_out","message":"Agent Relay could not send within 45 seconds, and nothing was sent. Try again."}}"#,
+                false,
+            ),
+            (
                 403,
                 r#"{"ok":false,"error":{"code":"sender_proof_invalid","message":"proof refused"}}"#,
                 false,
@@ -429,9 +444,14 @@ fn socket_setup_is_not_a_lost_receipt_and_504_is_not_a_refusal() {
                 let _entered = runtime.enter();
                 CoreListener::bind(&socket).unwrap()
             };
+            // A valid receipt for this exact keyed request may precede a
+            // later known-unsent attempt. Do not erase that earlier history.
+            let prior_delivery = keyed && response.contains("send_timed_out");
             let mut worker = OwnedResponseWorker(Some(std::thread::spawn(move || {
                 runtime.block_on(async move {
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let mut requests = Vec::new();
+                    for index in 0..(1 + usize::from(prior_delivery)) {
                     let mut stream = listener.accept().await.unwrap();
                     let mut head=Vec::new();
                     while !head.ends_with(b"\r\n\r\n") { assert!(head.len()<8192); head.push(stream.read_u8().await.unwrap()); }
@@ -439,18 +459,38 @@ fn socket_setup_is_not_a_lost_receipt_and_504_is_not_a_refusal() {
                     let length:usize=head.lines().find_map(|s|s.strip_prefix("Content-Length: ")).unwrap().parse().unwrap();
                     assert!(length<=65_536); let mut body=vec![0;length]; stream.read_exact(&mut body).await.unwrap();
                     assert_eq!(body,b"same request");
-                    let wire=format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len());
+                    let (reply_status, reply_body) = if prior_delivery && index == 0 {
+                        (200, r#"{"ok":true,"data":{"from":"devin-worker","to":"alice@laptop","message_id":"123456"}}"#)
+                    } else { (status, response) };
+                    let wire=format!("HTTP/1.1 {reply_status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",reply_body.len());
                     stream.write_all(wire.as_bytes()).await.unwrap();
-                    head
+                    requests.push(head);
+                    }
+                    requests
                 }).await.expect("owned response server deadline")
             })
             })));
+            if prior_delivery {
+                let accepted = send_message_on_socket(&arguments, &socket).unwrap();
+                assert_eq!(accepted["accepted"], true);
+                assert_eq!(accepted["message_id"], "123456");
+            }
             let answer = dispatch(&request, &mut |args| send_message_on_socket(args, &socket));
             let captured = worker.0.take().unwrap().join().unwrap();
-            assert_eq!(
-                captured.matches("Idempotency-Key: mcp-uncertain").count(),
-                usize::from(keyed)
-            );
+            assert_eq!(captured.len(), 1 + usize::from(prior_delivery));
+            for head in &captured {
+                assert!(head.starts_with("POST /send?to=alice@laptop HTTP/1.1\r\n"));
+                assert_eq!(
+                    head.matches("Idempotency-Key: mcp-uncertain").count(),
+                    usize::from(keyed)
+                );
+            }
+            if prior_delivery {
+                assert_eq!(
+                    captured[0], captured[1],
+                    "exact key, target and body framing survive the retry"
+                );
+            }
             assert_eq!(answer["result"]["isError"], true);
             let reason = answer["result"]["content"][0]["text"].as_str().unwrap();
             assert_eq!(reason.contains("delivery is unknown"), uncertain);
@@ -461,6 +501,21 @@ fn socket_setup_is_not_a_lost_receipt_and_504_is_not_a_refusal() {
                 );
                 assert_eq!(reason.contains("same idempotency_key"), keyed);
                 assert_eq!(reason.contains("inspect the conversation"), !keyed);
+            } else if response.contains("send_timed_out") {
+                if keyed {
+                    assert!(reason.contains("This send attempt timed out before it started."));
+                    assert!(
+                        reason.contains("Prior use of this idempotency_key may have delivered.")
+                    );
+                    assert!(reason.contains("same key for any retry"));
+                    assert!(reason.contains("earlier delivery remains uncertain"));
+                    assert!(!reason.contains("nothing was sent"));
+                } else {
+                    assert!(reason.contains("Agent Relay could not send within 45 seconds, and nothing was sent. Try again."));
+                    assert!(!reason.contains("same key"));
+                    assert!(!reason.contains("idempotency_key"));
+                }
+                assert!(!reason.contains("inspect the conversation"));
             } else {
                 assert!(reason.contains("proof refused"));
             }

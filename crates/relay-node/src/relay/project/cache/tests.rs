@@ -260,10 +260,15 @@ async fn sessions_list_deadline_and_other_rpcs_survive_blocked_filesystem() {
 async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
-    let names = names(move |_, _| {
+    let mut names = names(move |_, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         Some("repository".into())
     });
+    let completed = Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        tokio::sync::Notify::new(),
+    ));
+    names.lookup_completed = Some(completed.clone());
     let permits = names
         .workers
         .clone()
@@ -276,7 +281,13 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
             .await
             .is_err()
     );
-    tokio::time::sleep(names.deadline * 2).await;
+    // The independent task must actually time out WHILE no worker slot can
+    // be acquired, not merely decline stale work after slots are released.
+    let completed_while_held = tokio::time::timeout(Duration::from_secs(1), completed.1.notified())
+        .await
+        .is_ok();
+    let timed_out = completed.0.load(Ordering::Acquire);
+    let all_held = names.workers.available_permits() == 0;
     drop(permits);
     // The abandoned lookup timed out on its own, so every slot is free again
     // without anyone polling "/abandoned".
@@ -288,8 +299,18 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
                 Err(error) => panic!("worker semaphore unexpectedly closed: {error}"),
             }
         }
-    }).await.expect("abandoned lookup must release every worker slot");
+    })
+    .await
+    .expect("abandoned lookup must release every worker slot");
     assert_eq!(free.num_permits(), WORKERS);
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "expired abandoned work never starts a resolver");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "expired abandoned work never starts a resolver"
+    );
     drop(free);
+    assert!(
+        completed_while_held && timed_out && all_held,
+        "abandoned waiter itself must exit at its deadline before any worker permit is freed"
+    );
 }

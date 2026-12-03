@@ -648,6 +648,169 @@ pub async fn send_channel(
     .await
 }
 
+/// One ordinary direct/reply attempt owned with its fresh answer claim.
+/// Unlike the SDK's keyed POST loop this cannot introduce a hidden retry
+/// after the original /send has ended. The caller's live request alone owns
+/// token renewal and explicit retries. Same guarded TLS/node destination,
+/// bounded transport/envelope, original key/body and standard receipt shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_ordinary_once(
+    base: &str,
+    token: &Secret,
+    endpoint: &Endpoint,
+    parent: Option<&str>,
+    text: &str,
+    attachments: &[String],
+    owner_approval: Option<&serde_json::Map<String, Value>>,
+    idempotency_key: Option<String>,
+    retry_server_error: bool,
+) -> relaycast::Result<Sent> {
+    let mut body = serde_json::json!({"text": text});
+    let path = if let Some(parent) = parent {
+        format!("/v1/messages/{}/replies", sdk_gaps::segment(parent))
+    } else {
+        match endpoint {
+            Endpoint::Name(name) => {
+                body["to"] = serde_json::json!(name);
+                // Match the existing plain Name DM's DmOptions::default.
+                // Address/files/approval use their existing raw-gap body.
+                if attachments.is_empty() && owner_approval.is_none() {
+                    body["mode"] = serde_json::json!("wait");
+                }
+            }
+            Endpoint::Address(address) => body["address"] = serde_json::json!(address),
+        }
+        if !attachments.is_empty() {
+            body["attachments"] = serde_json::json!(attachments);
+        }
+        if let Some(approval) = owner_approval {
+            body["owner_approval"] = serde_json::json!(approval);
+        }
+        "/v1/dm".to_string()
+    };
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    // Do not add message text to diagnostics where typed send_dm/reply only
+    // recorded empty/parent metadata before this ownership change.
+    let diagnostic = parent.map_or_else(
+        || serde_json::json!({}),
+        |parent| serde_json::json!({"parent":parent}),
+    );
+    crate::relay::request_log::observe("POST", &url, diagnostic, token.expose(), async {
+        let options = relaycast::ClientOptions::new(token.expose())
+            .with_base_url(base)
+            .with_origin("relay-desktop", crate::VERSION);
+        let transport = crate::relay::sdk_http::guarded_transport(&options)?;
+        let mut request = transport
+            .post(&url)
+            .bearer_auth(token.expose())
+            .header("X-Relaycast-Origin-Client", "relay-desktop")
+            .header("X-Relaycast-Origin-Version", crate::VERSION)
+            .json(&body);
+        if let Some(key) = &idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let mut response = request.send().await?;
+        let status = response.status().as_u16();
+        let retry_after_ms = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|v| v.saturating_mul(1000));
+        let request_id = ["x-request-id", "x-correlation-id"]
+            .iter()
+            .find_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        v.chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect::<String>()
+                    })
+            });
+        let failure =
+            |code: &str, message: &str, details: Option<Value>| relaycast::RelayError::Api {
+                code: code.into(),
+                message: message.into(),
+                status,
+                request_id: request_id.clone(),
+                attempts: 1,
+                retry_after_ms,
+                details,
+            };
+        // The SDK retries an eligible 5xx at HEADERS, before reading its
+        // possibly malformed, oversized or stalled body. Return that evidence
+        // to the live caller; this retained owner never follows it with HTTP.
+        if retry_server_error && idempotency_key.is_some() && (500..=599).contains(&status) {
+            return Err(failure(
+                "retryable_server_error",
+                "Server error; initial attempt was not confirmed",
+                None,
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            failure(
+                "invalid_response_body",
+                "Send response body could not be read",
+                None,
+            )
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > 65536 {
+                return Err(failure(
+                    "response_too_large",
+                    "Send response exceeds bounded envelope",
+                    None,
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            failure(
+                "invalid_response_body",
+                "Send endpoint returned an unreadable response",
+                None,
+            )
+        })?;
+        if (200..300).contains(&status) && envelope.get("ok") == Some(&Value::Bool(true)) {
+            let data = envelope
+                .get("data")
+                .filter(|data| !data.is_null())
+                .ok_or_else(|| {
+                    relaycast::RelayError::InvalidResponse(
+                        "Send response requires a data field".into(),
+                    )
+                })?;
+            if parent.is_some() {
+                // Match pinned AgentClient::reply's MessageWithMeta contract.
+                let message: relaycast::types::MessageWithMeta =
+                    serde_json::from_value(data.clone())?;
+                return Ok(Sent {
+                    message_id: Some(message.id),
+                    conversation_id: None,
+                    to: None,
+                    recipients: None,
+                    delivery: None,
+                });
+            }
+            return Ok(Sent::from_value(data));
+        }
+        Err(failure(
+            envelope["error"]["code"].as_str().unwrap_or("send_refused"),
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap_or("Send was not confirmed"),
+            Some(envelope.clone()),
+        ))
+    })
+    .await
+}
+
 // Exact local pre-effect fences cannot surround retries hidden inside the SDK.
 // Shared by canonical removal and checked integration cleanup only. Same
 // guarded TLS/node policy and strict delete::<()> confirmation, ONE attempt.
@@ -667,7 +830,7 @@ pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relayca
             .send()
             .await?;
         let status = response.status().as_u16();
-        if status == 204 || status == 404 {
+        if status == 204 {
             return Ok(());
         }
         let retry_after_ms = response
@@ -675,23 +838,59 @@ pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relayca
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            .and_then(|v| v.checked_mul(1000));
+            .map(|v| v.saturating_mul(1000));
+        let request_id = ["x-request-id", "x-correlation-id"]
+            .iter()
+            .find_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        let id: String = v
+                            .trim()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect();
+                        (!id.is_empty()).then_some(id)
+                    })
+            });
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if bytes.len().saturating_add(chunk.len()) > 65536 {
+                if !(200..300).contains(&status) && status != 404 {
+                    return Err(relaycast::RelayError::Api {
+                        code: "response_too_large".into(),
+                        message: "Deletion error body exceeds bounded envelope".into(),
+                        status,
+                        request_id,
+                        attempts: 1,
+                        retry_after_ms,
+                        details: None,
+                    });
+                }
                 return Err(relaycast::RelayError::InvalidResponse(
                     "Deletion response exceeds bounded envelope".into(),
                 ));
             }
             bytes.extend_from_slice(&chunk);
         }
-        let data: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            relaycast::RelayError::api(
-                "invalid_response_body",
-                "Deletion endpoint returned an unreadable response",
+        // A 404 confirms absence only after its advertised response completed.
+        // A broken/truncated body above preserves the local recovery record.
+        if status == 404 {
+            return Ok(());
+        }
+        let data: Value =
+            serde_json::from_slice(&bytes).map_err(|_| relaycast::RelayError::Api {
+                code: "invalid_response_body".into(),
+                message: "Deletion endpoint returned an unreadable response".into(),
                 status,
-            )
-        })?;
+                request_id: request_id.clone(),
+                attempts: 1,
+                retry_after_ms,
+                details: None,
+            })?;
         if (200..300).contains(&status) && data.get("ok") == Some(&Value::Bool(true)) {
             // Match pinned SDK delete::<()>: a present null is the unit
             // confirmation; absent or non-unit data is not deletion evidence.
@@ -712,10 +911,10 @@ pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relayca
                 .unwrap_or("Deletion was not confirmed")
                 .to_string(),
             status,
-            request_id: None,
+            request_id,
             attempts: 1,
             retry_after_ms,
-            details: None,
+            details: Some(data),
         })
     })
     .await
@@ -725,6 +924,64 @@ pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relayca
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[tokio::test]
+    async fn n10_delete_once_requires_complete_absence_and_preserves_bounded_error_metadata() {
+        for (status, body, advertised, kind) in [
+            (404, "x".to_string(), 9, "truncated"),
+            (404, "not-json".to_string(), 8, "absent"),
+            (204, String::new(), 0, "absent"),
+            (429, "x".repeat(65537), 65537, "large-error"),
+            (429, "not-json".into(), 8, "malformed-error"),
+            (200, "x".repeat(65537), 65537, "large-success"),
+            (429, r#"{"ok":false,"error":{"code":"plan_limit_exceeded","message":"quota"},"limit":2,"usage":3}"#.to_string(), 0, "quota"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}",listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let end = std::time::Instant::now()+std::time::Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s,_)) => break s,
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now()<end,"delete connection never arrived");
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        },
+                        Err(e)=>panic!("delete fixture accept: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut request=Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len()<16384);
+                    let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+                }
+                let length=if kind=="quota" {body.len()} else {advertised};
+                let response=format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nRetry-After: 120\r\nX-Request-Id: quota-request\r\nConnection: close\r\n\r\n{body}");
+                let _=stream.write_all(response.as_bytes());
+                String::from_utf8(request).unwrap()
+            });
+            let result=delete_once(&base,&Secret::new("at_fixture"),"/v1/agents/test").await;
+            let request=worker.join().unwrap();
+            assert!(request.starts_with("DELETE /v1/agents/test HTTP/1.1\r\n"));
+            match kind {
+                "absent"=>assert!(result.is_ok(),"{result:?}"),
+                "truncated"=>assert!(matches!(result,Err(relaycast::RelayError::Http(_))),"{result:?}"),
+                "large-success"=>assert!(matches!(result,Err(relaycast::RelayError::InvalidResponse(_))),"{result:?}"),
+                "quota"|"large-error"|"malformed-error"=>match result {
+                    Err(relaycast::RelayError::Api {status,code,attempts,retry_after_ms,request_id,details,..})=>{
+                        assert_eq!(status,429);assert_eq!(attempts,1);assert_eq!(retry_after_ms,Some(120000));
+                        assert_eq!(request_id.as_deref(),Some("quota-request"));
+                        if kind=="quota" {assert_eq!(code,"plan_limit_exceeded");let d=details.unwrap();assert_eq!(d["limit"],2);assert_eq!(d["usage"],3);}
+                        else {assert_eq!(code,if kind=="large-error" {"response_too_large"} else {"invalid_response_body"});assert!(details.is_none());}
+                    }, other=>panic!("lost deletion error metadata: {other:?}"),
+                }, _=>unreachable!(),
+            }
+        }
+    }
 
     /// Answers one request with `body` and status 200.
     fn relaycast_answering(body: &'static str) -> String {

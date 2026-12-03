@@ -39,7 +39,7 @@ impl Store {
             result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
-            result.preserve_baseline_claim_conflicts(base);
+            result.preserve_reply_claim_conflicts(&[base, ours, theirs]);
             result.remember_reply_channel_evidence(&[base, ours, theirs]);
             result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
@@ -56,7 +56,7 @@ impl Store {
             result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
-            result.preserve_baseline_claim_conflicts(base);
+            result.preserve_reply_claim_conflicts(&[base, ours, theirs]);
             result.remember_reply_channel_evidence(&[base, ours, theirs]);
             result.preserve_automatic_conflicts(&[base, ours, theirs]);
             result.normalize_reply_ownership();
@@ -373,7 +373,7 @@ impl Store {
         };
         result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
         result.merge_reply_claimed(base, ours, theirs);
-        result.preserve_baseline_claim_conflicts(base);
+        result.preserve_reply_claim_conflicts(&[base, ours, theirs]);
         result.remember_reply_channel_evidence(&[base, ours, theirs]);
         result.preserve_automatic_conflicts(&[base, ours, theirs]);
         result.normalize_reply_ownership();
@@ -596,18 +596,44 @@ impl Store {
         }
     }
 
-    fn preserve_baseline_claim_conflicts(&mut self, base: &Store) {
-        // Older writers may collapse a conflict to one arbitrary tuple. That
+    fn preserve_reply_claim_conflicts(&mut self, inputs: &[&Store]) {
+        // Keyed claim merging and the fast clones may already have retained
+        // ownership rows for a reply that this merge actually retired. Clear
+        // only keys with a known input parent and no resulting live parent;
+        // a claim orphaned in every input remains unknown, not proof of release.
+        let live: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+            .collect();
+        let retired: HashSet<_> = inputs
+            .iter()
+            .flat_map(|s| s.replies.iter().flatten())
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+            .filter(|key| !live.contains(key))
+            .collect();
+        if let Some(mut claims) = self.reply_claims.take() {
+            claims.retain(|c| !retired.contains(&(c.agent_id.as_str(), c.message_id.as_str())));
+            self.reply_claims = (!claims.is_empty()).then_some(claims);
+        }
+        // Older writers may omit a conflict found on any merge input. That
         // omission is not evidence of resolution while the answer is live.
         // Uncontested omissions retain their normal unknown/deletion meaning.
         let mut grouped: HashMap<_, Vec<&ReplyClaim>> = HashMap::new();
-        for claim in base.reply_claims.iter().flatten() {
+        let mut order = Vec::new();
+        for claim in inputs.iter().flat_map(|s| s.reply_claims.iter().flatten()) {
+            let parent = (claim.agent_id.as_str(), claim.message_id.as_str());
             grouped
-                .entry((claim.agent_id.as_str(), claim.message_id.as_str()))
-                .or_default()
+                .entry(parent)
+                .or_insert_with(|| {
+                    order.push(parent);
+                    Vec::new()
+                })
                 .push(claim);
         }
-        for ((agent, message), conflict) in grouped {
+        for (agent, message) in order {
+            let conflict = grouped.remove(&(agent, message)).unwrap();
             let distinct: HashSet<_> = conflict
                 .iter()
                 .map(|c| (c.owner.as_str(), c.journal_actor_id.as_deref()))

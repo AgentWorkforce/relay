@@ -442,6 +442,14 @@ async fn a_final_callback_route_refusal_stays_outcome_only_through_401_and_resto
         1,
         "no redundant privacy read after recovery decision"
     );
+    assert_eq!(
+        requests(&seen, "/v1/agent", None)
+            .iter()
+            .filter(|r| r.method == "GET")
+            .count(),
+        1,
+        "recovery decision also suppresses redundant authenticated self lookup"
+    );
     model.state.lock().unwrap().on_register = None;
     socket_send(&h, body, key).await.unwrap();
     assert_eq!(
@@ -1038,7 +1046,35 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         return;
     }
     use fs2::FileExt;
-    let (mut h, _model, private, seen, actor, _fake) = gate_over_https().await;
+    let parent = "n10-fallback-parent";
+    let fallback = "automatic answer survives cancelled manual admission";
+    let (mut h, private, seen, actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
+        if r.method == "POST" && r.path == "/v1/messages/n10-fallback-parent/replies" {
+            return support::op_sender_tls::ok(json!({"id":"500000000000009101",
+                "agent_id":"fixture", "agent_name":"codex-api", "text":fallback,
+                "blocks":null, "created_at":"2026-12-03T00:00:00Z"}));
+        }
+        None
+    }))
+    .await;
+    seed_unclaimed(&h, &actor, parent);
+    h.core
+        .store
+        .update_current(|s| {
+            record_private_dm_route(s, &actor, parent);
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == actor)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    h.injector.answers.lock().unwrap().insert(
+        crate::relay::delivery::policy::MessageRef::of(parent),
+        fallback.into(),
+    );
+    let original = h.core.store.read(|s| s.replies.as_ref().unwrap().clone());
+    let original_route = h.core.store.read(|s| s.reply_route(&actor, parent));
     // Keep actual fixture state if any unexpected setup/assertion unwinds
     // before its owned daemon has demonstrably settled.
     h._temp.disable_cleanup(true);
@@ -1049,9 +1085,6 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         }
     }
     let _shutdown = Shutdown(h.core.clone());
-    super::super::SenderStates::new(&private)
-        .set_approved_ref(&actor, None)
-        .unwrap();
     let path = h.core.store.path();
     let gate = h.core.gate_locks.get("codex-api");
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -1079,7 +1112,7 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     // background Store readers can synchronously block runtime workers behind
     // this deliberately held lock. Their starvation must fail the hard answer
     // witness finitely, never prevent the test from releasing its own lock.
-    type Witness = (bool, bool, bool, bool, bool, bool);
+    type Witness = (bool, bool, bool, bool, bool, bool, bool);
     struct Controller(Option<std::thread::JoinHandle<Witness>>);
     impl Drop for Controller {
         fn drop(&mut self) {
@@ -1088,6 +1121,10 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
             }
         }
     }
+    let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let response_order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let controller_order = order.clone();
+    let controller_response_order = response_order.clone();
     let controller_answered = answered.clone();
     let controller_gate = gate.clone();
     let controller_private = private.clone();
@@ -1120,7 +1157,14 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         } else {
             false
         };
+        let acquired_order = if lock_owned {
+            controller_order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+        } else {
+            0
+        };
         drop(resume);
+        let released_probe_order =
+            controller_order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let until = std::time::Instant::now() + Duration::from_secs(5);
         while !controller_answered.load(std::sync::atomic::Ordering::SeqCst)
             && std::time::Instant::now() < until
@@ -1130,6 +1174,10 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         // Every observation occurs BEFORE releasing the real Store flock.
         // Expiry is only a failure/cleanup boundary, never an answer witness.
         let answered_while_held = controller_answered.load(std::sync::atomic::Ordering::SeqCst);
+        let completed_order = controller_response_order.load(std::sync::atomic::Ordering::SeqCst);
+        let ordered = acquired_order > 0
+            && acquired_order < released_probe_order
+            && released_probe_order < completed_order;
         let renewal_owned = controller_gate.try_lock().is_err();
         let actor_owned = matches!(
             super::super::SenderStates::new(&controller_private).lock(&controller_actor),
@@ -1144,6 +1192,7 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
             no_post,
             answered_while_held,
             lock_owned,
+            ordered,
         )
     })));
     let answer = tokio::time::timeout(
@@ -1153,15 +1202,51 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     .await;
     // Only an actual socket response counts. A client watchdog timeout must
     // not masquerade as the observed response under the held-lock boundary.
+    if answer.is_ok() {
+        response_order.store(
+            order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
     answered.store(answer.is_ok(), std::sync::atomic::Ordering::SeqCst);
     let witness = controller.0.take().expect("owned controller").join();
     let writer_health =
         tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
     let after = requests(&seen, "/v1/dm", None).len();
-    let guard_released = gate.try_lock().is_ok()
-        && super::super::SenderStates::new(&private)
-            .lock(&actor)
-            .is_ok();
+    let release_until = std::time::Instant::now() + Duration::from_secs(5);
+    let guard_released = loop {
+        let released = gate.try_lock().is_ok()
+            && super::super::SenderStates::new(&private)
+                .lock(&actor)
+                .is_ok();
+        if released || std::time::Instant::now() >= release_until {
+            break released;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    let reopened =
+        crate::relay::store::StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+    let untouched = reopened.read(|s| {
+        s.replies.as_ref() == Some(&original)
+            && original_route.is_some()
+            && s.reply_route(&actor, parent).as_ref() == original_route.as_ref()
+            && s.owes_automatic_reply(&actor)
+            && s.automatic_reply_attempts
+                .iter()
+                .flatten()
+                .all(|a| a.message_id != parent)
+            && s.reply_claims
+                .iter()
+                .flatten()
+                .all(|a| a.message_id != parent)
+    });
+    let fallback_pass = tokio::time::timeout(Duration::from_secs(8), h.core.check_replies()).await;
+    let fallback_posts = requests(&seen, "/v1/messages/n10-fallback-parent/replies", None);
+    let answered_fallback = h.core.activity_list(None).iter().any(|a| {
+        a.outcome == crate::relay::delivery::DeliveryOutcome::Answered && a.preview == fallback
+    });
+    let final_health =
+        tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
     h.stop().await;
     let witness = witness.expect("owned wall-clock controller did not panic");
     assert!(
@@ -1169,7 +1254,7 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         "actual claim writers settled healthy: {writer_health:?}"
     );
     assert!(
-        witness.0 && witness.1 && witness.2 && witness.3 && witness.4 && witness.5,
+        witness.0 && witness.1 && witness.2 && witness.3 && witness.4 && witness.5 && witness.6,
         "owned queued claim {witness:?}"
     );
     let refusal = answer
@@ -1187,6 +1272,27 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         guard_released,
         "actual guards released only after claim completion"
     );
+    assert!(
+        untouched,
+        "cancelled admission must leave the complete durable opportunity unchanged/owed"
+    );
+    assert!(
+        fallback_pass.is_ok() && matches!(final_health, Ok(true)),
+        "fallback/drain completed"
+    );
+    assert_eq!(
+        fallback_posts.len(),
+        1,
+        "actual automatic fallback posts exactly once"
+    );
+    assert!(
+        answered_fallback,
+        "normal actual automatic pass settles Answered"
+    );
+    assert!(fallback_posts
+        .iter()
+        .all(|r| r.header("Relay-Sender-Proof").is_none()
+            && r.header("Relay-Sender-Incarnation").is_none()));
 }
 
 #[tokio::test]
@@ -1350,5 +1456,514 @@ async fn n6_channel_facts_never_route_during_retarget_and_veto_again_after_reope
             reopened.read(|s| assert!(s.replies.is_none() && s.reply_channel_evidence.is_none()));
         }
         h.stop().await;
+    }
+}
+
+/// Actual session /send + Gate renewal guard + ordinary actor admission. Only
+/// the local HTTPS backend is fake; manual automatic passes are real Core code.
+async fn n10_ordinary_fixture(
+    responder: support::op_sender_tls::Responder,
+) -> (
+    Harness,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    String,
+    support::op_sender_tls::Fake,
+) {
+    n10_ordinary_fixture_retry_after(responder, None).await
+}
+async fn n10_ordinary_fixture_retry_after(
+    responder: support::op_sender_tls::Responder,
+    retry_after: Option<u64>,
+) -> (
+    Harness,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    String,
+    support::op_sender_tls::Fake,
+) {
+    use support::op_sender_tls as tls;
+    let h = Harness::start_inner_using(
+        true,
+        false,
+        true,
+        true,
+        true,
+        daemon::run_with_manual_replies,
+    )
+    .await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let actor = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    let me = actor.clone();
+    let responder: tls::Responder = Box::new(move |r| {
+        if let Some(answer) = responder(r) {
+            return Some(answer);
+        }
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/agent") => tls::ok(json!({"id":me})),
+            ("GET", "/v1/dm/conversations") => tls::ok(json!([{
+                "id":format!("dm_{PRIVATE_PAIR}"), "type":"1:1", "unread_count":0,
+                "participants":[{"agent_id":me,"agent_name":"codex-api"},
+                    {"agent_id":ALICE_ID,"agent_name":"alice"}]}])),
+            _ => None,
+        }
+    });
+    let fake = match retry_after {
+        Some(seconds) => tls::start_with_retry_after(responder, seconds),
+        None => tls::start(responder),
+    };
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    h.core
+        .store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .base_url = fake.url.clone()
+        })
+        .unwrap();
+    h.sessions.call_from(
+        std::process::id() as i32,
+        session(
+            SessionKind::Codex,
+            CODEX,
+            "/Users/me/Projects/Relay Desktop",
+        ),
+    );
+    let seen = fake.seen.clone();
+    (h, private, seen, actor, fake)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n10_admitted_ordinary_handoff_retains_initial_send_but_no_cancelled_retry() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n10_admitted_ordinary_handoff_retains_initial_send_but_no_cancelled_retry"
+    )) {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for outcome in ["accepted", "server-error", "unauthenticated"] {
+        let accepted = outcome == "accepted";
+        let backend_accepted = Arc::new(AtomicBool::new(false));
+        let observed_acceptance = backend_accepted.clone();
+        let key = match outcome {
+            "accepted" => "n10-admitted-success",
+            "server-error" => "n10-admitted-server-error",
+            _ => "n10-admitted-unauthenticated",
+        };
+        let (mut h, private, seen, actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
+            if r.method != "POST" || r.path != "/v1/dm" {
+                return None;
+            }
+            if accepted {
+                observed_acceptance.store(true, Ordering::SeqCst);
+                support::op_sender_tls::ok(json!({"id":"500000000000009102"}))
+            } else if outcome == "unauthenticated" {
+                support::op_sender_tls::fail(401, "relaygate_unauthenticated")
+            } else {
+                support::op_sender_tls::fail(503, "server_unavailable")
+            }
+        }))
+        .await;
+        h._temp.disable_cleanup(true);
+        struct Shutdown(Arc<crate::relay::daemon::Core>);
+        impl Drop for Shutdown {
+            fn drop(&mut self) {
+                self.0.request_shutdown();
+            }
+        }
+        let _shutdown = Shutdown(h.core.clone());
+        let parent = "n10-admitted-parent";
+        seed_unclaimed(&h, &actor, parent);
+        let gate = h.core.gate_locks.get("codex-api");
+        let before_renewals = h.fake.calls("POST", "/v1/register").len();
+        let path = h.core.store.path();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        struct Release(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let release = Release(Some(release_tx));
+        let _probe =
+            crate::relay::outbound::ordinary_claim_probe::arm_after_claim(&path, move || {
+                let _ = entered_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("owned handoff release");
+            });
+        crate::relay::outbound::send_trace::set_test_deadline(key, Duration::from_secs(2));
+        let answered = Arc::new(AtomicBool::new(false));
+        let response_seen = answered.clone();
+        let seen_at_handoff = seen.clone();
+        let gate_at_handoff = gate.clone();
+        let state_dir = private.clone();
+        let actor_at_handoff = actor.clone();
+        let store_prefix = h.core.machine_prefix.clone();
+        type Witness = (bool, bool, bool, bool, bool, bool);
+        struct Controller(Option<std::thread::JoinHandle<Witness>>);
+        impl Drop for Controller {
+            fn drop(&mut self) {
+                if let Some(thread) = self.0.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+        let mut controller = Controller(Some(std::thread::spawn(move || {
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !response_seen.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let answered = response_seen.load(Ordering::SeqCst);
+            let gate_owned = gate_at_handoff.try_lock().is_err();
+            let actor_owned = matches!(
+                super::super::SenderStates::new(&state_dir).lock(&actor_at_handoff),
+                Err(super::super::EnrollError::Busy)
+            );
+            let no_http = requests(&seen_at_handoff, "/v1/dm", Some(key)).is_empty();
+            let reopened = crate::relay::store::StoreHandle::open(path, &store_prefix);
+            let claimed = reopened.read(|s| {
+                s.replies.iter().flatten().any(|r| {
+                    r.agent_id == actor_at_handoff
+                        && r.message_id == parent
+                        && r.claimed == Some(true)
+                })
+            });
+            drop(release);
+            (entered, answered, gate_owned, actor_owned, no_http, claimed)
+        })));
+        let response = tokio::time::timeout(
+            Duration::from_secs(7),
+            socket_send(
+                &h,
+                json!({"to":"alice","text":"admitted initial send"}),
+                key,
+            ),
+        )
+        .await;
+        answered.store(response.is_ok(), Ordering::SeqCst);
+        let witness = controller.0.take().unwrap().join();
+        let health =
+            tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
+        let posts = requests(&seen, "/v1/dm", Some(key));
+        let all_posts = requests(&seen, "/v1/dm", None);
+        let release_until = std::time::Instant::now() + Duration::from_secs(5);
+        let owner_released = loop {
+            let released = gate.try_lock().is_ok()
+                && super::super::SenderStates::new(&private)
+                    .lock(&actor)
+                    .is_ok();
+            if released || std::time::Instant::now() >= release_until {
+                break released;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let claimed = claim_of(&h, parent);
+        let renewal_count = h.fake.calls("POST", "/v1/register").len() - before_renewals
+            + requests(&seen, "/v1/register", None)
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count();
+        h.stop().await;
+        let witness = witness.expect("owned controller completed");
+        assert!(
+            witness.0 && witness.1 && witness.2 && witness.3 && witness.4 && witness.5,
+            "actual committed-claim handoff before release: {witness:?}"
+        );
+        let error = response
+            .expect("actual response before handoff release")
+            .expect_err("retained uncertainty");
+        assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+        assert!(error
+            .message
+            .contains("admitted while the request was live"));
+        assert!(
+            matches!(health, Ok(true)) && owner_released,
+            "actual initial send/drain completes"
+        );
+        assert_eq!(
+            posts.len(),
+            1,
+            "one owned initial attempt after admitted handoff"
+        );
+        assert_eq!(all_posts.len(), 1, "no hidden retry under another key");
+        assert_eq!(renewal_count, 0, "retained owner never renews");
+        assert_eq!(backend_accepted.load(Ordering::SeqCst), accepted);
+        assert_eq!(claimed, Some(true), "possible HTTP is never unclaimed");
+        assert!(posts
+            .iter()
+            .all(|r| r.header("Relay-Sender-Proof").is_none()
+                && r.header("Relay-Sender-Incarnation").is_none()
+                && serde_json::from_slice::<Value>(&r.body).unwrap()
+                    == json!({"to":"alice","text":"admitted initial send","mode":"wait"})));
+    }
+}
+
+#[tokio::test]
+async fn n10_live_ordinary_keyed_send_retains_three_attempt_server_error_budget() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n10_live_ordinary_keyed_send_retains_three_attempt_server_error_budget"
+    )) {
+        return;
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for eventually_succeeds in [true, false] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let called = attempts.clone();
+        let (h, _private, seen, _actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
+            if r.method != "POST" || r.path != "/v1/dm" {
+                return None;
+            }
+            if called.fetch_add(1, Ordering::SeqCst) < 2 || !eventually_succeeds {
+                support::op_sender_tls::fail(503, "retryable_server_error")
+            } else {
+                support::op_sender_tls::ok(json!({"id":"500000000000009103"}))
+            }
+        }))
+        .await;
+        let key = if eventually_succeeds {
+            "n10-live-three-attempts"
+        } else {
+            "n10-terminal-three-attempts"
+        };
+        let result = socket_send(&h, json!({"to":"alice","text":"same ordinary bytes"}), key).await;
+        let posts = requests(&seen, "/v1/dm", Some(key));
+        let all_posts = requests(&seen, "/v1/dm", None);
+        h.stop().await;
+        if eventually_succeeds {
+            assert_eq!(result.unwrap()["message_id"], "500000000000009103");
+        } else {
+            assert!(
+                result.is_err(),
+                "continued503 remains a refusal after exactly3 attempts"
+            );
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "continued503 cannot introduce a fourth attempt"
+        );
+        assert_eq!(posts.len(), 3);
+        assert_eq!(all_posts.len(), 3, "no hidden additional key or attempt");
+        assert!(posts.windows(2).all(|pair| pair[0].body == pair[1].body));
+        assert!(posts
+            .iter()
+            .all(|r| r.header("Idempotency-Key") == Some(key)));
+    }
+}
+
+#[tokio::test]
+async fn n10_ordinary_reply_keeps_typed_receipt_contract_after_actual_post() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n10_ordinary_reply_keeps_typed_receipt_contract_after_actual_post"
+    )) {
+        return;
+    }
+    for receipt in ["empty", "id-only", "canonical"] {
+        let (h, _private, seen, actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
+            if r.method != "POST" || r.path != "/v1/messages/n10-typed-parent/replies" { return None; }
+            let data = match receipt {
+                "empty" => json!({}),
+                "id-only" => json!({"id":"500000000000009104"}),
+                _ => json!({"id":"500000000000009104", "agent_id":"fixture", "agent_name":"codex-api",
+                    "text":"typed ordinary reply", "blocks":null, "created_at":"2026-12-03T00:00:00Z"}),
+            };
+            support::op_sender_tls::ok(data)
+        })).await;
+        let parent = "n10-typed-parent";
+        seed_unclaimed(&h, &actor, parent);
+        h.core
+            .store
+            .update_current(|s| record_private_dm_route(s, &actor, parent))
+            .unwrap();
+        let key = format!("n10-typed-{receipt}");
+        let result = socket_send(
+            &h,
+            json!({"to":"alice","reply_to":parent,"text":"typed ordinary reply"}),
+            &key,
+        )
+        .await;
+        let posts = requests(&seen, "/v1/messages/n10-typed-parent/replies", Some(&key));
+        let claimed = claim_of(&h, parent);
+        h.stop().await;
+        if receipt == "canonical" {
+            assert_eq!(result.unwrap()["message_id"], "500000000000009104");
+        } else {
+            assert!(
+                result.is_err(),
+                "malformed actual2xx must never become a success: {receipt} {result:?}"
+            );
+        }
+        assert_eq!(posts.len(), 1, "one initial POST, no JSON-error retry");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+            json!({"text":"typed ordinary reply"})
+        );
+        assert_eq!(
+            claimed,
+            Some(true),
+            "possible HTTP is never unclaimed even for unreadable receipt"
+        );
+    }
+}
+
+#[tokio::test]
+async fn n10_live_unkeyed_known_admission_denials_retry_but_generic_5xx_does_not() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n10_live_unkeyed_known_admission_denials_retry_but_generic_5xx_does_not"
+    )) {
+        return;
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (code, eventually_succeeds) in [
+        ("workspace_busy", true),
+        ("workspace_busy", false),
+        ("workspace_admission_unavailable", true),
+        ("workspace_admission_unavailable", false),
+        ("generic_error", false),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let calls = attempts.clone();
+        let (h, _private, seen, _actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
+            if r.method != "POST" || r.path != "/v1/dm" {
+                return None;
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 || !eventually_succeeds {
+                support::op_sender_tls::fail(503, code)
+            } else {
+                support::op_sender_tls::ok(json!({"id":"500000000000009105"}))
+            }
+        }))
+        .await;
+        let body = json!({"to":"alice","text":"unkeyed admission control"}).to_string();
+        let raw = format!("POST /send HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let (status, result) = http(&h.relay_socket, raw.as_bytes()).await;
+        let posts = requests(&seen, "/v1/dm", None);
+        h.stop().await;
+        if eventually_succeeds {
+            assert_eq!(status, 200, "{code}: {result}");
+        } else {
+            assert_ne!(
+                status, 200,
+                "continued denial cannot become success: {code}"
+            );
+        }
+        let expected = if code == "generic_error" { 1 } else { 3 };
+        assert_eq!(
+            posts.len(),
+            expected,
+            "exact terminal budget under continued {code}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), expected);
+        assert!(posts.iter().all(|r| r.header("Idempotency-Key").is_none()));
+        assert!(posts.windows(2).all(|pair| pair[0].body == pair[1].body));
+    }
+}
+
+#[tokio::test]
+async fn n10_once_transport_preserves_retry_headers_for_untrusted_error_bodies() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n10_once_transport_preserves_retry_headers_for_untrusted_error_bodies"
+    )) {
+        return;
+    }
+    use crate::relay::{client, links::Endpoint};
+    for (body, header_handoff) in [
+        ("non-json", true),
+        ("oversized", true),
+        ("non-json", false),
+        ("oversized", false),
+    ] {
+        let (h, _private, seen, _actor, _fake) = n10_ordinary_fixture_retry_after(
+            Box::new(move |r| {
+                if r.method != "POST" || r.path != "/v1/dm" {
+                    return None;
+                }
+                Some((
+                    503,
+                    if body == "oversized" {
+                        "x".repeat(131072)
+                    } else {
+                        "not-json".into()
+                    },
+                ))
+            }),
+            Some(120),
+        )
+        .await;
+        let (registration, token) = h.core.agent_credential("codex-api").unwrap();
+        let error = client::send_ordinary_once(
+            &registration.base_url,
+            &token,
+            &Endpoint::Name("alice".into()),
+            None,
+            "bounded error evidence",
+            &[],
+            None,
+            Some("n10-header-only".into()),
+            header_handoff,
+        )
+        .await
+        .expect_err("actual503 is not success");
+        let posts = requests(&seen, "/v1/dm", Some("n10-header-only"));
+        h.stop().await;
+        match error {
+            relaycast::RelayError::Api {
+                status,
+                retry_after_ms,
+                attempts,
+                code,
+                ..
+            } => {
+                assert_eq!(status, 503);
+                assert_eq!(
+                    retry_after_ms,
+                    Some(120000),
+                    "terminal metadata remains authoritative; only sleep clamps"
+                );
+                assert_eq!(attempts, 1);
+                if header_handoff {
+                    assert_eq!(code, "retryable_server_error");
+                } else if body == "oversized" {
+                    assert_eq!(code, "response_too_large");
+                } else {
+                    assert_eq!(code, "invalid_response_body");
+                }
+            }
+            other => panic!("status/header evidence must survive bounded body errors: {other:?}"),
+        }
+        assert_eq!(
+            posts.len(),
+            1,
+            "one-attempt helper never retries even with keyed503"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+            json!({"to":"alice","text":"bounded error evidence","mode":"wait"})
+        );
     }
 }

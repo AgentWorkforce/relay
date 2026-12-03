@@ -165,14 +165,25 @@ fn read_request_observed(
     let mut remaining = MAX_REQUEST_HEADERS;
     let mut read_header = |line: &mut String, reader: &mut dyn std::io::BufRead| -> Option<()> {
         line.clear();
-        let n = reader.take(remaining as u64).read_line(line).ok()?;
-        remaining -= n;
-        if let Some(progress) = progress {
-            progress.fetch_add(n, Ordering::SeqCst);
+        let mut bytes = Vec::new();
+        loop {
+            if remaining == 0 {
+                return None;
+            }
+            let mut byte = [0];
+            if reader.read(&mut byte).ok()? == 0 {
+                return None;
+            }
+            remaining -= 1;
+            bytes.push(byte[0]);
+            if let Some(progress) = progress {
+                progress.fetch_add(1, Ordering::SeqCst);
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
         }
-        if n == 0 || !line.ends_with('\n') {
-            return None;
-        }
+        *line = String::from_utf8(bytes).ok()?;
         Some(())
     };
     let mut line = String::new();
@@ -298,7 +309,9 @@ impl Drop for Fake {
 }
 
 /// Starts the fake on 127.0.0.1 with identity [`A`], trusted for its own
-/// origin.
+/// origin. Input/response I/O has finite deadlines. A responder callback may
+/// deliberately block beyond them: its caller must bound or release that
+/// callback before dropping Fake, which joins the worker.
 pub fn start(responder: Responder) -> Fake {
     start_with(&A, Some(A.ca), responder)
 }
@@ -756,6 +769,7 @@ impl GateModel {
             "/v1/agent/sender-incarnation/outcome" if r.method != "POST" => {
                 fail(405, "method_not_allowed")
             }
+            "/v1/agent" if r.method != "GET" => fail(405, "method_not_allowed"),
             "/v1/agent" => g
                 .conversation_self_response
                 .clone()
@@ -771,21 +785,18 @@ impl GateModel {
                 std::thread::sleep(wait);
                 fail(401, "relaygate_unauthenticated")
             }
-            "/v1/dm/conversations" if g.on_next_conversations.is_some() => {
-                if let Some(mut hook) = g.on_next_conversations.take() {
-                    hook();
-                }
-                g.conversations.clone().and_then(ok)
-            }
             "/v1/agent/sender-incarnation/outcome" if g.refuse_outcome_once => {
                 g.refuse_outcome_once = false;
                 fail(401, "relaygate_unauthenticated")
             }
-            "/v1/dm/conversations"
-                if g.registers > 0 && g.on_conversations_after_register.is_some() =>
-            {
-                if let Some(mut hook) = g.on_conversations_after_register.take() {
+            "/v1/dm/conversations" => {
+                if let Some(mut hook) = g.on_next_conversations.take() {
                     hook();
+                }
+                if g.registers > 0 {
+                    if let Some(mut hook) = g.on_conversations_after_register.take() {
+                        hook();
+                    }
                 }
                 g.conversations.clone().and_then(ok)
             }
@@ -844,9 +855,6 @@ impl GateModel {
                     "approved_enrollment_ref": body["approved_enrollment_ref"],
                     "runtime_public_key": body["runtime_public_key"],
                 }}))
-            }
-            "/v1/dm/conversations" if g.conversations.is_some() => {
-                ok(g.conversations.clone().unwrap_or_default())
             }
             "/v1/agent/sender-incarnation/outcome" if g.outcome_down => {
                 fail(503, "sender_incarnation_unavailable")
@@ -1138,8 +1146,7 @@ mod contract_tests {
             } else {
                 wait_until(|| {
                     fake.request_stage.load(Ordering::SeqCst) == 1
-                        && fake.request_progress.load(Ordering::SeqCst)
-                            >= b"GET /v1/agent HTTP/1.1\r\n".len()
+                        && fake.request_progress.load(Ordering::SeqCst) >= raw.len()
                 });
                 assert!(
                     fake.seen.lock().unwrap().is_empty(),
@@ -2031,8 +2038,41 @@ mod contract_tests {
         let body: serde_json::Value = serde_json::from_str(&good.1).unwrap();
         assert_eq!(body["data"][0]["id"], "dm_fixture");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let second = hits.clone();
+        let first = hits.clone();
         let mut g = model.state.lock().unwrap();
         g.registers = 1;
+        g.on_next_conversations = Some(Box::new(move || {
+            first.fetch_add(1, Ordering::SeqCst);
+        }));
+        g.on_conversations_after_register = Some(Box::new(move || {
+            second.fetch_add(1, Ordering::SeqCst);
+        }));
+        drop(g);
+        assert_eq!(model.answer(&request("GET")).unwrap().0, 200);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "one GET consumes both eligible hooks"
+        );
+        let self_request = |method: &str| Seen {
+            method: method.into(),
+            path: "/v1/agent".into(),
+            headers: vec![(
+                "Authorization".into(),
+                "Bearer at_fixture_conversations".into(),
+            )],
+            body: vec![],
+        };
+        assert_eq!(model.answer(&self_request("POST")).unwrap().0, 405);
+        assert_eq!(model.answer(&self_request("GET")).unwrap().0, 200);
+        model.state.lock().unwrap().conversation_self_response = Some((503, "custom".into()));
+        assert_eq!(model.answer(&self_request("POST")).unwrap().0, 405);
+        assert_eq!(
+            model.answer(&self_request("GET")).unwrap(),
+            (503, "custom".into())
+        );
+        let mut g = model.state.lock().unwrap();
         g.conversations_refused_after_register = Some(Duration::ZERO);
         drop(g);
         assert_eq!(model.answer(&request("POST")).unwrap().0, 405);

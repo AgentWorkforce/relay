@@ -223,12 +223,16 @@ fn row_id(row: &Value) -> Option<String> {
 /// Refuses a subscription the agent cannot take now.
 fn can_subscribe(registration: &Registration, provider: &str, glob: &str) -> Result<(), RpcError> {
     let existing = registration.integrations.as_deref().unwrap_or_default();
-    if existing.iter().any(|i| {
+    if let Some(pending) = existing.iter().find(|i| {
         i.provider == provider && i.path_glob.as_deref() == Some(glob) && i.ready != Some(true)
     }) {
         return Err(RpcError::new(
             ErrorKind::Refused,
-            "That subscription is still being cleaned up. Try again shortly.",
+            if background_cleanup_allowed(pending) {
+                "That subscription is still being cleaned up. Try again shortly."
+            } else {
+                "That unfinished subscription cannot be cleaned up in the background. Explicitly unsubscribe it before subscribing again."
+            },
         ));
     }
     if existing
@@ -337,26 +341,21 @@ fn rollback_unstarted_removal(
     if compared != *expected || store.tokens.get(&expected.name) != token {
         return None;
     }
-    let mut restored = original.clone();
-    // An absent old marker cannot erase a newly-known marker during merge.
-    // This call's verified zero-effect rollback explicitly clears its marker.
-    if restored.removal_cleanup.is_none() {
-        restored.removal_cleanup = Some(false);
-    }
+    // Restore exact prior provenance. Unknown legacy cleanup is not ordinary
+    // background authority; a verified no-effect rollback must not grant it.
+    let restored = original.clone();
     let mut current = latest;
     let entry = current
         .integrations
         .as_mut()?
         .iter_mut()
         .find(|i| i.id == original.id)?;
-    *entry = restored.clone();
+    *entry = restored;
+    // This snapshot passed the same fresh rollback comparison above. Carry
+    // its permitted lifecycle/title/policy fields too, not a stale expected
+    // row. Later mode/due/refusal checks still decide every removal effect.
+    let progress = current.clone();
     store.update(current);
-    let mut progress = expected.clone();
-    *progress
-        .integrations
-        .as_mut()?
-        .iter_mut()
-        .find(|i| i.id == original.id)? = restored;
     Some(progress)
 }
 
@@ -1175,7 +1174,17 @@ mod removal_marker_tests {
     fn n6_zero_effect_rollback_is_entry_exact_and_never_relabels_owner_or_credentials() {
         use crate::relay::store::StoreHandle;
         for changed in [
-            "archival", "policy", "title", "none", "agent", "key", "control", "target", "entry",
+            "archival",
+            "missing",
+            "policy",
+            "title",
+            "none",
+            "agent",
+            "key",
+            "control",
+            "target",
+            "entry",
+            "invocation",
             "token",
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -1208,6 +1217,8 @@ mod removal_marker_tests {
                     let r = &mut s.registrations[0];
                     match changed {
                         "archival" => r.archived_at = None,
+                        "missing" => r.missing_since = Some("2026-12-03T00:00:00Z".into()),
+                        "invocation" => r.spawn = Some(serde_json::from_value(json!({"nodeID":"n","nodeName":"fixture","invocationID":"new-invocation","harness":"codex"})).unwrap()),
                         "policy" => r.reply_with_final_answer = Some(false),
                         "title" => r.title = "new title".into(),
                         "agent" => r.agent_id = "replacement".into(),
@@ -1231,7 +1242,10 @@ mod removal_marker_tests {
                     rollback_unstarted_removal(s, &pending, Some(&token), &original)
                 })
                 .unwrap();
-            let allowed = matches!(changed, "archival" | "policy" | "title" | "none");
+            let allowed = matches!(
+                changed,
+                "archival" | "missing" | "policy" | "title" | "none"
+            );
             assert_eq!(restored.is_some(), allowed, "{changed}");
             let after = StoreHandle::open(path, "fixture").read(Clone::clone);
             if allowed {
@@ -1239,9 +1253,100 @@ mod removal_marker_tests {
                 expected.registrations[0].integrations = Some(vec![original.clone()]);
                 assert_eq!(after.registrations, expected.registrations);
                 assert_eq!(after.tokens, expected.tokens);
+                assert_eq!(
+                    restored.as_ref(),
+                    after.registrations.first(),
+                    "{changed}: returned rollback progress is the actual restored current row"
+                );
             } else {
                 assert_eq!(after.registrations, before.registrations);
                 assert_eq!(after.tokens, before.tokens);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod n10_rollback_unknown_tests {
+    use super::*;
+    #[test]
+    fn n10_zero_effect_rollback_never_grants_background_authority_to_unknown_provenance() {
+        use crate::relay::store::{Store, StoreHandle};
+        for marker in [None, Some(false)] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("store.json");
+            let h = StoreHandle::open(path.clone(), "fixture");
+            let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+            entry.ready = Some(false);
+            entry.removal_cleanup = marker;
+            let mut owner:Registration=serde_json::from_value(json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z","machinePrefix":"fixture"})).unwrap();
+            owner.integrations = Some(vec![entry.clone()]);
+            let token = Secret::new("at_fixture");
+            h.update_current(|s| s.add(owner.clone(), token.clone()))
+                .unwrap();
+            let pending = h
+                .update_current(|s| {
+                    let r = &mut s.registrations[0];
+                    r.integrations.as_mut().unwrap()[0].removal_cleanup = Some(true);
+                    r.clone()
+                })
+                .unwrap();
+            let during = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+            let progress = h
+                .update_current(|s| rollback_unstarted_removal(s, &pending, Some(&token), &entry))
+                .unwrap()
+                .unwrap();
+            let after = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+            assert_eq!(after.registrations[0], progress);
+            assert_eq!(
+                after.registrations[0].integrations.as_ref().unwrap()[0],
+                entry
+            );
+            assert_eq!(background_cleanup_allowed(&entry), marker == Some(false));
+            // A legacy/stale row may conservatively restore a hold, but it
+            // cannot turn unknown provenance into ordinary background work.
+            let mut stale = during.clone();
+            stale.registrations[0].title = "late edit".into();
+            for reverse in [false, true] {
+                let merged = if reverse {
+                    Store::merged(&during, &after, &stale)
+                } else {
+                    Store::merged(&during, &stale, &after)
+                };
+                let actual = &merged.registrations[0].integrations.as_ref().unwrap()[0];
+                if marker.is_none() {
+                    assert!(!background_cleanup_allowed(actual));
+                } else {
+                    assert!(background_cleanup_allowed(actual));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod n10_pending_cleanup_guidance_tests {
+    use super::*;
+    #[test]
+    fn n10_subscribe_guidance_distinguishes_deferred_cleanup_from_real_background_retry() {
+        for marker in [None, Some(false), Some(true)] {
+            for terminal in [false, true] {
+                let mut row:Registration=serde_json::from_value(json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+                let mut e = Integration::new("github", "owner/repo", "rw_fixture");
+                e.path_glob = Some("/github/repos/owner/repo/**".into());
+                e.ready = Some(false);
+                e.removal_cleanup = marker;
+                e.terminal = terminal.then_some(true);
+                row.integrations = Some(vec![e]);
+                let error =
+                    can_subscribe(&row, "github", "/github/repos/owner/repo/**").unwrap_err();
+                assert_eq!(error.data.kind, ErrorKind::Refused);
+                if marker == Some(false) || (terminal && marker != Some(true)) {
+                    assert!(error.message.contains("Try again shortly"));
+                } else {
+                    assert!(error.message.contains("Explicitly unsubscribe"));
+                    assert!(!error.message.contains("Try again shortly"));
+                }
             }
         }
     }

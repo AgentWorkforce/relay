@@ -5794,7 +5794,31 @@ fn a_protected_owner_survives_other_handle_cap_and_settlement_checks_the_current
             .settle_protected_reply_claim(&actor, "42", "protected-key", "other-actor")
             .unwrap());
     }
-    other.update_current(|s| s.reply_claims = None).unwrap();
+    other
+        .update_current(|s| {
+            s.reply_claims = None;
+            s.replies
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.agent_id == actor && r.message_id == "42")
+                .unwrap()
+                .claimed = Some(true);
+        })
+        .unwrap();
+    let ownerless = dir.on_disk();
+    assert!(ownerless.reply_claims.is_none());
+    assert_eq!(
+        ownerless
+            .replies
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|r| r.agent_id == actor && r.message_id == "42")
+            .unwrap()
+            .claimed,
+        Some(true)
+    );
     assert!(
         !first
             .settle_protected_reply_claim(&actor, "42", "protected-key", &actor)
@@ -6393,6 +6417,7 @@ fn n6_unfinished_attempt_retention_and_owed_uniqueness_do_not_depend_on_claimed_
                 "{variant}/{claimed}"
             );
             s.registrations[0].reply_with_final_answer = Some(false);
+            let original_attempts = s.automatic_reply_attempts.clone();
             s.prune_replies();
             let should_keep = claimed || matches!(variant, "unsent" | "possible" | "conflicting");
             assert_eq!(
@@ -6401,7 +6426,8 @@ fn n6_unfinished_attempt_retention_and_owed_uniqueness_do_not_depend_on_claimed_
                 "{variant}/{claimed}: final-off retains every actual unfinished witness"
             );
             if matches!(variant, "unsent" | "possible" | "conflicting") {
-                assert_eq!(s.automatic_reply_attempts.as_ref().unwrap()[0], first);
+                assert_eq!(s.automatic_reply_attempts, original_attempts,
+                    "every retained conflicting occurrence, including possible-send, survives pruning");
             }
             assert!(!s.owes_automatic_reply(&owner.agent_id));
         }
@@ -6780,5 +6806,263 @@ fn n6_singleton_branch_channel_facts_survive_fast_full_and_foreign_owner_merges(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn n10_claim_conflicts_on_any_merge_input_survive_omission_until_parent_retirement() {
+    let owner = fresh("n10-conflict");
+    let foreign = fresh("n10-foreign");
+    let endpoint = Endpoint::Name("alice".into());
+    for actor_conflict in [false, true] {
+        let mut base = Store::default();
+        base.add(owner.clone(), token("at_fixture"));
+        base.add(foreign.clone(), token("at_foreign"));
+        base.replies = Some(vec![automatic_row(&owner, "parent", true)]);
+        let a = ReplyClaim {
+            agent_id: owner.agent_id.clone(),
+            message_id: "parent".into(),
+            owner: "key-a".into(),
+            journal_actor_id: Some("actor-a".into()),
+        };
+        let b = ReplyClaim {
+            owner: if actor_conflict { "key-a" } else { "key-b" }.into(),
+            journal_actor_id: if actor_conflict {
+                None
+            } else {
+                Some("actor-b".into())
+            },
+            ..a.clone()
+        };
+        base.reply_claims = Some(vec![a.clone()]);
+        for path in ["fast", "full-omission", "full-title"] {
+            for reverse in [false, true] {
+                let mut omitted = base.clone();
+                if path != "fast" {
+                    omitted.reply_claims = None;
+                }
+                if path == "full-title" {
+                    omitted.registrations[0].title = "legacy title".into();
+                }
+                let mut conflict = base.clone();
+                conflict.reply_claims = Some(vec![a.clone(), b.clone()]);
+                let merge = |x: &Store, y: &Store| {
+                    if reverse {
+                        Store::merged(&base, y, x)
+                    } else {
+                        Store::merged(&base, x, y)
+                    }
+                };
+                let mut merged = merge(&omitted, &conflict);
+                let claims = merged.reply_claims.as_ref().unwrap();
+                assert!(
+                    claims.contains(&a) && claims.contains(&b),
+                    "path={path}/reverse={reverse}/actor={actor_conflict}"
+                );
+                assert_ne!(
+                    merged.claim_socket_reply_target(
+                        &owner.agent_id,
+                        &endpoint,
+                        Some("parent"),
+                        Some("parent"),
+                        "key-b",
+                        false,
+                        "actor-b"
+                    ),
+                    TargetClaim::Owned
+                );
+                assert_ne!(
+                    merged.claim_socket_reply_target(
+                        &owner.agent_id,
+                        &endpoint,
+                        Some("parent"),
+                        Some("parent"),
+                        "key-a",
+                        false,
+                        "actor-a"
+                    ),
+                    TargetClaim::Owned
+                );
+                let mut retired = omitted.clone();
+                retired.replies = None;
+                let retired_result = merge(&retired, &conflict);
+                assert!(
+                    retired_result.replies.is_none(),
+                    "parent was retired, not revived"
+                );
+                assert!(
+                    retired_result.reply_claims.is_none(),
+                    "actual parent retirement removes already-merged witnesses"
+                );
+                // These hit both early-clone paths: exactly one side is base.
+                let fast_retired = merge(&base, &retired);
+                assert!(fast_retired.replies.is_none());
+                assert!(
+                    fast_retired.reply_claims.is_none(),
+                    "fast clone retirement removes known-parent claims"
+                );
+                // Unknown orphan evidence has no recognized parent to retire.
+                let mut unknown = conflict.clone();
+                unknown.replies = None;
+                let mut unknown_baseline = base.clone();
+                unknown_baseline.replies = None;
+                let unknown_result = if reverse {
+                    Store::merged(&unknown_baseline, &unknown, &unknown_baseline)
+                } else {
+                    Store::merged(&unknown_baseline, &unknown_baseline, &unknown)
+                };
+                assert!(unknown_result.replies.is_none());
+                assert!(
+                    unknown_result
+                        .reply_claims
+                        .as_ref()
+                        .is_some_and(|claims| claims.contains(&a) && claims.contains(&b)),
+                    "absence on every input is not authority to retire unknown orphan evidence"
+                );
+                // Same message on another owner and another message on this
+                // owner remain live and retain their exact ownership records.
+                let mut scoped_base = base.clone();
+                scoped_base.replies.as_mut().unwrap().extend([
+                    automatic_row(&foreign, "parent", true),
+                    automatic_row(&owner, "other-parent", true),
+                ]);
+                let foreign_claim = ReplyClaim {
+                    agent_id: foreign.agent_id.clone(),
+                    ..a.clone()
+                };
+                let other_parent_claim = ReplyClaim {
+                    message_id: "other-parent".into(),
+                    ..a.clone()
+                };
+                scoped_base
+                    .reply_claims
+                    .as_mut()
+                    .unwrap()
+                    .extend([foreign_claim.clone(), other_parent_claim.clone()]);
+                let mut scoped_retired = scoped_base.clone();
+                scoped_retired
+                    .replies
+                    .as_mut()
+                    .unwrap()
+                    .retain(|r| r.agent_id != owner.agent_id || r.message_id != "parent");
+                let mut scoped_conflict = scoped_base.clone();
+                scoped_conflict
+                    .reply_claims
+                    .as_mut()
+                    .unwrap()
+                    .push(b.clone());
+                let scoped = if reverse {
+                    Store::merged(&scoped_base, &scoped_conflict, &scoped_retired)
+                } else {
+                    Store::merged(&scoped_base, &scoped_retired, &scoped_conflict)
+                };
+                let kept = scoped.reply_claims.as_ref().unwrap();
+                assert!(!kept
+                    .iter()
+                    .any(|c| c.agent_id == owner.agent_id && c.message_id == "parent"));
+                assert!(
+                    kept.contains(&foreign_claim) && kept.contains(&other_parent_claim),
+                    "retirement is exact owner+parent, not actor/key or message alone"
+                );
+                let mut single = base.clone();
+                single.registrations[0].title = "other edit".into();
+                if path != "fast" {
+                    assert!(
+                        merge(&omitted, &single).reply_claims.is_none(),
+                        "uncontested omitted claim is not restored"
+                    );
+                }
+                let mut unrelated = base.clone();
+                unrelated.reply_claims = Some(vec![ReplyClaim {
+                    agent_id: foreign.agent_id.clone(),
+                    ..b.clone()
+                }]);
+                let isolated = merge(&omitted, &unrelated);
+                assert!(
+                    isolated
+                        .reply_claims
+                        .iter()
+                        .flatten()
+                        .all(|c| c.agent_id != owner.agent_id),
+                    "foreign owner cannot create a same-parent conflict"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock_is_held() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    for settle in [false, true] {
+        let dir = Arc::new(Dir::new());
+        let handle = Arc::new(StoreHandle::open(dir.path.clone(), PREFIX));
+        handle
+            .update_current(|s| s.auto_activate = Some(true))
+            .unwrap();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let ticked = Arc::new(AtomicBool::new(false));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let owner = handle.clone();
+        let calls = entered.clone();
+        let tick = ticked.clone();
+        struct Controller(Option<std::thread::JoinHandle<(bool, bool)>>);
+        impl Drop for Controller {
+            fn drop(&mut self) {
+                if let Some(thread) = self.0.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+        let fixture = dir.clone();
+        let mut controller = Controller(Some(std::thread::spawn(move || {
+            let _fixture = fixture;
+            let _lock = owner.inner.lock().unwrap();
+            let _ = held_tx.send(());
+            let until = Instant::now() + Duration::from_secs(3);
+            while calls.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let both = calls.load(Ordering::SeqCst) == 2;
+            let until = Instant::now() + Duration::from_secs(2);
+            while !tick.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (both, tick.load(Ordering::SeqCst)) // observations precede releasing the real mutex
+        })));
+        let acquired = held_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let h = handle.clone();
+            let seen = entered.clone();
+            let fixture = dir.clone();
+            workers.push(tokio::spawn(async move {
+                let _fixture = fixture;
+                seen.fetch_add(1, Ordering::SeqCst);
+                if settle {
+                    h.settle_durable().unwrap();
+                } else {
+                    h.automatic_reply_releases(|_| ());
+                }
+            }));
+        }
+        let ticker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ticked.store(true, Ordering::SeqCst);
+        });
+        let mut outcomes = Vec::new();
+        for worker in workers {
+            outcomes.push(worker.await);
+        }
+        let tick_result = ticker.await;
+        let witness = controller.0.take().unwrap().join();
+        // Assert only after every owned task and the finite controller joined.
+        // Each accessor/controller also retains its own fixture Arc on unwind.
+        assert!(acquired);
+        assert!(outcomes.iter().all(|result| result.is_ok()) && tick_result.is_ok());
+        let witness = witness.unwrap();
+        assert!(witness.0&&witness.1,"settle={settle}: runtime timer must run while both real accessor calls wait: {witness:?}");
     }
 }

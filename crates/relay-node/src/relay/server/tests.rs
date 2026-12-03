@@ -426,16 +426,43 @@ async fn a_write_failure_fires_connection_closed_once() {
 async fn server_shutdown_fires_connection_closed_once() {
     let served = serve();
     let (mut lines, write) = greeted(&served.socket).await;
-    // As the daemon stops: shutdown requested, then the event published.
+    let mut events = served.core.hub().subscribe();
+    // No daemon runner publishes for this fixture. Delay its equivalent
+    // publication beyond CLOSE_FLUSH: request_shutdown must already queue it.
     served.core.request_shutdown();
+    let notice_queued_before_return = events
+        .try_recv()
+        .ok()
+        .is_some_and(|e| e.topic == Topic::Shutdown);
+    tokio::time::sleep(CLOSE_FLUSH * 2).await;
     served.core.hub().shutting_down();
-    assert_eq!(reply(&mut lines).await["params"]["topic"], "shutdown");
-    served.probe.first_closed(Duration::from_secs(2)).await;
-    // The server closed the connection; the client never hung up.
-    assert!(lines.next_line().await.unwrap().is_none());
+    served.core.request_shutdown();
+    let duplicate_notice =
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| event.topic == Topic::Shutdown);
+    let tail = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(2), async {
+        let mut received = Vec::new();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => received.push(serde_json::from_str::<Value>(&line).ok()),
+                Ok(None) => return Some(received),
+                Err(_) => return None,
+            }
+        }
+    })
+    .await;
+    // Settle actual server tasks before reporting the event assertions.
     let probe = served.finish().await;
-    assert_eq!(probe.closed_count(), 1);
     drop((lines, write));
+    assert!(
+        notice_queued_before_return && !duplicate_notice,
+        "one notice is queued before stop is exposed, not by a delayed runner"
+    );
+    let received = tail
+        .expect("bounded greeted connection close")
+        .expect("clean EOF");
+    assert_eq!(received.len(), 1, "no duplicate runner/stop notice");
+    assert_eq!(received[0].as_ref().unwrap()["params"]["topic"], "shutdown");
+    assert_eq!(probe.closed_count(), 1);
 }
 
 #[tokio::test]
@@ -455,8 +482,23 @@ async fn server_shutdown_during_a_pending_call_fires_connection_closed_once() {
     assert!(!served.probe.slow_dropped.load(Ordering::SeqCst));
     // The slow call is still answered, then the server closes the connection.
     let rest = rest(&mut lines).await;
-    assert_eq!(rest.len(), 1, "{rest:?}");
-    assert_eq!(rest[0]["id"], 2);
+    assert_eq!(
+        rest.len(),
+        2,
+        "one shutdown notice plus the retained admitted reply: {rest:?}"
+    );
+    assert_eq!(
+        rest.iter()
+            .filter(|line| line["params"]["topic"] == "shutdown")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rest.iter()
+            .filter(|line| line["id"] == 2 && line.get("error").is_none())
+            .count(),
+        1
+    );
     let probe = served.finish().await;
     assert_eq!(probe.closed_count(), 1);
     drop(write);
@@ -838,10 +880,11 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
         // No shutdown/client EOF has been supplied: child failure itself must
         // wake the connection owner and fire the hook before effect release.
         drop(release);
+        let mut received = Vec::new();
         let closure = within(Duration::from_secs(5), async {
             loop {
                 match lines.next_line().await {
-                    Ok(Some(_)) => {}
+                    Ok(Some(line)) => received.push(serde_json::from_str::<Value>(&line).ok()),
                     Ok(None) => return Ok("eof"),
                     // A failed Unix peer may close with unread queued Ping
                     // bytes. Only a reset is equivalent terminal closure;
@@ -879,6 +922,24 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
             "actual child panic must fail bridge health: {result:?}"
         );
         assert_eq!(active, (0, 0));
+        assert!(
+            received.iter().all(Option::is_some),
+            "complete reply/event frames"
+        );
+        let admitted_replies: Vec<_> = received
+            .iter()
+            .flatten()
+            .filter(|line| line["id"] == 3)
+            .collect();
+        assert_eq!(
+            admitted_replies.len(),
+            usize::from(!writer_panics),
+            "only writer failure loses the admitted reply, never a forwarder-only panic"
+        );
+        if let Some(response) = admitted_replies.first() {
+            assert_eq!(response["result"], json!({}));
+            assert!(response.get("error").is_none());
+        }
         assert_eq!(tasks.forwarder_panics(), usize::from(!writer_panics));
         assert_eq!(tasks.writer_panics(), usize::from(writer_panics));
         assert_eq!(served.probe.recorded.load(Ordering::SeqCst), 1);
@@ -960,9 +1021,17 @@ async fn healthy_actual_notification_and_expected_child_cancellation_remain_heal
 #[tokio::test]
 async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_io() {
     use crate::relay::daemon::lifecycle_probe::within;
+    struct BadPayload(Arc<AtomicUsize>);
+    impl Drop for BadPayload {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("fixed test-only panic-payload destructor");
+        }
+    }
     struct Earlier {
-        panics: bool,
+        panic_mode: u8,
         calls: AtomicUsize,
+        payload_drops: Arc<AtomicUsize>,
     }
     impl MethodExtension for Earlier {
         fn specs(&self) -> Vec<MethodSpec> {
@@ -979,17 +1048,27 @@ async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_i
         }
         fn connection_closed(&self, _context: &CallContext) {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.panics {
+            if self.panic_mode == 2 {
+                std::panic::panic_any(BadPayload(self.payload_drops.clone()));
+            } else if self.panic_mode == 1 {
                 panic!("fixed earlier close callback panic");
             }
         }
     }
-    for panics in [true, false] {
+    for (first_mode, second_mode) in [(0, 0), (1, 0), (1, 2)] {
+        let panics = first_mode != 0 || second_mode != 0;
+        let payload_drops = Arc::new(AtomicUsize::new(0));
         let earlier = Arc::new(Earlier {
-            panics,
+            panic_mode: first_mode,
             calls: AtomicUsize::new(0),
+            payload_drops: payload_drops.clone(),
         });
-        let mut served = serve_with_preceding(vec![earlier.clone()]);
+        let second = Arc::new(Earlier {
+            panic_mode: second_mode,
+            calls: AtomicUsize::new(0),
+            payload_drops: payload_drops.clone(),
+        });
+        let mut served = serve_with_preceding(vec![earlier.clone(), second.clone()]);
         let tasks = task_probe::Probe::new(&served.core.store.path());
         let (mut lines, mut write) = greeted(&served.socket).await;
         send(&mut write, 2, Slow::NAME, json!({})).await;
@@ -1018,6 +1097,12 @@ async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_i
             "close-chain health {result:?}"
         );
         assert_eq!(earlier.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            payload_drops.load(Ordering::SeqCst),
+            0,
+            "arbitrary exceptional payload is not dropped during close cleanup"
+        );
         assert_eq!(
             served.probe.closed_count(),
             1,
@@ -1034,5 +1119,41 @@ async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_i
             (0, 0),
             "I/O tasks settled before reported failure"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_forwarder_failure_preserves_an_admitted_reply_waiting_for_writer_capacity() {
+    for failed_writer in [false, true] {
+        let (lines, mut outgoing) = mpsc::channel(1);
+        lines.send("occupied".to_string()).await.unwrap();
+        let (_stop, mut stopped) = watch::channel(false);
+        let (_failure, mut failed) = watch::channel(true);
+        let writer = AtomicBool::new(failed_writer);
+        let response = Some(Response::err(
+            json!(3),
+            RpcError::new(ErrorKind::Internal, "fixture"),
+        ));
+        let queued = answer_line(&lines, &mut stopped, &mut failed, &writer, response);
+        tokio::pin!(queued);
+        if failed_writer {
+            assert!(!queued.await);
+            assert_eq!(outgoing.recv().await.as_deref(), Some("occupied"));
+            assert!(outgoing.try_recv().is_err());
+        } else {
+            assert!(
+                futures_util::poll!(&mut queued).is_pending(),
+                "real response queue starts full"
+            );
+            assert_eq!(outgoing.recv().await.as_deref(), Some("occupied"));
+            assert!(crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(2),
+                &mut queued
+            )
+            .await
+            .expect("bounded admitted response queue"));
+            let sent: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+            assert_eq!(sent["id"], 3);
+        }
     }
 }

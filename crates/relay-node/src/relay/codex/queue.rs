@@ -197,7 +197,19 @@ fn remove(path: &Path, sql: &str, params: impl rusqlite::Params, keep: impl Fn(&
     };
     for (id, owned) in items {
         if keep(&owned) {
-            let _ = connection.execute("delete from queued_items where id = ?1", [id]);
+            if let Err(rusqlite::Error::SqliteFailure(error, _)) =
+                connection.execute("delete from queued_items where id = ?1", [id])
+            {
+                // A competing writer can let SELECT succeed but block every
+                // DELETE. Spend at most one busy wait per pass; later passes
+                // retry remaining owned rows without delaying shutdown per row.
+                if matches!(
+                    error.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) {
+                    break;
+                }
+            }
         }
     }
 }
@@ -481,4 +493,105 @@ mod tests {
             assert_eq!(waiting, None);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
+    use std::sync::Arc;
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let path = home.path().join("queue.sqlite");
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "create table queued_items(id text, payload_json text, created_at_ms integer)",
+        )
+        .unwrap();
+    let now = OWNED_LIFETIME_MS + 10;
+    for index in 0..30 {
+        let payload = format!("[via Agent Relay — from @alice · ref abcdef123456]\n\nold {index}");
+        assert_eq!(
+            owned_ref(&payload).as_deref(),
+            Some("abcdef123456"),
+            "actual cleanup selection recognizes fixture ownership"
+        );
+        writer
+            .execute(
+                "insert into queued_items values(?1,?2,0)",
+                (index.to_string(), payload),
+            )
+            .unwrap();
+    }
+    writer
+        .execute(
+            "insert into queued_items values('person','personal input',0)",
+            [],
+        )
+        .unwrap();
+    writer.execute("insert into queued_items values('fresh','[via Agent Relay — from @alice · ref abcdef123456]\n\nfresh',?1)", [now]).unwrap();
+    // RESERVED permits the reader but prevents another connection's writes.
+    writer.execute_batch("begin immediate").unwrap();
+    let (done, observed) = std::sync::mpsc::channel();
+    let cleanup_path = path.clone();
+    let retained = home.clone();
+    let worker = std::thread::spawn(move || {
+        let _home = retained;
+        cleanup_expired_at(&cleanup_path, now);
+        let _ = done.send(());
+    });
+    struct Owner {
+        writer: Option<Connection>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            if let Some(writer) = self.writer.take() {
+                let _ = writer.execute_batch("rollback");
+                drop(writer);
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    let mut owner = Owner {
+        writer: Some(writer),
+        worker: Some(worker),
+    };
+    let completed_while_held = observed.recv_timeout(Duration::from_secs(4)).is_ok();
+    let retained_while_held: i64 = owner
+        .writer
+        .as_ref()
+        .unwrap()
+        .query_row("select count(*) from queued_items", [], |row| row.get(0))
+        .unwrap();
+    let release = owner.writer.take().unwrap();
+    let rolled_back = release.execute_batch("rollback");
+    drop(release);
+    let joined = owner.worker.take().unwrap().join();
+    // Release/join all real work before the regression assertions.
+    assert!(rolled_back.is_ok() && joined.is_ok());
+    assert!(
+        completed_while_held,
+        "one lock must not multiply the two-second busy budget by30 rows"
+    );
+    assert_eq!(
+        retained_while_held, 32,
+        "contention never deletes or relabels another producer's rows"
+    );
+    cleanup_expired_at(&path, now);
+    let check = Connection::open(&path).unwrap();
+    let mut query = check
+        .prepare("select id from queued_items order by id")
+        .unwrap();
+    let ids: Vec<String> = query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        ids,
+        ["fresh", "person"],
+        "later healthy pass removes only expired relay-owned rows"
+    );
 }

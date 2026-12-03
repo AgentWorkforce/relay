@@ -136,11 +136,25 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
     })?;
     if !(200..300).contains(&status) {
         let response: Value = serde_json::from_slice(&body).unwrap_or_default();
-        if status == 504 || response["error"]["code"] == "send_in_doubt" {
+        let code = response["error"]["code"].as_str();
+        // Core emits send_timed_out when THIS attempt did not begin writing;
+        // it does not establish the key's earlier ordinary/protected history.
+        // Preserve that current-attempt refusal with scoped keyed guidance.
+        // A missing or otherwise unclassified 504 cannot prove non-delivery.
+        if code == Some("send_in_doubt") || (status == 504 && code != Some("send_timed_out")) {
             return Err(UnknownDelivery {
                 keyed: arguments["idempotency_key"].as_str().is_some(),
             }
             .into());
+        }
+        if status == 504
+            && code == Some("send_timed_out")
+            && arguments["idempotency_key"].as_str().is_some()
+        {
+            // No write began in this attempt. That does not establish the
+            // history of this key before protected admission (for example,
+            // an earlier ordinary send, which has no protected journal).
+            return Err(Refused("This send attempt timed out before it started. Prior use of this idempotency_key may have delivered. Preserve the exact recipient, parent and text and the same key for any retry; earlier delivery remains uncertain.".into()).into());
         }
         return Err(Refused::from_body(&body, status).into());
     }

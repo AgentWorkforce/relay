@@ -514,6 +514,7 @@ pub struct Hub {
     status: Mutex<Status>,
     seq: Mutex<u64>,
     events: broadcast::Sender<Event>,
+    shutdown_notice: Mutex<bool>,
 }
 
 /// How many events a slow client may fall behind before it lags and is sent
@@ -536,6 +537,7 @@ impl Hub {
             }),
             seq: Mutex::new(0),
             events,
+            shutdown_notice: Mutex::new(false),
         }
     }
 
@@ -587,7 +589,13 @@ impl Hub {
     }
 
     pub fn shutting_down(&self) {
-        self.publish(&ShutdownNotice {});
+        // Serialize concurrent shutdown callers until publication is complete.
+        // A mere atomic once flag could let another caller expose stop first.
+        let mut published = self.shutdown_notice.lock().unwrap();
+        if !*published {
+            self.publish(&ShutdownNotice {});
+            *published = true;
+        }
     }
 
     /// Tells subscribers to re-fetch a listing.

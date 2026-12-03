@@ -225,6 +225,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                 assert_eq!(s.automatic_reply_attempts.as_ref().unwrap()[0], attempt);
                 assert!(s.automatic_reply_releases.0.is_empty());
             });
+            let healthy_start = seen.lock().unwrap().len();
             mode.store(1, Ordering::SeqCst);
             tokio::time::timeout(Duration::from_secs(20), core.check_replies())
                 .await
@@ -241,6 +242,23 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                 "actual successful SDK completion, not only a POST counter or terminal cleanup"
             );
             assert_eq!(requests(&seen, "/v1/dm", None).len(), 1);
+            let healthy = seen.lock().unwrap()[healthy_start..].to_vec();
+            let requester_get = healthy
+                .iter()
+                .position(|r| {
+                    r.method == "GET"
+                        && r.path == "/v1/agents/alice"
+                        && r.header("Authorization") == Some("Bearer rk_requester_fixture")
+                })
+                .expect("healthy retry newly authenticates the actual original requester");
+            let posted = healthy
+                .iter()
+                .position(|r| r.method == "POST" && r.path == "/v1/dm")
+                .unwrap();
+            assert!(
+                requester_get < posted,
+                "lookup is before retry POST; mode1 returns original-requester"
+            );
             core.store.read(|s| {
                 assert!(s.automatic_reply_attempts.is_none());
                 assert_eq!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
@@ -297,5 +315,235 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         core.stop().await;
         drop(core);
         drop(fake); // Owned TLS fake joins; origin-specific test trust is removed.
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_posting() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_posting"
+    )) {
+        return;
+    }
+    use crate::relay::store::{GateEnrolment, SpawnRequester, StoreHandle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for phase in ["reassigned", "unavailable", "unchanged"] {
+        let mode = Arc::new(AtomicUsize::new(1));
+        let active = mode.clone();
+        let posted = Arc::new(AtomicUsize::new(0));
+        let accepted = posted.clone();
+        let inspect_store: Arc<Mutex<Option<(PathBuf, String)>>> = Arc::default();
+        let inspection = inspect_store.clone();
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let counted = get_count.clone();
+        let no_reservation_at_recheck = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reservation_witness = no_reservation_at_recheck.clone();
+        let fake = support::op_sender_tls::start(Box::new(move |r| {
+            if r.method == "GET" && r.path == "/v1/agents/alice" {
+                assert_eq!(
+                    r.header("Authorization"),
+                    Some("Bearer rk_requester_fixture")
+                );
+                if counted.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    let location = inspection.lock().unwrap().clone();
+                    let unreserved = location.is_some_and(|(path, prefix)| {
+                        let fresh = StoreHandle::open(path, &prefix);
+                        fresh.read(|s| {
+                            s.automatic_reply_attempts.iter().flatten().next().is_none()
+                                && s.reply_claims.iter().flatten().next().is_none()
+                                && s.replies.iter().flatten().all(|r| r.claimed != Some(true))
+                        })
+                    });
+                    reservation_witness.fetch_and(unreserved, Ordering::SeqCst);
+                }
+                return match active.load(Ordering::SeqCst) {
+                    1 => support::op_sender_tls::ok(
+                        json!({"id":"original-requester","name":"alice"}),
+                    ),
+                    3 => support::op_sender_tls::fail(503, "unavailable"),
+                    _ => support::op_sender_tls::ok(
+                        json!({"id":"replacement-requester","name":"alice"}),
+                    ),
+                };
+            }
+            if r.method == "POST" && r.path == "/v1/dm" {
+                assert_eq!(r.header("Authorization"), Some("Bearer at_worker_fixture"));
+                assert_eq!(
+                    r.header("Idempotency-Key"),
+                    Some("desktop-reply-worker-owner-42")
+                );
+                assert!(
+                    r.header("Relay-Sender-Proof").is_none()
+                        && r.header("Relay-Sender-Incarnation").is_none()
+                );
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                assert_eq!(body["to"], "alice");
+                assert_eq!(body["text"], "fresh requester answer");
+                accepted.fetch_add(1, Ordering::SeqCst);
+                return support::op_sender_tls::ok(
+                    json!({"id":"900000000000009105","message":{"id":"900000000000009105"}}),
+                );
+            }
+            support::op_sender_tls::fail(404, "unexpected_fixture_route")
+        }));
+        let seen = fake.seen.clone();
+        let home = tempfile::tempdir().unwrap();
+        let config = Config {
+            paths: CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("app-data"),
+            env: BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: DeliveryTiming::default(),
+        };
+        let injector = Arc::new(FakeInjector::default());
+        injector.answers.lock().unwrap().insert(
+            crate::relay::delivery::policy::MessageRef::of("42"),
+            "fresh requester answer".into(),
+        );
+        let (core, _signals) = Core::with_plugins(
+            config,
+            Plugins {
+                injector,
+                ..Plugins::default()
+            },
+        );
+        let mut owner: crate::relay::store::Registration = serde_json::from_value(json!({
+            "name":"worker","agentID":"worker-owner","baseURL":fake.url.clone(),
+            "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+            "registeredAt":"2026-12-03T00:00:00Z","workspaceKey":"rk_requester_fixture",
+            "replyWithFinalAnswer":true,"spawn":{"nodeID":"node","nodeName":"desk","invocationID":"inv-1","harness":"codex"}
+        })).unwrap();
+        owner.spawn.as_mut().unwrap().requester = Some(SpawnRequester {
+            name: "alice".into(),
+            agent_id: "original-requester".into(),
+        });
+        owner.gate = Some(GateEnrolment {
+            recovery: None,
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            renew_at: "2098-01-01T00:00:00Z".into(),
+        });
+        let row = crate::relay::spawn::report_back::owed(&owner.agent_id, "42", "alice");
+        core.store
+            .update_current(|s| {
+                s.add(owner.clone(), Secret::new("at_worker_fixture"));
+                s.replies = Some(vec![row.clone()]);
+            })
+            .unwrap();
+        *inspect_store.lock().unwrap() = Some((core.store.path(), core.machine_prefix.clone()));
+        let gate = core.gate_locks.get("worker");
+        let held = gate.lock_owned().await;
+        let (_probe, observed) =
+            crate::relay::delivery::requester_wait_probe::arm(&core.store.path());
+        let actual_wait = async {
+            // This current-thread runtime cannot poll this controller between
+            // the synchronous observe() and the immediately following held
+            // lock_owned().await. Receiving the signal proves that poll yielded
+            // at the actual Gate wait after the first successful requester GET.
+            let entered = matches!(
+                tokio::time::timeout(Duration::from_secs(5), observed).await,
+                Ok(Ok(()))
+            );
+            let first_lookup = requests(&seen, "/v1/agents/alice", None).len() == 1;
+            let no_early_post = posted.load(Ordering::SeqCst) == 0;
+            let no_reservation = core.store.read(|s| {
+                s.automatic_reply_attempts.iter().flatten().next().is_none()
+                    && s.reply_claims.iter().flatten().next().is_none()
+                    && s.replies.as_ref() == Some(&vec![row.clone()])
+            });
+            mode.store(
+                match phase {
+                    "reassigned" => 0,
+                    "unavailable" => 3,
+                    _ => 1,
+                },
+                Ordering::SeqCst,
+            );
+            drop(held); // release on all observations BEFORE assertions
+            (entered, first_lookup, no_early_post, no_reservation)
+        };
+        let checking = tokio::time::timeout(Duration::from_secs(15), core.check_replies());
+        let (witness, settled) = tokio::join!(actual_wait, checking);
+        let posts_first = requests(&seen, "/v1/dm", None).len();
+        let post_wait_calls = seen.lock().unwrap().clone();
+        let second_get = post_wait_calls
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.method == "GET" && r.path == "/v1/agents/alice")
+            .nth(1)
+            .map(|(i, _)| i);
+        let first_post = post_wait_calls
+            .iter()
+            .position(|r| r.method == "POST" && r.path == "/v1/dm");
+        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let no_unfinished = reopened.read(|s| {
+            s.automatic_reply_attempts.iter().flatten().next().is_none()
+                && s.reply_claims.iter().flatten().next().is_none()
+        });
+        let no_or_owed = reopened.read(|s| {
+            if phase == "unavailable" {
+                s.replies.as_ref() == Some(&vec![row.clone()])
+                    && s.owes_automatic_reply(&owner.agent_id)
+            } else {
+                !s.owes_automatic_reply(&owner.agent_id)
+            }
+        });
+        let retry_start = seen.lock().unwrap().len();
+        let retry = if phase == "unavailable" {
+            mode.store(1, Ordering::SeqCst);
+            Some(tokio::time::timeout(Duration::from_secs(15), core.check_replies()).await)
+        } else {
+            None
+        };
+        let retry_calls = seen.lock().unwrap()[retry_start..].to_vec();
+        let all_posts = posted.load(Ordering::SeqCst);
+        let answered = core.activity_list(None).iter().any(|a| {
+            a.outcome == crate::relay::delivery::DeliveryOutcome::Answered
+                && a.preview == "fresh requester answer"
+        });
+        let healthy =
+            tokio::time::timeout(Duration::from_secs(5), core.blocking_writes_stopped()).await;
+        core.stop().await;
+        assert!(
+            witness.0 && witness.1 && witness.2 && witness.3 && settled.is_ok(),
+            "actual Gate wait {phase}: {witness:?}"
+        );
+        assert!(
+            second_get.is_some(),
+            "requester is rechecked AFTER actual Gate wait"
+        );
+        assert!(get_count.load(Ordering::SeqCst) >= 2 && no_reservation_at_recheck.load(Ordering::SeqCst),
+            "fresh persisted Store is still unreserved DURING the post-Gate requester lookup, not only after cleanup");
+        assert!(no_unfinished && no_or_owed && matches!(healthy, Ok(true)));
+        if phase == "unchanged" {
+            assert_eq!(posts_first, 1);
+            assert!(second_get.unwrap() < first_post.unwrap());
+            assert!(answered);
+        } else {
+            assert_eq!(
+                posts_first, 0,
+                "changed/unknown requester has no POST or new reservation"
+            );
+        }
+        if phase == "unavailable" {
+            assert!(matches!(retry, Some(Ok(()))) && answered);
+            let get = retry_calls
+                .iter()
+                .position(|r| r.method == "GET" && r.path == "/v1/agents/alice")
+                .unwrap();
+            let post = retry_calls
+                .iter()
+                .position(|r| r.method == "POST" && r.path == "/v1/dm")
+                .unwrap();
+            assert!(get < post);
+            assert_eq!(all_posts, 1, "normal separately rechecked retry completes");
+        } else {
+            assert_eq!(all_posts, usize::from(phase == "unchanged"));
+        }
     }
 }

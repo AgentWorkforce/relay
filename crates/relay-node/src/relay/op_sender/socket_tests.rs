@@ -4293,6 +4293,35 @@ async fn actual_gate_engine_external_bridge() {
     )
     .await
     .expect("the original receipt");
+    let lost_path = private.join("op-sender-outbox").join(format!(
+        "{}-{}.json",
+        agent,
+        &super::sha256_hex(b"bridge-lost")[..32]
+    ));
+    let lost_states = SenderStates::new(&private);
+    let lost_until = std::time::Instant::now() + Duration::from_secs(5);
+    let lost_owner = loop {
+        match lost_states.lock(&agent) {
+            Ok(owner) => break owner,
+            Err(super::EnrollError::Busy) if std::time::Instant::now() < lost_until => {
+                tokio::time::sleep(Duration::from_millis(1)).await
+            }
+            _ => panic!("lost original journal actor did not settle"),
+        }
+    };
+    lost_states.settle().unwrap();
+    super::settle_dir(&private.join("op-sender-outbox"), super::sync_dir).unwrap();
+    let lost_entry: Value = serde_json::from_slice(&std::fs::read(lost_path).unwrap()).unwrap();
+    let lost_intent: super::Intent = serde_json::from_value(lost_entry["intent"].clone()).unwrap();
+    assert_eq!(lost_intent.request_key, "bridge-lost");
+    let lost_lookup_hash = super::sha256_hex(
+        &serde_json::to_vec(&json!({
+            "request_key":"bridge-lost", "incarnation_id":lost_entry["incarnation_id"],
+            "original_proof_sha256":lost_intent.digest(),
+        }))
+        .unwrap(),
+    );
+    drop(lost_owner);
     let events = control.events().await;
     let attempts = sends_for(&events, "bridge-lost");
     assert_eq!(accepted(&attempts), 1, "one accepted message");
@@ -4312,9 +4341,9 @@ async fn actual_gate_engine_external_bridge() {
     assert!(
         events[accepted_at + 1..].iter().any(|e| {
             (is_send(e) && e["request_key"] == "bridge-lost")
-                || e["path"]
-                    .as_str()
-                    .is_some_and(|p| p.ends_with("/sender-incarnation/outcome"))
+                || (e["method"] == "POST"
+                    && e["path"] == "/v1/agent/sender-incarnation/outcome"
+                    && e["body_sha256"] == lost_lookup_hash)
         }),
         "the dropped answer was recovered, not answered directly"
     );

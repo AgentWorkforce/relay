@@ -47,10 +47,8 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task:
             // Do not print callback panic payloads or provider values. Retain
             // the first failure for shutdown while allowing the next tick to
             // recover normal refresh service.
-            core.hub.activity(
-                Level::Warning,
-                "A periodic refresh pass failed; Agent Relay will retry on the next tick.",
-            );
+            core.hub
+                .activity(Level::Warning, "A periodic refresh pass failed.");
             if failed_pass.is_none() {
                 failed_pass = Some(error);
             }

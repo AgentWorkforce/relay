@@ -56,7 +56,7 @@ fn relaycast_with_queue_hook(
             } else {
                 let body = if method == "PATCH" {
                     r#"{"ok":true,"data":{"id":"a","name":"a","type":"agent","status":"online"}}"#
-                } else if path.contains("deliveries") {
+                } else if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
                     if let Some(hook) = &hook {
                         hook();
                     }
@@ -649,7 +649,7 @@ fn queue_that_starts_a_turn(events: Arc<Mutex<Option<std::path::PathBuf>>>) -> S
                 }
                 let body = if method == "PATCH" {
                     r#"{"ok":true,"data":{"id":"a","name":"a","type":"agent","status":"online"}}"#
-                } else if path.contains("deliveries") {
+                } else if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
                     r#"{"ok":true,"data":[]}"#
                 } else {
                     r#"{"ok":true,"data":null}"#
@@ -877,7 +877,7 @@ fn queue_that_fills_before_the_stop() -> String {
                 let body = if method == "PATCH" {
                     r#"{"ok":true,"data":{"id":"a","name":"a","type":"agent","status":"online"}}"#
                         .to_string()
-                } else if path.contains("deliveries") {
+                } else if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
                     let read = reads.fetch_add(1, Ordering::SeqCst);
                     if read == 0 {
                         r#"{"ok":true,"data":[]}"#.to_string()

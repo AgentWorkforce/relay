@@ -100,6 +100,21 @@ fn same_archived_removal_after_alias_cleanup(
     expected: &Registration,
 ) -> bool {
     same_archived_removal_owner_scope(current, expected)
+        // Only deletion-only resource progress belongs to this cleanup.
+        // Never forget resources acquired during the canonical DELETE.
+        && current.webhook.as_ref().is_none_or(|w| expected.webhook.as_ref() == Some(w))
+        && current.integration_channel_id.as_ref().is_none_or(|c| expected.integration_channel_id.as_ref() == Some(c))
+        && current.integration_channel_name.as_ref().is_none_or(|c| expected.integration_channel_name.as_ref() == Some(c))
+        && current.integrations.iter().flatten().all(|entry| expected.integrations.iter().flatten().any(|old| {
+            // Our checked cleanup may leave a pending/terminal record when
+            // an explicitly refused resource is reported as left behind.
+            // These lifecycle bits are not newly acquired remote resources.
+            let mut resources = entry.clone();
+            resources.ready = old.ready;
+            resources.removal_cleanup = old.removal_cleanup;
+            resources.terminal = old.terminal;
+            resources == *old
+        }))
         && current.alias.as_ref().is_none_or(|alias| {
             expected.alias.as_ref().is_some_and(|before| {
                 alias.name == before.name && alias.agent_id == before.agent_id
@@ -184,7 +199,7 @@ impl Core {
         // Acquire without waiting BEFORE delivery locks: no reverse-order
         // action wait is introduced. Explicit end/idle entry points already
         // hold this same action guard across their complete removal call.
-        let _spawn_action = if registration.spawn.is_some() && !mode.ends_owned_spawn() {
+        let mut _spawn_action = if registration.spawn.is_some() && !mode.ends_owned_spawn() {
             Some(self.try_lock_spawn_action(name).ok_or_else(|| {
                 RpcError::new(ErrorKind::Busy,
                     "This spawned agent is changing; cleanup was not started. Retry after its current action finishes.")
@@ -199,7 +214,46 @@ impl Core {
             name,
         )
         .await;
-        let mut registration = self.registration_named(name)?;
+        let locked_registration = registration;
+        // Another StoreHandle may have persisted a spawn while these locks
+        // waited. A cached read cannot make the post-wait action decision.
+        let mut registration = self
+            .store
+            .update_current(|store| store.registration_named(name).cloned())
+            .map_err(|_| {
+                RpcError::new(ErrorKind::StoreFailed,
+            "This computer could not read current removal ownership; cleanup was not started.")
+            })?
+            .ok_or_else(|| super::not_registered(name))?;
+        // These guards belong to the originally captured subject/target. Do
+        // not turn a fresh read into permission to clean up a replacement.
+        // A newly attached spawn is supported only through the nonwaiting
+        // action reacquisition below; an existing invocation remains exact.
+        if registration.name != locked_registration.name
+            || registration.agent_id != locked_registration.agent_id
+            || registration.target != locked_registration.target
+            || registration.base_url != locked_registration.base_url
+            || registration.control_url != locked_registration.control_url
+            || registration.gate.is_some() != locked_registration.gate.is_some()
+            || locked_registration.spawn.as_ref().is_some_and(|spawn| {
+                registration
+                    .spawn
+                    .as_ref()
+                    .map(|current| (&current.invocation_id, current.gate_launch))
+                    != Some((&spawn.invocation_id, spawn.gate_launch))
+            })
+        {
+            return Err(RpcError::new(ErrorKind::Busy,
+                "This agent's removal ownership changed while cleanup waited; its current registration was kept. Retry using the current agent."));
+        }
+        // Restore-origin may attach a spawn while these delivery locks wait.
+        // Recheck the actual row before stop/forget; this nonwaiting attempt
+        // does not introduce an action-lock wait after delivery locks.
+        if registration.spawn.is_some() && !mode.ends_owned_spawn() && _spawn_action.is_none() {
+            _spawn_action = Some(self.try_lock_spawn_action(name).ok_or_else(|| {
+                RpcError::new(ErrorKind::Busy, "This agent became spawned while cleanup waited; its current action was kept. Retry after it finishes.")
+            })?);
+        }
         // A delivery in flight through any alias finishes first, too.
         let mut _delivering_aliases = Vec::new();
         for alias in registration.names().into_iter().skip(1) {
@@ -486,6 +540,32 @@ impl Core {
             "The current removal identity could not be loaded safely; no next DELETE was attempted."))?
     }
 
+    /// Fresh canonical Gate token, or no canonical DELETE when its owner is
+    /// genuinely absent. A related current owner is never absence authority.
+    pub(super) fn removal_gate_token(
+        &self,
+        expected: &Registration,
+        archived: bool,
+    ) -> Result<Option<Secret>, RpcError> {
+        let ended = self.spawned_seen_ended();
+        let now = chrono::Utc::now();
+        self.store.update_current(|store| {
+            if let Some(current)=store.registration_named(&expected.name) {
+                if same_archived_removal_identity(current,expected)
+                    && (!archived || (!store.has_pending_refusal_for(current)
+                        && super::roster_publication::current_removal_due(store,current,&ended,now))) {
+                    return Ok(store.tokens.get(&expected.name).cloned());
+                }
+            } else if !store.registrations.iter().any(|r|
+                r.answers_to(&expected.name) || r.agent_id==expected.agent_id || r.target==expected.target) {
+                return Ok(None);
+            }
+            Err(RpcError::new(ErrorKind::Busy,
+                "The current Gate removal owner or eligibility changed; no next DELETE or renewal was attempted."))
+        }).map_err(|_|RpcError::new(ErrorKind::StoreFailed,
+            "The current Gate removal state could not be loaded safely; no next DELETE or renewal was attempted."))?
+    }
+
     pub(super) fn removal_preflight(
         &self,
         expected: &Registration,
@@ -646,7 +726,24 @@ impl Core {
             // The helper's pending snapshot was captured before effects and
             // may include only this call's already-proved credential progress.
             // Do not compare to the stale pre-rotation Control/key pair.
-            self.removal_preflight(pending, mode == RemovalMode::Archived)
+            let unchanged =
+                self.removal_current(pending, mode == RemovalMode::Archived, |store| {
+                    store
+                        .registration_named(&pending.name)
+                        .is_some_and(|current| {
+                            current.integrations == pending.integrations
+                                && current.integration_channel_id == pending.integration_channel_id
+                                && current.integration_channel_name
+                                    == pending.integration_channel_name
+                                && current.webhook == pending.webhook
+                        })
+                })?;
+            if unchanged {
+                Ok(())
+            } else {
+                Err(RpcError::new(ErrorKind::Busy,
+                    "The captured integration entry or resource routing changed before DELETE; current resources were kept."))
+            }
         };
         for (provider, resource) in entries {
             loop {
@@ -1014,6 +1111,43 @@ mod cr19_removal_identity_tests {
             &rotated, &expected
         ));
     }
+    #[test]
+    fn n10_final_resource_fence_allows_own_cleanup_bits_but_not_new_resource_references() {
+        let mut expected:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+        let mut entry = crate::relay::store::Integration::new("github", "owner/repo", "rw_fixture");
+        entry.ready = Some(true);
+        entry.subscription_id = Some("captured-sub".into());
+        expected.integrations = Some(vec![entry]);
+        let mut current = expected.clone();
+        let entry = &mut current.integrations.as_mut().unwrap()[0];
+        entry.ready = Some(false);
+        entry.removal_cleanup = Some(true);
+        entry.terminal = Some(true);
+        assert!(
+            same_archived_removal_after_alias_cleanup(&current, &expected),
+            "own possible-effect metadata does not masquerade as a new resource"
+        );
+        for field in ["id", "subscription", "url", "workspace", "filter"] {
+            let mut changed = current.clone();
+            let e = &mut changed.integrations.as_mut().unwrap()[0];
+            match field {
+                "id" => e.id = "new-entry".into(),
+                "subscription" => e.subscription_id = Some("new-sub".into()),
+                "url" => e.writeback_url = Some("https://changed.test".into()),
+                "workspace" => e.workspace_id = "rw_other".into(),
+                _ => e.event_types = Some(vec!["new-event".into()]),
+            };
+            assert!(
+                !same_archived_removal_after_alias_cleanup(&changed, &expected),
+                "{field}"
+            );
+        }
+        current.integrations = None;
+        assert!(
+            same_archived_removal_after_alias_cleanup(&current, &expected),
+            "own actual removal remains allowed"
+        );
+    }
 }
 
 // Pinned SDKa7433eb retries DELETE internally without a before-attempt hook.
@@ -1025,28 +1159,30 @@ mod cr19_removal_identity_tests {
 pub(super) mod integration_wait_probe {
     use std::{
         path::{Path, PathBuf},
-        sync::Mutex,
+        sync::{Arc, Mutex},
     };
-    static NEXT: Mutex<Vec<(PathBuf, tokio::sync::oneshot::Sender<()>)>> = Mutex::new(Vec::new());
-    pub(in crate::relay::agents) struct Guard(PathBuf);
+    static NEXT: Mutex<Vec<(PathBuf, Arc<()>, tokio::sync::oneshot::Sender<()>)>> =
+        Mutex::new(Vec::new());
+    pub(in crate::relay::agents) struct Guard(PathBuf, Arc<()>);
     pub(in crate::relay::agents) fn arm(
         path: &Path,
     ) -> (Guard, tokio::sync::oneshot::Receiver<()>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut next = NEXT.lock().unwrap();
-        if next.iter().any(|(p, _)| p == path) {
+        if next.iter().any(|(p, _, _)| p == path) {
             drop(next);
             panic!("duplicate exact integration wait probe");
         }
-        next.push((path.into(), tx));
-        (Guard(path.into()), rx)
+        let identity = Arc::new(());
+        next.push((path.into(), identity.clone(), tx));
+        (Guard(path.into(), identity), rx)
     }
     pub(super) fn run(path: &Path) {
         let tx = {
             let mut next = NEXT.lock().unwrap();
             next.iter()
-                .position(|(p, _)| p == path)
-                .map(|i| next.remove(i).1)
+                .position(|(p, _, _)| p == path)
+                .map(|i| next.remove(i).2)
         };
         if let Some(tx) = tx {
             let _ = tx.send(());
@@ -1054,7 +1190,29 @@ pub(super) mod integration_wait_probe {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            NEXT.lock().unwrap().retain(|(p, _)| p != &self.0);
+            NEXT.lock()
+                .unwrap()
+                .retain(|(p, id, _)| p != &self.0 || !Arc::ptr_eq(id, &self.1));
         }
+    }
+
+    #[test]
+    fn n10_consumed_integration_wait_guard_keeps_a_new_registration() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("store");
+        let (old, mut first) = arm(&path);
+        run(&path);
+        assert!(matches!(first.try_recv(), Ok(())));
+        let (new, mut second) = arm(&path);
+        drop(old);
+        run(&path);
+        assert!(matches!(second.try_recv(), Ok(())));
+        drop(new);
+        let (unused, mut closed) = arm(&path);
+        drop(unused);
+        assert!(matches!(
+            closed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 }

@@ -25,7 +25,7 @@ impl Closed {
         if std::mem::replace(&mut self.fired, true) {
             return;
         }
-        let mut first_panic = None;
+        let mut failed = false;
         for extension in &self.core.plugins.extensions {
             // Every extension gets its once-only close signal even when an
             // earlier extension fails. A later owner may need it to settle
@@ -34,18 +34,19 @@ impl Closed {
                 extension.connection_closed(&self.context);
             }));
             if let Err(payload) = outcome {
-                if first_panic.is_none() {
-                    first_panic = Some(payload);
-                }
+                // An arbitrary panic payload can itself panic on Drop. Its
+                // destructor must not prevent another extension from settling.
+                // Exceptional payloads are intentionally leaked; carry only a
+                // safe marker through the connection's normal cleanup instead.
+                std::mem::forget(payload);
+                failed = true;
             }
         }
         // The normal connection path catches this and joins handler + I/O
         // before reporting failure. During fallback Drop an existing panic
         // already marks failure; never abort the process with a double panic.
-        if !std::thread::panicking() {
-            if let Some(payload) = first_panic {
-                std::panic::resume_unwind(payload);
-            }
+        if failed && !std::thread::panicking() {
+            panic!("bridge close extension panicked");
         }
     }
 }

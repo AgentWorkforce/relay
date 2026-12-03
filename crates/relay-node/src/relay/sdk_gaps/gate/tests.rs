@@ -506,7 +506,25 @@ async fn renewal_budget_counts_failed_transport_attempts_but_not_local_rejection
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
-    drop(listener);
+    let rejecting = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "valid register never connected"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("fixture accept failed: {e}"),
+            }
+        }
+    });
     let mut connection_attempted = false;
     assert!(gate_register_counted(
         &bad_header_origin,
@@ -517,9 +535,10 @@ async fn renewal_budget_counts_failed_transport_attempts_but_not_local_rejection
     )
     .await
     .is_err());
+    rejecting.join().unwrap();
     assert!(
         connection_attempted,
-        "a failed connection is still a transport attempt"
+        "an accepted-then-closed connection is still a transport attempt"
     );
     let (url, server) = gate(
         "503 Service Unavailable",
