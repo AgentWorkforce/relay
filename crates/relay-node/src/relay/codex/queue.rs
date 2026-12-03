@@ -178,38 +178,249 @@ fn owned_items(
     )
 }
 
-/// Deletes the relay-created items `sql` selects whose reference `keep`
-/// accepts.
-fn remove(path: &Path, sql: &str, params: impl rusqlite::Params, keep: impl Fn(&str) -> bool) {
-    let Ok(connection) = Connection::open_with_flags(
+/// One absolute budget for selection, capture and DELETE/retry. The SQLite
+/// VM checks this clock during execution; no idle one-shot interrupt can be
+/// lost before a later statement starts. The caller retains all local work.
+fn cleanup_budget(connection: &Connection, deadline: std::time::Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    !remaining.is_zero()
+        && connection
+            .busy_timeout(remaining.min(Duration::from_secs(2)))
+            .is_ok()
+}
+/// Deletes only unchanged full rows whose captured attribution `keep` accepts.
+/// Expiry gets one attempt; one-shot cleanup may retry BUSY once within4s.
+fn remove(
+    path: &Path,
+    sql: &str,
+    params: impl rusqlite::Params,
+    keep: impl Fn(&str) -> bool,
+    retry_busy: bool,
+) {
+    const MAX_ROWS: usize = 4096;
+    const MAX_CAPTURE: usize = 8 * 1024 * 1024;
+    const MAX_FIELD: usize = 1_000_000;
+    let deadline = std::time::Instant::now() + Duration::from_secs(if retry_busy { 4 } else { 2 });
+    let Ok(mut connection) = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
         return;
     };
-    if connection.busy_timeout(Duration::from_secs(2)).is_err() {
+    if !cleanup_budget(&connection, deadline) {
         return;
     }
-    // A failed cleanup leaves an item a later pass removes; the rollout,
-    // not the queue, decides delivery.
-    let Some(items) = owned_items(&connection, sql, params) else {
+    if connection
+        .progress_handler(
+            1000,
+            Some(move || {
+                let expired = std::time::Instant::now() >= deadline;
+                #[cfg(test)]
+                if expired {
+                    cleanup_busy_probe::vm_deadline_hit();
+                }
+                expired
+            }),
+        )
+        .is_err()
+    {
+        return;
+    }
+    if !cleanup_budget(&connection, deadline) {
+        return;
+    }
+    let Ok(mut statement) = connection.prepare(sql) else {
         return;
     };
-    for (id, owned) in items {
-        if keep(&owned) {
-            if let Err(rusqlite::Error::SqliteFailure(error, _)) =
-                connection.execute("delete from queued_items where id = ?1", [id])
-            {
-                // A competing writer can let SELECT succeed but block every
-                // DELETE. Spend at most one busy wait per pass; later passes
-                // retry remaining owned rows without delaying shutdown per row.
+    if !cleanup_budget(&connection, deadline) {
+        return;
+    }
+    let Ok(mut rows) = statement.query(params) else {
+        return;
+    };
+    let mut captured = Vec::<Vec<rusqlite::types::Value>>::new();
+    let mut captured_bytes = 0usize;
+    loop {
+        if !cleanup_budget(&connection, deadline) {
+            return;
+        }
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(_) => return,
+        };
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        let mut bytes = 0usize;
+        for index in 0..4 {
+            let Ok(value) = row.get_ref(index) else {
+                return;
+            };
+            let count = match value {
+                rusqlite::types::ValueRef::Text(v) | rusqlite::types::ValueRef::Blob(v) => v.len(),
+                _ => 8,
+            };
+            if count > MAX_FIELD {
+                return;
+            }
+            bytes = bytes.saturating_add(count);
+        }
+        let Ok(rusqlite::types::ValueRef::Text(id)) = row.get_ref(0) else {
+            return;
+        };
+        if std::str::from_utf8(id).is_err() {
+            return;
+        }
+        let Ok(rusqlite::types::ValueRef::Text(payload)) = row.get_ref(2) else {
+            return;
+        };
+        let Ok(payload) = std::str::from_utf8(payload) else {
+            return;
+        };
+        let selected = owned_ref(payload).is_some_and(|owned| keep(&owned));
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        if selected {
+            if captured.len() >= MAX_ROWS || captured_bytes.saturating_add(bytes) > MAX_CAPTURE {
+                #[cfg(test)]
+                cleanup_busy_probe::capture_limit();
+                return;
+            }
+            let Ok(values) = (0..4)
+                .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return;
+            };
+            captured_bytes += bytes;
+            captured.push(values);
+        }
+    }
+    drop(rows);
+    drop(statement);
+    if captured.is_empty() || !cleanup_budget(&connection, deadline) {
+        return;
+    }
+    // No persistent schema or queue mutation while constructing the selection.
+    // Untyped columns preserve NULL/storage classes for exact IS comparison.
+    if connection
+        .execute_batch("CREATE TEMP TABLE relay_cleanup_selection (id, thread, payload, created)")
+        .is_err()
+    {
+        return;
+    }
+    if !cleanup_budget(&connection, deadline) {
+        return;
+    }
+    let Ok(mut insert) =
+        connection.prepare("INSERT INTO temp.relay_cleanup_selection VALUES (?1,?2,?3,?4)")
+    else {
+        return;
+    };
+    for values in &captured {
+        if !cleanup_budget(&connection, deadline)
+            || insert
+                .execute(rusqlite::params_from_iter(values.iter()))
+                .is_err()
+        {
+            return;
+        }
+    }
+    drop(insert);
+    let delete="DELETE FROM queued_items AS q WHERE q.id IN (SELECT id FROM temp.relay_cleanup_selection) AND EXISTS (
+        SELECT 1 FROM temp.relay_cleanup_selection AS s WHERE
+        typeof(q.id)=typeof(s.id) AND q.id COLLATE BINARY IS s.id COLLATE BINARY AND
+        typeof(q.thread_id)=typeof(s.thread) AND q.thread_id COLLATE BINARY IS s.thread COLLATE BINARY AND
+        typeof(q.payload_json)=typeof(s.payload) AND q.payload_json COLLATE BINARY IS s.payload COLLATE BINARY AND
+        typeof(q.created_at_ms)=typeof(s.created) AND q.created_at_ms COLLATE BINARY IS s.created COLLATE BINARY)";
+    for attempt in 0..if retry_busy { 2 } else { 1 } {
+        if !cleanup_budget(&connection, deadline) {
+            return;
+        }
+        #[cfg(test)]
+        cleanup_busy_probe::before_delete(deadline);
+        match connection.execute(delete, []) {
+            Ok(_) => return,
+            Err(rusqlite::Error::SqliteFailure(error, _))
                 if matches!(
                     error.code,
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) {
-                    break;
+                ) =>
+            {
+                #[cfg(test)]
+                cleanup_busy_probe::hit();
+                if !retry_busy || attempt != 0 {
+                    return;
                 }
             }
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_busy_probe {
+    use std::cell::RefCell;
+    thread_local! {
+        static CALLBACK:RefCell<Option<Box<dyn FnOnce()>>>=RefCell::new(None);
+        static LIMIT_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+        static VM_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+        static BUSY_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+        static BEFORE_DELETE:RefCell<Option<Box<dyn FnOnce(std::time::Instant)>>>=RefCell::new(None);
+    }
+    pub(super) fn vm_deadline_hit() {
+        VM_HITS.with(|hits| hits.set(hits.get() + 1));
+    }
+    pub(super) fn vm_hits() -> usize {
+        VM_HITS.with(std::cell::Cell::get)
+    }
+    pub(super) fn arm_before_delete(callback: impl FnOnce(std::time::Instant) + 'static) -> Guard {
+        BEFORE_DELETE.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(callback));
+        });
+        Guard
+    }
+    pub(super) fn before_delete(deadline: std::time::Instant) {
+        let callback = BEFORE_DELETE.with(|slot| slot.borrow_mut().take());
+        if let Some(callback) = callback {
+            callback(deadline);
+        }
+    }
+    pub(super) fn capture_limit() {
+        LIMIT_HITS.with(|hits| hits.set(hits.get() + 1));
+    }
+    pub(super) fn limit_hits() -> usize {
+        LIMIT_HITS.with(std::cell::Cell::get)
+    }
+    pub(super) struct Guard;
+    pub(super) fn arm(callback: impl FnOnce() + 'static) -> Guard {
+        CALLBACK.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(callback));
+        });
+        Guard
+    }
+    pub(super) fn busy_hits() -> usize {
+        BUSY_HITS.with(std::cell::Cell::get)
+    }
+    pub(super) fn hit() {
+        BUSY_HITS.with(|hits| hits.set(hits.get() + 1));
+        let callback = CALLBACK.with(|slot| slot.borrow_mut().take());
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CALLBACK.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            BEFORE_DELETE.with(|slot| {
+                slot.borrow_mut().take();
+            });
         }
     }
 }
@@ -222,9 +433,10 @@ pub fn remove_owned(config: &CodexConfig, thread: &str, message_ref: &str) {
     }
     remove(
         &queue_path(config),
-        "select id, payload_json from queued_items where thread_id = ?1 collate nocase and instr(payload_json, ?2) > 0",
+        "select id, thread_id, payload_json, created_at_ms from queued_items where thread_id = ?1 collate nocase and instr(payload_json, ?2) > 0",
         (thread, format!("ref {message_ref}]")),
         |owned| owned == message_ref,
+        true,
     );
 }
 
@@ -241,9 +453,10 @@ pub fn cleanup_expired_owned(config: &CodexConfig, now_ms: i64) {
 fn cleanup_expired_at(path: &Path, now_ms: i64) {
     remove(
         path,
-        "select id, payload_json from queued_items where created_at_ms < ?1 and (instr(payload_json, '[via Agent Relay ') > 0 or instr(payload_json, '[Relay Connect ') > 0)",
+        "select id, thread_id, payload_json, created_at_ms from queued_items where created_at_ms < ?1 and (instr(payload_json, '[via Agent Relay ') > 0 or instr(payload_json, '[Relay Connect ') > 0)",
         [now_ms - OWNED_LIFETIME_MS],
         |_| true,
+        false,
     );
 }
 
@@ -504,7 +717,7 @@ fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
     let writer = Connection::open(&path).unwrap();
     writer
         .execute_batch(
-            "create table queued_items(id text, payload_json text, created_at_ms integer)",
+            "create table queued_items(id text, thread_id text, payload_json text, created_at_ms integer)",
         )
         .unwrap();
     let now = OWNED_LIFETIME_MS + 10;
@@ -517,18 +730,18 @@ fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
         );
         writer
             .execute(
-                "insert into queued_items values(?1,?2,0)",
+                "insert into queued_items values(?1,'01a0bcd4-0b35-7d42-8d7d-6375f7732587',?2,0)",
                 (index.to_string(), payload),
             )
             .unwrap();
     }
     writer
         .execute(
-            "insert into queued_items values('person','personal input',0)",
+            "insert into queued_items values('person','01a0bcd4-0b35-7d42-8d7d-6375f7732587','personal input',0)",
             [],
         )
         .unwrap();
-    writer.execute("insert into queued_items values('fresh','[via Agent Relay — from @alice · ref abcdef123456]\n\nfresh',?1)", [now]).unwrap();
+    writer.execute("insert into queued_items values('fresh','01a0bcd4-0b35-7d42-8d7d-6375f7732587','[via Agent Relay — from @alice · ref abcdef123456]\n\nfresh',?1)", [now]).unwrap();
     // RESERVED permits the reader but prevents another connection's writes.
     writer.execute_batch("begin immediate").unwrap();
     let (done, observed) = std::sync::mpsc::channel();
@@ -536,8 +749,9 @@ fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
     let retained = home.clone();
     let worker = std::thread::spawn(move || {
         let _home = retained;
+        let before_busy = cleanup_busy_probe::busy_hits();
         cleanup_expired_at(&cleanup_path, now);
-        let _ = done.send(());
+        let _ = done.send(cleanup_busy_probe::busy_hits() - before_busy);
     });
     struct Owner {
         writer: Option<Connection>,
@@ -558,7 +772,8 @@ fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
         writer: Some(writer),
         worker: Some(worker),
     };
-    let completed_while_held = observed.recv_timeout(Duration::from_secs(4)).is_ok();
+    let busy_observation = observed.recv_timeout(Duration::from_secs(4));
+    let completed_while_held = matches!(busy_observation, Ok(1));
     let retained_while_held: i64 = owner
         .writer
         .as_ref()
@@ -573,7 +788,7 @@ fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
     assert!(rolled_back.is_ok() && joined.is_ok());
     assert!(
         completed_while_held,
-        "one lock must not multiply the two-second busy budget by30 rows"
+        "one actual SQLite BUSY, not a schema/read/deadline early-return, must complete within the single expiry budget: {busy_observation:?}"
     );
     assert_eq!(
         retained_while_held, 32,
@@ -594,4 +809,284 @@ fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
         ["fresh", "person"],
         "later healthy pass removes only expired relay-owned rows"
     );
+}
+
+#[cfg(test)]
+mod one_shot_cleanup_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    const THREAD: &str = "01a0bcd4-0b35-7d42-8d7d-6375f7732587";
+    const REF: &str = "abcdef123456";
+    struct Controller {
+        release: Option<mpsc::Sender<()>>,
+        join: Option<std::thread::JoinHandle<bool>>,
+    }
+    impl Controller {
+        fn finish(&mut self) -> std::thread::Result<bool> {
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+            self.join.take().unwrap().join()
+        }
+    }
+    impl Drop for Controller {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+    fn setup(path: &Path) -> Connection {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("create table queued_items (id text,thread_id text,payload_json text,created_at_ms integer)").unwrap();
+        db
+    }
+    #[test]
+    fn one_shot_queue_cleanup_retries_once_and_keeps_rewritten_rows() {
+        for change in ["none", "payload", "thread", "created", "nullable"] {
+            let home = Arc::new(tempfile::tempdir().unwrap());
+            let config = crate::relay::codex::threads::tests::config(home.path());
+            let path = queue_path(&config);
+            let db = setup(&path);
+            for i in 0..64 {
+                let text = format!("[via Agent Relay — from @alice · ref {REF}]\n\ncopy {i}");
+                let payload = if i % 2 == 0 {
+                    serde_json::json!({"text":text}).to_string()
+                } else {
+                    text
+                };
+                assert_eq!(owned_ref(&payload).as_deref(), Some(REF));
+                db.execute(
+                    "insert into queued_items values (?1,?2,?3,?4)",
+                    rusqlite::params![
+                        format!("copy-{i}"),
+                        THREAD,
+                        payload,
+                        if change == "nullable" {
+                            None
+                        } else {
+                            Some(1_i64)
+                        }
+                    ],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "insert into queued_items values ('foreign',?1,?2,1)",
+                (
+                    "11111111-2222-3333-4444-555555555555",
+                    format!("[via Agent Relay — ref {REF}]\n\nforeign"),
+                ),
+            )
+            .unwrap();
+            db.execute("insert into queued_items values ('other',?1,'[via Agent Relay — ref 000000000000]\n\nother',1)",[THREAD]).unwrap();
+            db.execute(
+                "insert into queued_items values ('person',?1,?2,1)",
+                (THREAD, format!("my note about ref {REF}]")),
+            )
+            .unwrap();
+            drop(db);
+            let writer = Connection::open(&path).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let (release_tx, release_rx) = mpsc::channel();
+            let signal = release_tx.clone();
+            let (ack_tx, ack_rx) = mpsc::channel();
+            let retained = home.clone();
+            let mut controller = Controller {
+                release: Some(release_tx),
+                join: Some(std::thread::spawn(move || {
+                    let _retained = retained;
+                    let released = release_rx.recv_timeout(Duration::from_secs(6)).is_ok();
+                    let edited = if change == "payload" {
+                        writer.execute("update queued_items set payload_json='person replacement' where id='copy-0'",[]).is_ok()
+                    } else if change == "thread" {
+                        writer.execute("update queued_items set thread_id='another-thread' where id='copy-0'",[]).is_ok()
+                    } else if change == "created" {
+                        writer
+                            .execute(
+                                "update queued_items set created_at_ms=NULL where id='copy-0'",
+                                [],
+                            )
+                            .is_ok()
+                    } else {
+                        true
+                    };
+                    let committed = writer.execute_batch("COMMIT").is_ok();
+                    let _ = ack_tx.send(committed);
+                    released && edited && committed
+                })),
+            };
+            let hit = Arc::new(AtomicBool::new(false));
+            let seen = hit.clone();
+            let acknowledged = Arc::new(AtomicBool::new(false));
+            let ack = acknowledged.clone();
+            let hook = cleanup_busy_probe::arm(move || {
+                seen.store(true, Ordering::SeqCst);
+                let _ = signal.send(());
+                ack.store(
+                    matches!(ack_rx.recv_timeout(Duration::from_secs(2)), Ok(true)),
+                    Ordering::SeqCst,
+                );
+            });
+            let start = std::time::Instant::now();
+            remove_owned(&config, THREAD, REF);
+            let elapsed = start.elapsed();
+            drop(hook);
+            let joined = controller.finish();
+            let check = Connection::open(&path).unwrap();
+            let remaining: i64 = check
+                .query_row(
+                    "select count(*) from queued_items where id like 'copy-%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let untouched: i64 = check
+                .query_row(
+                    "select count(*) from queued_items where id in ('foreign','other','person')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                matches!(joined, Ok(true))
+                    && hit.load(Ordering::SeqCst)
+                    && acknowledged.load(Ordering::SeqCst),
+                "real first SQL BUSY precedes explicit writer release"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "one4s budget independent of64copies: {elapsed:?}"
+            );
+            assert_eq!(
+                remaining,
+                if matches!(change, "none" | "nullable") {
+                    0
+                } else {
+                    1
+                },
+                "full captured identity is never adopted across retry: {change}"
+            );
+            assert_eq!(untouched, 3);
+            // Healthy later cleanup owns fresh selection, not cached authority.
+            remove_owned(&config, THREAD, REF);
+            let still: i64 = check
+                .query_row(
+                    "select count(*) from queued_items where id like 'copy-%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                still,
+                if matches!(change, "payload" | "thread") {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+    }
+    #[test]
+    fn oversized_capture_is_refused_without_any_queue_deletion() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::codex::threads::tests::config(home.path());
+        let mut db = setup(&queue_path(&config));
+        let tx = db.transaction().unwrap();
+        for i in 0..4097 {
+            tx.execute(
+                "insert into queued_items values (?1,?2,?3,1)",
+                (
+                    i.to_string(),
+                    THREAD,
+                    format!("[via Agent Relay — ref {REF}]\n\nowned"),
+                ),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let hits = cleanup_busy_probe::limit_hits();
+        remove_owned(&config, THREAD, REF);
+        let count: i64 = db
+            .query_row("select count(*) from queued_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 4097);
+        assert_eq!(
+            cleanup_busy_probe::limit_hits(),
+            hits + 1,
+            "actual row-cap branch, not an unrelated read/deadline error"
+        );
+        db.execute("delete from queued_items", []).unwrap();
+        let payload = format!("[via Agent Relay — ref {REF}]\n\n{}", "x".repeat(990_000));
+        for i in 0..9 {
+            db.execute(
+                "insert into queued_items values (?1,?2,?3,1)",
+                (i.to_string(), THREAD, &payload),
+            )
+            .unwrap();
+        }
+        let hits = cleanup_busy_probe::limit_hits();
+        remove_owned(&config, THREAD, REF);
+        let count: i64 = db
+            .query_row("select count(*) from queued_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 9);
+        assert_eq!(
+            cleanup_busy_probe::limit_hits(),
+            hits + 1,
+            "actual aggregate captured-byte cap, every field below1m"
+        );
+    }
+    #[test]
+    fn expired_sql_vm_is_interrupted_even_when_deadline_passes_before_execute() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::codex::threads::tests::config(home.path());
+        let mut db = setup(&queue_path(&config));
+        let tx = db.transaction().unwrap();
+        for i in 0..4096 {
+            tx.execute(
+                "insert into queued_items values (?1,?2,?3,1)",
+                (
+                    i.to_string(),
+                    THREAD,
+                    format!("[via Agent Relay — ref {REF}]\n\nowned"),
+                ),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let seen = entered.clone();
+        let hook = cleanup_busy_probe::arm_before_delete(move |deadline| {
+            seen.store(true, Ordering::SeqCst);
+            std::thread::sleep(
+                deadline.saturating_duration_since(std::time::Instant::now())
+                    + Duration::from_millis(10),
+            );
+        });
+        let hits = cleanup_busy_probe::vm_hits();
+        remove_owned(&config, THREAD, REF);
+        drop(hook);
+        let count: i64 = db
+            .query_row("select count(*) from queued_items", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "actual final check→execute gap reached"
+        );
+        assert!(
+            cleanup_busy_probe::vm_hits() > hits,
+            "deadline tested in actual SQLite processing after the idle gap"
+        );
+        assert_eq!(
+            count, 4096,
+            "interrupted atomic DELETE does not partially commit"
+        );
+    }
 }

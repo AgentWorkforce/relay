@@ -52,7 +52,7 @@ pub async fn accept_loop(
             accepted = listener.accept() => accepted,
             // Ended connections are reaped as they end, not at shutdown.
             Some(result) = connections.join_next(), if !connections.is_empty() => {
-                healthy &= result.is_ok();
+                healthy &= connection_finished(result);
                 continue;
             },
             _ = stop.wait_for(|stop| *stop) => break,
@@ -82,9 +82,33 @@ pub async fn accept_loop(
     }
     drop(listener);
     while let Some(result) = connections.join_next().await {
-        healthy &= result.is_ok();
+        healthy &= connection_finished(result);
     }
     healthy
+}
+
+/// Dispose only panic payload types whose destructors are known not to run
+/// extension code. Dropping arbitrary payloads under catch_unwind is unsafe:
+/// their own nested destructor panics can abort before that catch returns.
+fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) -> bool {
+    if payload.is::<String>() || payload.is::<&'static str>() {
+        drop(payload);
+        true
+    } else {
+        std::mem::forget(payload);
+        false
+    }
+}
+fn connection_finished(result: Result<(), tokio::task::JoinError>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            if error.is_panic() {
+                discard_panic_payload(error.into_panic());
+            }
+            false
+        }
+    }
 }
 
 /// The pause after a failed `accept`.
@@ -338,20 +362,23 @@ async fn connection(
     drop(io_failure);
     drop(lines);
     let writer_result = finish_writer(writer, CLOSE_FLUSH).await;
-    // Preserve the original child JoinError/daemon failure after cleanup.
-    if let Err(payload) = outcome {
-        std::panic::resume_unwind(payload);
-    }
-    if let Err(payload) = closing {
-        std::panic::resume_unwind(payload);
+    // Consume EVERY failure payload before propagating a safe marker. A
+    // second arbitrary payload must not be dropped during another unwind.
+    let mut failure = false;
+    for payload in [outcome.err(), closing.err()].into_iter().flatten() {
+        discard_panic_payload(payload);
+        failure = true;
     }
     for result in [forwarder_result, writer_result] {
         if let Err(error) = result {
+            failure = true;
             if error.is_panic() {
-                std::panic::resume_unwind(error.into_panic());
+                discard_panic_payload(error.into_panic());
             }
-            panic!("bridge I/O task ended unexpectedly");
         }
+    }
+    if failure {
+        panic!("bridge connection failed after admitted work and I/O settled");
     }
 }
 
@@ -395,7 +422,13 @@ async fn answer_line(
         // The reply to `daemon.shutdown` itself still goes out.
         biased;
         sent = &mut sending => sent.is_ok(),
-        _ = async { drop(stop.wait_for(|stop| *stop).await); } => false,
+        _ = async { drop(stop.wait_for(|stop| *stop).await); } => {
+            let child_already_failed=*child_failed.borrow();
+            let writer_gone=writer_failed.load(Ordering::Acquire);
+            if child_already_failed && !writer_gone {
+                matches!(tokio::time::timeout(CLOSE_FLUSH,&mut sending).await,Ok(Ok(())))
+            } else {false}
+        },
         _ = wait_for_child_failure(child_failed) => {
             if writer_failed.load(Ordering::Acquire) { false }
             else {
@@ -475,10 +508,21 @@ async fn forward_events(
                 // and the new receiver resumes right after it.
                 let (resumed, snapshot) = core.hub().resync();
                 events = resumed;
-                if !topics.lock().unwrap().contains(&Topic::Status) {
-                    continue;
+                // The snapshot replaces Status history, not a terminal
+                // Shutdown event lost before this receiver's new tail.
+                let shutdown = if *greeted.borrow() {
+                    core.hub().shutdown_event()
+                } else {
+                    None
+                };
+                if let Some(shutdown) = shutdown {
+                    shutdown
+                } else {
+                    if !topics.lock().unwrap().contains(&Topic::Status) {
+                        continue;
+                    }
+                    snapshot
                 }
-                snapshot
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };

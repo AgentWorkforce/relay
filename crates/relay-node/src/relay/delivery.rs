@@ -1361,6 +1361,17 @@ impl Core {
         reply_to: Option<&str>,
         admit: impl FnOnce() -> bool,
     ) -> Result<bool, RpcError> {
+        self.claim_socket_reply_if_with_admission(agent, endpoint, reply_to, None, admit)
+    }
+
+    pub(crate) fn claim_socket_reply_if_with_admission(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, RpcError> {
         let Some((registration, _)) = self.agent_credential(agent) else {
             return Ok(admit());
         };
@@ -1369,9 +1380,23 @@ impl Core {
         if claim_save_failures::armed(&self.store.path()) {
             return Err(RpcError::new(
                 crate::relay::protocol::ErrorKind::StoreFailed,
-                "Could not save reply state, so nothing was sent. (injected)",
+                "Could not save reply state (injected). This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry.",
             ));
         }
+        // Retain every foreign actor guard through the fresh Store CAS/save.
+        // Acquisitions are nonblocking, matching protected prequeue arbitration.
+        let private = self.store.path().parent().map(std::path::Path::to_path_buf)
+            .ok_or_else(|| RpcError::new(crate::relay::protocol::ErrorKind::StoreFailed,
+                "Reply reservation storage is unavailable. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry."))?;
+        if admission
+            .is_some_and(|held| !held.owns_ordinary_namespace(&private, &registration.agent_id))
+        {
+            return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                "The ordinary sender admission does not own this identity and storage. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry."));
+        }
+        let states = crate::relay::op_sender::SenderStates::new(&private);
+        let outbox = crate::relay::op_sender::journal::Outbox::new(&private);
+        let mut retained_guards = Vec::new();
         // Read in the same change as the claim: during a rename the old
         // name still sends, but its answers are already the new agent's.
         self.store
@@ -1380,8 +1405,33 @@ impl Core {
                 if store.socket_reply_reserved(&owner, endpoint, reply_to) {
                     return Err(RpcError::new(
                         crate::relay::protocol::ErrorKind::Conflict,
-                        "An unfinished automatic attempt owns this answer; nothing was sent.",
+                        "An unfinished automatic attempt owns this answer. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry.",
                     ));
+                }
+                if let Some(parent) = store.socket_reply_target(&owner, endpoint, reply_to) {
+                    for reservation in store.pre_queue_intents.iter().flatten().filter(|intent| {
+                        intent.agent_id == owner && intent.message_id == parent
+                    }) {
+                        let needed = match reservation.journal_actor_id.as_deref() {
+                            None => true, // legacy/unknown never authorizes a competitor
+                            Some(actor) if admission.is_some_and(|held| held.owns_ordinary_namespace(&private, actor)) =>
+                                outbox.reservation_needed_ordinary(actor, &reservation.owner, &parent,
+                                    admission.expect("validated held admission")).unwrap_or(true),
+                            Some(actor) => match states.lock(actor) {
+                                Err(_) => true,
+                                Ok(guard) => {
+                                    let needed = outbox.reservation_needed(actor, &reservation.owner, &parent, &guard)
+                                        .unwrap_or(true);
+                                    retained_guards.push(guard);
+                                    needed
+                                }
+                            },
+                        };
+                        if needed {
+                            return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                                "An unfinished protected operation reserves this answer. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry."));
+                        }
+                    }
                 }
                 if !admit() {
                     return Ok(false);
@@ -1392,7 +1442,7 @@ impl Core {
             .map_err(|error| {
                 RpcError::new(
                     crate::relay::protocol::ErrorKind::StoreFailed,
-                    format!("Could not save reply state, so nothing was sent. {error}"),
+                    format!("Could not save reply state. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry. {error}"),
                 )
             })?
     }
@@ -2838,6 +2888,19 @@ impl Core {
                 .await;
         }
         let _ = self.store.update(|store| store.prune_replies());
+    }
+
+    // Tests inject only a previously captured scheduling hint. All actual
+    // current Store/registration/route/claim checks remain in check_reply.
+    #[cfg(test)]
+    pub(crate) async fn check_reply_with_captured_hint_for_test(
+        self: &Arc<Core>,
+        reply: &Reply,
+        had_attempt: bool,
+        integration_parent: bool,
+    ) {
+        self.check_reply(reply, had_attempt, integration_parent)
+            .await;
     }
 
     async fn check_reply(

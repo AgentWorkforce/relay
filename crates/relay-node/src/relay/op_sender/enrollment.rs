@@ -175,8 +175,10 @@ pub enum EnrollError {
     Unconfigured,
     /// Renew or retire with nothing enrolled, or enroll over a live one.
     NotApplicable,
-    /// Another operation is pending. It must finish (or be resolved by an
-    /// operator) first; it is never silently replaced.
+    /// Pending work prevents this attempt. A different operation must finish
+    /// first. A terminal enroll/renew (even of the same kind) requires explicit
+    /// operator abandonment before a fresh request; it is never silently reset.
+    /// Signed uncertain work and every retirement remain non-abandonable.
     OtherOperationPending(Operation),
     Transport(TransportError),
     /// The Engine's answer did not match this request: nothing was stored.
@@ -204,12 +206,24 @@ pub struct SenderStates {
     sync: SyncDir,
 }
 
+// A successful flock must be explicitly released at this owner's boundary.
+// Closing alone is insufficient when a concurrent fork/dup still references
+// the same open file description (see diagnostics::LogLock). Construct this
+// owner before any fallible post-lock initialization, including canonicalize.
+struct OwnedActorFile(std::fs::File);
+
+impl Drop for OwnedActorFile {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 /// Exclusive ownership of one actor's OP sender state, held from the first
 /// read through every network call to the final save. An OS file lock
 /// (`flock`): released when its owner exits, so a dead owner never needs a
 /// stale-lock takeover, and a live one is never stolen.
 pub struct ActorLock {
-    _file: std::fs::File,
+    _file: OwnedActorFile,
     actor: String,
     state_dir: PathBuf,
 }
@@ -230,7 +244,17 @@ impl ActorLock {
 /// Shared admission for ordinary sends. It cannot authorize enrollment,
 /// key changes or protected dispatch, which require `ActorLock`.
 pub struct SharedActorLock {
-    _file: std::fs::File,
+    _file: OwnedActorFile,
+    actor: String,
+    namespace: super::lock_namespace::Namespace,
+}
+
+impl SharedActorLock {
+    // Read-only proof of the namespace actually protected at acquisition.
+    // The captured file handles, not current path equality alone, bind it.
+    pub(crate) fn owns_namespace(&self, private: &Path, agent: &str) -> bool {
+        self.actor == agent && self.namespace.matches(private)
+    }
 }
 
 impl SenderStates {
@@ -248,6 +272,10 @@ impl SenderStates {
     /// Takes the actor's lock without waiting: `Busy` while another call owns it.
     pub fn lock(&self, agent: &str) -> Result<ActorLock, EnrollError> {
         let file = self.lock_mode(agent, true)?;
+        self.locked_actor(agent, file)
+    }
+
+    fn locked_actor(&self, agent: &str, file: OwnedActorFile) -> Result<ActorLock, EnrollError> {
         let state_dir = self
             .dir
             .canonicalize()
@@ -264,11 +292,24 @@ impl SenderStates {
     /// them, while ordinary sends still run side by side. `Busy` while an
     /// exclusive owner holds it.
     pub fn lock_shared(&self, agent: &str) -> Result<SharedActorLock, EnrollError> {
-        self.lock_mode(agent, false)
-            .map(|file| SharedActorLock { _file: file })
+        let file = self.lock_mode(agent, false)?;
+        let private = self.dir.parent().ok_or(EnrollError::State(
+            "OP sender lock namespace is unavailable",
+        ))?;
+        let relative = PathBuf::from("op-sender-state").join(format!("{}.lock", local_id(agent)?));
+        // Capture while the successful shared lock is already owned. Any
+        // failure drops OwnedActorFile and explicitly releases that lock.
+        // Verify the current path is still the actual file we locked.
+        let namespace = super::lock_namespace::Namespace::capture(private, relative, &file.0)
+            .map_err(|_| EnrollError::State("OP sender lock namespace changed"))?;
+        Ok(SharedActorLock {
+            _file: file,
+            actor: agent.to_string(),
+            namespace,
+        })
     }
 
-    fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<std::fs::File, EnrollError> {
+    fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<OwnedActorFile, EnrollError> {
         use fs2::FileExt;
         let path = self.dir.join(format!("{}.lock", local_id(agent)?));
         // A lock file needs no durability, only its directory: create it
@@ -307,7 +348,7 @@ impl SenderStates {
                 EnrollError::Busy
             })?;
         }
-        Ok(file)
+        Ok(OwnedActorFile(file))
     }
 
     fn path(&self, agent: &str) -> Result<PathBuf, EnrollError> {
@@ -484,8 +525,11 @@ impl SenderStates {
 /// Each step is saved before the network call it precedes, so a crash or a
 /// lost answer resumes the same request. On any error the pending operation
 /// stays as it was for a later retry; a definitive failure also marks it
-/// terminal. An operator may also abandon before the signed enrollment
-/// was saved, when no enrollment POST could have been dispatched.
+/// terminal. A terminal enroll/renew is not retried implicitly: an operator
+/// must explicitly abandon that exact record before a fresh operation starts.
+/// Signed nonterminal uncertainty resumes the same frozen request. An operator
+/// may also abandon before the signed enrollment was saved, when no enrollment
+/// POST could have been dispatched.
 pub fn run(
     states: &SenderStates,
     keys: &KeyStore,
@@ -510,9 +554,9 @@ pub fn run_locked(
     if !owner.owns(states, agent) {
         return Err(EnrollError::Unconfigured);
     }
-    // Settle prior visible writes before inspecting retry authority. The
-    // terminal bit is cleared only at the actual transport boundary below,
-    // after local validation, never merely because a retry was requested.
+    // Settle prior visible writes before inspecting retry authority. Terminal
+    // enroll/renew requires explicit abandonment before a fresh operation;
+    // checking local key continuity cannot erase safe-abandonment evidence.
     states.settle()?;
     let state = states.load(agent)?;
     // A local renewal-key refusal is not a new transport attempt. Preserve
@@ -578,37 +622,6 @@ fn validate_pending_renewal_key(
     Ok(())
 }
 
-/// A terminal retry loses safe-abandonment permission before transport.
-/// If that reset failed, no transport ran: restore the exact prior terminal
-/// snapshot while the same actor lock is held. A failed restoration remains
-/// fail-closed; it never grants abandonment after possible transport.
-fn begin_retry_transport(
-    states: &SenderStates,
-    agent: &str,
-    state: &mut SenderState,
-    pending: &mut Pending,
-    owner: &ActorLock,
-) -> Result<(), EnrollError> {
-    if !pending.terminal {
-        return Ok(());
-    }
-    let original = state.clone();
-    pending.terminal = false;
-    state.pending = Some(pending.clone());
-    if let Err(error) = states.save(agent, state, owner) {
-        *state = original;
-        *pending = state.pending.clone().expect("terminal pending snapshot");
-        // In particular, a failed final directory sync may have made the
-        // reset visible. Do not let a later successful settle adopt it as
-        // evidence of a retry that never left this function.
-        states
-            .save(agent, state, owner)
-            .map_err(|_| EnrollError::RecoveryUncertain)?;
-        return Err(error);
-    }
-    Ok(())
-}
-
 fn run_steps(
     states: &SenderStates,
     keys: &KeyStore,
@@ -661,6 +674,15 @@ fn run_steps(
         // Retirement already confirmed: finish local cleanup, nothing remote.
         return finish_retirement(states, keys, agent, state, owner);
     }
+    // A definitive enroll/renew refusal is explicitly abandonable. Do not
+    // erase that fact in a retry transition whose final sync and compensating
+    // restore can both fail before any HTTP. The operator must abandon this
+    // exact terminal record first; signed NONterminal uncertainty still resumes
+    // its frozen request below. Retirement is never abandonable and retains
+    // its exact retry/local-completion path.
+    if pending.terminal && matches!(operation, Operation::Enroll | Operation::Renew) {
+        return Err(EnrollError::OtherOperationPending(operation));
+    }
     // A saved signature does not authorize renewal with a different local key.
     // Confirm continuity before either challenge or enrollment transport.
     if operation == Operation::Renew {
@@ -674,7 +696,6 @@ fn run_steps(
         expected_current_id: pending.expected_current_id.clone(),
     };
     if pending.challenge.is_none() {
-        begin_retry_transport(states, agent, &mut state, &mut pending, owner)?;
         let challenge = transport
             .challenge(&request)
             .map_err(EnrollError::Transport)?;
@@ -714,7 +735,6 @@ fn run_steps(
         state.pending = Some(pending.clone());
         states.save(agent, &state, owner)?;
     }
-    begin_retry_transport(states, agent, &mut state, &mut pending, owner)?;
     let issued = transport
         .enroll(&EnrollRequest {
             request,
@@ -860,6 +880,122 @@ mod tests {
     }
 
     const AGENT: &str = "gate-local-1";
+
+    #[test]
+    fn releasing_one_shared_open_preserves_an_independent_shared_owner() {
+        let (_folder, states, _keys) = setup();
+        let first = states.lock_shared(AGENT).unwrap();
+        let first_alias = first._file.0.try_clone().unwrap();
+        let independent = states.lock_shared(AGENT).unwrap();
+        assert!(matches!(states.lock(AGENT), Err(EnrollError::Busy)));
+        drop(first);
+        assert!(first_alias.metadata().unwrap().is_file());
+        assert!(
+            matches!(states.lock(AGENT), Err(EnrollError::Busy)),
+            "unlocking one open description must not release an independent shared owner"
+        );
+        drop(first_alias);
+        assert!(
+            matches!(states.lock(AGENT), Err(EnrollError::Busy)),
+            "closing an old alias must not affect independent ownership"
+        );
+        drop(independent);
+        assert!(states.lock(AGENT).is_ok());
+    }
+
+    // try_clone retains exactly the open-file-description reference relevant
+    // to an inherited fork descriptor without introducing an unsafe fork in
+    // the parallel Rust test process. These are real nonblocking OS locks.
+    #[test]
+    fn a_released_shared_owner_does_not_block_protected_admission_through_a_retained_descriptor() {
+        let (folder, states, _keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("approved-original"))
+            .unwrap();
+        let shared = states.lock_shared(AGENT).unwrap();
+        let inherited_description = shared._file.0.try_clone().unwrap();
+        assert!(
+            matches!(states.lock(AGENT), Err(EnrollError::Busy)),
+            "live shared ownership still blocks exclusive admission"
+        );
+        drop(shared);
+        assert!(
+            inherited_description.metadata().unwrap().is_file(),
+            "the descriptor alias is still open"
+        );
+        let admission = super::super::hook::admit(folder.path(), AGENT, Some("released-shared"))
+            .expect("the actual protected shared-to-exclusive admission no longer belongs to the released owner");
+        assert_eq!(admission.mode, super::super::hook::Mode::Protected);
+        assert!(
+            matches!(states.lock_shared(AGENT), Err(EnrollError::Busy)),
+            "the new actual admission holds exclusive ownership"
+        );
+        drop(inherited_description);
+        assert!(
+            matches!(states.lock_shared(AGENT), Err(EnrollError::Busy)),
+            "closing the old alias cannot unlock a new independent admission"
+        );
+        drop(admission);
+        assert!(states.lock_shared(AGENT).is_ok());
+    }
+
+    #[test]
+    fn a_released_exclusive_owner_does_not_remain_locked_by_its_retained_descriptor() {
+        let (_folder, states, _keys) = setup();
+        let owner = states.lock(AGENT).unwrap();
+        let inherited_description = owner._file.0.try_clone().unwrap();
+        assert!(matches!(states.lock_shared(AGENT), Err(EnrollError::Busy)));
+        assert!(matches!(states.lock(AGENT), Err(EnrollError::Busy)));
+        drop(owner);
+        assert!(inherited_description.metadata().unwrap().is_file());
+        let next = states
+            .lock(AGENT)
+            .expect("released exclusive owner cannot outlive its guard through a descriptor alias");
+        assert!(matches!(states.lock_shared(AGENT), Err(EnrollError::Busy)));
+        drop(inherited_description);
+        assert!(
+            matches!(states.lock_shared(AGENT), Err(EnrollError::Busy)),
+            "old alias close must preserve the next owner's exclusion"
+        );
+        drop(next);
+        assert!(states.lock_shared(AGENT).is_ok());
+    }
+
+    #[test]
+    fn failed_post_lock_initialization_releases_the_actual_file_with_a_retained_descriptor() {
+        let (folder, states, _keys) = setup();
+        let locked = states.lock_mode(AGENT, true).unwrap();
+        let inherited_description = locked.0.try_clone().unwrap();
+        // Model the actual fallible canonicalize after successful flock: its
+        // original path disappears, while the same locked inode remains open.
+        let moved = folder.path().join("moved-actor-state");
+        std::fs::rename(&states.dir, &moved).unwrap();
+        let same_inode = SenderStates {
+            dir: moved,
+            sync: sync_dir,
+        };
+        assert!(matches!(same_inode.lock(AGENT), Err(EnrollError::Busy)));
+        assert!(matches!(
+            states.locked_actor(AGENT, locked),
+            Err(EnrollError::State(_))
+        ));
+        assert!(inherited_description.metadata().unwrap().is_file());
+        let next = same_inode
+            .lock(AGENT)
+            .expect("the canonicalize error dropped its owned flock before returning");
+        drop(inherited_description);
+        assert!(matches!(
+            same_inode.lock_shared(AGENT),
+            Err(EnrollError::Busy)
+        ));
+        drop(next);
+        // Shared admission captures the production op-sender-state namespace.
+        // Restore that directory name after testing the moved inode; the
+        // hand-built same_inode path is valid only for the raw actor lock.
+        std::fs::rename(&same_inode.dir, &states.dir).unwrap();
+        let shared = states.lock_shared(AGENT).unwrap();
+        assert!(shared.owns_namespace(folder.path(), AGENT));
+    }
 
     #[test]
     fn only_absent_sender_state_means_default_and_present_corruption_never_opts_out() {
@@ -1136,12 +1272,61 @@ mod tests {
             issued.id
         );
         *engine.lie.borrow_mut() = None;
+        // A definitive mismatch is terminal even when the next answer would
+        // be valid: only explicit abandonment authorizes a fresh renewal.
+        let terminal = states.load(AGENT).unwrap();
+        let failed_request_id = terminal
+            .pending
+            .as_ref()
+            .filter(|pending| pending.terminal && pending.signature.is_some())
+            .unwrap()
+            .enrollment_request_id
+            .clone();
+        let calls = (
+            engine.challenges.borrow().len(),
+            engine.enrolls.borrow().len(),
+        );
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Renew, &engine),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
+        assert_eq!(states.load(AGENT).unwrap(), terminal);
+        assert_eq!(keys.load(AGENT).unwrap().unwrap().public_key(), key);
+        assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
+        let abandoned = states.load(AGENT).unwrap();
+        assert_eq!(abandoned.pending, None);
+        assert_eq!(abandoned.incarnation, terminal.incarnation);
+        assert_eq!(
+            abandoned.approved_enrollment_ref,
+            terminal.approved_enrollment_ref
+        );
+        assert_eq!(keys.load(AGENT).unwrap().unwrap().public_key(), key);
+        assert_eq!(
+            (
+                engine.challenges.borrow().len(),
+                engine.enrolls.borrow().len()
+            ),
+            calls,
+            "blocked terminal retry and explicit abandon perform no transport"
+        );
         assert_eq!(
             run(&states, &keys, AGENT, Operation::Renew, &engine)
                 .unwrap()
                 .unwrap()
                 .id,
             issued.id
+        );
+        assert_eq!(keys.load(AGENT).unwrap().unwrap().public_key(), key);
+        assert_ne!(
+            engine
+                .enrolls
+                .borrow()
+                .last()
+                .unwrap()
+                .request
+                .enrollment_request_id,
+            failed_request_id,
+            "explicit abandonment starts a fresh request rather than resetting the terminal tuple"
         );
         assert_eq!(
             run(&states, &keys, AGENT, Operation::Retire, &engine),
@@ -1363,17 +1548,19 @@ mod tests {
         );
         // ... until an operator abandons it; the incarnation is untouched.
         let before = states.load(AGENT).unwrap().incarnation;
-        // A retry of the terminal renewal whose answer is lost may have
-        // succeeded: it is no longer abandonable.
-        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
-        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        // A terminal refusal cannot silently lose safe abandonment by retry.
+        let terminal = states.load(AGENT).unwrap();
+        let calls = engine.enrolls.borrow().len();
         assert_eq!(
-            states.abandon_pending(AGENT),
+            run(&states, &keys, AGENT, Operation::Renew, &engine),
             Err(EnrollError::OtherOperationPending(Operation::Renew))
         );
-        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Other));
-        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
-        let calls = engine.enrolls.borrow().len();
+        assert_eq!(states.load(AGENT).unwrap(), terminal);
+        assert_eq!(
+            engine.enrolls.borrow().len(),
+            calls,
+            "no implicit terminal transport"
+        );
         assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
         assert_eq!(engine.enrolls.borrow().len(), calls, "nothing sent");
         let state = states.load(AGENT).unwrap();
@@ -1781,31 +1968,57 @@ mod tests {
                     )
                     .unwrap();
                     drop(guard);
-                    let reached = std::rc::Rc::new(std::cell::Cell::new(false));
-                    let witness = reached.clone();
-                    let dir = folder.path().to_path_buf();
-                    *engine.during_enroll.borrow_mut() = Some(Box::new(move || {
-                        let visible = SenderStates::new(&dir).load(AGENT).unwrap();
-                        let p = visible.pending.as_ref().unwrap();
-                        assert!(!p.terminal, "actual retry transport requires durable loss of abandonment permission");
-                        assert!(p.signature.is_some());
-                        witness.set(true);
-                    }));
+                    assert_eq!(
+                        run(&states, &keys, AGENT, Operation::Renew, &engine),
+                        Err(EnrollError::OtherOperationPending(Operation::Renew))
+                    );
+                    assert_eq!(states.load(AGENT).unwrap(), terminal);
+                    assert_eq!(
+                        (
+                            engine.challenges.borrow().len(),
+                            engine.enrolls.borrow().len()
+                        ),
+                        before
+                    );
+                    assert_eq!(engine.enrolls.borrow().last().unwrap(), &frozen_request);
+                    assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
+                    *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+                    assert_eq!(
+                        run(&states, &keys, AGENT, Operation::Renew, &engine),
+                        Err(EnrollError::Transport(TransportError::Unavailable))
+                    );
+                    let uncertain = states.load(AGENT).unwrap();
+                    let next = uncertain.pending.as_ref().unwrap();
+                    assert!(!next.terminal && next.signature.is_some());
+                    assert_ne!(next.enrollment_request_id, pending.enrollment_request_id);
+                    let retry_request = engine.enrolls.borrow().last().unwrap().clone();
+                    assert_ne!(
+                        retry_request.request.enrollment_request_id,
+                        frozen_request.request.enrollment_request_id
+                    );
+                    assert_eq!(
+                        states.abandon_pending(AGENT),
+                        Err(EnrollError::OtherOperationPending(Operation::Renew)),
+                        "signed nonterminal may-have-sent operation cannot be abandoned"
+                    );
+                    let calls = (
+                        engine.challenges.borrow().len(),
+                        engine.enrolls.borrow().len(),
+                    );
                     let renewed = run(&states, &keys, AGENT, Operation::Renew, &engine)
                         .unwrap()
                         .unwrap();
-                    assert!(reached.get());
                     assert_eq!(renewed.id, issued.id);
                     assert_eq!(
                         engine.challenges.borrow().len(),
-                        before.0,
+                        calls.0,
                         "saved challenge reused"
                     );
-                    assert_eq!(engine.enrolls.borrow().len(), before.1 + 1);
+                    assert_eq!(engine.enrolls.borrow().len(), calls.1 + 1);
                     assert_eq!(
                         engine.enrolls.borrow().last().unwrap(),
-                        &frozen_request,
-                        "exact prior signed request, no replacement enrollment"
+                        &retry_request,
+                        "exact signed NONterminal recovery, never the abandoned terminal request"
                     );
                     assert!(states.load(AGENT).unwrap().pending.is_none());
                 }
@@ -1813,7 +2026,7 @@ mod tests {
         }
     }
     #[test]
-    fn terminal_retry_reset_sync_failure_restores_safe_abandonment_before_transport() {
+    fn terminal_retry_requires_explicit_abandon_without_reset_or_restore_writes() {
         thread_local! {
             static RESET_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
             static RESET_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1828,10 +2041,9 @@ mod tests {
                     .and_then(|s| s.pending.as_ref())
                     .is_some_and(|p| p.signature.is_some() && !p.terminal)
             {
-                RESET_FAULT.with(|f| f.set(false));
                 RESET_HITS.with(|n| n.set(n.get() + 1));
                 return Err(std::io::Error::other(
-                    "injected visible terminal reset directory sync",
+                    "terminal reset must never become visible",
                 ));
             }
             super::super::sync_dir(dir)
@@ -1842,7 +2054,10 @@ mod tests {
             assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
             let terminal = states.load(AGENT).unwrap();
             assert!(terminal.pending.as_ref().unwrap().terminal);
-            let frozen = engine.enrolls.borrow().last().unwrap().clone();
+            let state_path = states.path(AGENT).unwrap();
+            let exact_bytes = std::fs::read(&state_path).unwrap();
+            let key_path = folder.path().join(format!("op-sender-keys/{AGENT}.pkcs8"));
+            let key_bytes = std::fs::read(&key_path).unwrap();
             let before = (
                 engine.challenges.borrow().len(),
                 engine.enrolls.borrow().len(),
@@ -1852,27 +2067,27 @@ mod tests {
             RESET_FAULT.with(|f| f.set(true));
             let result = run(&broken, &keys, AGENT, Operation::Renew, &engine);
             RESET_FAULT.with(|f| f.set(false));
-            assert!(result.is_err());
+            assert_eq!(
+                result,
+                Err(EnrollError::OtherOperationPending(Operation::Renew))
+            );
             assert_eq!(
                 RESET_HITS.with(std::cell::Cell::get),
-                1,
-                "actual post-rename sync failure reached"
+                0,
+                "no reset write or compensating save is attempted"
             );
             assert_eq!(
                 (
                     engine.challenges.borrow().len(),
                     engine.enrolls.borrow().len()
                 ),
-                before,
-                "no retry transport"
+                before
             );
+            assert_eq!(std::fs::read(&state_path).unwrap(), exact_bytes);
+            assert_eq!(std::fs::read(&key_path).unwrap(), key_bytes);
             let reopened = SenderStates::new(folder.path());
             reopened.settle().unwrap();
-            assert_eq!(
-                reopened.load(AGENT).unwrap(),
-                terminal,
-                "exact terminal state restored durably"
-            );
+            assert_eq!(reopened.load(AGENT).unwrap(), terminal);
             if abandon {
                 assert_eq!(reopened.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
                 assert_eq!(
@@ -1880,19 +2095,76 @@ mod tests {
                     terminal.incarnation
                 );
             } else {
-                // Once the reset really settled and transport was attempted,
-                // an unavailable result is uncertain and cannot be abandoned.
-                *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
-                assert!(run(&reopened, &keys, AGENT, Operation::Renew, &engine).is_err());
-                assert_eq!(engine.enrolls.borrow().len(), before.1 + 1);
-                assert_eq!(engine.enrolls.borrow().last().unwrap(), &frozen);
-                assert!(!reopened.load(AGENT).unwrap().pending.unwrap().terminal);
                 assert_eq!(
-                    reopened.abandon_pending(AGENT),
+                    run(&reopened, &keys, AGENT, Operation::Renew, &engine),
                     Err(EnrollError::OtherOperationPending(Operation::Renew))
                 );
+                assert_eq!(std::fs::read(&state_path).unwrap(), exact_bytes);
+                assert_eq!(
+                    (
+                        engine.challenges.borrow().len(),
+                        engine.enrolls.borrow().len()
+                    ),
+                    before
+                );
+                assert!(reopened.load(AGENT).unwrap().pending.unwrap().terminal);
             }
         }
+    }
+
+    #[test]
+    fn terminal_enroll_requires_abandon_before_a_fresh_request_and_keeps_approval_and_key() {
+        let (folder, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("approved-original"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Invalid));
+        assert!(run(&states, &keys, AGENT, Operation::Enroll, &engine).is_err());
+        let terminal = states.load(AGENT).unwrap();
+        let pending = terminal.pending.as_ref().unwrap();
+        assert!(pending.terminal && pending.signature.is_some());
+        let state_bytes = std::fs::read(states.path(AGENT).unwrap()).unwrap();
+        let key_path = folder.path().join(format!("op-sender-keys/{AGENT}.pkcs8"));
+        let key_bytes = std::fs::read(&key_path).unwrap();
+        let before = (
+            engine.challenges.borrow().len(),
+            engine.enrolls.borrow().len(),
+        );
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::OtherOperationPending(Operation::Enroll))
+        );
+        assert_eq!(
+            (
+                engine.challenges.borrow().len(),
+                engine.enrolls.borrow().len()
+            ),
+            before
+        );
+        assert_eq!(
+            std::fs::read(states.path(AGENT).unwrap()).unwrap(),
+            state_bytes
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_bytes);
+        assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Enroll)));
+        assert_eq!(
+            states.load(AGENT).unwrap().approved_enrollment_ref,
+            terminal.approved_enrollment_ref
+        );
+        assert!(states.load(AGENT).unwrap().incarnation.is_none());
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        assert_ne!(
+            engine
+                .enrolls
+                .borrow()
+                .last()
+                .unwrap()
+                .request
+                .enrollment_request_id,
+            pending.enrollment_request_id
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_bytes);
     }
 }
 

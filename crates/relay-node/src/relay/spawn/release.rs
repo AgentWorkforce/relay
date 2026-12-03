@@ -77,7 +77,7 @@ impl Core {
             self.release_launch_gate(&registration.name, &spawn.invocation_id)
                 .await;
         }
-        self.forget_releasing(&registration.name);
+        self.forget_releasing(&registration);
         self.hub.update(|status| {
             status.push.remove(&registration.name);
         });

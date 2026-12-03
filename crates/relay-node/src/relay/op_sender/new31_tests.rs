@@ -922,7 +922,21 @@ async fn frozen_none_checks_new_automatic_reservations_without_claiming_new_answ
             let (registration, token) = s.credential_named("codex-api").unwrap();
             (registration.base_url, token)
         });
-        let admission = super::super::hook::admit(&private, &agent, Some(key)).unwrap();
+        let mut admission = super::super::hook::admit(&private, &agent, Some(key)).unwrap();
+        let answer = h
+            .core
+            .socket_reply_target(
+                "codex-api",
+                &crate::relay::links::Endpoint::Name("alice".into()),
+                None,
+                key,
+                admission.actor_lock().unwrap(),
+            )
+            .unwrap();
+        assert!(answer.target.is_none() && !answer.pre_queue);
+        // Use the real Core selection, as the socket does: absent AnswerPlan
+        // is not the explicit frozen Some(AnswerPlan { target: None, .. }).
+        admission.answer = Some(answer);
         let pending = super::super::hook::prepare(
             admission,
             &url,
@@ -959,7 +973,10 @@ async fn frozen_none_checks_new_automatic_reservations_without_claiming_new_answ
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0]["status"], "pending");
             assert!(
-                entries[0]["answer"]["target"].is_null(),
+                entries[0]
+                    .get("answer")
+                    .and_then(Value::as_object)
+                    .is_some_and(|plan| plan.get("target") == Some(&Value::Null)),
                 "actual journal froze no answer target"
             );
             other
@@ -1123,6 +1140,10 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     }
     let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let response_order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Serialize the observable release boundary with the response stamp;
+    // neither side may be descheduled between the event and its ordinal.
+    let release_stamp = Arc::new(Mutex::new(()));
+    let controller_release_stamp = release_stamp.clone();
     let controller_order = order.clone();
     let controller_response_order = response_order.clone();
     let controller_answered = answered.clone();
@@ -1162,9 +1183,11 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         } else {
             0
         };
-        drop(resume);
-        let released_probe_order =
-            controller_order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let released_probe_order = {
+            let _stamp = controller_release_stamp.lock().unwrap();
+            drop(resume);
+            controller_order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+        };
         let until = std::time::Instant::now() + Duration::from_secs(5);
         while !controller_answered.load(std::sync::atomic::Ordering::SeqCst)
             && std::time::Instant::now() < until
@@ -1203,6 +1226,7 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     // Only an actual socket response counts. A client watchdog timeout must
     // not masquerade as the observed response under the held-lock boundary.
     if answer.is_ok() {
+        let _stamp = release_stamp.lock().unwrap();
         response_order.store(
             order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
             std::sync::atomic::Ordering::SeqCst,
@@ -1965,5 +1989,684 @@ async fn n10_once_transport_preserves_retry_headers_for_untrusted_error_bodies()
             serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
             json!({"to":"alice","text":"bounded error evidence","mode":"wait"})
         );
+    }
+}
+
+#[tokio::test]
+async fn n19_ordinary_long_receipts_preserve_acceptance_and_bound_oversized_success() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n19_ordinary_long_receipts_preserve_acceptance_and_bound_oversized_success"
+    )) {
+        return;
+    }
+    let text = "\"\\".repeat(16_384); //32,768 caller bytes; JSON escapes double the wire text.
+    assert_eq!(text.len(), 32_768);
+    for reply in [false, true] {
+        for oversized in [false, true] {
+            let response_text = if oversized {
+                "x".repeat(1_000_001)
+            } else {
+                text.clone()
+            };
+            let message = json!({
+                "id":"500000000000009119", "agent_id":"fixture", "agent_name":"codex-api",
+                "text":response_text, "blocks":null, "created_at":"2026-12-03T00:00:00Z"
+            });
+            let receipt = if reply {
+                json!({"ok":true,"data":message})
+            } else {
+                json!({"ok":true,"data":{"message":message,
+                    "conversation_id":"900000000000009119","to":"alice"}})
+            }
+            .to_string();
+            assert!(receipt.len() > 65_536);
+            assert_eq!(receipt.len() > 1_000_000, oversized);
+            let mut input = json!({"to":"alice","text":text.clone()});
+            if reply {
+                input["reply_to"] = json!("500000000000009118");
+            }
+            assert!(
+                input.to_string().len() <= crate::relay::outbound::MAX_BODY_BYTES,
+                "the serialized socket request must fit before testing the response receipt bound"
+            );
+            let expected_path = if reply {
+                "/v1/messages/500000000000009118/replies"
+            } else {
+                "/v1/dm"
+            };
+            let (h, _private, seen, actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
+                (r.method == "POST" && r.path == expected_path).then(|| (200, receipt.clone()))
+            }))
+            .await;
+            if reply {
+                seed_unclaimed(&h, &actor, "500000000000009118");
+                h.core
+                    .store
+                    .update_current(|s| record_private_dm_route(s, &actor, "500000000000009118"))
+                    .unwrap();
+            }
+            let key = format!("n19-long-{reply}-{oversized}");
+            let result = socket_send(&h, input, &key).await;
+            let posts = requests(&seen, expected_path, Some(&key));
+            let all_posts = requests(&seen, expected_path, None);
+            h.stop().await;
+            assert_eq!(
+                posts.len(),
+                1,
+                "one actual initial POST, never a receipt-size retry"
+            );
+            assert_eq!(all_posts.len(), 1, "no second POST under another key");
+            let body: Value = serde_json::from_slice(&posts[0].body).unwrap();
+            assert_eq!(body["text"].as_str(), Some(text.as_str()));
+            assert_eq!(posts[0].header("Idempotency-Key"), Some(key.as_str()));
+            if oversized {
+                let error =
+                    result.expect_err("receipt above established1m bound remains unconfirmed");
+                assert_eq!(
+                    (error.status, error.code.as_str()),
+                    (502, "response_too_large")
+                );
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result["message_id"], "500000000000009119");
+                if !reply {
+                    assert_eq!(result["conversation_id"], "900000000000009119");
+                }
+            }
+        }
+    }
+}
+
+/// A real protected prequeue prepare, followed by an opt-out and a competing
+/// ordinary session /send. No Reply row is synthesized for the reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_obsolete_intents() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_obsolete_intents"
+    )) {
+        return;
+    }
+    use crate::relay::links::Endpoint;
+    use crate::relay::op_sender::{self, hook, http, KeyStore, Operation, SenderStates};
+    use crate::relay::store::StoreHandle;
+    use support::op_sender_tls as tls;
+    for phase in ["pending", "missing", "corrupt", "foreign-busy"] {
+        let model = Arc::new(tls::GateModel::default());
+        let backend = model.clone();
+        let (mut h, private, seen, actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
+            if r.method == "POST"
+                && r.path == "/v1/messages/500000000000019000/replies"
+                && r.header("Relay-Sender-Proof").is_none()
+                && r.header("Relay-Sender-Incarnation").is_none()
+            {
+                let g = backend.state.lock().unwrap();
+                let token = r
+                    .header("Authorization")
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if !token.is_some_and(|v| g.valid.contains(v)) {
+                    return tls::fail(401, "relaygate_unauthenticated");
+                }
+                if r.header("Idempotency-Key") != Some("n19-ordinary-competitor")
+                    || serde_json::from_slice::<Value>(&r.body).ok()
+                        != Some(json!({"text":"ordinary competitor"}))
+                {
+                    return tls::fail(400, "unexpected_test_request");
+                }
+                return tls::ok(json!({"id":"500000000000019001", "agent_id":g.agent_id,
+                    "agent_name":"codex-api", "text":"ordinary competitor", "blocks":null,
+                    "created_at":"2026-12-03T00:00:00Z"}));
+            }
+            // The owning fixture supplies the actual ordinary identity and
+            // conversation GETs. The model verifies only lifecycle requests.
+            if r.method == "GET" {
+                return None;
+            }
+            backend.answer(r)
+        }))
+        .await;
+        h._temp.disable_cleanup(true);
+        struct Shutdown(Arc<crate::relay::daemon::Core>);
+        impl Drop for Shutdown {
+            fn drop(&mut self) {
+                self.0.request_shutdown();
+            }
+        }
+        let _shutdown = Shutdown(h.core.clone());
+        let parent = "500000000000019000";
+        h.core
+            .store
+            .update_current(|s| {
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.name == "codex-api")
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+                record_private_dm_route(s, &actor, parent);
+                assert!(s
+                    .replies
+                    .iter()
+                    .flatten()
+                    .all(|r| r.agent_id != actor || r.message_id != parent));
+            })
+            .unwrap();
+        let (url, bearer) = h.core.store.read(|s| {
+            let (r, t) = s.credential_named("codex-api").unwrap();
+            (r.base_url, t.expose().to_string())
+        });
+        {
+            let mut g = model.state.lock().unwrap();
+            g.agent_id = actor.clone();
+            g.valid.insert("at_enroll".into());
+            g.valid.insert(bearer.clone());
+        }
+        let owner_core = h.core.clone();
+        let prepared_private = private.clone();
+        let prepared_actor = actor.clone();
+        tokio::task::spawn_blocking(move || {
+            let states = SenderStates::new(&prepared_private);
+            states
+                .set_approved_ref(&prepared_actor, Some("n19-approved-test-ref"))
+                .unwrap();
+            let client = http::Client::new(&url, "at_enroll").unwrap();
+            op_sender::run(
+                &states,
+                &KeyStore::new(&prepared_private),
+                &prepared_actor,
+                Operation::Enroll,
+                &client,
+            )
+            .unwrap();
+            let mut admission = hook::admit(
+                &prepared_private,
+                &prepared_actor,
+                Some("n19-protected-owner"),
+            )
+            .unwrap();
+            let plan = owner_core
+                .socket_reply_target(
+                    "codex-api",
+                    &Endpoint::Name("alice".into()),
+                    Some(parent),
+                    "n19-protected-owner",
+                    admission.actor_lock().unwrap(),
+                )
+                .unwrap();
+            assert_eq!(plan.target.as_deref(), Some(parent));
+            assert!(
+                plan.pre_queue,
+                "real Core creates the prequeue intent before a Reply row exists"
+            );
+            admission.answer = Some(plan);
+            let prepared = hook::prepare(
+                admission,
+                &url,
+                &bearer,
+                &hook::Target::Reply(parent),
+                "protected owner",
+                "n19-protected-owner",
+                true,
+            )
+            .unwrap();
+            drop(prepared); // no protected dispatch, no synthesized acceptance
+            states.set_approved_ref(&prepared_actor, None).unwrap();
+        })
+        .await
+        .unwrap();
+        let journal = std::fs::read_dir(private.join("op-sender-outbox"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|v| v["intent"]["request_key"] == "n19-protected-owner")
+            })
+            .expect("real protected journal");
+        let protected_bytes = std::fs::read(&journal).unwrap();
+        match phase {
+            "missing" => std::fs::remove_file(&journal).unwrap(),
+            "corrupt" => std::fs::write(&journal, b"damaged protected journal").unwrap(),
+            "foreign-busy" => h
+                .core
+                .store
+                .update_current(|s| {
+                    let intent = s
+                        .pre_queue_intents
+                        .as_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|r| r.message_id == parent)
+                        .unwrap();
+                    intent.journal_actor_id = Some("n19-foreign-actor".into());
+                })
+                .unwrap(),
+            _ => {}
+        }
+        let states = SenderStates::new(&private);
+        let foreign_guard =
+            (phase == "foreign-busy").then(|| states.lock_shared("n19-foreign-actor").unwrap());
+        // A genuine but foreign admission cannot authorize this caller's
+        // fresh claim or cause its callback to run.
+        let wrong = hook::admit(&private, "n19-wrong-actor", None).unwrap();
+        let invoked = std::cell::Cell::new(false);
+        let wrong_result = h.core.claim_socket_reply_if_with_admission(
+            "codex-api",
+            &Endpoint::Name("alice".into()),
+            Some(parent),
+            Some(&wrong),
+            || {
+                invoked.set(true);
+                true
+            },
+        );
+        let wrong_error = wrong_result.expect_err("foreign admission is not caller authority");
+        assert!(wrong_error
+            .message
+            .contains("This attempt did not start a send"));
+        assert!(wrong_error
+            .message
+            .contains("If an earlier attempt used an Idempotency-Key"));
+        assert!(wrong_error
+            .message
+            .contains("same key, recipient, parent and text"));
+        assert!(!wrong_error.message.contains("nothing was sent"));
+        assert!(!invoked.get());
+        drop(wrong);
+        let before = h.core.store.read(|s| {
+            (
+                s.pre_queue_intents.clone(),
+                s.reply_claims.clone(),
+                s.replies.clone(),
+            )
+        });
+        let before_http = seen.lock().unwrap().len();
+        let old_origin_posts = h.fake.calls("POST", "/v1/dm").len();
+        let result = socket_send(
+            &h,
+            json!({"to":"alice", "reply_to":parent,
+            "text":"ordinary competitor"}),
+            "n19-ordinary-competitor",
+        )
+        .await;
+        let writer_health =
+            tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
+        let after = h.core.store.read(|s| {
+            (
+                s.pre_queue_intents.clone(),
+                s.reply_claims.clone(),
+                s.replies.clone(),
+            )
+        });
+        let reopened = StoreHandle::open(h.core.store.path(), "test");
+        let disk = reopened.read(|s| {
+            (
+                s.pre_queue_intents.clone(),
+                s.reply_claims.clone(),
+                s.replies.clone(),
+            )
+        });
+        let requests_after = seen.lock().unwrap()[before_http..].to_vec();
+        let old_after = h.fake.calls("POST", "/v1/dm").len();
+        let journal_after = std::fs::read(&journal).ok();
+        drop(foreign_guard);
+        h.stop().await;
+        assert!(
+            matches!(writer_health, Ok(true)),
+            "real retained ordinary owner settled: {phase}"
+        );
+        assert_eq!(disk, after, "fresh persisted result: {phase}");
+        let posts: Vec<_> = requests_after
+            .iter()
+            .filter(|r| r.method == "POST")
+            .collect();
+        if phase == "missing" {
+            assert_eq!(result.unwrap()["message_id"], "500000000000019001");
+            assert_eq!(
+                posts.len(),
+                1,
+                "only an obsolete journal permits the actual ordinary effect"
+            );
+            assert_eq!(posts[0].path, "/v1/messages/500000000000019000/replies");
+            assert_eq!(
+                posts[0].header("Idempotency-Key"),
+                Some("n19-ordinary-competitor")
+            );
+            assert!(posts[0].header("Relay-Sender-Proof").is_none());
+            assert!(journal_after.is_none());
+        } else {
+            let refusal = result.expect_err("a current protected reservation vetoes this attempt");
+            assert_eq!(
+                (refusal.status, refusal.code.as_str()),
+                (504, "send_in_doubt"),
+                "{phase}"
+            );
+            assert!(
+                refusal
+                    .message
+                    .contains("This attempt did not start a send"),
+                "{phase}: {}",
+                refusal.message
+            );
+            assert!(refusal.message.contains("reply admission was refused"));
+            assert!(refusal
+                .message
+                .contains("Earlier use of this Idempotency-Key may have delivered"));
+            assert!(refusal
+                .message
+                .contains("exact same key, recipient, parent and text"));
+            assert!(refusal
+                .message
+                .contains("earlier delivery remains uncertain"));
+            assert!(!refusal.message.contains("nothing was sent"));
+            assert!(!refusal.message.contains("recover it"));
+            assert!(
+                posts.is_empty(),
+                "no DM, reply, lifecycle binding or renewal under any key: {phase}"
+            );
+            assert_eq!(
+                after, before,
+                "no answer claim/reservation mutation: {phase}"
+            );
+            assert_eq!(
+                journal_after.as_deref(),
+                Some(if phase == "corrupt" {
+                    b"damaged protected journal".as_slice()
+                } else {
+                    protected_bytes.as_slice()
+                })
+            );
+        }
+        assert_eq!(
+            old_after, old_origin_posts,
+            "no fallback at the old origin: {phase}"
+        );
+    }
+}
+
+/// Source-backed stale-hint controls: explicit captured hints, actual Core
+/// decision/Store CAS/HTTP, then an ordinary fresh selection pass. This does
+/// not claim to reproduce a scheduler interleaving between two real tasks.
+#[tokio::test]
+async fn n19_captured_integration_hints_veto_wrong_effects_and_fresh_pass_uses_current_scope() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "n19_captured_integration_hints_veto_wrong_effects_and_fresh_pass_uses_current_scope"
+    )) {
+        return;
+    }
+    use crate::relay::delivery::{policy::MessageRef, DeliveryOutcome};
+    use crate::relay::store::{Destination, Reply, StoreHandle};
+    use support::op_sender_tls as tls;
+    let parent = "n19-hint-parent";
+    let text = "fresh classification answer";
+    for phase in [
+        "ordinary-to-integration",
+        "integration-to-ordinary",
+        "routing-entry-replaced",
+        "owner-replaced",
+    ] {
+        let (mut h, actor, _private, seen, _fake) = opted_in_with_reply_driver(
+            false,
+            Box::new(|r| {
+                if r.method == "POST" && r.path == "/v1/messages/n19-hint-parent/replies" {
+                    return tls::ok(json!({"id":"500000000000019002", "agent_id":"fixture",
+                    "agent_name":"codex-api", "text":"fresh classification answer",
+                    "blocks":null, "created_at":"2026-12-03T00:00:00Z"}));
+                }
+                tls::enrollment(r)
+            }),
+            Some((parent, text)),
+            true,
+        )
+        .await;
+        h._temp.disable_cleanup(true);
+        struct Shutdown(Arc<crate::relay::daemon::Core>);
+        impl Drop for Shutdown {
+            fn drop(&mut self) {
+                self.0.request_shutdown();
+            }
+        }
+        let _shutdown = Shutdown(h.core.clone());
+        let captured = Reply {
+            agent_id: actor.clone(),
+            message_id: parent.into(),
+            destination: Destination::thread(parent),
+            claimed: None,
+            sender_name: Some("alice".into()),
+            sender_address: None,
+            channel_id: Some("integration-C".into()),
+            routing_version: Some(1),
+        };
+        h.core
+            .store
+            .update_current(|s| {
+                let reg = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap();
+                reg.reply_with_final_answer = Some(true);
+                reg.integration_channel_id = Some(
+                    if phase == "ordinary-to-integration" {
+                        "integration-D"
+                    } else {
+                        "integration-C"
+                    }
+                    .into(),
+                );
+                s.replies = Some(vec![captured.clone()]);
+            })
+            .unwrap();
+        let captured_hint = h.core.store.read(|s| {
+            captured.targets_integration(
+                s.registrations
+                    .iter()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap(),
+            )
+        });
+        assert_eq!(captured_hint, phase != "ordinary-to-integration");
+        h.injector
+            .answers
+            .lock()
+            .unwrap()
+            .insert(MessageRef::of(parent), text.into());
+        let other = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+        other
+            .update_current(|s| match phase {
+                "ordinary-to-integration" => {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap()
+                        .integration_channel_id = Some("integration-C".into())
+                }
+                "integration-to-ordinary" => {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap()
+                        .integration_channel_id = Some("integration-D".into())
+                }
+                "routing-entry-replaced" => {
+                    s.replies.as_mut().unwrap()[0].channel_id = Some("integration-D".into())
+                }
+                "owner-replaced" => {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap()
+                        .agent_id = "n19-replacement-actor".into()
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+        other.update_current(|_| ()).unwrap();
+        let snapshot = |s: &crate::relay::store::Store| {
+            (
+                s.registrations.clone(),
+                s.replies.clone(),
+                s.reply_claims.clone(),
+                s.automatic_reply_attempts.clone(),
+            )
+        };
+        let before = other.read(snapshot);
+        let path = format!("/v1/messages/{parent}/replies");
+        let initial_http = seen.lock().unwrap().len();
+        h.core
+            .check_reply_with_captured_hint_for_test(&captured, false, captured_hint)
+            .await;
+        let after_captured_http = seen.lock().unwrap().len();
+        let wrong_posts = seen.lock().unwrap()[initial_http..after_captured_http]
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        let reopened = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+        let preserved = reopened.read(snapshot);
+        let historical_veto = if phase == "routing-entry-replaced" {
+            // Replacing the primary row's channel does not erase the known
+            // integration-C fact for this exact live owner/parent. A real fresh
+            // pass must still veto while the owner points at that channel.
+            let before_veto_http = seen.lock().unwrap().len();
+            h.core.check_replies().await;
+            let after_veto_http = seen.lock().unwrap().len();
+            let veto_posts = seen.lock().unwrap()[before_veto_http..after_veto_http]
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count();
+            let vetoed = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+            let veto_snapshot = vetoed.read(snapshot);
+            let (still_vetoed, facts) = vetoed.read(|s| {
+                let owner = s
+                    .registrations
+                    .iter()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap();
+                (
+                    s.reply_parent_targets_integration(owner, parent),
+                    s.reply_channel_evidence.clone(),
+                )
+            });
+            // A genuine same-owner settings change makes both retained channel
+            // facts ordinary. Keep the facts and routing row; do not fabricate
+            // send authority by deleting the veto evidence.
+            other
+                .update_current(|s| {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap()
+                        .integration_channel_id = Some("integration-E".into());
+                })
+                .unwrap();
+            let (ordinary, retained_facts) = other.read(|s| {
+                let owner = s
+                    .registrations
+                    .iter()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap();
+                (
+                    !s.reply_parent_targets_integration(owner, parent),
+                    s.reply_channel_evidence.clone(),
+                )
+            });
+            Some((
+                veto_posts,
+                veto_snapshot,
+                still_vetoed,
+                facts,
+                ordinary,
+                retained_facts,
+            ))
+        } else {
+            None
+        };
+        // Real next selection recomputes the O(N) index from current state.
+        h.core.check_replies().await;
+        let fresh_posts = requests(&seen, &path, None);
+        let final_store = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+        let final_rows = final_store.read(|s| s.replies.clone());
+        let answered = h
+            .core
+            .activity_list(None)
+            .iter()
+            .any(|a| a.outcome == DeliveryOutcome::Answered && a.preview == text);
+        h.stop().await;
+        assert_eq!(
+            wrong_posts, 0,
+            "captured hint cannot authorize a stale HTTP effect: {phase}"
+        );
+        assert_eq!(
+            preserved, before,
+            "no stale cleanup/claim/owner overwrite: {phase}"
+        );
+        if let Some((veto_posts, veto_snapshot, still_vetoed, facts, ordinary, retained_facts)) =
+            historical_veto
+        {
+            assert_eq!(
+                veto_posts, 0,
+                "retained integration fact still vetoes a fresh pass"
+            );
+            assert_eq!(
+                veto_snapshot, before,
+                "veto preserves the full work/owner state"
+            );
+            assert!(
+                still_vetoed,
+                "fresh primary channel D cannot erase historical C"
+            );
+            for channel in ["integration-C", "integration-D"] {
+                assert!(facts.iter().flatten().any(|fact| fact.agent_id == actor
+                    && fact.message_id == parent
+                    && fact.channel_id == channel));
+            }
+            assert!(
+                ordinary,
+                "current settings, not erased facts, permit ordinary progress"
+            );
+            assert_eq!(
+                retained_facts, facts,
+                "reclassification keeps exact channel evidence"
+            );
+        }
+        if phase == "integration-to-ordinary" || phase == "routing-entry-replaced" {
+            assert_eq!(
+                fresh_posts.len(),
+                1,
+                "one-pass deferral then current ordinary progress: {phase}"
+            );
+            assert_eq!(
+                fresh_posts[0].header("Idempotency-Key"),
+                Some(format!("desktop-reply-{actor}-{parent}").as_str())
+            );
+            assert!(answered, "fresh real pass settles Answered: {phase}");
+        } else {
+            assert!(
+                fresh_posts.is_empty(),
+                "no route borrowed from a changed owner/integration: {phase}"
+            );
+            if phase == "ordinary-to-integration" {
+                assert!(
+                    !final_rows
+                        .iter()
+                        .flatten()
+                        .any(|r| r.agent_id == actor && r.message_id == parent),
+                    "fresh exact integration row may retire without HTTP"
+                );
+            } else {
+                assert!(
+                    !final_rows
+                        .iter()
+                        .flatten()
+                        .any(|r| r.agent_id == actor && r.message_id == parent),
+                    "fresh prune_replies may retire the now-ownerless old opportunity without HTTP"
+                );
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@ use super::*;
 
 #[tokio::test]
 async fn actual_push_consumer_panic_fails_normal_and_startup_stop_settlement() {
-    for during_startup in [true, false] {
+    for (during_startup, panics) in [(true, true), (true, false), (false, true), (false, false)] {
         let home = tempfile::tempdir().unwrap();
         let (core, original_signals) = fixture_core(home.path(), Plugins::default());
         drop(original_signals);
@@ -40,7 +40,9 @@ async fn actual_push_consumer_panic_fails_normal_and_startup_stop_settlement() {
         })
         .await
         .unwrap_or(false);
-        panic.arm();
+        if panics {
+            panic.arm();
+        }
         let queued = tx
             .send(PushSignal::Wake {
                 agent: "scoped-pump-failure".into(),
@@ -48,7 +50,7 @@ async fn actual_push_consumer_panic_fails_normal_and_startup_stop_settlement() {
             })
             .is_ok();
         let actual_child_failed = within(Duration::from_secs(5), async {
-            while panic.hits() != 1 || !tx.is_closed() {
+            while panic.wakes() == 0 || (panics && (panic.hits() != 1 || !tx.is_closed())) {
                 tokio::task::yield_now().await;
             }
         })
@@ -63,12 +65,19 @@ async fn actual_push_consumer_panic_fails_normal_and_startup_stop_settlement() {
             panic!("failed push fixture did not settle; backing state retained");
         }
         assert!(stage && queued && actual_child_failed);
-        assert!(
-            matches!(result, Ok(Ok(Err(_)))),
-            "failed push join must survive both shutdown branches: {result:?}"
-        );
+        if panics {
+            assert!(
+                matches!(result,Ok(Ok(Err(ref error))) if error.to_string().contains("background work did not settle")),
+                "actual push panic must reach runner settlement: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(Ok(Ok(())))),
+                "matching healthy pump: {result:?}"
+            );
+        }
         assert!(socket_gone);
-        assert_eq!(panic.hits(), 1);
+        assert_eq!(panic.hits(), usize::from(panics));
     }
 }
 

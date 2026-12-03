@@ -18,6 +18,7 @@
 #![allow(dead_code)] // wired into enrollment and sends in the next milestone
 
 mod enrollment;
+mod lock_namespace;
 pub use enrollment::*;
 pub mod hook;
 pub mod http;
@@ -356,6 +357,9 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
         ))
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) mod fifo_test_child;
 
 /// Tests only: directory sync reported Unsupported (as on Windows) under a
 /// registered directory, so the real core paths can be driven on Unix.
@@ -971,17 +975,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn n10_runtime_key_fifo_is_rejected_without_a_writer_and_regular_restore_still_loads() {
-        use std::io::Write as _;
-        use std::os::unix::{
-            ffi::OsStrExt as _,
-            fs::{FileTypeExt as _, OpenOptionsExt as _},
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "n10_runtime_key_fifo_is_rejected_without_a_writer_and_regular_restore_still_loads"
+        )) else {
+            return;
         };
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        let folder = tempfile::tempdir().unwrap();
-        let keys = KeyStore::new(folder.path());
+        let keys = KeyStore::new(&home);
         let public = keys.create("n10-actor").unwrap().public_key();
         let path = keys.path("n10-actor").unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -992,31 +994,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        // If load regresses to a blocking FIFO open/read, an independent owned
-        // OS watchdog supplies bytes and closes, so this regression fails
-        // finitely instead of hanging the shared queue. Rescue is NOT success.
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let rescued = Arc::new(AtomicBool::new(false));
-        let rescue = rescued.clone();
-        let unblock = path.clone();
-        let controller = std::thread::spawn(move || {
-            if done_rx
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .is_err()
-            {
-                rescue.store(true, Ordering::SeqCst);
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(unblock)
-                {
-                    let _ = file.write_all(b"not-key");
-                }
-            }
-        });
+        // Parent arms its load watchdog only after this explicit start. It
+        // can kill/reap a blocking regression; no racy FIFO rescue writer exists.
+        fifo_test_child::loading(&home);
         let result = keys.load("n10-actor");
-        let _ = done_tx.send(());
-        let cleanup = controller.join();
         let still_fifo = std::fs::symlink_metadata(&path)
             .unwrap()
             .file_type()
@@ -1024,16 +1005,12 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, bytes).unwrap();
         let restored = keys.load("n10-actor").unwrap().unwrap().public_key();
-        assert!(cleanup.is_ok());
-        assert!(
-            !rescued.load(Ordering::SeqCst),
-            "load must finish before any FIFO writer/rescue"
-        );
         assert!(
             result.is_err() && still_fifo,
             "nonregular key refused and not replaced"
         );
         assert_eq!(restored, public);
+        fifo_test_child::complete(&home);
     }
 
     #[cfg(unix)]

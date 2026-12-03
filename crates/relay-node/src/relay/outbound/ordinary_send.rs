@@ -81,19 +81,19 @@ fn claim_error(error: RpcError, idempotency_key: Option<String>) -> OutboundErro
         OutboundError::new(
                             504,
                             "send_in_doubt",
-                            "This attempt was blocked by an unfinished automatic answer. Earlier delivery with this Idempotency-Key remains uncertain; retry with the same key to recover it.",
+                            "This attempt did not start a send because reply admission was refused. Earlier use of this Idempotency-Key may have delivered. For any retry, preserve the exact same key, recipient, parent and text; earlier delivery remains uncertain.",
                         )
     } else if error.data.kind == ErrorKind::Conflict {
         OutboundError::new(
                             409,
                             "reply_answer_pending",
-                            "This attempt did not send because an unfinished automatic answer reserves the message. Wait for that answer to settle, then retry.",
+                            "This attempt did not start a send because reply admission was refused. Inspect the conversation and the current sender/reply state before deciding whether to try again.",
                         )
     } else if error.data.kind == ErrorKind::StoreFailed && idempotency_key.is_some() {
         OutboundError::new(
                             500,
                             "save_failed",
-                            "This attempt did not send because its reply state could not be saved. Prior use of this Idempotency-Key may have delivered; preserve the same key for any retry. Earlier delivery remains uncertain.",
+                            "This attempt did not start a send because its reply state could not be saved. Prior use of this Idempotency-Key may have delivered; preserve the exact same key, recipient, parent and text for any retry. Earlier delivery remains uncertain.",
                         )
     } else {
         OutboundError::from_rpc(&error, "save_failed")
@@ -134,10 +134,13 @@ pub(super) fn start(
                 let admission = admission;
                 #[cfg(test)]
                 super::ordinary_claim_probe::observe(&claim_core.store.path());
-                let claimed =
-                    claim_core.claim_socket_reply_if(&name, &endpoint, parent.as_deref(), || {
-                        claim_request.admit()
-                    });
+                let claimed = claim_core.claim_socket_reply_if_with_admission(
+                    &name,
+                    &endpoint,
+                    parent.as_deref(),
+                    admission.as_ref(),
+                    || claim_request.admit(),
+                );
                 #[cfg(test)]
                 if matches!(&claimed, Ok(true)) {
                     super::ordinary_claim_probe::observe_after_claim(&claim_core.store.path());
@@ -258,5 +261,43 @@ mod tests {
         assert!(entered && matches!(occupied, Ok(true)));
         assert!(matches!(admitted, Ok(false)));
         assert!(*request.phase.lock().unwrap() == Phase::Cancelled);
+    }
+
+    #[test]
+    fn n19_conflict_guidance_does_not_invent_an_unfinished_answer_for_a_foreign_admission() {
+        for cause in [
+            "ordinary admission identity/storage mismatch",
+            "unfinished protected reservation",
+        ] {
+            for keyed in [false, true] {
+                let mapped = claim_error(
+                    RpcError::new(ErrorKind::Conflict, cause),
+                    keyed.then(|| "same-caller-key".to_string()),
+                );
+                assert!(mapped.message.contains("This attempt did not start a send"));
+                assert!(mapped.message.contains("reply admission was refused"));
+                assert!(!mapped.message.contains("unfinished answer"));
+                assert!(!mapped.message.contains("nothing was sent"));
+                if keyed {
+                    assert_eq!(
+                        (mapped.status, mapped.code.as_str()),
+                        (504, "send_in_doubt")
+                    );
+                    assert!(mapped
+                        .message
+                        .contains("Earlier use of this Idempotency-Key may have delivered"));
+                    assert!(mapped
+                        .message
+                        .contains("exact same key, recipient, parent and text"));
+                } else {
+                    assert_eq!(
+                        (mapped.status, mapped.code.as_str()),
+                        (409, "reply_answer_pending")
+                    );
+                    assert!(mapped.message.contains("Inspect the conversation"));
+                    assert!(!mapped.message.contains("same key"));
+                }
+            }
+        }
     }
 }

@@ -366,15 +366,17 @@ pub(super) fn reconcile_removal_cleanup(
                     {
                         entry.ready = cleared.ready;
                     }
-                    // A separately delivered terminal event still converges.
-                    if sides
-                        .iter()
-                        .flatten()
-                        .flat_map(|r| r.integrations.iter().flatten())
-                        .any(|i| same_entry(i, entry) && i.terminal == Some(true))
-                    {
-                        entry.terminal = Some(true);
-                    }
+                }
+                // A delivered terminal event remains evidence for this same
+                // live owner/entry when a hold starts or persists too. Legacy
+                // omission is not cancellation; entry retirement above wins.
+                if [before, sides[0], sides[1]]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|r| r.integrations.iter().flatten())
+                    .any(|i| same_entry(i, entry) && i.terminal == Some(true))
+                {
+                    entry.terminal = Some(true);
                 }
                 // Retaining unfinished removal provenance must also retain
                 // its existing admission hold, even if a stale row was ready.
@@ -626,6 +628,118 @@ mod n10_restored_readiness_tests {
                             .is_none());
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retained_terminal_hold_tests {
+    use super::super::{Registration, Store, StoreHandle};
+    use super::*;
+
+    #[test]
+    fn recorded_terminal_survives_starting_or_retaining_removal_hold_until_entry_retirement() {
+        for initially_held in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("store.json");
+            let first = StoreHandle::open(path.clone(), "fixture");
+            let mut row: Registration = serde_json::from_value(serde_json::json!({
+                "name":"worker","agentID":"owner","baseURL":"https://relay.test",
+                "target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z"
+            }))
+            .unwrap();
+            let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+            entry.ready = Some(!initially_held);
+            entry.removal_cleanup = Some(initially_held);
+            row.integrations = Some(vec![entry]);
+            first.update_current(|s| s.registrations.push(row)).unwrap();
+            let stale = StoreHandle::open(path.clone(), "fixture");
+            let base = stale.read(Clone::clone);
+            first
+                .update_current(|s| {
+                    s.registrations[0].integrations.as_mut().unwrap()[0].terminal = Some(true)
+                })
+                .unwrap();
+            let terminal = first.read(Clone::clone);
+            stale
+                .update(|s| {
+                    s.registrations[0].title = "concurrent removal metadata".into();
+                    let entry = &mut s.registrations[0].integrations.as_mut().unwrap()[0];
+                    entry.ready = Some(false);
+                    entry.removal_cleanup = Some(true);
+                })
+                .unwrap();
+            let reopened = StoreHandle::open(path, "fixture").read(Clone::clone);
+            let result = &reopened.registrations[0].integrations.as_ref().unwrap()[0];
+            assert_eq!(
+                (result.terminal, result.ready, result.removal_cleanup),
+                (Some(true), Some(false), Some(true)),
+                "actual stale-handle hold retains terminal evidence"
+            );
+            let mut held = base.clone();
+            held.registrations[0].title = "full merge removal side".into();
+            held.registrations[0].integrations.as_mut().unwrap()[0].removal_cleanup = Some(true);
+            held.registrations[0].integrations.as_mut().unwrap()[0].ready = Some(false);
+            for fast in [false, true] {
+                for reverse in [false, true] {
+                    let mut before = base.clone();
+                    let (ours, theirs) = if fast {
+                        // Exact baseline on one side exercises an early clone;
+                        // known terminal baseline cannot be erased by omission.
+                        before.registrations[0].integrations.as_mut().unwrap()[0].terminal =
+                            Some(true);
+                        (before.clone(), held.clone())
+                    } else {
+                        (terminal.clone(), held.clone())
+                    };
+                    let merge = |a: &Store, b: &Store| {
+                        if reverse {
+                            Store::merged(&before, b, a)
+                        } else {
+                            Store::merged(&before, a, b)
+                        }
+                    };
+                    let merged = merge(&ours, &theirs);
+                    let entry = &merged.registrations[0].integrations.as_ref().unwrap()[0];
+                    assert_eq!(
+                        (entry.terminal, entry.ready, entry.removal_cleanup),
+                        (Some(true), Some(false), Some(true)),
+                        "held={initially_held}/fast={fast}/reverse={reverse}"
+                    );
+                    let mut retired = ours.clone();
+                    retired.registrations[0].integrations = None;
+                    assert!(
+                        merge(&retired, &theirs).registrations[0]
+                            .integrations
+                            .is_none(),
+                        "retirement must not restore the entry"
+                    );
+                }
+            }
+            for changed in ["owner", "target", "workspace", "entry"] {
+                let mut foreign = held.clone();
+                match changed {
+                    "owner" => foreign.registrations[0].agent_id = "other-owner".into(),
+                    "target" => foreign.registrations[0].target.id = "other-target".into(),
+                    "workspace" => {
+                        foreign.registrations[0].integrations.as_mut().unwrap()[0].workspace_id =
+                            "rw_other".into()
+                    }
+                    _ => {
+                        foreign.registrations[0].integrations.as_mut().unwrap()[0].id =
+                            "other-entry".into()
+                    }
+                }
+                // The chosen current row must not borrow another owner's or
+                // integration's terminal fact merely because names collide.
+                let merged = Store::merged(&base, &foreign, &terminal);
+                let actual = &merged.registrations[0].integrations.as_ref().unwrap()[0];
+                assert_ne!(
+                    actual.terminal,
+                    Some(true),
+                    "{changed}: no cross-scope terminal inheritance"
+                );
             }
         }
     }

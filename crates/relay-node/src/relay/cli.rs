@@ -903,6 +903,22 @@ fn print_socket_result(status: u16, response: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Shared pre-transport validation: retain the actual local diagnostic and
+/// typed known-unsent setup marker instead of treating bad inputs as lost I/O.
+fn validate_socket_send(path: &str, idempotency_key: Option<&str>) -> Result<()> {
+    let invalid =
+        if path.split('?').next() != Some("/send") || path.contains('\r') || path.contains('\n') {
+            Some("The send transport uses only POST /send.".to_string())
+        } else {
+            idempotency_key
+                .and_then(|key| crate::relay::session_cli::parse_idempotency_key(key).err())
+        };
+    if let Some(message) = invalid {
+        return Err(anyhow::Error::new(SocketSetupFailure).context(SafeError(message)));
+    }
+    Ok(())
+}
+
 /// A self-limiting send: the only extra header is the validated caller key.
 pub(crate) fn socket_send_response(
     socket: &Path,
@@ -911,12 +927,7 @@ pub(crate) fn socket_send_response(
     timeout: Duration,
     idempotency_key: Option<&str>,
 ) -> Result<(u16, Vec<u8>)> {
-    if path.split('?').next() != Some("/send") || path.contains('\r') || path.contains('\n') {
-        return Err(SafeError("The send transport uses only POST /send.".into()).into());
-    }
-    if let Some(key) = idempotency_key {
-        crate::relay::session_cli::parse_idempotency_key(key).map_err(SafeError)?;
-    }
+    validate_socket_send(path, idempotency_key)?;
     let headers: Vec<(&str, &str)> = idempotency_key
         .into_iter()
         .map(|key| ("Idempotency-Key", key))
@@ -933,12 +944,6 @@ pub(crate) fn socket_send_exchange(
 ) -> Result<()> {
     // Local validation is known-unsent; only transport/response loss after
     // this boundary needs recovery advice. Never echo the secret key/body.
-    if path.split('?').next() != Some("/send") || path.contains('\r') || path.contains('\n') {
-        return Err(SafeError("The send transport uses only POST /send.".into()).into());
-    }
-    if let Some(key) = idempotency_key {
-        crate::relay::session_cli::parse_idempotency_key(key).map_err(SafeError)?;
-    }
     let (status, response) = socket_send_response(socket, path, body, timeout, idempotency_key)
         .map_err(|error| {
             if error.downcast_ref::<SocketSetupFailure>().is_some() {return error;}
@@ -1064,7 +1069,30 @@ fn socket_response_with(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|status| status.parse::<u16>().ok())
         .ok_or_else(|| SafeError("The session socket returned an unreadable status.".into()))?;
-    Ok((status, response[split + 4..].to_vec()))
+    // Core emits one Content-Length. A short or ambiguous receipt cannot
+    // establish delivery, even if its status line says200. Keep legacy EOF
+    // framing only when the peer supplied no length at all.
+    let mut declared = None;
+    for line in std::str::from_utf8(&response[..split])?.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let length = value.trim().parse::<usize>().map_err(|_| {
+                    SafeError("The session socket returned invalid response framing.".into())
+                })?;
+                if declared.replace(length).is_some() {
+                    return Err(SafeError(
+                        "The session socket returned ambiguous response framing.".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    let body = &response[split + 4..];
+    if declared.is_some_and(|length| length != body.len()) {
+        return Err(SafeError("The session socket receipt was incomplete.".into()).into());
+    }
+    Ok((status, body.to_vec()))
 }
 
 #[cfg(test)]
@@ -1141,8 +1169,13 @@ mod tests {
         };
         let served = std::thread::spawn(move || {
             runtime.block_on(async move {
-                let stream = listener.accept().await.unwrap();
-                serve(stream).await
+                let stream = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("owned CLI fixture accept deadline")
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), serve(stream))
+                    .await
+                    .expect("owned CLI fixture request deadline")
             })
         });
         (directory, socket, served)
@@ -1160,6 +1193,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(error.to_string().contains("--idempotency-key"), "{key:?}");
+            assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
         }
         let error = socket_send_response(
             Path::new("/does-not-exist"),
@@ -1170,6 +1204,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("only POST /send"));
+        assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
     }
 
     #[test]
@@ -1217,6 +1252,89 @@ mod tests {
         .unwrap_err();
         assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
         assert!(!error.to_string().contains("receipt was lost"));
+    }
+
+    #[test]
+    fn n19_cli_receipts_require_complete_content_length() {
+        for keyed in [false, true] {
+            for kind in ["truncated", "complete", "refused"] {
+                let (_directory, socket, served) = serve_once(move |mut stream| async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        assert!(head.len() < 8192);
+                        head.push(stream.read_u8().await.unwrap());
+                    }
+                    let mut text = [0; 2];
+                    stream.read_exact(&mut text).await.unwrap();
+                    assert_eq!(&text, b"hi");
+                    let body = if kind == "truncated" {
+                        "{\"ok\":"
+                    } else {
+                        "{\"ok\":true}"
+                    };
+                    let length = if kind == "truncated" { 40 } else { body.len() };
+                    let status = if kind == "refused" { 409 } else { 200 };
+                    let response=format!("HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    String::from_utf8(head).unwrap()
+                });
+                let result = socket_send_exchange(
+                    &socket,
+                    "/send?to=alice",
+                    b"hi",
+                    Duration::from_secs(2),
+                    keyed.then_some("fixture-private-key"),
+                );
+                let head = served.join().unwrap();
+                assert!(head.starts_with("POST /send?to=alice HTTP/1.1\r\n"));
+                assert_eq!(
+                    head.matches("Idempotency-Key: fixture-private-key").count(),
+                    usize::from(keyed)
+                );
+                if kind == "complete" {
+                    assert!(result.is_ok());
+                } else {
+                    let error = result.unwrap_err();
+                    let advice = error.to_string();
+                    assert!(error.downcast_ref::<SocketSetupFailure>().is_none());
+                    assert!(!advice.contains("fixture-private-key"));
+                    if kind == "truncated" {
+                        assert!(advice.contains("receipt was lost"));
+                        assert_eq!(advice.contains("same Idempotency-Key"), keyed);
+                        assert_eq!(advice.contains("Check the conversation"), !keyed);
+                    } else {
+                        assert!(advice.contains("refused") && !advice.contains("receipt was lost"));
+                    }
+                }
+            }
+        }
+        for path in ["/settings", "/send\r\nX:bad"] {
+            let error = socket_send_exchange(
+                Path::new("/does-not-exist"),
+                path,
+                b"hi",
+                Duration::from_secs(1),
+                Some("valid-key"),
+            )
+            .unwrap_err();
+            assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
+            assert!(error.to_string().contains("only POST /send"));
+            assert!(!error.to_string().contains("receipt was lost"));
+        }
+        let error = socket_send_exchange(
+            Path::new("/does-not-exist"),
+            "/send?to=alice",
+            b"hi",
+            Duration::from_secs(1),
+            Some("bad\r\nkey"),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<SocketSetupFailure>().is_some());
+        assert!(
+            error.to_string().contains("--idempotency-key")
+                && !error.to_string().contains("receipt was lost")
+        );
     }
 
     #[test]

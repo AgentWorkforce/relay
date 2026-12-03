@@ -98,6 +98,18 @@ impl Admission {
         self.journaled
     }
 
+    // Read-only journal checks may use the existing ordinary shared guard.
+    // It prevents protected mutation for this actor but never grants signing,
+    // state changes, preparation or dispatch authority.
+    pub(crate) fn owns_ordinary_namespace(&self, private: &Path, actor: &str) -> bool {
+        self.mode == Mode::Ordinary
+            && !self.journaled
+            && self.agent == actor
+            && matches!(&self.lock, AdmissionLock::Shared { _guard }
+                if _guard.owns_namespace(private, actor)
+                    && _guard.owns_namespace(&self.private_dir, actor))
+    }
+
     pub(crate) fn actor_lock(&self) -> Result<&ActorLock, SendError> {
         match &self.lock {
             AdmissionLock::Exclusive(lock) if self.mode == Mode::Protected => Ok(lock),
@@ -796,6 +808,111 @@ impl ProtectedOp {
 mod tests {
     use super::super::http::tests::{enrolled, enrollment_answer, fake_engine};
     use super::*;
+
+    #[test]
+    fn n19_ordinary_namespace_rejects_same_path_directory_and_lock_replacements() {
+        let home = tempfile::tempdir().unwrap();
+        let private = home.path().join("private");
+        let moved = home.path().join("previous-private");
+        let admission = admit(&private, "local-1", None).unwrap();
+        assert!(admission.owns_ordinary_namespace(&private, "local-1"));
+        assert!(!admission.owns_ordinary_namespace(&private, "other-actor"));
+        std::fs::rename(&private, &moved).unwrap();
+        let replacement = admit(&private, "local-1", None).unwrap();
+        assert!(
+            !admission.owns_ordinary_namespace(&private, "local-1"),
+            "same spelling now names a different physical directory"
+        );
+        assert!(
+            !admission.owns_ordinary_namespace(&moved, "local-1"),
+            "moving the old directory does not authorize a new namespace alias"
+        );
+        assert!(replacement.owns_ordinary_namespace(&private, "local-1"));
+        drop(replacement);
+        let stable = admit(&private, "local-1", None).unwrap();
+        std::fs::rename(private.join("op-sender-state"), private.join("old-state")).unwrap();
+        let new_lock = admit(&private, "local-1", None).unwrap();
+        assert!(
+            !stable.owns_ordinary_namespace(&private, "local-1"),
+            "the directory is unchanged but the held actor lock is not its current lock"
+        );
+        assert!(new_lock.owns_ordinary_namespace(&private, "local-1"));
+        let mut wrong_mode = new_lock;
+        wrong_mode.mode = Mode::Protected;
+        assert!(!wrong_mode.owns_ordinary_namespace(&private, "local-1"));
+        drop((wrong_mode, stable, admission));
+    }
+
+    #[test]
+    fn n19_ordinary_namespace_rejects_symlink_repoint_after_actual_admission() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let a = home.path().join("a");
+        let b = home.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let alias = home.path().join("private");
+        symlink(&a, &alias).unwrap();
+        let admission = admit(&alias, "local-1", None).unwrap();
+        assert!(admission.owns_ordinary_namespace(&alias, "local-1"));
+        assert!(admission.owns_ordinary_namespace(&a, "local-1"));
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&b, &alias).unwrap();
+        let replacement = admit(&alias, "local-1", None).unwrap();
+        assert!(
+            !admission.owns_ordinary_namespace(&alias, "local-1"),
+            "both current path spellings resolving to B cannot prove the held lock in A"
+        );
+        assert!(!admission.owns_ordinary_namespace(&b, "local-1"));
+        assert!(replacement.owns_ordinary_namespace(&alias, "local-1"));
+        std::fs::remove_file(&alias).unwrap();
+        assert!(!replacement.owns_ordinary_namespace(&alias, "local-1"));
+        drop((replacement, admission));
+    }
+
+    #[test]
+    fn n19_ordinary_namespace_fifo_rebind_refuses_without_a_writer_and_restores_exact_scope() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(home) = super::super::fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "n19_ordinary_namespace_fifo_rebind_refuses_without_a_writer_and_restores_exact_scope"
+        )) else {
+            return;
+        };
+        let private = home.join("private");
+        let moved = home.join("original-private");
+        let admission = admit(&private, "local-1", None).unwrap();
+        assert!(admission.owns_ordinary_namespace(&private, "local-1"));
+        std::fs::rename(&private, &moved).unwrap();
+        let path = std::ffi::CString::new(private.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // Only this exact, reaped child can be stopped by the parent's finite
+        // watchdog. No writer/rescue opens the FIFO or manufactures success.
+        super::super::fifo_test_child::loading(&home);
+        assert!(!admission.owns_ordinary_namespace(&private, "local-1"));
+        use std::os::unix::fs::FileTypeExt as _;
+        assert!(std::fs::symlink_metadata(&private)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        std::fs::remove_file(&private).unwrap();
+        std::fs::rename(&moved, &private).unwrap();
+        assert!(
+            admission.owns_ordinary_namespace(&private, "local-1"),
+            "identical retained directory/actor lock restored, not a guessed new namespace"
+        );
+        let states = SenderStates::new(&private);
+        assert!(
+            matches!(states.lock("local-1"), Err(EnrollError::Busy)),
+            "actual shared admission still excludes the independent exclusive lock"
+        );
+        drop(admission);
+        let fresh = admit(&private, "local-1", None).unwrap();
+        assert!(fresh.owns_ordinary_namespace(&private, "local-1"));
+        drop(fresh);
+        super::super::fifo_test_child::complete(&home);
+    }
 
     #[test]
     fn opting_out_between_shared_and_exclusive_checks_returns_shared_ordinary_admission() {

@@ -38,7 +38,7 @@ pub trait AccountPlugin: Send + Sync + 'static {
     /// The periodic pass after the workspace refresh.
     fn maintain(&self) -> BoxFuture<'_, ()>;
     /// A replacement for a workspace key Relaycast refused.
-    /// Core bounds this await to30 seconds and cancels it when stopping.
+    /// Core bounds this await to 30 seconds and cancels it when stopping.
     /// Construct/poll the returned future without blocking; dropping it must
     /// safely cancel its pending await. Independently started plugin work is
     /// still the plugin's own responsibility, not an untracked Core writer.

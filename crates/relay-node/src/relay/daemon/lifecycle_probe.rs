@@ -14,8 +14,12 @@ struct State {
     started: AtomicBool,
     outbound_started: AtomicBool,
     outbound_draining: AtomicBool,
-    refresh_next_tick: Mutex<Option<tokio::time::Instant>>,
+    outbound_writers_draining: AtomicBool,
+    refresh_stop_after_workspace: AtomicBool,
+    refresh_completed: AtomicUsize,
+    refresh_maintenance: AtomicUsize,
     outbound: Mutex<Option<bool>>,
+    notice_at_stop: Mutex<Option<bool>>,
     retained: AtomicUsize,
 }
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
@@ -53,11 +57,26 @@ impl SyncProbe {
     pub(crate) fn outbound_draining(&self) -> bool {
         self.1.outbound_draining.load(Ordering::Acquire)
     }
-    pub(crate) fn refresh_next_tick(&self) -> Option<tokio::time::Instant> {
-        *self.1.refresh_next_tick.lock().unwrap()
+    /// Connections have settled; the actual socket stop is entering its writer fence.
+    pub(crate) fn outbound_writers_draining(&self) -> bool {
+        self.1.outbound_writers_draining.load(Ordering::Acquire)
+    }
+    pub(crate) fn stop_after_workspace_refresh(&self) {
+        self.1
+            .refresh_stop_after_workspace
+            .store(true, Ordering::Release);
+    }
+    pub(crate) fn refresh_completed(&self) -> usize {
+        self.1.refresh_completed.load(Ordering::Acquire)
+    }
+    pub(crate) fn refresh_maintenance(&self) -> usize {
+        self.1.refresh_maintenance.load(Ordering::Acquire)
     }
     pub(crate) fn outbound(&self) -> Option<bool> {
         *self.1.outbound.lock().unwrap()
+    }
+    pub(crate) fn shutdown_notice_at_stop(&self) -> Option<bool> {
+        *self.1.notice_at_stop.lock().unwrap()
     }
     pub(crate) fn retained_drains(&self) -> usize {
         self.1.retained.load(Ordering::Acquire)
@@ -66,6 +85,14 @@ impl SyncProbe {
 impl Drop for SyncProbe {
     fn drop(&mut self) {
         registry().lock().unwrap().remove(&self.0);
+    }
+}
+pub(crate) fn shutdown_stop_boundary(path: &Path, notice_published: bool) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        let mut first = state.notice_at_stop.lock().unwrap();
+        if first.is_none() {
+            *first = Some(notice_published);
+        }
     }
 }
 pub(crate) fn sync_started(path: &Path) {
@@ -94,11 +121,15 @@ pub(crate) async fn within<F: Future>(
     duration: Duration,
     future: F,
 ) -> Result<F::Output, &'static str> {
+    let wall_deadline = std::time::Instant::now()
+        .checked_add(duration)
+        .ok_or("real wall-clock watchdog expired")?;
     let (cancel, waiting) = std::sync::mpsc::channel();
     let (expired, deadline) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
         if matches!(
-            waiting.recv_timeout(duration),
+            waiting
+                .recv_timeout(wall_deadline.saturating_duration_since(std::time::Instant::now())),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ) {
             let _ = expired.send(());
@@ -109,12 +140,22 @@ pub(crate) async fn within<F: Future>(
         thread: Some(thread),
     };
     tokio::pin!(future);
-    tokio::select! {biased; value=&mut future=>Ok(value), _=deadline=>Err("real wall-clock watchdog expired")}
+    tokio::select! {biased;
+        value=&mut future=>if std::time::Instant::now()<wall_deadline {Ok(value)} else {Err("real wall-clock watchdog expired")},
+        _=deadline=>Err("real wall-clock watchdog expired")
+    }
 }
 
-pub(crate) fn refresh_next_tick(path: &Path, deadline: tokio::time::Instant) {
+pub(crate) fn refresh_workspace_finished(path: &Path) -> bool {
     if let Some(state) = registry().lock().unwrap().get(path).cloned() {
-        *state.refresh_next_tick.lock().unwrap() = Some(deadline);
+        state.refresh_completed.fetch_add(1, Ordering::AcqRel);
+        return state.refresh_stop_after_workspace.load(Ordering::Acquire);
+    }
+    false
+}
+pub(crate) fn refresh_maintenance_started(path: &Path) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        state.refresh_maintenance.fetch_add(1, Ordering::AcqRel);
     }
 }
 pub(crate) fn outbound_started(path: &Path) {
@@ -227,6 +268,7 @@ pub(crate) fn channel_admission(dir: &Path) -> ChannelAdmissionCompletion {
 struct PumpFailure {
     armed: AtomicBool,
     hits: AtomicUsize,
+    wakes: AtomicUsize,
 }
 fn pump_failures() -> &'static Mutex<HashMap<PathBuf, Arc<PumpFailure>>> {
     static V: OnceLock<Mutex<HashMap<PathBuf, Arc<PumpFailure>>>> = OnceLock::new();
@@ -245,6 +287,9 @@ impl PumpPanic {
     pub(crate) fn hits(&self) -> usize {
         self.1.hits.load(Ordering::Acquire)
     }
+    pub(crate) fn wakes(&self) -> usize {
+        self.1.wakes.load(Ordering::Acquire)
+    }
 }
 impl Drop for PumpPanic {
     fn drop(&mut self) {
@@ -254,6 +299,7 @@ impl Drop for PumpPanic {
 pub(crate) fn pump_wake(path: &Path) {
     let state = pump_failures().lock().unwrap().get(path).cloned();
     if let Some(state) = state {
+        state.wakes.fetch_add(1, Ordering::AcqRel);
         if state.armed.swap(false, Ordering::AcqRel) {
             state.hits.fetch_add(1, Ordering::AcqRel);
             panic!("fixed test-only actual push-consumer wake panic");
@@ -298,4 +344,29 @@ pub(crate) fn outbound_draining(path: &Path) {
     if let Some(state) = registry().lock().unwrap().get(path).cloned() {
         state.outbound_draining.store(true, Ordering::Release);
     }
+}
+
+/// Actual session-socket stop after joining connections, immediately before
+/// waiting for every retained Core-owned writer.
+pub(crate) fn outbound_writers_draining(path: &Path) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        state
+            .outbound_writers_draining
+            .store(true, Ordering::Release);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn real_watchdog_rejects_ready_results_observed_after_its_deadline() {
+    let delayed = std::future::poll_fn(|_| {
+        std::thread::sleep(Duration::from_millis(60));
+        std::task::Poll::Ready(7)
+    });
+    assert!(within(Duration::from_millis(10), delayed).await.is_err());
+    assert_eq!(within(Duration::from_secs(1), async { 9 }).await, Ok(9));
+    assert!(
+        within(Duration::from_millis(10), std::future::pending::<()>())
+            .await
+            .is_err()
+    );
 }

@@ -63,6 +63,10 @@ pub(super) struct LedgerState {
     /// for sending (`RESULT_KEEP`).
     pub(super) releasing: BTreeMap<String, Releasing>,
     pub(super) failed: BTreeMap<String, super::failed::Cleanup>,
+    /// Confirmed-absent owners whose exact local teardown still needs a
+    /// fresh Store/launch decision. Never serialized or restored on restart;
+    /// unreadable/reattached owners may retain these tuples for this Core's life.
+    pub(super) absent_cleanups: Vec<Registration>,
     /// Running agents a restart found whose registration the store could
     /// not take yet, by invocation: listed and holding their place until
     /// saved (`recover`).
@@ -83,6 +87,10 @@ pub(super) struct LedgerState {
     /// later one for the agent is confirmed.
     pub(super) deregister_lost: BTreeSet<String>,
     pub(super) agents: HashMap<String, AgentRecord>,
+    /// Actual observation scopes recorded with AgentRecord under this mutex.
+    /// Competing observations accumulate until owned retirement; an older
+    /// in-flight observation cannot erase evidence of a newer invocation.
+    pub(super) observed_spawn_scopes: HashMap<String, Vec<super::SpawnStopScope>>,
     pub(super) node: Option<NodeSeen>,
     pub(super) observing: bool,
     pub(super) observed: Option<Instant>,
@@ -107,6 +115,40 @@ pub(super) struct LedgerState {
 }
 
 impl LedgerState {
+    pub(super) fn captured_absent_spawn_matches(&self, captured: &Registration) -> bool {
+        let Some(scope) = super::SpawnStopScope::of(captured) else {
+            return false;
+        };
+        let observed = self.observed_spawn_scopes.get(&captured.name);
+        if observed.is_some_and(|scopes| scopes.iter().any(|held| held != &scope)) {
+            return false;
+        }
+        // A record without its generation cannot prove that a deferred old
+        // cleanup owns it. Do not infer identity from equal lifecycle values.
+        let has_record = self.agents.contains_key(&captured.name)
+            || self.reclaimed.iter().any(|r| r.name == captured.name);
+        if has_record && observed.is_none_or(|scopes| scopes.is_empty()) {
+            return false;
+        }
+        if self
+            .reclaimed
+            .iter()
+            .any(|r| r.name == captured.name && r.agent_id != captured.agent_id)
+        {
+            return false;
+        }
+        !self
+            .starting
+            .values()
+            .any(|(_, a)| a.name == captured.name && a.invocation_id != scope.invocation)
+            && !self.unsaved.values().any(|e| {
+                e.listed.1.name == captured.name && e.listed.1.invocation_id != scope.invocation
+            })
+            && !self.releasing.values().any(|e| {
+                e.listed.1.name == captured.name && e.listed.1.invocation_id != scope.invocation
+            })
+    }
+
     /// Claims `agent_id` for one more `agent.deregister`.
     pub(super) fn claim_deregistering(&mut self, agent_id: &str) {
         *self.deregistering.entry(agent_id.to_string()).or_default() += 1;
@@ -376,23 +418,57 @@ impl Core {
     }
 
     /// Gives back a released agent's place: nothing of it is kept.
-    pub(super) fn forget_spawned(&self, name: &str) {
-        self.forget_record(name);
+    pub(super) fn forget_spawned(&self, captured: &Registration) {
+        self.forget_record(captured);
         self.spawn_places_changed();
     }
 
-    fn forget_record(&self, name: &str) {
+    fn forget_record(&self, captured: &Registration) {
         let ledger = self.ledger();
         let mut state = ledger.lock();
+        let name = &captured.name;
         state.agents.remove(name);
-        state.reclaimed.retain(|r| r.name != name);
+        state.reclaimed.retain(|r| &r.name != name);
+        // A normal owned retirement carries its actual invocation, rather
+        // than erasing all competing observation history by mutable name.
+        // It also retires obsolete pre-takeover/process-version memos for
+        // this same immutable invocation: that owned decision must not later
+        // be undone by a deferred earlier stop intent.
+        if let Some(scope) = super::SpawnStopScope::of(captured) {
+            if let Some(scopes) = state.observed_spawn_scopes.get_mut(name) {
+                scopes.retain(|held| !held.same_invocation(&scope));
+                if scopes.is_empty() {
+                    state.observed_spawn_scopes.remove(name);
+                }
+            }
+            state.absent_cleanups.retain(|held| {
+                super::SpawnStopScope::of(held).is_none_or(|held| !held.same_invocation(&scope))
+            });
+        }
+    }
+
+    /// The captured absent owner may be forgotten only while all actual
+    /// ledger generations still name it. Recheck AFTER the harness call.
+    pub(super) fn forget_absent_spawned(&self, captured: &Registration) -> bool {
+        {
+            let ledger = self.ledger();
+            let mut state = ledger.lock();
+            if !state.captured_absent_spawn_matches(captured) {
+                return false;
+            }
+            state.agents.remove(&captured.name);
+            state.observed_spawn_scopes.remove(&captured.name);
+            state.reclaimed.retain(|r| r.name != captured.name);
+        }
+        self.spawn_places_changed();
+        true
     }
 
     /// Gives back the place of an agent being released. The node is not
     /// told yet: the agent stays listed until its release result is sent
     /// (`release_result_sent`).
-    pub(super) fn forget_releasing(&self, name: &str) {
-        self.forget_record(name);
+    pub(super) fn forget_releasing(&self, captured: &Registration) {
+        self.forget_record(captured);
         self.show_spawn_places();
     }
 

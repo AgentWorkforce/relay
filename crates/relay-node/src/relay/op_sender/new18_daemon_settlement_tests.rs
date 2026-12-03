@@ -239,7 +239,11 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
         return;
     }
     let (mut h, exits) = actual_daemon_with_recorded_exit().await;
-    let retained_home = std::mem::replace(&mut h._temp, tempfile::tempdir().unwrap());
+    let mut retained_home = KeepDeliveryHome(Some(std::mem::replace(
+        &mut h._temp,
+        tempfile::tempdir().unwrap(),
+    )));
+    let _stop_on_early_failure = StopDeliveryCore(h.core.clone());
     h.register(IN_CODEX, json!({"name":"codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
     let old_core = h.core.clone();
@@ -308,14 +312,25 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
     // Settle the actual replacement even when an assertion would fail.
     h.core.request_shutdown();
     let stopped = match h.task.take() {
-        Some(task) => Some(tokio::time::timeout(Duration::from_secs(15), task).await),
+        Some(mut task) => {
+            let result = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+            if result.is_err() {
+                // Failed test cleanup only: preserve the original home and
+                // the timeout verdict, and join this owned replacement task.
+                // Its cancellation is never healthy daemon settlement.
+                h.core.request_shutdown();
+                task.abort();
+                let _ = task.await;
+            }
+            Some(result)
+        }
         None => None,
     };
     let replacement_settled = stopped
         .as_ref()
         .is_some_and(|r| matches!(r, Ok(Ok(Ok(())))));
     if !drained || !replacement_settled {
-        let preserved = retained_home.keep();
+        let preserved = retained_home.0.take().unwrap().keep();
         panic!(
             "healthy/replacement work did not settle; retained fixture state at {}",
             preserved.display()
@@ -358,7 +373,7 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
         "no second injection across the actual healthy restart"
     );
     drop(h);
-    drop(retained_home);
+    drop(retained_home.0.take().unwrap());
 }
 
 struct StartupSyncRelease(tokio::sync::watch::Sender<bool>);

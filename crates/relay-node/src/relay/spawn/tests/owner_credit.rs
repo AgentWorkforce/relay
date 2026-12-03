@@ -817,6 +817,40 @@ async fn first_time_credit_never_promotes_a_retry_node_credential_to_patch_autho
                 "Bearer rk_live_initial_fixture".into()
             )
         );
+        if node_retry {
+            assert_eq!(
+                calls.len(),
+                2,
+                "node-scoped proof cannot add a direct GET or PATCH"
+            );
+        } else {
+            assert_eq!(
+                calls,
+                vec![
+                    (
+                        "GET".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_initial_fixture".into()
+                    ),
+                    (
+                        "PATCH".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_initial_fixture".into()
+                    ),
+                    (
+                        "GET".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_retry_fixture".into()
+                    ),
+                    (
+                        "PATCH".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_retry_fixture".into()
+                    ),
+                ],
+                "the replacement-key same-agent proof precedes the only metadata retry"
+            );
+        }
         assert_eq!(
             broker.seen.lock().unwrap().len(),
             if node_retry { 1 } else { 0 },

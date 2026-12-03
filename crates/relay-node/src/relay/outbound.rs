@@ -601,7 +601,7 @@ fn op_send_error(
     const ANSWERED: (u16, &str, &str) = (
         409,
         "reply_already_answered",
-        "The automatic answer to that message was already claimed by another sender, so this message was not sent.",
+        "Another sender already claimed this automatic answer, so this protected attempt did not send. Prior use of this Idempotency-Key may have delivered; preserve the same key and exact recipient, parent and text for any retry.",
     );
     if let SendError::Configuration(problem) = &error {
         return if dispatched {
@@ -3754,6 +3754,8 @@ async fn accept_loop(
     }
     // A request deadline may have dropped a protected closure's await.
     // Standalone socket.stop owns that write too, not just daemon shutdown.
+    #[cfg(test)]
+    crate::relay::daemon::lifecycle_probe::outbound_writers_draining(&outbound.core.store.path());
     let writers_finished = outbound.core.blocking_writes_stopped().await;
     calls_finished && writers_finished
 }
@@ -3798,11 +3800,29 @@ mod tests {
             write_response(&mut writer, 200, &json!({"ready":true})).await;
         };
         let reading = async {
-            let mut bytes = String::new();
-            peer.read_to_string(&mut bytes).await.unwrap();
-            bytes
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert!(bytes.len() < 8192);
+                bytes.push(peer.read_u8().await.unwrap());
+            }
+            let head = std::str::from_utf8(&bytes).unwrap();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(length <= 65_536);
+            let mut body = vec![0; length];
+            peer.read_exact(&mut body).await.unwrap();
+            bytes.extend(body);
+            String::from_utf8(bytes).unwrap()
         };
-        let (_, response) = tokio::join!(writing, reading);
+        let (_, response) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(writing, reading)
+        })
+        .await
+        .expect("small response completes by its declared length, not peer EOF");
         assert!(response.starts_with("HTTP/1.1 200 ") && response.contains("\"ready\":true"));
     }
 
@@ -4702,3 +4722,32 @@ mod tests {
 #[cfg(test)]
 #[path = "outbound/ordinary_claim_probe.rs"]
 pub(crate) mod ordinary_claim_probe;
+
+#[cfg(test)]
+mod uncertainty_scope_tests {
+    use super::*;
+    #[test]
+    fn answer_taken_only_describes_the_current_protected_attempt() {
+        for dispatched in [false, true] {
+            let answer = op_send_error(
+                crate::relay::op_sender::http::SendError::AnswerTaken,
+                dispatched,
+            );
+            assert_eq!(
+                (answer.status, answer.code.as_str()),
+                (409, "reply_already_answered")
+            );
+            assert!(answer
+                .message
+                .contains("this protected attempt did not send"));
+            assert!(answer
+                .message
+                .contains("Prior use of this Idempotency-Key may have delivered"));
+            assert!(answer
+                .message
+                .contains("same key and exact recipient, parent and text"));
+            assert!(!answer.message.contains("this message was not sent"));
+            assert!(!answer.message.contains("new key"));
+        }
+    }
+}

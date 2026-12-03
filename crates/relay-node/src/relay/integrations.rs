@@ -52,7 +52,25 @@ fn decoded_integration_owner(mut registration: Registration, machine_prefix: &st
 pub(crate) struct IntegrationRemovalCheck<'a> {
     pub(crate) expected: &'a Registration,
     pub(crate) progress: &'a mut Option<Registration>,
+    // Populated ONLY when an actual Relaycast request reports Unauthorized.
+    // It never describes relayfile failures or a post-await current key.
+    pub(crate) rejected_request_key: &'a mut Option<Secret>,
     pub(crate) before_delete: &'a (dyn Fn(&Registration) -> Result<(), RpcError> + Sync),
+}
+
+fn removal_relaycast_error(
+    check: &mut Option<IntegrationRemovalCheck<'_>>,
+    key: &Secret,
+    error: &relaycast::RelayError,
+    context: &str,
+) -> RpcError {
+    let mapped = relaycast(error, context);
+    if mapped.data.kind == ErrorKind::Unauthorized {
+        if let Some(check) = check.as_mut() {
+            *check.rejected_request_key = Some(key.clone());
+        }
+    }
+    mapped
 }
 
 pub const PROVIDERS: [&str; 4] = ["github", "linear", "slack", "jira"];
@@ -223,12 +241,16 @@ fn row_id(row: &Value) -> Option<String> {
 /// Refuses a subscription the agent cannot take now.
 fn can_subscribe(registration: &Registration, provider: &str, glob: &str) -> Result<(), RpcError> {
     let existing = registration.integrations.as_deref().unwrap_or_default();
-    if let Some(pending) = existing.iter().find(|i| {
-        i.provider == provider && i.path_glob.as_deref() == Some(glob) && i.ready != Some(true)
-    }) {
+    let mut pending = existing
+        .iter()
+        .filter(|i| {
+            i.provider == provider && i.path_glob.as_deref() == Some(glob) && i.ready != Some(true)
+        })
+        .peekable();
+    if pending.peek().is_some() {
         return Err(RpcError::new(
             ErrorKind::Refused,
-            if background_cleanup_allowed(pending) {
+            if pending.all(background_cleanup_allowed) {
                 "That subscription is still being cleaned up. Try again shortly."
             } else {
                 "That unfinished subscription cannot be cleaned up in the background. Explicitly unsubscribe it before subscribing again."
@@ -847,10 +869,10 @@ impl Core {
             .map_err(|e| relaycast(&e, "Cleanup could not reach Agent Relay."))?;
         let hooks = sdk_gaps::list_webhooks(&http)
             .await
-            .map_err(|e| relaycast(&e, "Cleanup could not read the workspace's webhooks."))?;
+            .map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Cleanup could not read the workspace's webhooks."))?;
         let outbound = client::list_subscriptions(base, &key)
             .await
-            .map_err(|e| relaycast(&e, "Cleanup could not read the workspace's subscriptions."))?;
+            .map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Cleanup could not read the workspace's subscriptions."))?;
         let mut cloud_ids: HashSet<String> = cloud_rows
             .iter()
             .filter(|row| {
@@ -890,7 +912,7 @@ impl Core {
             } else {
                 client::delete_subscription(base, &key, id).await
             };
-            removed.map_err(|e| relaycast(&e, "Could not remove the reply subscription."))?;
+            removed.map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Could not remove the reply subscription."))?;
         }
         // Subscriptions made by earlier versions also created a Relaycast
         // webhook per subscription.
@@ -915,13 +937,18 @@ impl Core {
             } else {
                 client::delete_webhook(base, &key, id).await
             };
-            removed.map_err(|e| relaycast(&e, "Could not remove the integration webhook."))?;
+            removed.map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Could not remove the integration webhook."))?;
         }
         // Results are progress for the pre-effect owner, not permission to
         // adopt whichever row a concurrent refresh happens to expose now.
         let mut current = expected_current.clone();
         if let Some(list) = current.integrations.as_mut() {
             list.retain(|i| i.id != entry.id);
+        }
+        // Store merges canonicalize an empty integration list to None.
+        // Carry that same OWN cleanup progress into the next exact fence.
+        if !current.has_integrations() {
+            current.integrations = None;
         }
         // The shared channel stays while anything else still posts into it.
         let others_use_channel =

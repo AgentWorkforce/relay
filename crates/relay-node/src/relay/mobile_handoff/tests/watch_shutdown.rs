@@ -129,6 +129,12 @@ async fn actual_daemon_shutdown_ends_ready_watch_without_ring_or_client_disconne
     // regressed server to finish before asserting the pre-drop observations.
     drop(door);
     let exit = tokio::time::timeout(Duration::from_secs(5), &mut running).await;
+    let settled = matches!(&exit, Ok(Ok(Ok(()))));
+    let owned_socket_removed = !socket.exists();
+    if settled {
+        drop(core);
+        drop(retained.0.take());
+    }
     assert!(
         quiet_before_shutdown && listening_before && no_input_authority,
         "watch was held and silent before shutdown, not completed by an unrelated ring/disconnect"
@@ -141,16 +147,11 @@ async fn actual_daemon_shutdown_ends_ready_watch_without_ring_or_client_disconne
         listener_freed_before_client_drop,
         "cancelled watch drops RAII Doorbell listener"
     );
+    assert!(settled, "actual daemon drains successfully: {exit:?}");
     assert!(
-        matches!(exit, Ok(Ok(Ok(())))),
-        "actual daemon drains successfully: {exit:?}"
+        owned_socket_removed,
+        "owned session socket removed on orderly stop before fixture cleanup"
     );
-    assert!(
-        !socket.exists(),
-        "owned session socket removed on orderly stop"
-    );
-    drop(core);
-    drop(retained.0.take().unwrap());
 }
 
 #[tokio::test]
@@ -192,16 +193,24 @@ async fn ordinary_watch_rings_and_socket_stop_alone_closes_it_and_frees_listener
     let listener_freed_before_client_drop = !core.mobile_claude_plugins.listening(&target);
     drop(door); // fallback cleanup only AFTER observing server EOF/RAII state.
     let stopped = tokio::time::timeout(Duration::from_secs(5), &mut stopping).await;
+    let settled = matches!(&stopped, Ok(Ok(true)));
+    let core_kept_running = !core.stopping();
+    let owned_socket_removed = !socket_path.exists();
+    if settled {
+        drop(core);
+        drop(retained.0.take());
+    }
     assert!(peer_closed_without_client_drop && listener_freed_before_client_drop);
     assert!(
-        matches!(stopped, Ok(Ok(true))),
+        settled,
         "actual RelaySocket::stop reports completed drain: {stopped:?}"
     );
     assert!(
-        !core.stopping(),
+        core_kept_running,
         "socket-local cancellation does not request global Core shutdown"
     );
-    assert!(!socket_path.exists());
-    drop(core);
-    drop(retained.0.take().unwrap());
+    assert!(
+        owned_socket_removed,
+        "socket path gone before deleting its fixture home"
+    );
 }

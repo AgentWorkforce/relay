@@ -473,7 +473,7 @@ impl SettingsExtension for FailOnceRefresh {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settlement() {
     let mut home = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
     let settings = Arc::new(FailOnceRefresh(std::sync::atomic::AtomicUsize::new(0)));
@@ -481,24 +481,25 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
         configured_core_with_settings(home.0.as_ref().unwrap().path(), settings.clone());
     let _stop = StopOnDrop(core.clone());
     let mut events = core.hub.subscribe();
-    let probe = crate::relay::daemon::lifecycle_probe::SyncProbe::new(&core.store.path());
+    // Paused BEFORE interval construction: no late first tick can shift Delay.
+    let next_tick = tokio::time::Instant::now() + core.config.rediscover_every;
     let mut refresh = tokio::spawn(super::refresh::run(core.clone()));
-    let warned = tokio::time::timeout(Duration::from_secs(5), async {
+    let warned = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), async {
         loop {
-            if let Ok(event) = events.recv().await {
-                if event.data["message"] == "A periodic refresh pass failed." {
-                    break;
-                }
+            match events.try_recv() {
+                Ok(event) if event.data["message"] == "A periodic refresh pass failed." => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return false,
+                _ => {}
             }
+            // Keep a runnable observer so paused time cannot auto-advance
+            // while the actual blocking callback reports its JoinError.
+            tokio::task::yield_now().await;
         }
+        true
     })
     .await
-    .is_ok();
+    .unwrap_or(false);
     // Only the periodic timer is virtual; no held blocking callback remains.
-    tokio::time::pause();
-    let next_tick = probe
-        .refresh_next_tick()
-        .expect("actual first interval tick observed");
     let before_tick = next_tick - Duration::from_millis(1);
     tokio::time::advance(before_tick.saturating_duration_since(tokio::time::Instant::now())).await;
     // Keep virtual time below the scheduled tick while allowing ready work
@@ -668,4 +669,54 @@ async fn actual_greeted_bridge_observes_shutdown_before_held_refresh_finishes() 
     assert!(InstanceLock::acquire(&core.config.paths).is_ok());
     assert!(!socket.exists());
     drop(retained.0.take().unwrap());
+}
+
+struct CountRefreshPass(std::sync::atomic::AtomicUsize);
+impl SettingsExtension for CountRefreshPass {
+    fn get(&self) -> Map<String, Value> {
+        Map::new()
+    }
+    fn set(&self, _: &str, _: &Value) -> Option<Result<(), String>> {
+        None
+    }
+    fn reclaim(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+#[tokio::test]
+async fn stop_after_actual_workspace_refresh_skips_the_next_maintenance_pass() {
+    use crate::relay::daemon::lifecycle_probe::{within, SyncProbe};
+    for stopping in [false, true] {
+        let mut home = KeepUntilJoined(Some(tempfile::tempdir().unwrap()));
+        let settings = Arc::new(CountRefreshPass(std::sync::atomic::AtomicUsize::new(0)));
+        let (core, _signals) =
+            configured_core_with_settings(home.0.as_ref().unwrap().path(), settings.clone());
+        let probe = SyncProbe::new(&core.store.path());
+        if stopping {
+            probe.stop_after_workspace_refresh();
+        }
+        let mut running = tokio::spawn(super::refresh::run(core.clone()));
+        let observed = within(Duration::from_secs(5), async {
+            while probe.refresh_completed() == 0
+                || (!stopping && settings.0.load(Ordering::SeqCst) == 0)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        core.request_shutdown();
+        let exit = within(Duration::from_secs(5), &mut running).await;
+        let maintenance = probe.refresh_maintenance();
+        let passes = settings.0.load(Ordering::SeqCst);
+        if matches!(exit, Ok(Ok(_))) {
+            drop(home.0.take());
+        }
+        assert!(observed && matches!(exit, Ok(Ok(Ok(())))));
+        if stopping {
+            assert_eq!((maintenance, passes), (0, 0));
+        } else {
+            assert!(maintenance >= 1 && passes >= 1);
+        }
+    }
 }

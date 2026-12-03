@@ -21,6 +21,35 @@ impl Drop for RequestShutdownOnDrop {
     }
 }
 
+// A completed /send deadline has already closed its connection, so that
+// connection's one-second grace need not warn. Observe the real later writer
+// fence and poll the actual daemon/outer-lock owner for a bounded real second.
+// Capture any Ready result once so cleanup never repolls a completed JoinHandle.
+async fn observe_held_writer_fence<T>(
+    lifecycle: &crate::relay::daemon::lifecycle_probe::SyncProbe,
+    owner: &mut tokio::task::JoinHandle<T>,
+) -> (bool, Option<Result<T, tokio::task::JoinError>>) {
+    use crate::relay::daemon::lifecycle_probe::within;
+    let entered = within(Duration::from_secs(5), async {
+        while !lifecycle.outbound_writers_draining() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !entered {
+        return (false, None);
+    }
+    let mut completed = None;
+    let observation = within(Duration::from_secs(1), async {
+        // within rejects a Ready value observed after its real-wall deadline.
+        // Retain that actual JoinHandle result even in this late-Ready case.
+        completed = Some((&mut *owner).await);
+    })
+    .await;
+    (observation.is_err() && completed.is_none(), completed)
+}
+
 #[tokio::test]
 async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_success() {
     if run_with_clean_tls_roots(concat!(
@@ -453,32 +482,36 @@ async fn actual_orphaned_writer(panic_after_accept: bool) {
         .await
         .is_ok();
         h.core.request_shutdown();
-        if entered {
-            // Observe real ownership beyond the socket drain grace and the
-            // outer runtime's two-second budget while the backend is held.
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        }
+        let (writer_fence_held, completed) =
+            observe_held_writer_fence(&lifecycle, &mut owner).await;
         let still_owned = !owner.is_finished()
+            && lifecycle.outbound().is_none()
             && crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_err()
             && !model.state.lock().unwrap().accepted.contains_key(key);
         // Capture immediately before our explicit release, but assert only
         // after draining cleanup even if this hold-active witness regressed.
         let backend_held_before_release = hold.holding();
         drop(release);
-        let result = tokio::time::timeout(Duration::from_secs(15), &mut owner).await;
+        let result = match completed {
+            Some(result) => Ok(result),
+            None => tokio::time::timeout(Duration::from_secs(15), &mut owner).await,
+        };
         (
             entered,
             timed_out,
+            writer_fence_held,
             still_owned,
             backend_held_before_release,
             result,
         )
     };
-    let (sent, (entered, timed_out, still_owned, backend_held_before_release, exit)) =
-        tokio::join!(sending, controller);
+    let (
+        sent,
+        (entered, timed_out, writer_fence_held, still_owned, backend_held_before_release, exit),
+    ) = tokio::join!(sending, controller);
     assert!(
-        entered && timed_out && still_owned && backend_held_before_release,
-        "entered={entered} timed_out={timed_out} still_owned={still_owned} backend_held_before_release={backend_held_before_release}"
+        entered && timed_out && writer_fence_held && still_owned && backend_held_before_release,
+        "entered={entered} timed_out={timed_out} writer_fence_held={writer_fence_held} still_owned={still_owned} backend_held_before_release={backend_held_before_release}"
     );
     let (status, answer) = sent;
     assert_eq!(
@@ -608,6 +641,7 @@ async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_call
     let key = "actual-held-channel-admission";
     let reply_path = format!("/v1/messages/{parent}/replies");
     let before = h.fake.calls("POST", &reply_path).len();
+    let lifecycle = crate::relay::daemon::lifecycle_probe::SyncProbe::new(&h.core.store.path());
     let outer = crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).unwrap();
     let daemon = h.task.take().unwrap();
     let mut owner = tokio::spawn(async move {
@@ -665,20 +699,25 @@ async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_call
         .await
         .is_ok();
         h.core.request_shutdown();
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (writer_fence_held, completed) =
+            observe_held_writer_fence(&lifecycle, &mut owner).await;
         let owned = !owner.is_finished()
+            && lifecycle.outbound().is_none()
             && crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_err()
             && hold.holding();
         let no_reply = h.fake.calls("POST", &reply_path).len() == before;
         hold.release();
-        let exit = within(Duration::from_secs(15), &mut owner).await;
-        (entered, replied, owned, no_reply, exit)
+        let exit = match completed {
+            Some(result) => Ok(result),
+            None => within(Duration::from_secs(15), &mut owner).await,
+        };
+        (entered, replied, writer_fence_held, owned, no_reply, exit)
     };
-    let ((status, answer), (entered, replied, owned, no_reply, exit)) =
+    let ((status, answer), (entered, replied, writer_fence_held, owned, no_reply, exit)) =
         tokio::join!(sending, controller);
     assert!(
-        entered && replied && owned && no_reply,
-        "entered={entered} replied={replied} owned={owned} no_reply={no_reply}"
+        entered && replied && writer_fence_held && owned && no_reply,
+        "entered={entered} replied={replied} writer_fence_held={writer_fence_held} owned={owned} no_reply={no_reply}"
     );
     assert_eq!(status, 504);
     assert_eq!(answer["ok"], false);

@@ -45,13 +45,16 @@ async fn dropped_actual_writer_panic_is_sticky_across_zero_fences_and_runner_shu
     );
     core.request_shutdown();
     let socket = BoundSocket::bind(&core.config.paths).unwrap();
-    assert!(within(
+    let settled = within(
         Duration::from_secs(5),
-        run_with(core, socket, signals, None)
+        run_with(core, socket, signals, None),
     )
     .await
-    .unwrap()
-    .is_err());
+    .unwrap();
+    assert!(
+        matches!(settled,Err(ref error) if error.to_string().contains("background work did not settle")),
+        "actual runner must report the retained writer settlement failure: {settled:?}"
+    );
     home.finish();
 }
 

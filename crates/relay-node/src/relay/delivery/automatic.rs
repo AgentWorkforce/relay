@@ -77,6 +77,12 @@ fn current_scope(
 // tuples. An exact producer cleanup is not authority to elect the remaining
 // witness while the parent is live. Explicit row retirement/pruning may remove
 // that parent's whole history; ordinary cleanup must keep it closed.
+// A nonce is scoped to its durable answer owner/parent. A valid persisted
+// list or volatile cleanup list may contain another parent's same nonce.
+fn same_attempt_identity(a: &AutomaticReplyAttempt, b: &AutomaticReplyAttempt) -> bool {
+    a.agent_id == b.agent_id && a.message_id == b.message_id && a.nonce == b.nonce
+}
+
 fn ambiguous_automatic_parent(store: &Store, reply: &Reply) -> bool {
     store
         .automatic_reply_attempts
@@ -331,7 +337,6 @@ impl Core {
         }) else {
             return false;
         };
-        let nonce = &memo.attempt.nonce;
         if !memo.visible {
             let changed = self.store.update_current(|s| {
                 if ambiguous_automatic_parent(s, reply) {
@@ -431,7 +436,7 @@ impl Core {
                         .as_mut()
                         .unwrap()
                         .iter_mut()
-                        .find(|a| a.nonce == *nonce)
+                        .find(|a| same_attempt_identity(a, &memo.attempt))
                         .unwrap()
                         .may_have_sent = false;
                     return Some(true);
@@ -440,7 +445,7 @@ impl Core {
                     row.claimed = None;
                 }
                 let attempts = s.automatic_reply_attempts.as_mut().unwrap();
-                attempts.retain(|a| &a.nonce != nonce);
+                attempts.retain(|a| !same_attempt_identity(a, &memo.attempt));
                 if attempts.is_empty() {
                     s.automatic_reply_attempts = None;
                 }
@@ -448,21 +453,26 @@ impl Core {
             });
             match changed {
                 Ok(Some(true)) => self.store.automatic_reply_releases(|r| {
-                    if let Some(m) = r.0.iter_mut().find(|r| &r.attempt.nonce == nonce) {
+                    if let Some(m) =
+                        r.0.iter_mut()
+                            .find(|r| same_attempt_identity(&r.attempt, &memo.attempt))
+                    {
                         m.visible = true;
                     }
                 }),
                 Ok(Some(false)) => {
-                    self.store
-                        .automatic_reply_releases(|r| r.0.retain(|r| &r.attempt.nonce != nonce));
+                    self.store.automatic_reply_releases(|r| {
+                        r.0.retain(|r| !same_attempt_identity(&r.attempt, &memo.attempt))
+                    });
                     return true;
                 }
                 Ok(None) | Err(_) => return true,
             }
         }
         if self.settle_automatic_reply(None).is_ok() {
-            self.store
-                .automatic_reply_releases(|r| r.0.retain(|r| &r.attempt.nonce != nonce));
+            self.store.automatic_reply_releases(|r| {
+                r.0.retain(|r| !same_attempt_identity(&r.attempt, &memo.attempt))
+            });
         }
         true
     }
@@ -525,7 +535,7 @@ impl Core {
                 row.claimed = None;
             }
             let attempts = s.automatic_reply_attempts.as_mut().unwrap();
-            attempts.retain(|a| a.nonce != old.nonce);
+            attempts.retain(|a| !same_attempt_identity(a, &old));
             if attempts.is_empty() {
                 s.automatic_reply_attempts = None;
             }
@@ -640,7 +650,11 @@ impl Core {
                 // Keep the ACTUAL false witness. The post-HTTP finish helper
                 // deliberately forces true and is not appropriate here.
                 self.store.automatic_reply_releases(|r| {
-                    if !r.0.iter().any(|m| m.attempt.nonce == attempt.nonce) {
+                    if !r
+                        .0
+                        .iter()
+                        .any(|m| same_attempt_identity(&m.attempt, attempt))
+                    {
                         r.0.push(crate::relay::store::AutomaticReplyRelease {
                             attempt: attempt.clone(),
                             visible: matches!(changed, Ok(true)),
@@ -688,7 +702,11 @@ impl Core {
         let mut observed = attempt.clone();
         observed.may_have_sent = true;
         self.store.automatic_reply_releases(|r| {
-            if !r.0.iter().any(|m| m.attempt.nonce == observed.nonce) {
+            if !r
+                .0
+                .iter()
+                .any(|m| same_attempt_identity(&m.attempt, &observed))
+            {
                 r.0.push(crate::relay::store::AutomaticReplyRelease {
                     attempt: observed,
                     visible: false,
@@ -2071,6 +2089,154 @@ mod tests {
                         if operation == "cancel" || operation == "cancel-memo" {
                             assert!(reopened.read(|s| s.replies.is_none()), "{label}");
                         }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn n19_cleanup_scopes_same_nonce_attempts_and_memos_to_exact_owner_parent() {
+        use crate::relay::store::{
+            AutomaticReplyRecovery, AutomaticReplyRelease, Destination, StoreHandle,
+        };
+        for operation in ["restore", "refused", "terminal", "retire", "cancel"] {
+            // Independent identity dimensions: the exact own owner+parent is
+            // excluded from successful cleanup, while each single-component
+            // difference and their combination must preserve the foreign row.
+            for (other_owner, other_parent) in [(false, true), (true, false), (true, true)] {
+                for foreign_first in [false, true] {
+                    for foreign_memo in [false, true] {
+                        let (core, _home, registration, reply) = b66_cas_fixture();
+                        let (sender, captured) = core.store.read(|s| {
+                            sender_scope(s, &reply.agent_id, &registration.target).unwrap()
+                        });
+                        let attempt = core
+                            .reserve_automatic_reply(&reply, &sender, "original frozen", &captured)
+                            .unwrap()
+                            .unwrap();
+                        let own_possible = !matches!(operation, "retire" | "cancel");
+                        if own_possible {
+                            assert!(core.admit_automatic_reply(&attempt, &sender));
+                        }
+                        let mut original = attempt.clone();
+                        original.may_have_sent = own_possible;
+                        let mut foreign = original.clone();
+                        foreign.agent_id = if other_owner {
+                            "foreign-owner".into()
+                        } else {
+                            reply.agent_id.clone()
+                        };
+                        foreign.message_id = if other_parent {
+                            "foreign-parent".into()
+                        } else {
+                            reply.message_id.clone()
+                        };
+                        foreign.destination = Destination::thread(&foreign.message_id);
+                        foreign.sender_agent_id = foreign.agent_id.clone();
+                        foreign.request_key = "foreign-frozen-key".into();
+                        foreign.text = "foreign possibly-sent body".into();
+                        foreign.may_have_sent = true;
+                        let mut foreign_row = reply.clone();
+                        foreign_row.agent_id = foreign.agent_id.clone();
+                        foreign_row.message_id = foreign.message_id.clone();
+                        foreign_row.destination = foreign.destination.clone();
+                        foreign_row.claimed = Some(true);
+                        core.store
+                            .update_current(|s| {
+                                if other_owner {
+                                    let mut other = registration.clone();
+                                    other.name = "foreign-worker".into();
+                                    other.agent_id = foreign.agent_id.clone();
+                                    other.target.id = "00000000-0000-4000-8000-000000000002".into();
+                                    foreign.target = other.target.clone();
+                                    s.add(other, Secret::new("at_foreign_fixture"));
+                                }
+                                s.replies.as_mut().unwrap().push(foreign_row.clone());
+                                s.automatic_reply_attempts = Some(if foreign_first {
+                                    vec![foreign.clone(), original.clone()]
+                                } else {
+                                    vec![original.clone(), foreign.clone()]
+                                });
+                                if operation == "retire" {
+                                    s.registrations
+                                        .iter_mut()
+                                        .find(|r| r.agent_id == reply.agent_id)
+                                        .unwrap()
+                                        .reply_with_final_answer = Some(false);
+                                }
+                            })
+                            .unwrap();
+                        if foreign_memo {
+                            core.store.automatic_reply_releases(|m| {
+                                m.0.push(AutomaticReplyRelease {
+                                    attempt: foreign.clone(),
+                                    visible: false,
+                                    recovery: AutomaticReplyRecovery::FinishTerminal,
+                                })
+                            });
+                        }
+                        let current_row = core.store.read(|s| {
+                            s.replies
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .find(|r| {
+                                    r.agent_id == reply.agent_id && r.message_id == reply.message_id
+                                })
+                                .unwrap()
+                                .clone()
+                        });
+                        match operation {
+                            "retire" => {
+                                assert!(core.retire_obsolete_automatic(&current_row));
+                            }
+                            "cancel" => {
+                                assert!(!core.cancel_requester_reply(
+                                    &current_row,
+                                    &sender,
+                                    &captured.identity(),
+                                    Some(&attempt)
+                                ));
+                            }
+                            other => core.recover_automatic_reply(
+                                &attempt,
+                                match other {
+                                    "restore" => AutomaticReplyRecovery::RestoreUnsent,
+                                    "refused" => AutomaticReplyRecovery::RequeueRefused,
+                                    "terminal" => AutomaticReplyRecovery::FinishTerminal,
+                                    _ => unreachable!(),
+                                },
+                            ),
+                        }
+                        let reopened = StoreHandle::open(core.store.path(), "test");
+                        reopened.read(|s| {
+                            let expected = if operation == "restore" {
+                                let mut restored = original.clone(); restored.may_have_sent = false;
+                                if foreign_first { vec![foreign.clone(), restored] } else { vec![restored, foreign.clone()] }
+                            } else { vec![foreign.clone()] };
+                            assert_eq!(s.automatic_reply_attempts.as_ref().unwrap(), &expected,
+                                "{operation}/{other_owner}/{other_parent}/{foreign_first}/{foreign_memo}: only own tuple may mutate or retire");
+                            assert!(s.replies.as_ref().unwrap().iter().any(|r| r == &foreign_row));
+                            let own = s.replies.as_ref().unwrap().iter().find(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id);
+                            if operation == "cancel" { assert!(own.is_none()); }
+                            else {
+                                let mut expected_row = current_row.clone();
+                                if matches!(operation, "refused" | "retire") { expected_row.claimed = None; }
+                                assert_eq!(own, Some(&expected_row));
+                            }
+                        });
+                        core.store.automatic_reply_releases(|m| {
+                            assert_eq!(m.0.len(), usize::from(foreign_memo));
+                            if foreign_memo {
+                                assert_eq!(m.0[0].attempt, foreign);
+                                assert!(
+                                    !m.0[0].visible,
+                                    "another parent's cleanup was not settled or published"
+                                );
+                                assert_eq!(m.0[0].recovery, AutomaticReplyRecovery::FinishTerminal);
+                            }
+                        });
                     }
                 }
             }

@@ -612,6 +612,11 @@ impl Core {
         self.hub.shutting_down();
         // A runner may not have subscribed yet. Keep the request for future
         // receivers too; watch::Sender::send discards it when none exist.
+        #[cfg(test)]
+        lifecycle_probe::shutdown_stop_boundary(
+            &self.store.path(),
+            self.hub.shutdown_event().is_some(),
+        );
         self.shutdown.send_replace(true);
     }
 

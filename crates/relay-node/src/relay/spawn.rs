@@ -73,6 +73,56 @@ use crate::relay::daemon::Core;
 use crate::relay::store::{Registration, Target};
 use std::collections::HashSet;
 
+// Process-local proof of which exact invocation an observation belongs to.
+// Titles, credit/person metadata, aliases and credential secrets are not stop
+// authority and cannot change this scope. No persistence or routing authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpawnStopScope {
+    name: String,
+    actor: String,
+    target: Target,
+    origin: String,
+    node: String,
+    invocation: String,
+    harness: String,
+    process: Option<launch::SpawnedProcess>,
+    taken_over_at: Option<String>,
+    gate_launch: bool,
+    enrolled_at_gate: bool,
+}
+impl SpawnStopScope {
+    fn same_invocation(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.actor == other.actor
+            && self.target == other.target
+            && self.origin == other.origin
+            && self.node == other.node
+            && self.invocation == other.invocation
+            && self.harness == other.harness
+            && self.gate_launch == other.gate_launch
+            && self.enrolled_at_gate == other.enrolled_at_gate
+    }
+    fn of(r: &Registration) -> Option<Self> {
+        let spawn = r.spawn.as_ref()?;
+        Some(Self {
+            name: r.name.clone(),
+            actor: r.agent_id.clone(),
+            target: r.target.clone(),
+            origin: r.base_url.clone(),
+            node: spawn.node_id.clone(),
+            invocation: spawn.invocation_id.clone(),
+            harness: spawn.harness.clone(),
+            process: spawn.process,
+            taken_over_at: spawn.taken_over_at.clone(),
+            gate_launch: spawn.gate_launch,
+            enrolled_at_gate: r.gate.is_some(),
+        })
+    }
+}
+fn same_absent_spawn_scope(a: &Registration, b: &Registration) -> bool {
+    SpawnStopScope::of(a) == SpawnStopScope::of(b)
+}
+
 /// How long a spawned session's own registration waits for its spawn to
 /// save the registration it binds to.
 const SPAWN_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -207,6 +257,85 @@ impl Core {
             .ok()
     }
 
+    /// Retain only the exact local stop authority after a fresh absence
+    /// decision. Alias/resource/key metadata never widens this frozen tuple.
+    /// Memory-only: no crash/restart recovery is claimed.
+    pub(crate) fn remember_absent_spawn_cleanup(&self, registration: &Registration) {
+        if registration.spawn.is_none() {
+            return;
+        }
+        let ledger = self.ledger();
+        let mut state = ledger.lock();
+        if !state
+            .absent_cleanups
+            .iter()
+            .any(|held| same_absent_spawn_scope(held, registration))
+        {
+            state.absent_cleanups.push(registration.clone());
+        }
+    }
+
+    pub(crate) fn forget_absent_spawn_cleanup(&self, registration: &Registration) {
+        self.ledger()
+            .lock()
+            .absent_cleanups
+            .retain(|held| !same_absent_spawn_scope(held, registration));
+    }
+
+    /// One nonwaiting attempt per captured tuple per existing poll. Acquire
+    /// action BEFORE target/delivery, matching removal and never waiting in
+    /// reverse order. A changed owner/launch or unreadable Store keeps the
+    /// memo; only a successful fresh absent stop retires it. No mutex spans
+    /// harness stop or Gate I/O. This is not a cross-Core stop transaction.
+    pub(crate) async fn retry_absent_spawn_cleanups(&self) {
+        if self.stopping() {
+            return;
+        }
+        let pending = self.ledger().lock().absent_cleanups.clone();
+        for captured in pending {
+            if self.stopping() {
+                return;
+            }
+            let Some(_action) = self.try_lock_spawn_action(&captured.name) else {
+                continue;
+            };
+            let Ok(_target) = self
+                .target_locks
+                .get(&captured.target.key())
+                .try_lock_owned()
+            else {
+                continue;
+            };
+            let Ok(_delivery) = self.agent_locks.get(&captured.name).try_lock_owned() else {
+                continue;
+            };
+            if self.stopping() {
+                return;
+            }
+            // A normal owned retirement may have removed this memo after the
+            // pass snapshot. Recheck membership under the acquired action.
+            if !self
+                .ledger()
+                .lock()
+                .absent_cleanups
+                .iter()
+                .any(|held| same_absent_spawn_scope(held, &captured))
+            {
+                continue;
+            }
+            // The retained tuple is not an absence proof. This existing
+            // boundary reads current disk + local launch identity every time.
+            if !matches!(self.stop_absent_spawned(&captured), Ok(true)) {
+                continue;
+            }
+            self.forget_absent_spawn_cleanup(&captured);
+            if let (None, Some(spawn)) = (&captured.gate, &captured.spawn) {
+                self.release_launch_gate(&captured.name, &spawn.invocation_id)
+                    .await;
+            }
+        }
+    }
+
     /// Teardown for a captured spawn whose registration was already removed.
     /// Never stop/forget a later local invocation merely because it reused a
     /// name. The removal caller holds agent/<name> through this check,
@@ -215,41 +344,62 @@ impl Core {
         &self,
         registration: &Registration,
     ) -> Result<bool, crate::relay::store::StoreError> {
-        let Some(spawn) = &registration.spawn else {
+        if registration.spawn.is_none() {
             return Ok(true);
-        };
+        }
+        #[cfg(test)]
+        absent_stop_probe::run(&self.store.path(), &registration.name);
+        if !self.absent_spawn_owner_current(registration)? {
+            return Ok(false);
+        }
+        // Stop only the captured target/process. Observation can complete
+        // during the harness call, so never follow it with a by-name forget.
+        // The final ledger decision preserves a competing/unknown record.
+        let spawn = registration.spawn.as_ref().expect("spawn checked above");
+        if spawn.taken_over_at.is_none() {
+            self.plugins
+                .spawner
+                .stop(&registration.target, spawn.process.as_ref());
+        }
+        #[cfg(test)]
+        before_forget_probe::run(&self.store.path(), &registration.name);
+        Ok(self.forget_absent_spawned(registration))
+    }
+
+    /// No-effect decision shared by the pre-alias and actual stop boundaries.
+    /// Refreshes disk while retaining this handle's volatile launch authority.
+    /// Its answer is a local preflight, not a transaction with later effects.
+    pub(crate) fn absent_spawn_owner_current(
+        &self,
+        registration: &Registration,
+    ) -> Result<bool, crate::relay::store::StoreError> {
         let absent = self.store.update_current(|s| {
             !s.registrations.iter().any(|current| {
-                current.name == registration.name
+                current.answers_to(&registration.name)
                     || current.agent_id == registration.agent_id
                     || current.target == registration.target
-            }) && s
-                .launch_gates
-                .0
-                .get(&registration.name)
-                .is_none_or(|gate| gate.invocation_id == spawn.invocation_id)
+            }) && s.launch_gates.0.get(&registration.name).is_none_or(|gate| {
+                registration
+                    .spawn
+                    .as_ref()
+                    .is_some_and(|spawn| gate.invocation_id == spawn.invocation_id)
+            })
         })?;
         if !absent {
             return Ok(false);
         }
-        let newer = {
-            let ledger = self.ledger();
-            let state = ledger.lock();
-            state.starting.values().any(|(_, agent)| {
-                agent.name == registration.name && agent.invocation_id != spawn.invocation_id
-            }) || state.unsaved.values().any(|entry| {
-                entry.listed.1.name == registration.name
-                    && entry.listed.1.invocation_id != spawn.invocation_id
-            }) || state.releasing.values().any(|entry| {
-                entry.listed.1.name == registration.name
-                    && entry.listed.1.invocation_id != spawn.invocation_id
-            })
-        };
-        if newer {
+        // Non-spawn captured aliases need the fresh owner/launch check above,
+        // but carry no harness/ledger teardown authority to prove here.
+        if registration.spawn.is_none() {
+            return Ok(true);
+        }
+        if !self
+            .ledger()
+            .lock()
+            .captured_absent_spawn_matches(registration)
+        {
             return Ok(false);
         }
-        // No Store/ledger mutex is held across a possibly blocking harness stop.
-        self.stop_spawned(registration);
         Ok(true)
     }
 
@@ -264,7 +414,7 @@ impl Core {
             }
             #[cfg(test)]
             before_forget_probe::run(&self.store.path(), &registration.name);
-            self.forget_spawned(&registration.name);
+            self.forget_spawned(registration);
         }
     }
 }
@@ -2746,9 +2896,6 @@ mod tests {
         let core = core(home.path(), spawner.clone());
         observed(&core);
         spawn(&core, "w1").await;
-        core.observe_spawned().await;
-        let old = named(&core, "w1");
-        let old_invocation = old.spawn.as_ref().unwrap().invocation_id.clone();
         let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
         let erased = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let did_erase = erased.clone();
@@ -2762,7 +2909,6 @@ mod tests {
             .update_current(|s| {
                 let row = s.registrations.iter_mut().find(|r| r.name == "w1").unwrap();
                 row.base_url = base.clone();
-                row.archived_at = Some("2026-12-03T00:00:00Z".into());
                 row.gate = Some(GateEnrolment {
                     recovery: None,
                     expires_at: "2099-01-01T00:00:00Z".into(),
@@ -2770,6 +2916,33 @@ mod tests {
                 });
             })
             .unwrap();
+        // Observe the FINAL captured origin/Gate class while still live.
+        // An earlier observation of a different origin is competing history,
+        // not authority to stop this fixture's subsequently relabelled row.
+        core.observe_spawned().await;
+        let observed_owner = named(&core, "w1");
+        let observed_scope = SpawnStopScope::of(&observed_owner).unwrap();
+        {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            assert!(state.agents.contains_key("w1"));
+            assert_eq!(
+                state.observed_spawn_scopes.get("w1").map(Vec::as_slice),
+                Some(std::slice::from_ref(&observed_scope)),
+                "actual Core observation binds exactly the scope this cleanup owns"
+            );
+        }
+        core.store
+            .update_current(|s| {
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.name == "w1")
+                    .unwrap()
+                    .archived_at = Some("2026-12-03T00:00:00Z".into());
+            })
+            .unwrap();
+        let old = named(&core, "w1");
+        let old_invocation = old.spawn.as_ref().unwrap().invocation_id.clone();
         // A currently-owned launch action is refused before any HTTP or
         // delivery locking, instead of waiting delivery -> action.
         let changing = core.lock_spawn_action("w1").await;
@@ -2823,14 +2996,30 @@ mod tests {
         next.invocation_id = "inv_replacement_after_old_stop".into();
         let newer = core.clone().answer_spawn(link.clone(), next);
         tokio::pin!(newer);
-        let new_pending = matches!(futures_util::poll!(&mut newer), std::task::Poll::Pending);
+        let mut early_replacement = match futures_util::poll!(&mut newer) {
+            std::task::Poll::Pending => None,
+            std::task::Poll::Ready(result) => Some(result),
+        };
+        let new_pending = early_replacement.is_none();
         let premature = sent.try_recv().ok();
         let no_new_launch = spawner.launched.lock().unwrap().len() == 1;
         drop(release);
         let at_forget = tokio::time::timeout(Duration::from_secs(5), forget_rx).await;
         let action_owned_at_forget = core.try_lock_spawn_action("w1").is_none();
-        let still_pending_at_forget =
-            matches!(futures_util::poll!(&mut newer), std::task::Poll::Pending);
+        // A broken action fence may complete this future early. Retain that
+        // result instead of polling a completed future; release both real
+        // teardown barriers and join the fake before reporting the failure.
+        let still_pending_at_forget = if early_replacement.is_some() {
+            false
+        } else {
+            match futures_util::poll!(&mut newer) {
+                std::task::Poll::Pending => true,
+                std::task::Poll::Ready(result) => {
+                    early_replacement = Some(result);
+                    false
+                }
+            }
+        };
         let premature_at_forget = sent.try_recv().ok();
         let only_old_launch_at_forget = spawner.launched.lock().unwrap().len() == 1;
         let old_record_at_forget = core.ledger().lock().agents.contains_key("w1");
@@ -2851,7 +3040,10 @@ mod tests {
             }
         }
         let frames = relaycast(link, sent);
-        let replacement = tokio::time::timeout(Duration::from_secs(10), &mut newer).await;
+        let replacement = match early_replacement {
+            Some(result) => Ok(result),
+            None => tokio::time::timeout(Duration::from_secs(10), &mut newer).await,
+        };
         let frames = frames.await.unwrap();
         // This manual fixture has no background observer. A spawn saves its
         // registration, but creates AgentRecord only on observation. Inspect
@@ -2923,6 +3115,310 @@ mod tests {
         assert_eq!(spawner.launched.lock().unwrap().len(), 2);
         if let Some(witness) = std::env::var_os(WITNESS) {
             std::fs::write(witness, b"completed").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_old_stop_conditionally_forgets_only_its_observed_invocation_after_the_real_harness_call(
+    ) {
+        use crate::relay::store::StoreHandle;
+        for phase in [
+            "same-owner",
+            "replacement-same-handle",
+            "replacement-other-handle",
+        ] {
+            let home = Arc::new(tempfile::tempdir().unwrap());
+            let spawner = Arc::new(FakeSpawner::default());
+            let core = core(home.path(), spawner.clone());
+            observed(&core);
+            let spawned = spawn(&core, "w1").await;
+            assert!(
+                spawned.get("error").is_none(),
+                "ordinary real spawn positive"
+            );
+            core.observe_spawned().await;
+            let old = named(&core, "w1");
+            assert!(core.ledger().lock().agents.contains_key("w1"));
+            let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            other.update_current(|s| s.remove("w1")).unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            struct Release(Option<std::sync::mpsc::Sender<()>>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let release = Release(Some(release_tx));
+            let _probe = before_forget_probe::once(
+                &core.store.path(),
+                "w1",
+                Box::new(move || {
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("controller releases the actual post-stop/pre-forget boundary");
+                }),
+            );
+            let stopping = core.clone();
+            let captured = old.clone();
+            let retained_home = home.clone();
+            let worker = core.spawn_blocking_write(move || {
+                let _home = retained_home;
+                let _action = stopping
+                    .try_lock_spawn_action("w1")
+                    .expect("fixture owns action before target/delivery");
+                let _target = stopping
+                    .target_locks
+                    .get(&captured.target.key())
+                    .try_lock_owned()
+                    .unwrap();
+                let _delivery = stopping.agent_locks.get("w1").try_lock_owned().unwrap();
+                stopping.stop_absent_spawned(&captured)
+            });
+            let entered = tokio::time::timeout(Duration::from_secs(5), entered_rx).await;
+            let mut expected_record = None;
+            let mut expected_reclaimed = None;
+            if matches!(entered, Ok(Ok(()))) {
+                if phase.starts_with("replacement-") {
+                    let mut replacement = old.clone();
+                    replacement.agent_id = "actual-observed-replacement-actor".into();
+                    replacement.target.id = "00000000-0000-4000-8000-000000000999".into();
+                    replacement.spawn.as_mut().unwrap().invocation_id =
+                        "actual-observed-replacement-invocation".into();
+                    if phase == "replacement-same-handle" {
+                        core.store
+                            .update_current(|s| {
+                                s.add(
+                                    replacement,
+                                    crate::relay::workspace::Secret::new("at_current_replacement"),
+                                )
+                            })
+                            .unwrap();
+                    } else {
+                        other
+                            .update_current(|s| {
+                                s.add(
+                                    replacement,
+                                    crate::relay::workspace::Secret::new("at_current_replacement"),
+                                )
+                            })
+                            .unwrap();
+                        core.store.update_current(|_| ()).unwrap();
+                    }
+                    core.observe_spawned().await;
+                    {
+                        let ledger = core.ledger();
+                        let state = ledger.lock();
+                        assert!(
+                            state.agents.contains_key("w1"),
+                            "actual Core observation creates a fully running replacement record"
+                        );
+                        assert!(state.observed_spawn_scopes["w1"]
+                            .iter()
+                            .any(|s| s.invocation == "actual-observed-replacement-invocation"));
+                        expected_record = state.agents.get("w1").cloned();
+                        expected_reclaimed = Some(state.reclaimed.clone());
+                    }
+                    // The final forget must keep that generation even if a
+                    // different handle has already removed its saved row.
+                    other.update_current(|s| s.remove("w1")).unwrap();
+                }
+            }
+            drop(release);
+            let finished = worker.await;
+            let record_after = core.ledger().lock().agents.get("w1").cloned();
+            let reclaimed_after = core.ledger().lock().reclaimed.clone();
+            let stopped = spawner.stopped.lock().unwrap().clone();
+            core.stop().await;
+            assert!(
+                matches!(entered, Ok(Ok(()))),
+                "{phase}: real old harness stop reached its final forget boundary"
+            );
+            assert_eq!(
+                stopped,
+                vec![old.target.clone()],
+                "the old captured target alone was stopped before the replacement observation"
+            );
+            let forgot = finished.unwrap().unwrap();
+            if phase == "same-owner" {
+                assert!(forgot);
+                assert!(
+                    record_after.is_none(),
+                    "ordinary exact old generation is forgotten"
+                );
+            } else {
+                assert!(
+                    !forgot,
+                    "{phase}: no by-name forget after competing/unknown generation"
+                );
+                assert_eq!(
+                    record_after, expected_record,
+                    "{phase}: exact observed/unknown record preserved"
+                );
+                assert_eq!(
+                    reclaimed_after,
+                    expected_reclaimed.unwrap(),
+                    "{phase}: reclaimed evidence untouched"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn absent_cleanup_refuses_unknown_or_competing_observed_generations_even_when_lifecycle_values_match(
+    ) {
+        let old: Registration = serde_json::from_value(json!({"name":"worker","agentID":"actor-old","baseURL":"https://fixture.invalid",
+            "target":{"kind":"codex","id":"old-target"},"registeredAt":"2026-12-03T00:00:00Z",
+            "spawn":{"nodeID":"node","nodeName":"desk","invocationID":"inv-old","harness":"codex"}})).unwrap();
+        let mut state = ledger::LedgerState::default();
+        state.agents.insert("worker".into(), Default::default());
+        assert!(
+            !state.captured_absent_spawn_matches(&old),
+            "a legacy record with equal lifecycle values has no invocation authority"
+        );
+        state
+            .observed_spawn_scopes
+            .insert("worker".into(), vec![SpawnStopScope::of(&old).unwrap()]);
+        assert!(
+            state.captured_absent_spawn_matches(&old),
+            "known exact old observation is supported"
+        );
+        for field in ["actor", "target", "origin", "invocation"] {
+            let mut replacement = old.clone();
+            match field {
+                "actor" => replacement.agent_id = "new-actor".into(),
+                "target" => replacement.target.id = "new-target".into(),
+                "origin" => replacement.base_url = "https://other.invalid".into(),
+                "invocation" => {
+                    replacement.spawn.as_mut().unwrap().invocation_id = "inv-new".into()
+                }
+                _ => unreachable!(),
+            }
+            let newer = SpawnStopScope::of(&replacement).unwrap();
+            state
+                .observed_spawn_scopes
+                .get_mut("worker")
+                .unwrap()
+                .push(newer.clone());
+            assert!(
+                !state.captured_absent_spawn_matches(&old),
+                "{field}: old scope cannot forget competing immutable evidence"
+            );
+            state
+                .observed_spawn_scopes
+                .get_mut("worker")
+                .unwrap()
+                .push(SpawnStopScope::of(&old).unwrap());
+            assert!(
+                !state.captured_absent_spawn_matches(&old),
+                "{field}: a later stale observation cannot erase ambiguity"
+            );
+            state
+                .observed_spawn_scopes
+                .insert("worker".into(), vec![SpawnStopScope::of(&old).unwrap()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_owned_retirement_retires_only_its_invocation_and_obsoletes_pre_takeover_cleanup(
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+        let old: Registration = serde_json::from_value(json!({"name":"worker","agentID":"actor-old","baseURL":"https://fixture.invalid",
+            "target":{"kind":"codex","id":"old-target"},"registeredAt":"2026-12-03T00:00:00Z",
+            "spawn":{"nodeID":"node","nodeName":"desk","invocationID":"inv-old","harness":"codex"}})).unwrap();
+        let mut current = old.clone();
+        current.spawn.as_mut().unwrap().taken_over_at = Some("2026-12-03T18:00:00Z".into());
+        let mut foreign = old.clone();
+        foreign.agent_id = "other-actor".into();
+        foreign.target.id = "other-target".into();
+        foreign.spawn.as_mut().unwrap().invocation_id = "inv-other".into();
+        // Explicit historical-state fixture: an earlier absence memo and
+        // competing observation history already exist before owned retirement.
+        core.remember_absent_spawn_cleanup(&old);
+        core.remember_absent_spawn_cleanup(&foreign);
+        {
+            let ledger = core.ledger();
+            let mut state = ledger.lock();
+            state.agents.insert("worker".into(), Default::default());
+            state.observed_spawn_scopes.insert(
+                "worker".into(),
+                vec![
+                    SpawnStopScope::of(&old).unwrap(),
+                    SpawnStopScope::of(&current).unwrap(),
+                    SpawnStopScope::of(&foreign).unwrap(),
+                ],
+            );
+        }
+        core.stop_spawned(&current); // real takeover-aware normal retirement
+        {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            assert_eq!(state.absent_cleanups.len(), 1);
+            assert!(same_absent_spawn_scope(&state.absent_cleanups[0], &foreign));
+            assert_eq!(
+                state.observed_spawn_scopes["worker"],
+                vec![SpawnStopScope::of(&foreign).unwrap()],
+                "owned retirement cannot erase a competing invocation by name"
+            );
+            assert!(
+                state.agents.get("worker").is_none(),
+                "normal owned record retirement keeps its prior behavior"
+            );
+        }
+        assert!(
+            spawner.stopped.lock().unwrap().is_empty(),
+            "current taken-over session is not stopped, and its old deferred stop is obsolete"
+        );
+        core.stop().await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod absent_stop_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    type Hook = Box<dyn FnOnce() + Send>;
+    static NEXT: Mutex<Vec<(PathBuf, String, Arc<()>, Hook)>> = Mutex::new(Vec::new());
+    pub(crate) struct Guard(PathBuf, String, Arc<()>);
+    pub(crate) fn once(path: &Path, name: &str, hook: Hook) -> Guard {
+        let mut next = NEXT.lock().unwrap();
+        if next.iter().any(|(p, n, _, _)| p == path && n == name) {
+            drop(next);
+            panic!("duplicate exact absent-stop probe");
+        }
+        let identity = Arc::new(());
+        next.push((path.into(), name.into(), identity.clone(), hook));
+        Guard(path.into(), name.into(), identity)
+    }
+    pub(crate) fn run(path: &Path, name: &str) {
+        let hook = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|(p, n, _, _)| p == path && n == name)
+                .map(|i| next.remove(i).3)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let removed = {
+                let mut next = NEXT.lock().unwrap();
+                next.iter()
+                    .position(|(p, n, id, _)| {
+                        p == &self.0 && n == &self.1 && Arc::ptr_eq(id, &self.2)
+                    })
+                    .map(|i| next.remove(i))
+            };
+            drop(removed);
         }
     }
 }

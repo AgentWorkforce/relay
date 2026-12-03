@@ -1912,6 +1912,14 @@ Invoke the second method only for the operation you explicitly choose to
 abandon. The current name/actor pair and pending request ID are rechecked under
 the exclusive actor guard. A changed pending operation is refused. Only an
 unsigned enroll/renew or a definitively failed enroll/renew can be abandoned.
+A definitively failed (terminal) enroll/renew now remains unchanged when its
+lifecycle operation is retried, including a retry of the same kind. Choose the
+explicit abandonment above before starting a fresh enrollment request. The
+client does not clear the terminal bit and attempt a compensating restore:
+failed local sync cannot silently turn safe abandonment into uncertain work.
+Signed nonterminal work still retries its exact frozen signed operation.
+Original outgoing-message outcome recovery keeps priority over lifecycle
+intervention; abandonment does not erase or retry that message.
 Signed uncertain work and every retirement are retained; this interface cannot
 clear them. An already absent operation is an idempotent no-op. It resolves only persisted local actor metadata, so it also works without a
 current bearer or volatile launch credential. It never changes approval, runtime

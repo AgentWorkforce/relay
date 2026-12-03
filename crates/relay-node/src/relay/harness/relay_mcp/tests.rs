@@ -405,7 +405,7 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
             !reason.contains("delivery is unknown") && !reason.contains("inspect the conversation")
         );
         assert!(!reason.contains(missing.to_str().unwrap()));
-        for (status, response, uncertain) in [
+        for (case, (status, response, uncertain)) in [
             (
                 504,
                 r#"{"ok":false,"error":{"code":"send_in_doubt","message":"private backend detail"}}"#,
@@ -427,15 +427,20 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                 r#"{"ok":false,"error":{"code":"send_timed_out","message":"Agent Relay could not send within 45 seconds, and nothing was sent. Try again."}}"#,
                 false,
             ),
+            (504, r#"{"ok":true,"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
+            (504, r#"{"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out"}}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":7}}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":""}}"#, true),
             (
                 403,
                 r#"{"ok":false,"error":{"code":"sender_proof_invalid","message":"proof refused"}}"#,
                 false,
             ),
-        ] {
+        ].into_iter().enumerate() {
             let socket = home
                 .path()
-                .join(format!("response-{status}-{}.sock", response.len()));
+                .join(format!("response-{case}-{status}.sock"));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

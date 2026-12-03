@@ -34,11 +34,10 @@ impl Closed {
                 extension.connection_closed(&self.context);
             }));
             if let Err(payload) = outcome {
-                // An arbitrary panic payload can itself panic on Drop. Its
-                // destructor must not prevent another extension from settling.
-                // Exceptional payloads are intentionally leaked; carry only a
-                // safe marker through the connection's normal cleanup instead.
-                std::mem::forget(payload);
+                // Known String/static-str payloads can be reclaimed. Unknown
+                // destructors must never prevent later extension settlement,
+                // including during fallback Drop's already-active unwind.
+                super::discard_panic_payload(payload);
                 failed = true;
             }
         }

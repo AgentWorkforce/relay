@@ -753,6 +753,13 @@ pub(crate) async fn send_ordinary_once(
                 None,
             ));
         }
+        // Match the protected OP receipt bound: successful receipts repeat
+        // escaped message text. Keep hostile/refused error bodies at 64 KiB.
+        let response_limit = if (200..300).contains(&status) {
+            1_000_000
+        } else {
+            65_536
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| {
             failure(
@@ -761,7 +768,7 @@ pub(crate) async fn send_ordinary_once(
                 None,
             )
         })? {
-            if bytes.len().saturating_add(chunk.len()) > 65536 {
+            if bytes.len().saturating_add(chunk.len()) > response_limit {
                 return Err(failure(
                     "response_too_large",
                     "Send response exceeds bounded envelope",

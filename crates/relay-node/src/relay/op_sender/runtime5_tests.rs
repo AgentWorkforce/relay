@@ -511,8 +511,14 @@ async fn runtime5_ordinary_keyed_reservation_preserves_an_earlier_accepted_send(
         .await
         .expect_err("retry blocked by newer automatic work");
     assert_eq!((retry.status, retry.code.as_str()), (504, "send_in_doubt"));
-    assert!(retry.message.contains("This attempt was blocked"));
-    assert!(retry.message.contains("Earlier delivery") && retry.message.contains("same key"));
+    assert!(retry.message.contains("This attempt did not start a send"));
+    assert!(retry
+        .message
+        .contains("Earlier use of this Idempotency-Key may have delivered"));
+    assert!(retry
+        .message
+        .contains("exact same key, recipient, parent and text"));
+    assert!(retry.message.contains("earlier delivery remains uncertain"));
     assert!(!retry
         .message
         .to_ascii_lowercase()
@@ -522,16 +528,17 @@ async fn runtime5_ordinary_keyed_reservation_preserves_an_earlier_accepted_send(
         posts_before,
         "blocked retry makes no second ordinary POST"
     );
-    // No keyed earlier attempt exists for an unkeyed request: preserve the
-    // existing definite-unsent reservation response on the actual socket.
+    // This unkeyed attempt is refused before dispatch. Its guidance must
+    // scope that refusal without inventing a caller-supplied key.
     let text = body.to_string();
     let raw = format!("POST /send HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}", text.len());
     let (status, answer) = http(&h.relay_socket, raw.as_bytes()).await;
     assert_eq!(status, 409);
     assert_eq!(answer["error"]["code"], "reply_answer_pending");
     let unkeyed_message = answer["error"]["message"].as_str().unwrap();
-    assert!(unkeyed_message.contains("unfinished automatic answer"));
-    assert!(unkeyed_message.contains("Wait for that answer to settle, then retry"));
+    assert!(unkeyed_message.contains("This attempt did not start a send"));
+    assert!(unkeyed_message.contains("reply admission was refused"));
+    assert!(unkeyed_message.contains("Inspect the conversation and the current sender/reply state"));
     assert!(!unkeyed_message.contains("Idempotency-Key"));
     assert!(!unkeyed_message.contains("protected operation"));
     assert_eq!(h.fake.calls("POST", "/v1/dm").len(), posts_before);

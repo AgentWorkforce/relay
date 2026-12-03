@@ -371,6 +371,9 @@ impl Core {
     /// wait is over, from where it stopped. Nothing is kept for an install
     /// without a gate, so this does nothing there.
     pub(crate) async fn retry_gate_cleanups(&self) {
+        // The same existing maintenance pass retries locally retained absent
+        // spawn teardown, even on installs with no Gate cleanup to send.
+        self.retry_absent_spawn_cleanups().await;
         let due: Vec<GateCleanup> = {
             let mut cleanups = self.gate_cleanups.lock().unwrap();
             if cleanups.is_empty() {
@@ -469,6 +472,14 @@ impl Core {
                     | GateError::NameTaken
                     | GateError::Invalid(_)),
                 ) => {
+                    // The refusal describes only the bearer actually sent.
+                    // A concurrent saved rotation is not evidence that the
+                    // current credential was refused. Keep it without another
+                    // renewal or DELETE after this call's one-renewal budget.
+                    if token()?.as_ref().is_some_and(|latest| latest != &current) {
+                        return Err(RpcError::new(ErrorKind::Busy,
+                            "The Gate token changed during its refused DELETE; the current registration and token were kept. Retry cleanup with the current credential."));
+                    }
                     self.gate_left_behind(name, &error);
                     return Ok(());
                 }

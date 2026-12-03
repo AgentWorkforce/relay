@@ -217,14 +217,38 @@ impl Core {
         let locked_registration = registration;
         // Another StoreHandle may have persisted a spawn while these locks
         // waited. A cached read cannot make the post-wait action decision.
-        let mut registration = self
+        let (fresh, confirmed_absence) = self
             .store
-            .update_current(|store| store.registration_named(name).cloned())
+            .update_current(|store| {
+                let fresh = store.registration_named(name).cloned();
+                let absent = fresh.is_none()
+                    && !store.registrations.iter().any(|r| {
+                        r.answers_to(name)
+                            || r.agent_id == locked_registration.agent_id
+                            || r.target == locked_registration.target
+                    });
+                (fresh, absent)
+            })
             .map_err(|_| {
                 RpcError::new(ErrorKind::StoreFailed,
             "This computer could not read current removal ownership; cleanup was not started.")
-            })?
-            .ok_or_else(|| super::not_registered(name))?;
+            })?;
+        let mut registration = match fresh {
+            Some(current) => current,
+            None if confirmed_absence && mode == RemovalMode::Archived => {
+                // Nothing may recreate or canonically DELETE this captured
+                // owner. Keep exact local teardown before any alias wait;
+                // stop still makes a fresh file/invocation decision afterward.
+                self.remember_absent_spawn_cleanup(&locked_registration);
+                let mut _aliases = Vec::new();
+                for alias in locked_registration.names().into_iter().skip(1) {
+                    _aliases.push(self.agent_locks.get(&alias).lock_owned().await);
+                }
+                return self.finish_absent_removal(&locked_registration).await;
+            }
+            None => return Err(RpcError::new(ErrorKind::Busy,
+                "This captured removal owner is absent or replaced; no canonical DELETE was attempted. Inspect the current identity before retrying.")),
+        };
         // These guards belong to the originally captured subject/target. Do
         // not turn a fresh read into permission to clean up a replacement.
         // A newly attached spawn is supported only through the nonwaiting
@@ -259,18 +283,35 @@ impl Core {
         for alias in registration.names().into_iter().skip(1) {
             _delivering_aliases.push(self.agent_locks.get(&alias).lock_owned().await);
         }
+        if mode == RemovalMode::Archived {
+            // An alias delivery guard can await AFTER the first fresh owner
+            // read. Complete a newly confirmed absence here too; otherwise
+            // prepare_removal would silently defer an owner no longer listed.
+            let after_alias_wait = self.store.update_current(|store| {
+                match store.registration_named(name) {
+                    Some(current) if same_archived_removal_identity(current, &registration) => Some(false),
+                    Some(_) => None,
+                    None if !store.registrations.iter().any(|r|
+                        r.answers_to(name) || r.agent_id == registration.agent_id || r.target == registration.target) => Some(true),
+                    None => None,
+                }
+            }).map_err(|_| RpcError::new(ErrorKind::StoreFailed,
+                "Current removal ownership could not be checked after the alias delivery wait; cleanup was not started."))?;
+            match after_alias_wait {
+                Some(true) => return self.finish_absent_removal(&registration).await,
+                Some(false) => {},
+                None => return Err(RpcError::new(ErrorKind::Busy,
+                    "Removal ownership changed during the alias delivery wait; the current registration was kept.")),
+            }
+        }
         if !self.prepare_removal(&registration, name, mode).await? {
             return Ok(());
         }
         if mode.removes_integrations() {
-            if let Some((key, control_url)) =
-                self.remove_integrations(&registration, name, mode).await?
-            {
-                // Only the exact credential progress this call proved. Do not
-                // adopt a fresh registration/alias/route/launch by mutable name.
-                registration.workspace_key = Some(key);
-                registration.control_url = control_url;
-            }
+            // Carry only this helper's initial/pending/final exact-CAS
+            // snapshots, including its proved credential/resource progress.
+            // A post-await arbitrary row is never removal authority.
+            registration = self.remove_integrations(&registration, name, mode).await?;
         }
         // Held until the registration is dropped: a renewal can neither
         // run between the gate's delete and that, nor register it again.
@@ -331,27 +372,7 @@ impl Core {
         match commit {
             RemovalCommit::Removed => {}
             RemovalCommit::AlreadyAbsent => {
-                if registration.gate.is_some() {
-                    for alias in registration.alias.iter().chain(registration.retired()) {
-                        self.delete_gate_alias(&registration.base_url, alias).await;
-                    }
-                }
-                let stopped = self.stop_absent_spawned(&registration).map_err(|_| {
-                    RpcError::new(
-                        ErrorKind::StoreFailed,
-                        "The already absent spawn could not be checked safely before teardown.",
-                    )
-                })?;
-                if let (None, Some(spawn)) = (&registration.gate, &registration.spawn) {
-                    self.release_launch_gate(name, &spawn.invocation_id).await;
-                }
-                self.sync_agents().await;
-                self.hub.invalidated(Listing::Agents);
-                if !stopped {
-                    return Err(RpcError::new(ErrorKind::Busy,
-                        "Remote resources may already be removed, but a newer local launch or registration was kept; old teardown was not applied by name."));
-                }
-                return Ok(());
+                return self.finish_absent_removal(&registration).await;
             }
             RemovalCommit::Kept { same_owner } => {
                 // Resync only the current saved identities/credentials. Never
@@ -392,6 +413,48 @@ impl Core {
             None => format!("@{name} left the relay."),
         };
         self.hub.activity(Level::Info, left);
+        Ok(())
+    }
+
+    /// Called only after a fresh complete absence decision, with this
+    /// captured owner's action/target/delivery (including alias) guards held.
+    /// The memo precedes all later awaits/fallible checks, and never becomes
+    /// permission to stop a current/reattached registration.
+    async fn finish_absent_removal(&self, registration: &Registration) -> Result<(), RpcError> {
+        self.remember_absent_spawn_cleanup(registration);
+        if registration.gate.is_some() {
+            for alias in registration.alias.iter().chain(registration.retired()) {
+                // Alias delivery waits and earlier DELETEs may have let
+                // another StoreHandle reattach this captured subject. Refresh
+                // before the next effect, never only after all alias I/O.
+                let absent = self.absent_spawn_owner_current(registration).map_err(|_| RpcError::new(
+                    ErrorKind::StoreFailed,
+                    "The already absent owner's current state could not be read before alias cleanup; exact local teardown remains deferred.",
+                ))?;
+                if !absent {
+                    return Err(RpcError::new(ErrorKind::Busy,
+                        "A current registration or launch holds this captured subject; no next alias DELETE or old teardown was attempted."));
+                }
+                self.delete_gate_alias(&registration.base_url, alias).await;
+            }
+        }
+        let stopped = self.stop_absent_spawned(registration).map_err(|_| RpcError::new(
+            ErrorKind::StoreFailed,
+            "The already absent spawn could not be checked safely before teardown; this Core retained its exact cleanup for a later maintenance pass.",
+        ))?;
+        if stopped {
+            self.forget_absent_spawn_cleanup(registration);
+            if let (None, Some(spawn)) = (&registration.gate, &registration.spawn) {
+                self.release_launch_gate(&registration.name, &spawn.invocation_id)
+                    .await;
+            }
+        }
+        self.sync_agents().await;
+        self.hub.invalidated(Listing::Agents);
+        if !stopped {
+            return Err(RpcError::new(ErrorKind::Busy,
+                "Remote resources may already be removed, but a current local launch or registration was kept; exact old teardown remains deferred, not applied by name."));
+        }
         Ok(())
     }
 
@@ -530,6 +593,11 @@ impl Core {
         self.store.update_current(|store| {
             let valid = store.registration_named(&expected.name).is_some_and(|current|
                 same_archived_removal_identity(current, expected)
+                    && current.workspace_key == expected.workspace_key
+                    && current.webhook == expected.webhook
+                    && current.integration_channel_id == expected.integration_channel_id
+                    && current.integration_channel_name == expected.integration_channel_name
+                    && current.integrations == expected.integrations
                     && (!archived || (!store.has_pending_refusal_for(current)
                         && super::roster_publication::current_removal_due(store, current, &ended, now))));
             if valid { Ok(read(store)) } else {
@@ -554,7 +622,9 @@ impl Core {
                 if same_archived_removal_identity(current,expected)
                     && (!archived || (!store.has_pending_refusal_for(current)
                         && super::roster_publication::current_removal_due(store,current,&ended,now))) {
-                    return Ok(store.tokens.get(&expected.name).cloned());
+                    return store.tokens.get(&expected.name).cloned().map(Some).ok_or_else(||
+                        RpcError::new(ErrorKind::Busy,
+                            "The current Gate owner has no saved token; its registration was kept. Retry after its credential is restored."));
                 }
             } else if !store.registrations.iter().any(|r|
                 r.answers_to(&expected.name) || r.agent_id==expected.agent_id || r.target==expected.target) {
@@ -702,11 +772,10 @@ impl Core {
         registration: &Registration,
         name: &str,
         mode: RemovalMode,
-    ) -> Result<Option<(Secret, Option<String>)>, RpcError> {
+    ) -> Result<Registration, RpcError> {
         if !registration.has_integrations() {
-            return Ok(None);
+            return Ok(registration.clone());
         }
-        let mut proved_rotation = None;
         let mut remaining = registration.clone();
         #[cfg(test)]
         integration_wait_probe::run(&self.store.path());
@@ -750,6 +819,7 @@ impl Core {
                 // Boxed, so removal (reached from the outbound router and
                 // the archive sweep) does not carry the cleanup's state.
                 let mut own_progress = None;
+                let mut rejected_request_key = None;
                 let result = Box::pin(self.unsubscribe_integration_held_checked(
                     name,
                     &provider,
@@ -758,6 +828,7 @@ impl Core {
                     Some(crate::relay::integrations::IntegrationRemovalCheck {
                         expected: &remaining,
                         progress: &mut own_progress,
+                        rejected_request_key: &mut rejected_request_key,
                         before_delete: &before_delete,
                     }),
                 ))
@@ -774,7 +845,14 @@ impl Core {
                 if error.data.kind == ErrorKind::Unauthorized {
                     if !key_settled {
                         key_settled = true;
-                        match self.settle_rejected_key(&remaining).await {
+                        // Only a Relaycast request made with this exact key
+                        // can justify its rejected-key proof. A relayfile 401
+                        // or an unrelated newly saved key is not that evidence.
+                        let proof = match rejected_request_key.as_ref() {
+                            Some(rejected) => self.settle_rejected_key(&remaining, rejected).await,
+                            None => KeyProof::Unknown,
+                        };
+                        match proof {
                             // Carry only this call's actual same-agent proof,
                             // including its Control route, to canonical cleanup.
                             KeyProof::Current { key, control_url } => {
@@ -785,7 +863,6 @@ impl Core {
                                 // integration cleanup on a replacement by name.
                                 self.removal_preflight(&proved, false)?;
                                 remaining = proved;
-                                proved_rotation = Some((key, control_url));
                                 continue;
                             }
                             KeyProof::Unreachable => workspace_unreachable = true,
@@ -810,22 +887,21 @@ impl Core {
                 break;
             }
         }
-        Ok(proved_rotation)
+        Ok(remaining)
     }
 
     /// Settles a rejected key only while the captured removal identity and
     /// credential route still match. The returned progress is not a new owner.
-    async fn settle_rejected_key(&self, expected: &Registration) -> KeyProof {
-        let Ok(current) = self.registration_named(&expected.name) else {
-            return KeyProof::Unknown;
-        };
-        if !same_archived_removal_identity(&current, expected) {
+    async fn settle_rejected_key(&self, expected: &Registration, rejected: &Secret) -> KeyProof {
+        // Do not turn a freshly sampled name/key into evidence about the
+        // bearer actually rejected. The existing proof CAS still permits
+        // precisely the same-agent current-key/Control progress it proves.
+        if self.key_for(expected).as_ref() != Some(rejected)
+            || self.removal_preflight(expected, false).is_err()
+        {
             return KeyProof::Unknown;
         }
-        let Some(key) = self.key_for(&current) else {
-            return KeyProof::Unknown;
-        };
-        self.prove_rejected_saved_key(&current, &key).await
+        self.prove_rejected_saved_key(expected, rejected).await
     }
 
     fn integration_left_behind(

@@ -154,6 +154,18 @@ impl Core {
                 for ((registration, observation), sample) in
                     registrations.iter().zip(observed).zip(idle_samples)
                 {
+                    // Bind this actual observation and its record under
+                    // the SAME ledger lock. Retain every competing scope;
+                    // late stale observations cannot relabel a replacement.
+                    if let Some(scope) = super::SpawnStopScope::of(registration) {
+                        let scopes = state
+                            .observed_spawn_scopes
+                            .entry(registration.name.clone())
+                            .or_default();
+                        if !scopes.contains(&scope) {
+                            scopes.push(scope);
+                        }
+                    }
                     // The record borrow ends with this block. The match
                     // below borrows `state` again to record a reclaimed place.
                     let (transition, unfinished) = {

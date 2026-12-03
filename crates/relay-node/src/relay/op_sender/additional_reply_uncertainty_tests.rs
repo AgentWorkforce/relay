@@ -227,8 +227,13 @@ async fn a_keyed_ordinary_claim_storage_failure_preserves_prior_delivery_uncerta
     let disarm = Disarm(path);
     let error = socket_send(&h, body.clone(), key).await.unwrap_err();
     assert_eq!((error.status, error.code.as_str()), (500, "save_failed"));
-    assert!(error.message.contains("This attempt did not send"));
-    assert!(error.message.contains("Prior use") && error.message.contains("same key"));
+    assert!(error.message.contains("This attempt did not start a send"));
+    assert!(error
+        .message
+        .contains("Prior use of this Idempotency-Key may have delivered"));
+    assert!(error
+        .message
+        .contains("preserve the exact same key, recipient, parent and text for any retry"));
     assert!(error.message.contains("Earlier delivery remains uncertain"));
     assert!(!error.message.contains("nothing was sent") && !error.message.contains("recover it"));
     assert_eq!(
@@ -241,13 +246,12 @@ async fn a_keyed_ordinary_claim_storage_failure_preserves_prior_delivery_uncerta
     let (status, result) = http(&h.relay_socket, raw.as_bytes()).await;
     assert_eq!(status, 500);
     assert_eq!(result["error"]["code"], "save_failed");
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("nothing was sent"),
-        "unkeyed current attempt remains definite"
-    );
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("This attempt did not start a send"));
+    assert!(message
+        .contains("If an earlier attempt used an Idempotency-Key, its delivery remains uncertain"));
+    assert!(message.contains("preserve the same key, recipient, parent and text for any retry"));
+    assert!(!message.contains("nothing was sent") && !message.contains("recover it"));
     assert_eq!(h.fake.calls("POST", "/v1/dm").len(), before);
     drop(disarm);
     h.stop().await;

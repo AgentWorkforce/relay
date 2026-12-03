@@ -103,6 +103,7 @@ async fn held_actual_write(kind: &'static str) {
     let outer = InstanceLock::acquire(&core.config().paths).unwrap();
     core.request_shutdown();
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+    let (writer_wait_tx, mut writer_wait_rx) = tokio::sync::oneshot::channel();
     let owned = core.clone();
     let root_at_exit = root.clone();
     let codex_at_exit = codex.clone();
@@ -114,7 +115,11 @@ async fn held_actual_write(kind: &'static str) {
             owned.blocking_write_producers_stopped(),
         )
         .await;
-        let writers = within(Duration::from_secs(5), owned.blocking_writes_stopped()).await;
+        let waiting = owned.blocking_writes_stopped();
+        tokio::pin!(waiting);
+        let writer_pending = futures_util::poll!(&mut waiting).is_pending();
+        let _ = writer_wait_tx.send(writer_pending);
+        let writers = within(Duration::from_secs(5), &mut waiting).await;
         let written_before_unlock = completed(&root_at_exit, &codex_at_exit, kind)
             && matches!(producers, Ok(true))
             && matches!(writers, Ok(true));
@@ -133,6 +138,14 @@ async fn held_actual_write(kind: &'static str) {
     let pending = finished.is_none();
     let lock_held = InstanceLock::acquire(&core.config().paths).is_err();
     let effect_before_release = completed(&root, &codex, kind);
+    let owner_wait_before_release = if cleanup_after_producer.is_none() {
+        matches!(
+            within(Duration::from_secs(5), &mut writer_wait_rx).await,
+            Ok(Ok(true))
+        )
+    } else {
+        true
+    }; // nested producer reaches its writer fence only AFTER first release.
     probe.release(); // explicit release even when the ownership assertion failed
     let mut second_handoff = true;
     if let Some(cleanup) = &cleanup_after_producer {
@@ -152,7 +165,12 @@ async fn held_actual_write(kind: &'static str) {
                 finished = Some(result);
             }
         }
+        let actual_owner_wait = matches!(
+            within(Duration::from_secs(5), &mut writer_wait_rx).await,
+            Ok(Ok(true))
+        );
         second_handoff = producer_gone
+            && actual_owner_wait
             && finished.is_none()
             && InstanceLock::acquire(&core.config().paths).is_err()
             && !completed(&root, &codex, kind);
@@ -172,7 +190,7 @@ async fn held_actual_write(kind: &'static str) {
         until(|| probe.finished() > 0).await;
     }
     assert!(
-        top_joined && pending && lock_held && !effect_before_release,
+        top_joined && pending && lock_held && !effect_before_release && owner_wait_before_release,
         "top={top_joined} pending={pending} held={lock_held} early={effect_before_release}"
     );
     assert!(second_handoff,"actual writer must retain the lock AFTER producer cancellation, until its SQL effect finishes");

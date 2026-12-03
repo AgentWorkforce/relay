@@ -160,10 +160,10 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
         let saved_path = path.clone();
         let mut owner = tokio::spawn(async move {
             // Actual owned-writer wait+EXPLICIT outer lock, not full serve_with.
-            owner_core.blocking_writes_stopped().await;
+            let healthy = owner_core.blocking_writes_stopped().await;
             let written = std::fs::read(saved_path).ok().as_deref() == Some(b"abc".as_slice());
             drop(outer);
-            written
+            (healthy, written)
         });
         let waited = tokio::time::timeout(Duration::from_millis(50), &mut owner).await;
         let still_owned =
@@ -190,8 +190,8 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
         assert!(entered && was_timeout && deadline_expired_while_held && still_owned && real_writer_finished,
             "fetch={fetch} entered={entered} timeout={was_timeout} held_at_timeout={deadline_expired_while_held} owned={still_owned} finished={real_writer_finished}");
         assert!(
-            matches!(done, Some(Ok(true))),
-            "real bytes saved before outer lock release: {done:?}"
+            matches!(done, Some(Ok((true, true)))),
+            "healthy writer settlement and real bytes must precede outer lock release: {done:?}"
         );
         assert!(InstanceLock::acquire(&core.config.paths).is_ok());
         let mut healthy = Delivery::default();

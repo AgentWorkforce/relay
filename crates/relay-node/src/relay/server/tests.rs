@@ -422,11 +422,39 @@ async fn a_write_failure_fires_connection_closed_once() {
     drop(stream);
 }
 
+struct StopPublicationWake {
+    core: Arc<Core>,
+    first: Arc<Mutex<Option<bool>>>,
+}
+impl futures_util::task::ArcWake for StopPublicationWake {
+    fn wake_by_ref(observer: &Arc<Self>) {
+        // Runs synchronously from the REAL watch notification. No scheduler
+        // turn or pre-send test hook stands in for publication order.
+        let queued = observer.core.hub().shutdown_event().is_some();
+        let mut first = observer.first.lock().unwrap();
+        if first.is_none() {
+            *first = Some(queued);
+        }
+    }
+}
+
 #[tokio::test]
 async fn server_shutdown_fires_connection_closed_once() {
     let served = serve();
     let (mut lines, write) = greeted(&served.socket).await;
     let mut events = served.core.hub().subscribe();
+    let boundary = crate::relay::daemon::lifecycle_probe::SyncProbe::new(&served.core.store.path());
+    let first_wake = Arc::new(Mutex::new(None));
+    let observer = Arc::new(StopPublicationWake {
+        core: served.core.clone(),
+        first: first_wake.clone(),
+    });
+    let wake = futures_util::task::waker_ref(&observer);
+    let mut context = std::task::Context::from_waker(&wake);
+    let mut receiver = served.core.shutdown_requested();
+    let mut changed = std::pin::pin!(receiver.changed());
+    let actual_receiver_armed =
+        std::future::Future::poll(changed.as_mut(), &mut context).is_pending();
     // No daemon runner publishes for this fixture. Delay its equivalent
     // publication beyond CLOSE_FLUSH: request_shutdown must already queue it.
     served.core.request_shutdown();
@@ -454,8 +482,9 @@ async fn server_shutdown_fires_connection_closed_once() {
     let probe = served.finish().await;
     drop((lines, write));
     assert!(
-        notice_queued_before_return && !duplicate_notice,
-        "one notice is queued before stop is exposed, not by a delayed runner"
+        notice_queued_before_return && !duplicate_notice && boundary.shutdown_notice_at_stop()==Some(true)
+            && actual_receiver_armed && *first_wake.lock().unwrap()==Some(true),
+        "the first actual watch wake sees the notice; synchronous post-send publication must fail this witness"
     );
     let received = tail
         .expect("bounded greeted connection close")
@@ -1124,10 +1153,10 @@ async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_i
 
 #[tokio::test]
 async fn a_forwarder_failure_preserves_an_admitted_reply_waiting_for_writer_capacity() {
-    for failed_writer in [false, true] {
+    for (failed_writer, stopping) in [(false, false), (false, true), (true, false), (true, true)] {
         let (lines, mut outgoing) = mpsc::channel(1);
         lines.send("occupied".to_string()).await.unwrap();
-        let (_stop, mut stopped) = watch::channel(false);
+        let (_stop, mut stopped) = watch::channel(stopping);
         let (_failure, mut failed) = watch::channel(true);
         let writer = AtomicBool::new(failed_writer);
         let response = Some(Response::err(
@@ -1137,7 +1166,12 @@ async fn a_forwarder_failure_preserves_an_admitted_reply_waiting_for_writer_capa
         let queued = answer_line(&lines, &mut stopped, &mut failed, &writer, response);
         tokio::pin!(queued);
         if failed_writer {
-            assert!(!queued.await);
+            assert!(!crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(2),
+                &mut queued
+            )
+            .await
+            .expect("failed writer must never wait for response capacity"));
             assert_eq!(outgoing.recv().await.as_deref(), Some("occupied"));
             assert!(outgoing.try_recv().is_err());
         } else {
@@ -1152,8 +1186,181 @@ async fn a_forwarder_failure_preserves_an_admitted_reply_waiting_for_writer_capa
             )
             .await
             .expect("bounded admitted response queue"));
-            let sent: Value = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+            let line = crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(2),
+                outgoing.recv(),
+            )
+            .await
+            .expect("successful queue result must contain the actual reply")
+            .expect("response channel remains live");
+            let sent: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(sent["id"], 3);
         }
     }
+}
+
+#[test]
+fn only_known_nonpanicking_payload_types_are_reclaimed() {
+    struct Unknown(Arc<AtomicUsize>);
+    impl Drop for Unknown {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("must not drop unknown payload");
+        }
+    }
+    assert!(discard_panic_payload(Box::new(String::from("owned panic"))));
+    assert!(discard_panic_payload(Box::new("static panic")));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    assert!(!discard_panic_payload(Box::new(Unknown(dropped.clone()))));
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn lagged_greeted_forwarders_replay_the_original_shutdown_exactly_once() {
+    use crate::relay::daemon::lifecycle_probe::{core as fixture, within};
+    for lagged in [false, true] {
+        for status_topic in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (core, _signals) = fixture(home.path(), Plugins::default());
+            let events = core.hub().subscribe();
+            let mut witness = core.hub().subscribe();
+            if lagged {
+                for _ in 0..300 {
+                    core.hub()
+                        .activity(crate::relay::state::Level::Info, "before shutdown");
+                }
+            }
+            core.hub().shutting_down();
+            let original = core
+                .hub()
+                .shutdown_event()
+                .expect("actual Hub terminal publication");
+            if lagged {
+                for _ in 0..300 {
+                    core.hub()
+                        .activity(crate::relay::state::Level::Info, "after shutdown");
+                }
+            }
+            let actual_lag = !lagged
+                || matches!(
+                    witness.try_recv(),
+                    Err(broadcast::error::TryRecvError::Lagged(_))
+                );
+            let topics = Arc::new(Mutex::new(if status_topic {
+                HashSet::from([Topic::Status])
+            } else {
+                HashSet::new()
+            }));
+            let (_greeted, greeted) = watch::channel(true);
+            let (lines, mut received) = mpsc::channel(4);
+            let mut forwarding =
+                tokio::spawn(forward_events(core.clone(), events, topics, greeted, lines));
+            let line = within(Duration::from_secs(2), received.recv()).await;
+            let joined = within(Duration::from_secs(2), &mut forwarding).await;
+            if joined.is_err() {
+                forwarding.abort();
+                let _ = within(Duration::from_secs(2), &mut forwarding).await;
+            }
+            let extra = received.try_recv().ok();
+            assert!(actual_lag);
+            assert!(
+                matches!(joined, Ok(Ok(()))),
+                "terminal forwarder exits normally: {joined:?}"
+            );
+            let notification: Value =
+                serde_json::from_str(&line.expect("bounded notice").expect("notice before EOF"))
+                    .unwrap();
+            assert_eq!(
+                notification["params"],
+                serde_json::to_value(original).unwrap()
+            );
+            assert!(
+                extra.is_none(),
+                "no status replay or duplicate terminal notice after shutdown"
+            );
+        }
+    }
+}
+
+struct PanicPayloadMethod(Arc<AtomicUsize>);
+struct PayloadCall;
+impl Method for PayloadCall {
+    const NAME: &'static str = "test.payload-panic";
+    type Params = NoParams;
+    type Result = Done;
+}
+impl MethodExtension for PanicPayloadMethod {
+    fn specs(&self) -> Vec<MethodSpec> {
+        vec![MethodSpec::of::<PayloadCall>(Availability::Always)]
+    }
+    fn call<'a>(
+        &'a self,
+        _: &'a Arc<Core>,
+        _: &'a CallContext,
+        method: &'a str,
+        _: Value,
+    ) -> BoxFuture<'a, Option<Result<Value, RpcError>>> {
+        Box::pin(async move {
+            if method != PayloadCall::NAME {
+                return None;
+            }
+            struct Payload(Arc<AtomicUsize>);
+            impl Drop for Payload {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    panic!("dangerous extension payload Drop");
+                }
+            }
+            std::panic::panic_any(Payload(self.0.clone()));
+        })
+    }
+}
+#[tokio::test]
+async fn an_extension_panic_payload_cannot_stop_the_bridge_accept_loop() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut served = serve_with_preceding(vec![Arc::new(PanicPayloadMethod(dropped.clone()))]);
+    let (mut first, mut first_write) = greeted(&served.socket).await;
+    send(&mut first_write, 2, PayloadCall::NAME, json!({})).await;
+    let first_ended = within(Duration::from_secs(2), async {
+        loop {
+            match first.next_line().await {
+                Ok(None) => break true,
+                Err(_) => break false,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    drop((first, first_write));
+    let next = within(Duration::from_secs(2), async {
+        let (mut lines, mut write) = greeted(&served.socket).await;
+        send(&mut write, 3, Ping::NAME, json!({})).await;
+        let result = reply(&mut lines).await;
+        drop((lines, write));
+        result
+    })
+    .await;
+    served.core.request_shutdown();
+    let _ = served.stop.send(true);
+    let settled = within(Duration::from_secs(5), &mut served.server).await;
+    if settled.is_err() {
+        let _ = served._home.keep();
+        panic!("server fixture did not settle");
+    }
+    assert!(first_ended);
+    assert!(
+        matches!(settled, Ok(Ok(false))),
+        "failure sticky after actual task cleanup: {settled:?}"
+    );
+    assert_eq!(
+        next.expect("next actual connection remains served")["id"],
+        3
+    );
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        0,
+        "arbitrary Drop code never runs in accept supervisor"
+    );
 }

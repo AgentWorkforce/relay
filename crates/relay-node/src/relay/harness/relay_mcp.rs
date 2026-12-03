@@ -141,16 +141,20 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         // it does not establish the key's earlier ordinary/protected history.
         // Preserve that current-attempt refusal with scoped keyed guidance.
         // A missing or otherwise unclassified 504 cannot prove non-delivery.
-        if code == Some("send_in_doubt") || (status == 504 && code != Some("send_timed_out")) {
+        let known_unsent = status == 504
+            && response.get("ok") == Some(&Value::Bool(false))
+            && response["error"].is_object()
+            && code == Some("send_timed_out")
+            && response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.trim().is_empty());
+        if code == Some("send_in_doubt") || (status == 504 && !known_unsent) {
             return Err(UnknownDelivery {
                 keyed: arguments["idempotency_key"].as_str().is_some(),
             }
             .into());
         }
-        if status == 504
-            && code == Some("send_timed_out")
-            && arguments["idempotency_key"].as_str().is_some()
-        {
+        if known_unsent && arguments["idempotency_key"].as_str().is_some() {
             // No write began in this attempt. That does not establish the
             // history of this key before protected admission (for example,
             // an earlier ordinary send, which has no protected journal).

@@ -304,6 +304,24 @@ pub struct Outbox {
     sync: SyncDir,
 }
 
+// A regular pre-open stat does not exclude a concurrent FIFO replacement.
+// Open nonblocking before checking the ACTUAL opened file; never read from a
+// nonregular descriptor while the caller retains an actor lock.
+fn open_regular_journal(path: &Path) -> Result<std::fs::File, SendError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| SendError::Storage)?;
+    if !file.metadata().map_err(|_| SendError::Storage)?.is_file() {
+        return Err(SendError::Storage);
+    }
+    Ok(file)
+}
+
 impl Outbox {
     pub fn new(private_dir: &Path) -> Outbox {
         Outbox::with_sync(private_dir, sync_dir)
@@ -360,17 +378,7 @@ impl Outbox {
         if !metadata.is_file() {
             return Err(SendError::Storage);
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(path).map_err(|_| SendError::Storage)?;
-        if !file.metadata().map_err(|_| SendError::Storage)?.is_file() {
-            return Err(SendError::Storage);
-        }
+        let mut file = open_regular_journal(path)?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| SendError::Storage)?;
         serde_json::from_slice(&bytes)
@@ -434,6 +442,32 @@ impl Outbox {
         if guard.actor() != actor {
             return Err(SendError::Unconfigured);
         }
+        self.reservation_needed_entry(actor, key, parent)
+    }
+
+    /// Read-only ordinary arbitration under its real held shared admission.
+    /// This does not turn a shared guard into exclusive OP authority. The
+    /// same actor's protected journal cannot mutate while this guard is live.
+    pub(crate) fn reservation_needed_ordinary(
+        &self,
+        actor: &str,
+        key: &str,
+        parent: &str,
+        admission: &super::hook::Admission,
+    ) -> Result<bool, SendError> {
+        let private = self.dir.parent().ok_or(SendError::Unconfigured)?;
+        if !admission.owns_ordinary_namespace(private, actor) {
+            return Err(SendError::Unconfigured);
+        }
+        self.reservation_needed_entry(actor, key, parent)
+    }
+
+    fn reservation_needed_entry(
+        &self,
+        actor: &str,
+        key: &str,
+        parent: &str,
+    ) -> Result<bool, SendError> {
         self.settle().map_err(|_| SendError::Storage)?;
         match self.load(&self.path(actor, key)?)? {
             None => Ok(false),
@@ -1187,6 +1221,128 @@ mod tests {
         (url, seen, created)
     }
 
+    #[test]
+    fn n19_ordinary_reservation_reads_require_the_real_shared_actor_namespace_and_closed_unknowns()
+    {
+        use super::super::hook::{admit, Mode};
+        for phase in ["pending", "refused", "missing", "corrupt"] {
+            let (url, seen) = fake_engine(Box::new(|r| enrollment_answer(r)));
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            let owner = states.lock("local-1").unwrap();
+            let prepared = outbox
+                .prepare_locked_with(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "reserved-key",
+                    &client,
+                    &owner,
+                    Some(AnswerPlan {
+                        target: Some("parent".into()),
+                        pre_queue: true,
+                    }),
+                )
+                .unwrap();
+            drop(prepared);
+            let file = outbox.path("local-1", "reserved-key").unwrap();
+            match phase {
+                "refused" => {
+                    let mut entry = outbox.load(&file).unwrap().unwrap();
+                    entry.status = Status::Refused {
+                        refusal: "sender_incarnation_stale".into(),
+                    };
+                    outbox.save(&file, &entry).unwrap();
+                }
+                "missing" => {
+                    std::fs::remove_file(&file).unwrap();
+                    outbox.settle().unwrap();
+                }
+                "corrupt" => {
+                    std::fs::write(&file, b"not a journal entry").unwrap();
+                    outbox.settle().unwrap();
+                }
+                _ => {}
+            }
+            drop(owner);
+            states.set_approved_ref("local-1", None).unwrap();
+            let before_http = seen.lock().unwrap().len();
+            if phase != "missing" {
+                let same_key = admit(folder.path(), "local-1", Some("reserved-key")).unwrap();
+                assert_eq!(
+                    same_key.mode,
+                    Mode::Protected,
+                    "a journaled key cannot masquerade as ordinary"
+                );
+                assert_eq!(
+                    outbox.reservation_needed_ordinary(
+                        "local-1",
+                        "reserved-key",
+                        "parent",
+                        &same_key
+                    ),
+                    Err(SendError::Unconfigured)
+                );
+                drop(same_key);
+            }
+            let mut ordinary = admit(folder.path(), "local-1", Some("different-key")).unwrap();
+            assert_eq!(ordinary.mode, Mode::Ordinary);
+            assert!(
+                matches!(states.lock("local-1"), Err(super::super::EnrollError::Busy)),
+                "real shared ownership stays live during the read"
+            );
+            assert_eq!(
+                outbox.reservation_needed_ordinary("local-1", "reserved-key", "parent", &ordinary),
+                if phase == "corrupt" {
+                    Err(SendError::Storage)
+                } else {
+                    Ok(phase == "pending")
+                }
+            );
+            assert_eq!(
+                outbox.reservation_needed_ordinary(
+                    "foreign-actor",
+                    "reserved-key",
+                    "parent",
+                    &ordinary
+                ),
+                Err(SendError::Unconfigured),
+                "guard does not own another actor"
+            );
+            let other = tempfile::tempdir().unwrap();
+            assert_eq!(
+                Outbox::new(other.path()).reservation_needed_ordinary(
+                    "local-1",
+                    "reserved-key",
+                    "parent",
+                    &ordinary
+                ),
+                Err(SendError::Unconfigured),
+                "same actor text is not another canonical namespace"
+            );
+            ordinary.mode = Mode::Protected;
+            assert_eq!(
+                outbox.reservation_needed_ordinary("local-1", "reserved-key", "parent", &ordinary),
+                Err(SendError::Unconfigured),
+                "changing public mode cannot grant another kind of authority"
+            );
+            ordinary.mode = Mode::Ordinary;
+            assert!(matches!(
+                states.lock("local-1"),
+                Err(super::super::EnrollError::Busy)
+            ));
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                before_http,
+                "read-only arbitration never calls challenge, enroll, outcome or POST"
+            );
+            drop(ordinary);
+            assert!(states.lock("local-1").is_ok());
+        }
+    }
+
     fn dm_requests(seen: &Arc<Mutex<Vec<Seen>>>) -> Vec<Seen> {
         seen.lock()
             .unwrap()
@@ -1194,6 +1350,76 @@ mod tests {
             .filter(|r| r.path == "/v1/dm")
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn n19_journal_fifo_refusal_on_open_boundary_preserves_regular_restore() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = super::super::fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "n19_journal_fifo_refusal_on_open_boundary_preserves_regular_restore"
+        )) else {
+            return;
+        };
+        let (url, _seen) = fake_engine(Box::new(|r| enrollment_answer(r)));
+        let states = SenderStates::new(&home);
+        let keys = super::super::KeyStore::new(&home);
+        states
+            .set_approved_ref("local-1", Some("enrollment-test"))
+            .unwrap();
+        let client = Client::loopback_for_tests(&url, "at_test");
+        super::super::run(
+            &states,
+            &keys,
+            "local-1",
+            super::super::Operation::Enroll,
+            &client,
+        )
+        .unwrap();
+        let outbox = Outbox::new(&home);
+        let owner = states.lock("local-1").unwrap();
+        let prepared = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "fifo-journal",
+                &client,
+                &owner,
+            )
+            .unwrap();
+        drop(prepared);
+        let file = outbox.path("local-1", "fifo-journal").unwrap();
+        let original = outbox.load(&file).unwrap().unwrap();
+        assert!(original.consistent());
+        let bytes = std::fs::read(&file).unwrap();
+        // This calls exactly the production post-stat open boundary on the
+        // replaced path, without timing a stat/open race or adding a writer.
+        std::fs::remove_file(&file).unwrap();
+        let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        super::super::fifo_test_child::loading(&home);
+        let result = open_regular_journal(&file);
+        assert!(matches!(result, Err(SendError::Storage)));
+        assert!(std::fs::symlink_metadata(&file)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        assert!(
+            matches!(states.lock("local-1"), Err(super::super::EnrollError::Busy)),
+            "the real caller still owns its actor lock during refusal"
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let restored = outbox.load(&file).unwrap().unwrap();
+        assert!(restored.consistent());
+        assert_eq!(restored.intent, original.intent);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        drop(owner);
+        super::super::fifo_test_child::complete(&home);
     }
 
     #[test]

@@ -10,18 +10,29 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), tokio::task:
     let mut failed_pass = None;
     while !*stopping.borrow() {
         tokio::select! {
-            _scheduled = ticks.tick() => {
-                #[cfg(test)]
-                lifecycle_probe::refresh_next_tick(&core.store.path(), _scheduled + core.config.rediscover_every);
-            },
+            _ = ticks.tick() => {},
             _ = stopping.changed() => break,
         }
         if *stopping.borrow() {
             break;
         }
         core.refresh_workspace().await;
+        #[cfg(test)]
+        if lifecycle_probe::refresh_workspace_finished(&core.store.path()) {
+            core.request_shutdown();
+        }
+        // A cancelled workspace recovery is not permission to start the next
+        // callback/pass after stop. Existing work still settles normally.
+        if core.stopping() {
+            break;
+        }
+        #[cfg(test)]
+        lifecycle_probe::refresh_maintenance_started(&core.store.path());
         if let Some(account) = &core.plugins.account {
             account.maintain().await;
+        }
+        if core.stopping() {
+            break;
         }
         // A tool installed since the last pass gets its integration default,
         // unless the relay CLI manages this core and chose the tools itself.
