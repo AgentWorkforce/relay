@@ -393,3 +393,330 @@ async fn n41_channel_history_finishes_before_the_final_reply_route_authorization
     );
     super::super::fifo_test_child::complete(&child_home);
 }
+
+#[tokio::test]
+async fn n49_channel_control_route_changes_refuse_before_history_and_before_writing() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    use crate::relay::outbound::channels::{prewrite_test_hold, RENEWAL_WAITS};
+    use crate::relay::store::ordinary_fallbacks::{History, Prior, Scope};
+    use crate::relay::store::StoreHandle;
+    let Some(child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n49_channel_control_route_changes_refuse_before_history_and_before_writing"
+        ),
+        Duration::from_secs(120),
+    ) else {
+        return;
+    };
+    super::super::fifo_test_child::loading(&child_home);
+    for after_history in [false, true] {
+        for change_control in [false, true] {
+            for older_possible in [false, true] {
+                let h = Harness::start_inner_using(
+                    true,
+                    false,
+                    true,
+                    true,
+                    true,
+                    daemon::run_with_manual_replies,
+                )
+                .await;
+                h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+                h.fake.seed_agent("alice", "agent", json!({}));
+                h.fake.seed_channel("swarm", &["alice", "codex-api"]);
+                let (delivery, parent) = h.fake.queue(
+                    "codex-api",
+                    "message",
+                    Some("ch_swarm"),
+                    "alice",
+                    "control route parent",
+                );
+                let store_path = h.core.store.path();
+                let key = "channel-control-route-fixture";
+                let text = "same captured channel reply";
+                let post_path = format!("/v1/messages/{parent}/replies");
+                let mut original = None;
+                let mut seeded = None;
+                let mut during = None;
+                let mut response = None;
+                let mut expected_auth = None;
+                let scenario: Result<(), &'static str> = async {
+                    within(Duration::from_secs(8), async {
+                        loop {
+                            if h.fake.delivery_state(&delivery).map(|d| d.state).as_deref()
+                                == Some("acked")
+                            {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| "actual delivered parent did not ACK")?;
+                    if !matches!(
+                        within(Duration::from_secs(5), h.core.deliveries_stopped()).await,
+                        Ok(true)
+                    ) {
+                        return Err("actual parent route writer did not settle");
+                    }
+                    let (registration, token) = h
+                        .core
+                        .store
+                        .try_read_current(|s| s.credential_named("codex-api"))
+                        .map_err(|_| "fresh credential read failed")?
+                        .ok_or("actual sender credential missing")?;
+                    if registration.gate.is_none() {
+                        return Err(
+                            "actual Gate registration required for captured renewal boundary",
+                        );
+                    }
+                    expected_auth = Some(format!("Bearer {}", token.expose()));
+                    let actor = registration.agent_id.clone();
+                    let route = crate::relay::outbound::channels::thread_route("swarm", &parent);
+                    let operation = json!({"channel_thread_reply":{
+                        "channel":"swarm", "thread":parent, "text":text
+                    }});
+                    let scope = Scope::for_send(&actor, &registration.base_url, key, &operation)
+                        .map_err(|_| "fixture history scope failed")?;
+                    let mut history = History::default();
+                    let old = history
+                        .begin(scope, false)
+                        .map_err(|_| "fixture history Start failed")?
+                        .ok_or("fixture history Start missing")?;
+                    if !older_possible {
+                        history
+                            .not_written(&old)
+                            .map_err(|_| "fixture NoWrite failed")?;
+                    }
+                    h.core
+                        .store
+                        .update_current(|s| {
+                            s.record_reply_route(&actor, &route);
+                            s.ordinary_fallback_history = Some(history);
+                        })
+                        .map_err(|_| "fixture history save failed")?;
+                    original = Some(registration);
+                    seeded = Some(
+                        h.core
+                            .store
+                            .try_read_current(|s| s.ordinary_fallback_history.clone())
+                            .map_err(|_| "seeded history physical read failed")?
+                            .ok_or("seeded history missing")?,
+                    );
+                    // The real Gate renewal lock is reached after authorize_sender
+                    // captures registration. The other boundary follows its own
+                    // durable Start and precedes the final deciding owner read.
+                    let mut renewal = if after_history {
+                        None
+                    } else {
+                        Some(h.core.gate_locks.get("codex-api").lock_owned().await)
+                    };
+                    let (mut hold, entered) = if after_history {
+                        let (hold, entered) = prewrite_test_hold::arm(&store_path);
+                        (Some(hold), Some(entered))
+                    } else {
+                        (None, None)
+                    };
+                    let sending = within(
+                        Duration::from_secs(15),
+                        socket_send(
+                            &h,
+                            json!({"channel":"swarm", "thread_id":parent, "text":text}),
+                            key,
+                        ),
+                    );
+                    let changing = async {
+                        let reached = if let Some(entered) = entered {
+                            matches!(within(Duration::from_secs(5), entered).await, Ok(Ok(())))
+                        } else {
+                            within(Duration::from_secs(5), async {
+                                loop {
+                                    let reached =
+                                        RENEWAL_WAITS.lock().unwrap().contains(&store_path);
+                                    if reached {
+                                        break;
+                                    }
+                                    tokio::task::yield_now().await;
+                                }
+                            })
+                            .await
+                            .is_ok()
+                        };
+                        let edited: Result<_, &'static str> = if reached {
+                            let other =
+                                StoreHandle::open(store_path.clone(), &h.core.machine_prefix);
+                            other
+                                .update_current(|s| {
+                                    let captured_history = s.ordinary_fallback_history.clone();
+                                    let current =
+                                        s.registrations.iter_mut().find(|r| r.name == "codex-api");
+                                    let edited = if let Some(current) = current {
+                                        if change_control {
+                                            current.control_url =
+                                                Some("https://control-changed.invalid".into());
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    (captured_history, edited)
+                                })
+                                .map_err(|_| "independent current Store edit failed")
+                        } else {
+                            Err("actual captured boundary not reached")
+                        };
+                        // Release on every arrival/edit outcome before propagating
+                        // a failure, so the actual socket/writer can always settle.
+                        drop(hold.take());
+                        drop(renewal.take());
+                        edited
+                    };
+                    let (result, edit) = tokio::join!(sending, changing);
+                    response = Some(result);
+                    let (observed, edited) = edit?;
+                    if !edited {
+                        return Err("current sender absent at exact edit boundary");
+                    }
+                    during = Some(observed.ok_or("boundary history missing")?);
+                    Ok(())
+                }
+                .await;
+                let settled =
+                    within(Duration::from_secs(5), h.core.blocking_writes_stopped()).await;
+                let final_state = h.core.store.try_read_current(|s| {
+                    (
+                        s.registration_named("codex-api").cloned(),
+                        s.ordinary_fallback_history.clone(),
+                    )
+                });
+                let recorded = h.fake.call_recorder();
+                h.stop().await;
+                // Every assertion follows held-request settlement and consuming
+                // daemon cleanup; no assertion can detach an owned background send.
+                assert!(
+                    scenario.is_ok(),
+                    "controlled channel setup/arrival/edit failed: {scenario:?}"
+                );
+                assert!(matches!(settled, Ok(true)), "actual Store workers settled");
+                let (actual_registration, actual_history) = final_state.unwrap();
+                let mut expected_registration = original.unwrap();
+                if change_control {
+                    expected_registration.control_url =
+                        Some("https://control-changed.invalid".into());
+                }
+                let actor = expected_registration.agent_id.clone();
+                assert!(actual_registration.as_ref() == Some(&expected_registration),
+                    "only the intended Control route changed; captured actor/origin/key/token route stays fixed");
+                let before = seeded.unwrap();
+                let observed = during.unwrap();
+                let after = actual_history.unwrap();
+                let events = |history: &History| -> Vec<Value> {
+                    serde_json::to_value(history).unwrap()["records"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .flat_map(|v| v.as_array().unwrap().iter().cloned())
+                        .collect()
+                };
+                let before_events = events(&before);
+                let observed_events = events(&observed);
+                if after_history {
+                    assert_eq!(
+                        observed_events.len(),
+                        before_events.len() + 1,
+                        "own Start must already be durable at the post-history hold"
+                    );
+                    assert!(before_events
+                        .iter()
+                        .all(|old| observed_events.contains(old)));
+                } else {
+                    assert!(
+                        observed == before,
+                        "captured renewal wait precedes any new Start"
+                    );
+                }
+                let outcome = response
+                    .unwrap()
+                    .expect("released actual socket request settled");
+                let posts = recorded("POST", &post_path);
+                if change_control {
+                    let error = outcome.unwrap_err();
+                    assert_eq!(
+                        (error.status, error.code.as_str()),
+                        (403, "reply_target_not_allowed")
+                    );
+                    assert!(
+                        error.message.contains("Earlier delivery")
+                            && error.message.contains("same key")
+                            && error.message.contains("recipient, parent and text")
+                    );
+                    assert!(
+                        posts.is_empty(),
+                        "changed Control route cannot supply channel admission"
+                    );
+                    if after_history {
+                        let own: Vec<_> = observed_events
+                            .iter()
+                            .filter(|e| !before_events.contains(e))
+                            .cloned()
+                            .collect();
+                        assert_eq!(own.len(), 1);
+                        assert_eq!(own[0]["notWritten"], false);
+                        let mut closed = own[0].clone();
+                        closed["notWritten"] = json!(true);
+                        let mut expected = observed_events;
+                        expected.push(closed);
+                        assert_eq!(
+                            events(&after),
+                            expected,
+                            "only the actual newly captured generation receives NoWrite"
+                        );
+                    } else {
+                        assert!(after == before, "first fence refusal saves no new Start");
+                    }
+                    assert_eq!(
+                        after.prior(&actor, key),
+                        Ok(if older_possible {
+                            Prior::PossiblySent
+                        } else {
+                            Prior::KnownUnsent
+                        })
+                    );
+                } else {
+                    let reply = outcome.expect("unchanged actual owner remains admitted");
+                    assert!(id_of(&reply["message_id"]).is_some());
+                    assert_eq!(posts.len(), 1, "unchanged route writes exactly one reply");
+                    assert!(
+                        posts[0].authorization.as_ref() == expected_auth.as_ref(),
+                        "reply uses the actual captured actor bearer"
+                    );
+                    assert!(posts[0].idempotency_key.as_deref() == Some(key));
+                    assert_eq!(posts[0].body, json!({"text":text}));
+                    if after_history {
+                        assert!(after == observed, "success leaves its Start uncertain");
+                    } else {
+                        let after_events = events(&after);
+                        assert_eq!(after_events.len(), before_events.len() + 1);
+                        assert!(before_events.iter().all(|old| after_events.contains(old)));
+                        assert_eq!(
+                            after_events
+                                .iter()
+                                .filter(|e| !before_events.contains(e))
+                                .next()
+                                .unwrap()["notWritten"],
+                            false
+                        );
+                    }
+                    assert_eq!(after.prior(&actor, key), Ok(Prior::PossiblySent));
+                }
+                assert!(
+                    recorded("POST", "/v1/dm").is_empty(),
+                    "no alternate DM send"
+                );
+            }
+        }
+    }
+    super::super::fifo_test_child::complete(&child_home);
+}

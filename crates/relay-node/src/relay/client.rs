@@ -777,6 +777,31 @@ pub(crate) async fn send_ordinary_once(
             }
             bytes.extend_from_slice(&chunk);
         }
+        // Decode known envelope fields from the original bytes: Value alone
+        // would discard duplicate ok/data/error evidence before classification.
+        let received_ok = if (200..300).contains(&status) {
+            #[derive(serde::Deserialize)]
+            struct SendEnvelopeShape {
+                ok: bool,
+                #[serde(default, rename = "data")]
+                _data: Option<serde::de::IgnoredAny>,
+                #[serde(default, rename = "error")]
+                _error: Option<serde::de::IgnoredAny>,
+            }
+            Some(
+                serde_json::from_slice::<SendEnvelopeShape>(&bytes)
+                    .map_err(|_| {
+                        failure(
+                            "invalid_response_body",
+                            "Send endpoint returned an unreadable success envelope",
+                            None,
+                        )
+                    })?
+                    .ok,
+            )
+        } else {
+            None
+        };
         let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| {
             failure(
                 "invalid_response_body",
@@ -784,10 +809,12 @@ pub(crate) async fn send_ordinary_once(
                 None,
             )
         })?;
-        if (200..300).contains(&status) && !matches!(envelope.get("ok"), Some(Value::Bool(_))) {
-            // A completed POST with an unreadable success discriminator is
-            // not a definite rejection. Keep the existing uncertainty code,
-            // including when a visible response contains a plausible data.id.
+        if received_ok
+            .is_some_and(|ok| !envelope.is_object() || (ok && envelope.get("error").is_some()))
+        {
+            // Structs can also decode sequences; the wire envelope is an
+            // object. A true success plus any error field is contradictory.
+            // Both remain uncertain after POST, even with a plausible data.id.
             return Err(failure(
                 "invalid_response_body",
                 "Send endpoint returned an unreadable success envelope",
@@ -917,12 +944,14 @@ pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relayca
                 ok: bool,
                 data: (),
             }
-            if !matches!(
-                serde_json::from_slice::<DeletionConfirmation>(&bytes),
-                Ok(DeletionConfirmation { ok: true, data: () })
-            ) {
+            if data.get("error").is_some()
+                || !matches!(
+                    serde_json::from_slice::<DeletionConfirmation>(&bytes),
+                    Ok(DeletionConfirmation { ok: true, data: () })
+                )
+            {
                 return Err(relaycast::RelayError::InvalidResponse(
-                    "Deletion response requires one true ok and one explicit null data field"
+                    "Deletion response requires one true ok, one explicit null data and no error field"
                         .into(),
                 ));
             }
@@ -974,6 +1003,11 @@ mod tests {
             (200, "x".repeat(65537), 65537, "large-success"),
             (200, r#"{"ok":true,"data":null}"#.into(), 0, "confirmed"),
             (200, r#"{"ok":true,"data":null,"future_metadata":{"preserved":true}}"#.into(), 0, "confirmed"),
+            (200, r#"{"ok":true,"data":null,"error":{"code":"delete_failed","message":"controlled"}}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"error":null}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"error":false}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"error":{},"error":null}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"future_metadata":{"error":"benign nested metadata"}}"#.into(), 0, "confirmed"),
             (200, r#"{"ok":false,"ok":true,"data":null}"#.into(), 0, "unconfirmed"),
             (200, r#"{"ok":true,"ok":true,"data":null}"#.into(), 0, "unconfirmed"),
             (200, r#"{"ok":true,"data":{"id":"test"},"data":null}"#.into(), 0, "unconfirmed"),
@@ -1007,7 +1041,7 @@ mod tests {
                     assert!(request.len()<16384);
                     let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
                 }
-                let length=if matches!(kind,"quota"|"confirmed"|"unconfirmed") {body.len()} else {advertised};
+                let length=if matches!(kind,"quota"|"confirmed"|"unconfirmed"|"contradictory") {body.len()} else {advertised};
                 let response=format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nRetry-After: 120\r\nX-Request-Id: quota-request\r\nConnection: close\r\n\r\n{body}");
                 let _=stream.write_all(response.as_bytes());
                 String::from_utf8(request).unwrap()
@@ -1018,6 +1052,7 @@ mod tests {
             match kind {
                 "absent"|"confirmed"=>assert!(result.is_ok(),"{result:?}"),
                 "unconfirmed"=>assert!(result.is_err(),"duplicate/missing/non-unit confirmation must remain unfinished: {result:?}"),
+                "contradictory"=>assert!(matches!(result,Err(relaycast::RelayError::InvalidResponse(_))),"an error field cannot confirm deletion: {result:?}"),
                 "truncated"=>assert!(matches!(result,Err(relaycast::RelayError::Http(_))),"{result:?}"),
                 "large-success"=>assert!(matches!(result,Err(relaycast::RelayError::InvalidResponse(_))),"{result:?}"),
                 "quota"|"large-error"|"malformed-error"=>match result {
@@ -1050,28 +1085,96 @@ mod tests {
         fifo_test_child::loading(&home);
         const KEY: &str = "ordinary-wire-envelope-key";
         for parent in [None, Some("500000000000009771")] {
-            for (body, kind) in [
-                (r#"{"data":{"id":"500000000000009772"}}"#, "unknown"),
+            for (status, body, kind) in [
+                (200, r#"{"data":{"id":"500000000000009772"}}"#, "unknown"),
                 (
+                    200,
                     r#"{"ok":null,"data":{"id":"500000000000009772"}}"#,
                     "unknown",
                 ),
-                (r#"{"ok":1,"data":{"id":"500000000000009772"}}"#, "unknown"),
                 (
+                    200,
+                    r#"{"ok":1,"data":{"id":"500000000000009772"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
                     r#"{"ok":"true","data":{"id":"500000000000009772"}}"#,
                     "unknown",
                 ),
-                (r#"[true,{"id":"500000000000009772"}]"#, "unknown"),
+                (200, r#"[true,{"id":"500000000000009772"}]"#, "unknown"),
                 (
+                    200,
                     r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"}}"#,
                     "refused",
                 ),
                 (
+                    200,
                     r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
                     "success",
                 ),
+                (
+                    200,
+                    r#"{"ok":false,"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"ok":false,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":false,"ok":false,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":null,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":null}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    201,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"future_metadata":{"error":"benign"},"future_metadata":null}"#,
+                    "success",
+                ),
+                (
+                    200,
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"},"future_metadata":true}"#,
+                    "refused",
+                ),
+                (
+                    401,
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "refused",
+                ),
             ] {
-                let (base, seen) = fake_engine(Box::new(move |_| Some((200, body.into()))));
+                let (base, seen) = fake_engine(Box::new(move |_| Some((status, body.into()))));
                 let result = send_ordinary_once(
                     &base,
                     &Secret::new("at_wire_envelope"),
@@ -1118,11 +1221,11 @@ mod tests {
                 );
                 match kind {
                     "unknown" => assert!(
-                        matches!(result,Err(relaycast::RelayError::Api{status:200,code,attempts:1,details:None,..}) if code=="invalid_response_body"),
+                        matches!(result,Err(relaycast::RelayError::Api{status:actual,code,attempts:1,details:None,..}) if actual==status && code=="invalid_response_body"),
                         "unreadable2xx must use the existing post-response uncertainty class"
                     ),
                     "refused" => assert!(
-                        matches!(result,Err(relaycast::RelayError::Api{status:200,code,attempts:1,..}) if code=="test_refused")
+                        matches!(result,Err(relaycast::RelayError::Api{status:actual,code,attempts:1,..}) if actual==status && code=="test_refused")
                     ),
                     _ => assert_eq!(
                         result.unwrap().message_id.as_deref(),

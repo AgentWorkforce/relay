@@ -1087,13 +1087,28 @@ mod recovery_retry_tests {
                 }
             }
         }
-        for phase in [
-            "same",
-            "status-only",
-            "unknown",
-            "replaced",
-            "status-mismatch",
-        ] {
+        // CLI credentials are deliberately ignored without relay-cli. Keep
+        // the real pasted-key control only where that source exists, and
+        // exercise legacy Cloud status-only identity in both feature modes.
+        let phases = if cfg!(feature = "relay-cli") {
+            vec![
+                "same",
+                "status-only",
+                "cloud-status-only",
+                "unknown",
+                "replaced",
+                "status-mismatch",
+            ]
+        } else {
+            vec![
+                "same",
+                "cloud-status-only",
+                "unknown",
+                "replaced",
+                "status-mismatch",
+            ]
+        };
+        for phase in phases {
             let mut diagnostic = PhaseDiagnostic {
                 phase,
                 checkpoint: "fixture-setup",
@@ -1129,7 +1144,17 @@ mod recovery_retry_tests {
                 }),
             );
             *current.lock().unwrap() = Arc::downgrade(&f.core);
-            diagnostic.checkpoint = "prepare-unknown-subject";
+            diagnostic.checkpoint = "prepare-subject-identity";
+            if phase == "cloud-status-only" {
+                f.core
+                    .store
+                    .update_current(|s| s.cloud.as_mut().unwrap().workspace_id = None)
+                    .unwrap();
+                f.core.rediscover_workspace();
+                f.core
+                    .hub
+                    .update(|status| status.workspace.workspace_id = Some(ID.into()));
+            }
             if phase == "unknown" {
                 f.core
                     .store
@@ -1142,6 +1167,19 @@ mod recovery_retry_tests {
             }
             diagnostic.checkpoint = "capture-and-await-recovery-owner";
             let expected = f.core.workspace();
+            let source_ready = expected.as_ref().is_some_and(|workspace| {
+                if phase == "status-only" {
+                    cfg!(feature = "relay-cli")
+                        && matches!(&workspace.source, WorkspaceSource::CliEnv(name) if name == "RELAY_API_KEY")
+                } else {
+                    workspace.source == WorkspaceSource::Cloud
+                }
+            });
+            let status_only_ready = !matches!(phase, "status-only" | "cloud-status-only")
+                || (expected
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.workspace_id.is_none())
+                    && f.core.status().workspace.workspace_id.as_deref() == Some(ID));
             let core = f.core.clone();
             let mut task = f
                 .core
@@ -1177,6 +1215,10 @@ mod recovery_retry_tests {
             drop(f); // Joins the actual HTTP fixture before changed assertions.
             diagnostic.checkpoint = "assert-recovery-owner-settled";
             assert!(normal, "actual refused GET/recovery owner settled: {phase}");
+            assert!(
+                source_ready && status_only_ready,
+                "actual discovered source and status-only identity preconditions: {phase}"
+            );
             diagnostic.checkpoint = "assert-original-get-count";
             assert_eq!(old_gets, 1);
             diagnostic.checkpoint = "assert-no-replacement-get";
@@ -1187,7 +1229,10 @@ mod recovery_retry_tests {
             diagnostic.checkpoint = "assert-captured-compatible-id-calls";
             assert_eq!(
                 calls,
-                usize::from(matches!(phase, "same" | "status-only")),
+                usize::from(matches!(
+                    phase,
+                    "same" | "status-only" | "cloud-status-only"
+                )),
                 "constructor receives only A's captured compatible ID"
             );
             if phase == "replaced" {

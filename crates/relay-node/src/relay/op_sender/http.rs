@@ -1116,12 +1116,37 @@ pub(crate) mod tests {
     /// request's key and ref; a retire answer confirms it explicitly.
     #[test]
     fn fake_engine_partial_exchange_timeout_is_distinct_from_owner_stop() {
-        let (url, seen) = fake_engine(Box::new(|_| ok(serde_json::json!({"unreachable":true}))));
+        // Receipt and the timeout phase have separate bounded observations.
+        // Queueing bytes in the client kernel is not evidence of worker receipt.
+        let (url, seen) = fake_engine_with_incoming_deadline(
+            Box::new(|_| ok(serde_json::json!({"unreachable":true}))),
+            true,
+        );
         let address = url.strip_prefix("http://").unwrap().parse().unwrap();
         let mut socket =
             std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
         let partial = b"POST /partial HTTP/1.1\r\nHost: localhost\r\nContent-Length:9\r\n\r\nx";
         socket.write_all(partial).unwrap();
+        let receipt_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen
+            .server
+            .received
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < partial.len()
+        {
+            assert!(
+                std::time::Instant::now() < receipt_deadline,
+                "the owned worker must receive the actual partial request before arming its timeout"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        *seen
+            .server
+            .incoming_deadline
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap() = Some(std::time::Instant::now() + Duration::from_secs(2));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while seen.server.last_exchange_error.lock().unwrap().is_none() {
             assert!(

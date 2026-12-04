@@ -110,6 +110,7 @@ async fn channel_route_current(
                         && current.registered_at == registration.registered_at
                         && current.target == registration.target
                         && current.base_url == registration.base_url
+                        && current.control_url == registration.control_url
                         && current.route_binding == registration.route_binding
                         && credential == token
                         && store
