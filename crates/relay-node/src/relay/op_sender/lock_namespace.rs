@@ -44,9 +44,9 @@ fn identity(file: &File) -> io::Result<Identity> {
 
 #[cfg(windows)]
 fn checked_windows_identity(volume: u64, file_id: [u8; 16]) -> io::Result<Identity> {
-    // Microsoft specifies zero/ignored for unsupported 128-bit file IDs.
-    // A successful query is not evidence when all such objects compare equal.
-    if file_id == [0; 16] {
+    // Unsupported IDs are zero; an unknown unique ID is all ones. Neither
+    // sentinel identifies an object even when the query itself succeeds.
+    if file_id == [0; 16] || file_id == [u8::MAX; 16] {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "app-data storage has no usable physical file identity",
@@ -331,6 +331,20 @@ mod windows_identity_tests {
             checked_windows_identity(1u64 << 40, high).unwrap(),
             (1u64 << 40, high)
         );
+    }
+
+    #[test]
+    fn unknown_all_ones_windows_file_identity_is_refused_without_collapsing_nearby_ids() {
+        assert_eq!(
+            checked_windows_identity(7, [u8::MAX; 16])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        let mut real = [u8::MAX; 16];
+        real[15] -= 1;
+        assert_eq!(checked_windows_identity(7, real).unwrap(), (7, real));
+        assert_ne!(checked_windows_identity(8, real).unwrap(), (7, real));
     }
 
     #[test]

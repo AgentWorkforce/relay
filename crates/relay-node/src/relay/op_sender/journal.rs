@@ -27,6 +27,32 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+// Bound one encoded on-disk entry, including its frozen base64 body and
+// receipt. Core socket bodies have a separate bound; public split APIs and
+// restored history may be larger. This is an explicit encoded-record
+// availability limit, not an assumption that historical entries were small.
+// Oversized restored entries remain Storage errors, never missing history.
+const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+
+fn encoded_entry(entry: &Entry) -> Result<Vec<u8>, SendError> {
+    struct Bounded(Vec<u8>);
+    impl std::io::Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_ENTRY_BYTES.saturating_sub(self.0.len()) {
+                return Err(std::io::Error::other("protected journal entry too large"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Bounded(Vec::new());
+    serde_json::to_writer(&mut bytes, entry).map_err(|_| SendError::Storage)?;
+    Ok(bytes.0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum Status {
@@ -179,7 +205,11 @@ fn runtime_key_matches_settled(entry: &Entry, state: &super::SenderState, keys: 
 }
 
 fn resend_authorized(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
-    resend_binding_matches(entry, state) && runtime_key_matches(entry, state, keys)
+    // Capacity is checked before admitting a new attempt. The last witness
+    // slot (MAX-1 -> MAX) still authorizes its own already-admitted POST.
+    entry.dispatch_revision != Some(u64::MAX)
+        && resend_binding_matches(entry, state)
+        && runtime_key_matches(entry, state, keys)
 }
 
 fn resend_authorized_settled(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
@@ -187,8 +217,7 @@ fn resend_authorized_settled(entry: &Entry, state: &super::SenderState, keys: &K
 }
 
 fn resend_binding_matches(entry: &Entry, state: &super::SenderState) -> bool {
-    entry.dispatch_revision != Some(u64::MAX)
-        && state.pending.is_none()
+    state.pending.is_none()
         && state.approved_enrollment_ref.as_deref() == Some(entry.approved_enrollment_ref.as_str())
         && state.incarnation.as_ref().is_some_and(|i| {
             i.id == entry.incarnation_id
@@ -392,9 +421,18 @@ impl Outbox {
         if !metadata.is_file() {
             return Err(SendError::Storage);
         }
-        let mut file = open_regular_journal(path)?;
+        let file = open_regular_journal(path)?;
+        if file.metadata().map_err(|_| SendError::Storage)?.len() > MAX_ENTRY_BYTES as u64 {
+            return Err(SendError::Storage);
+        }
+        // The opened file can still grow after metadata: the read itself is
+        // bounded too, including one sentinel byte to distinguish overflow.
+        let mut limited = std::io::Read::take(file, MAX_ENTRY_BYTES as u64 + 1);
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| SendError::Storage)?;
+        std::io::Read::read_to_end(&mut limited, &mut bytes).map_err(|_| SendError::Storage)?;
+        if bytes.len() > MAX_ENTRY_BYTES {
+            return Err(SendError::Storage);
+        }
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|_| SendError::Storage)
@@ -432,7 +470,7 @@ impl Outbox {
             return Err(SendError::Storage);
         }
         let name = path.file_name().ok_or(SendError::Storage)?;
-        let bytes = serde_json::to_vec(entry).expect("entry always serializes");
+        let bytes = encoded_entry(entry)?;
         physical
             .replace(name, &bytes, &self.dir, self.sync, &mut || {
                 if !physical.matches(&self.dir) {
@@ -488,10 +526,12 @@ impl Outbox {
         parent: &str,
         guard: &super::ActorLock,
     ) -> Result<bool, SendError> {
-        if guard.actor() != actor {
+        let private = self.dir.parent().ok_or(SendError::Unconfigured)?;
+        let states = SenderStates::new(private);
+        if !guard.owns(&states, actor) {
             return Err(SendError::Unconfigured);
         }
-        self.reservation_needed_entry(actor, key, parent)
+        self.reservation_needed_entry(actor, key, parent, || guard.owns(&states, actor))
     }
 
     /// Read-only ordinary arbitration under its real held shared admission.
@@ -508,7 +548,9 @@ impl Outbox {
         if !admission.owns_ordinary_namespace(private, actor) {
             return Err(SendError::Unconfigured);
         }
-        self.reservation_needed_entry(actor, key, parent)
+        self.reservation_needed_entry(actor, key, parent, || {
+            admission.owns_ordinary_namespace(private, actor)
+        })
     }
 
     fn reservation_needed_entry(
@@ -516,9 +558,19 @@ impl Outbox {
         actor: &str,
         key: &str,
         parent: &str,
+        owns_namespace: impl Fn() -> bool,
     ) -> Result<bool, SendError> {
         self.settle().map_err(|_| SendError::Storage)?;
-        match self.load(&self.path(actor, key)?)? {
+        // SyncDir can rebind a path after the caller's initial check. Only
+        // the actual acquired shared/exclusive namespace authorizes the read.
+        if !owns_namespace() {
+            return Err(SendError::Unconfigured);
+        }
+        let entry = self.load(&self.path(actor, key)?)?;
+        if !owns_namespace() {
+            return Err(SendError::Unconfigured);
+        }
+        match entry {
             None => Ok(false),
             Some(entry)
                 if entry.agent == actor
@@ -786,6 +838,9 @@ impl Outbox {
         if !physical_owner.owns(states, &entry.agent) {
             return Err(SendError::InDoubt);
         }
+        // Finish every observer-path callback before reading its final journal
+        // snapshot. State settlement itself may dispatch a nested acceptance.
+        states.settle().map_err(|_| SendError::InDoubt)?;
         self.settle().map_err(|_| SendError::InDoubt)?;
         let current = self
             .load(file)
@@ -798,7 +853,6 @@ impl Outbox {
         if current.origin != client.origin() {
             return Err(SendError::Unconfigured);
         }
-        states.settle().map_err(|_| SendError::InDoubt)?;
         let state = states
             .load(&current.agent)
             .map_err(|_| SendError::InDoubt)?;
@@ -1012,6 +1066,11 @@ impl Outbox {
                     SendError::Storage
                 }
             };
+            // Claim, state, key and outbox syncs are all public reentry
+            // boundaries. Complete them before the journal/status/witness and
+            // authority reads; no callback may follow that final snapshot.
+            states.settle().map_err(|_| revalidation_error())?;
+            let keys_settled_after_claim = keys.settle().is_ok();
             self.settle().map_err(|_| revalidation_error())?;
             let current = self
                 .load(&file)
@@ -1022,7 +1081,6 @@ impl Outbox {
             }
             revision_advanced |= current.dispatch_revision != before_callback_revision;
             entry = current;
-            states.settle().map_err(|_| revalidation_error())?;
             let current_state = states
                 .load(&entry.agent)
                 .map_err(|_| revalidation_error())?;
@@ -1046,7 +1104,9 @@ impl Outbox {
             if let Some(result) = entry.terminal_result() {
                 return result;
             }
-            still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
+            still_bound = still_bound
+                && keys_settled_after_claim
+                && resend_authorized_settled(&entry, &current_state, &keys);
             if !still_bound {
                 if let Some(result) = self.observe_and_reload(
                     &mut on_outcome_only,
@@ -4178,8 +4238,8 @@ mod tests {
         assert!(outbox.has_entry("local-1", "guard-check").unwrap());
         assert_eq!(
             outbox.reservation_needed("local-1", "guard-check", "42", &owner),
-            Ok(false),
-            "an independent journal remains readable under the original state actor guard"
+            Err(SendError::Unconfigured),
+            "internal reservation arbitration cannot read an unrelated store namespace; independent public preparation remains supported above"
         );
         assert_eq!(
             seen.lock().unwrap().len(),
@@ -5716,5 +5776,524 @@ mod tests {
         assert_eq!(durable.dispatch_revision, Some(1));
         assert_eq!(calls.iter().filter(|r| r.path == "/v1/dm").count(), 1);
         assert!(matches!(durable.status, Status::Accepted { .. }));
+    }
+    #[test]
+    fn n40_journal_entry_read_and_publication_limits_preserve_history_and_large_valid_receipts() {
+        let (url, seen) = fake_engine(Box::new(|request| {
+            if request.path == "/v1/dm" {
+                Some((201, serde_json::json!({"ok":true,"data":{"id":"91001","text":"\u{0001}".repeat(65_536)}}).to_string()))
+            } else {
+                enrollment_answer(request)
+            }
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let body = serde_json::json!({"to":"alice","text":"\u{0001}".repeat(65_536)});
+        let prepared = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &body,
+                "large-valid",
+                &client,
+                &owner,
+            )
+            .unwrap();
+        let accepted = outbox.dispatch(prepared, &client);
+        let cached = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &body,
+                "large-valid",
+                &client,
+                &owner,
+            )
+            .and_then(|p| outbox.dispatch(p, &client));
+        let actual_posts = dm_requests(&seen).len();
+        let file = outbox.path("local-1", "large-valid").unwrap();
+        let original = outbox.load(&file).unwrap().unwrap();
+        let mut exact = original.clone();
+        let encoded = serde_json::to_vec(&exact).unwrap().len();
+        assert!(encoded < MAX_ENTRY_BYTES);
+        // Serialization-boundary fixture only: retain all exact frozen fields,
+        // extend a string with plain bytes to hit the encoded ceiling exactly.
+        exact
+            .origin
+            .push_str(&"x".repeat(MAX_ENTRY_BYTES - encoded));
+        let exact_save = outbox.save(&file, &exact);
+        let exact_load = outbox.load(&file);
+        let exact_bytes = std::fs::read(&file).unwrap();
+        let mut too_large = exact.clone();
+        too_large.origin.push('x');
+        let refused_save = outbox.save(&file, &too_large);
+        let after_refusal = std::fs::read(&file).unwrap();
+        let oversized = serde_json::to_vec(&too_large).unwrap();
+        std::fs::write(&file, &oversized).unwrap();
+        let refused_read = outbox.load(&file);
+        let refused_reservation = outbox.reservation_needed("local-1", "large-valid", "42", &owner);
+        let oversized_still_tracked = outbox.has_entry("local-1", "large-valid");
+        let oversized_retained = std::fs::read(&file).unwrap() == oversized;
+        let mut unknown = too_large.clone();
+        unknown.status = Status::Pending;
+        unknown.may_have_sent = None;
+        unknown.dispatch_revision = None;
+        // Pending drops the accepted receipt and changes the encoded size.
+        // Measure that final shape before padding this unknown-history fixture.
+        let unknown_encoded = serde_json::to_vec(&unknown).unwrap().len();
+        let unknown_padding = MAX_ENTRY_BYTES
+            .checked_add(1)
+            .and_then(|overflow| overflow.checked_sub(unknown_encoded))
+            .expect("pending fixture fits before padding past the cap");
+        unknown.origin.push_str(&"x".repeat(unknown_padding));
+        let unknown_bytes = serde_json::to_vec(&unknown).unwrap();
+        assert!(unknown_bytes.len() > MAX_ENTRY_BYTES);
+        std::fs::write(&file, &unknown_bytes).unwrap();
+        let unknown_read = outbox.load(&file);
+        let unknown_prepare = outbox.prepare_locked(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/dm",
+            &body,
+            "large-valid",
+            &client,
+            &owner,
+        );
+        let unknown_still_tracked = outbox.has_entry("local-1", "large-valid");
+        let unknown_retained = std::fs::read(&file).unwrap() == unknown_bytes;
+        std::fs::write(&file, serde_json::to_vec(&original).unwrap()).unwrap();
+        let restored = outbox.load(&file);
+        drop(owner);
+        drop(seen); // actual fake thread joined before new outcome assertions
+        assert_eq!(
+            accepted.as_ref().map(|r| r.message_id.as_str()),
+            Ok("91001")
+        );
+        assert_eq!(cached.as_ref().map(|r| r.message_id.as_str()), Ok("91001"));
+        assert_eq!(
+            actual_posts, 1,
+            "large escaped request/receipt really sends once, then caches"
+        );
+        assert_eq!(exact_save, Ok(()));
+        assert!(exact_load == Ok(Some(exact)));
+        assert_eq!(exact_bytes.len(), MAX_ENTRY_BYTES);
+        assert_eq!(refused_save, Err(SendError::Storage));
+        assert!(
+            after_refusal == exact_bytes,
+            "oversized publication cannot replace existing history"
+        );
+        assert!(matches!(refused_read, Err(SendError::Storage)));
+        assert_eq!(
+            refused_reservation,
+            Err(SendError::Storage),
+            "overflow never frees a reservation as missing"
+        );
+        assert_eq!(oversized_still_tracked, Ok(true));
+        assert!(oversized_retained);
+        assert!(matches!(unknown_read, Err(SendError::Storage)));
+        assert!(matches!(unknown_prepare, Err(SendError::Storage)));
+        assert_eq!(unknown_still_tracked, Ok(true));
+        assert!(unknown_retained);
+        assert!(restored == Ok(Some(original)));
+    }
+
+    #[test]
+    fn n40_final_claim_and_observer_snapshots_follow_all_sync_callbacks_and_nested_acceptance_wins()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        type Action = (PathBuf, Box<dyn FnOnce()>);
+        thread_local! { static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) }; }
+        fn reentrant_sync(path: &Path) -> std::io::Result<()> {
+            sync_dir(path)?;
+            let action = ACTION.with(|slot| {
+                let mut held = slot.borrow_mut();
+                if held.as_ref().is_some_and(|(expected, _)| expected == path) {
+                    held.take().map(|(_, action)| action)
+                } else {
+                    None
+                }
+            });
+            if let Some(action) = action {
+                action();
+            }
+            Ok(())
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTION.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        for (observer, phase) in [
+            (false, "state"),
+            (false, "key"),
+            (false, "outbox"),
+            (true, "state"),
+            (true, "outbox"),
+            (false, "unchanged"),
+        ] {
+            let _reset = Reset;
+            let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+                "/v1/dm" => Some((
+                    201,
+                    r#"{"ok":true,"data":{"id":"94001","message":{"id":"94001"}}}"#.into(),
+                )),
+                "/v1/agent/sender-incarnation/outcome" => {
+                    Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into()))
+                }
+                _ => enrollment_answer(r),
+            }));
+            let (folder, _, _, client) = enrolled(&url);
+            let states = SenderStates::with_sync(folder.path(), reentrant_sync);
+            let keys = KeyStore::with_sync(folder.path(), reentrant_sync);
+            let outbox = Outbox::with_sync(folder.path(), reentrant_sync);
+            let owner = states.lock("local-1").unwrap();
+            let key = format!("final-sync-{observer}-{phase}");
+            let prepare = || {
+                outbox
+                    .prepare_locked_with(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        &key,
+                        &client,
+                        &owner,
+                        Some(AnswerPlan {
+                            target: Some("42".into()),
+                            pre_queue: false,
+                        }),
+                    )
+                    .unwrap()
+            };
+            let mut outer = prepare();
+            let inner = prepare();
+            if observer {
+                // Private test seam selects the real existing outcome-only
+                // branch; it grants no nested send authority. Inner retains
+                // its own genuine current preparation under the held actor.
+                if let Prepared::Ready(ready) = &mut outer {
+                    ready.still_bound = false;
+                } else {
+                    panic!("pending");
+                }
+            }
+            let file = outbox.path("local-1", &key).unwrap();
+            let frozen = outbox.load(&file).unwrap().unwrap();
+            let nested_result = Arc::new(Mutex::new(None));
+            let nested_claims = Arc::new(AtomicUsize::new(0));
+            let callback_hits = AtomicUsize::new(0);
+            let directory = folder.path().join(match phase {
+                "key" => "op-sender-keys",
+                "outbox" => "op-sender-outbox",
+                _ => "op-sender-state",
+            });
+            let nested_box = outbox.clone();
+            let observed = nested_result.clone();
+            let claims = nested_claims.clone();
+            let mut inner = Some(inner);
+            let mut arm = || {
+                callback_hits.fetch_add(1, SeqCst);
+                if phase != "unchanged" {
+                    let inner = inner.take().unwrap();
+                    let nested_box = nested_box.clone();
+                    // Client is deliberately constructed afresh: it is not Clone.
+                    let nested_client = Client::loopback_for_tests(&url, "at_test");
+                    let observed = observed.clone();
+                    let claims = claims.clone();
+                    ACTION.with(|slot| {
+                        *slot.borrow_mut() = Some((
+                            directory.clone(),
+                            Box::new(move || {
+                                *observed.lock().unwrap() = Some(nested_box.dispatch_with(
+                                    inner,
+                                    &nested_client,
+                                    &mut || {
+                                        claims.fetch_add(1, SeqCst);
+                                        Ok(())
+                                    },
+                                ));
+                            }),
+                        ));
+                    });
+                }
+            };
+            let before = seen.lock().unwrap().len();
+            let result = if observer {
+                outbox.dispatch_observed(
+                    outer,
+                    &client,
+                    Some(&mut || panic!("outcome-only never claims")),
+                    Some(&mut arm),
+                )
+            } else {
+                outbox.dispatch_with(outer, &client, &mut || {
+                    arm();
+                    Err(SendError::AnswerReserved)
+                })
+            };
+            drop(arm);
+            drop(inner);
+            let nested = nested_result.lock().unwrap().take();
+            let durable = outbox.load(&file).unwrap().unwrap();
+            let calls = seen.lock().unwrap()[before..].to_vec();
+            let cached = (phase != "unchanged").then(|| outbox.dispatch(prepare(), &client));
+            let cached_no_http = seen.lock().unwrap().len() == before + calls.len();
+            drop(seen);
+            assert_eq!(callback_hits.load(SeqCst), 1);
+            if phase == "unchanged" {
+                assert_eq!(result, Err(SendError::AnswerReserved));
+                assert!(nested.is_none() && calls.is_empty());
+                assert_eq!(durable.may_have_sent, Some(false));
+                assert!(matches!(durable.status, Status::Pending));
+            } else {
+                assert_eq!(result.as_ref().unwrap().message_id, "94001");
+                assert_eq!(nested.as_ref(), Some(&result));
+                assert_eq!(cached.unwrap(), result);
+                assert!(cached_no_http);
+                assert_eq!(nested_claims.load(SeqCst), 1);
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "nested acceptance wins without outcome lookup or outer POST"
+                );
+                assert_eq!(calls[0].path, "/v1/dm");
+                assert_eq!(calls[0].header("Idempotency-Key"), Some(key.as_str()));
+                assert_eq!(
+                    calls[0].header("Relay-Sender-Proof"),
+                    Some(frozen.proof_header.as_str())
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&calls[0].body).unwrap(),
+                    dm()
+                );
+                assert_eq!(durable.dispatch_revision, Some(1));
+                assert!(matches!(durable.status, Status::Accepted { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn n40_admitted_dispatch_refuses_other_thread_retirement_then_sequential_retirement_succeeds() {
+        let (url, seen, _) = engine(Arc::new(Mutex::new(false)), false);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let prepared = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "retirement-fence",
+                &client,
+                &owner,
+            )
+            .unwrap();
+        let before_state = states.load("local-1").unwrap();
+        let before_key = std::fs::read(folder.path().join("op-sender-keys/local-1.pkcs8")).unwrap();
+        let before_http = seen.lock().unwrap().len();
+        let mut refusal = None;
+        let mut state_unchanged = false;
+        let mut key_unchanged = false;
+        let result = outbox.dispatch_with(prepared, &client, &mut || {
+            // The actual admitted dispatch owns its gate across this callback,
+            // the final witness reload, HTTP and terminal save. A scoped actual
+            // lifecycle API call must not get retirement authority meanwhile.
+            refusal = Some(
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let lifecycle_client = Client::loopback_for_tests(&url, "at_test");
+                            super::super::run_locked(
+                                &states,
+                                &keys,
+                                "local-1",
+                                super::super::Operation::Retire,
+                                &lifecycle_client,
+                                &owner,
+                            )
+                        })
+                        .join()
+                })
+                .unwrap(),
+            );
+            state_unchanged = states.load("local-1").unwrap() == before_state;
+            key_unchanged = std::fs::read(folder.path().join("op-sender-keys/local-1.pkcs8"))
+                .unwrap()
+                == before_key;
+            Ok(())
+        });
+        let during_calls = seen.lock().unwrap()[before_http..].to_vec();
+        let retired = super::super::run_locked(
+            &states,
+            &keys,
+            "local-1",
+            super::super::Operation::Retire,
+            &client,
+            &owner,
+        );
+        let final_state = states.load("local-1").unwrap();
+        let final_key_missing = keys.load("local-1").unwrap().is_none();
+        drop(owner);
+        drop(seen);
+        assert_eq!(refusal, Some(Err(super::super::EnrollError::Busy)));
+        assert!(state_unchanged && key_unchanged);
+        assert!(result.is_ok());
+        assert_eq!(during_calls.len(), 1);
+        assert_eq!(during_calls[0].path, "/v1/dm");
+        assert_eq!(
+            during_calls[0].header("Idempotency-Key"),
+            Some("retirement-fence")
+        );
+        assert!(
+            matches!(retired, Ok(None)) && final_state.incarnation.is_none() && final_key_missing
+        );
+    }
+
+    #[test]
+    fn n40_exclusive_reservation_requires_the_actual_state_and_lock_identity_and_restores_exact_history(
+    ) {
+        for phase in ["state-directory", "lock-file"] {
+            let (url, seen) = fake_engine(Box::new(enrollment_answer));
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            let owner = states.lock("local-1").unwrap();
+            let prepared = outbox
+                .prepare_locked_with(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    "namespace-reservation",
+                    &client,
+                    &owner,
+                    Some(AnswerPlan {
+                        target: Some("42".into()),
+                        pre_queue: true,
+                    }),
+                )
+                .unwrap();
+            drop(prepared);
+            let file = outbox.path("local-1", "namespace-reservation").unwrap();
+            let original = std::fs::read(&file).unwrap();
+            let positive =
+                outbox.reservation_needed("local-1", "namespace-reservation", "42", &owner);
+            let path = if phase == "state-directory" {
+                folder.path().join("op-sender-state")
+            } else {
+                folder.path().join("op-sender-state/local-1.lock")
+            };
+            let old = path.with_extension("held-original");
+            std::fs::rename(&path, &old).unwrap();
+            if phase == "state-directory" {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"").unwrap();
+            }
+            let before_http = seen.lock().unwrap().len();
+            let refused =
+                outbox.reservation_needed("local-1", "namespace-reservation", "42", &owner);
+            let after_http = seen.lock().unwrap().len();
+            if phase == "state-directory" {
+                std::fs::remove_dir(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            std::fs::rename(&old, &path).unwrap();
+            let restored =
+                outbox.reservation_needed("local-1", "namespace-reservation", "42", &owner);
+            let kept = std::fs::read(&file).unwrap();
+            drop(owner);
+            drop(seen);
+            assert_eq!(positive, Ok(true));
+            assert_eq!(refused, Err(SendError::Unconfigured));
+            assert_eq!(restored, Ok(true));
+            assert!(kept == original);
+            assert_eq!(before_http, after_http);
+        }
+    }
+
+    #[test]
+    fn n40_last_available_revision_dispatches_once_but_an_already_exhausted_entry_stays_outcome_only(
+    ) {
+        for revision in [u64::MAX - 1, u64::MAX] {
+            let (url, seen, _) = engine(Arc::new(Mutex::new(false)), true);
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            let owner = states.lock("local-1").unwrap();
+            let key = "last-revision";
+            let prepare = || {
+                outbox
+                    .prepare_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        key,
+                        &client,
+                        &owner,
+                    )
+                    .unwrap()
+            };
+            drop(prepare());
+            let file = outbox.path("local-1", key).unwrap();
+            let mut restored = outbox.load(&file).unwrap().unwrap();
+            // Explicit restored-history fixture, retaining the real signed
+            // request and identity. Revision never changes the wire proof.
+            restored.dispatch_revision = Some(revision);
+            restored.may_have_sent = Some(true);
+            outbox.save(&file, &restored).unwrap();
+            let pending = prepare();
+            let before = seen.lock().unwrap().len();
+            let mut claims = 0;
+            let result = outbox.dispatch_with(pending, &client, &mut || {
+                claims += 1;
+                Ok(())
+            });
+            let durable = outbox.load(&file).unwrap().unwrap();
+            let calls = seen.lock().unwrap()[before..].to_vec();
+            let before_cached = seen.lock().unwrap().len();
+            let cached = (revision == u64::MAX - 1).then(|| outbox.dispatch(prepare(), &client));
+            let cached_no_http = seen.lock().unwrap().len() == before_cached;
+            drop(owner);
+            drop(seen);
+            assert_eq!(claims, usize::from(revision == u64::MAX - 1));
+            assert_eq!(durable.dispatch_revision, Some(u64::MAX));
+            if revision == u64::MAX - 1 {
+                assert!(result.is_ok());
+                assert_eq!(cached.as_ref(), Some(&result));
+                assert!(cached_no_http);
+                assert!(matches!(durable.status, Status::Accepted { .. }));
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].path, "/v1/dm");
+                assert_eq!(calls[0].header("Idempotency-Key"), Some(key));
+                assert_eq!(
+                    calls[0].header("Relay-Sender-Proof"),
+                    Some(restored.proof_header.as_str())
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&calls[0].body).unwrap(),
+                    dm()
+                );
+            } else {
+                assert_eq!(result, Err(SendError::InDoubt));
+                assert!(matches!(durable.status, Status::Pending));
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].path, "/v1/agent/sender-incarnation/outcome");
+            }
+        }
     }
 }

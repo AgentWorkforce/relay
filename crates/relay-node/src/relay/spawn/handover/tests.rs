@@ -1339,3 +1339,107 @@ async fn n37_followed_process_keeps_previous_exit_bound_until_actual_publication
         "failed publication keeps the old binding; a real later sample publishes P1"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n41_takeover_reports_actual_poststop_absence_separately_from_replacement() {
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within};
+    use crate::relay::store::StoreHandle;
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n41_takeover_reports_actual_poststop_absence_separately_from_replacement"
+        ),
+        Duration::from_secs(45),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    struct Release(Arc<NativeStopGate>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    for phase in ["absent", "replacement", "same"] {
+        let home = tempfile::tempdir_in(&child_home).unwrap();
+        let claude = FakeClaude::new(false);
+        let (core, _turns) = core(home.path(), claude.clone());
+        spawned(&core, "c1", SessionKind::ClaudeTerminal, claude::ID);
+        core.observe_spawned().await;
+        let old = named(&core, "c1");
+        let token = core.store.read(|s| s.tokens["c1"].clone());
+        let held = Arc::new(NativeStopGate::default());
+        *claude.stop_hold.lock().unwrap() = Some(held.clone());
+        let release = Release(held.clone());
+        let working = core.clone();
+        let mut taking =
+            tokio::spawn(async move { working.take_over("c1", false, TURN_WAIT).await });
+        let reached = within(Duration::from_secs(5), async {
+            while !held.entered() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let saved = if reached {
+            other
+                .update_current(|s| {
+                    if phase != "same" {
+                        s.remove("c1");
+                        if phase == "replacement" {
+                            let mut next = old.clone();
+                            next.agent_id = "current-replacement".into();
+                            next.spawn.as_mut().unwrap().invocation_id =
+                                "new-takeover-invocation".into();
+                            s.add(next, Secret::new("at_takeover_replacement_fixture"));
+                        }
+                    }
+                })
+                .is_ok()
+        } else {
+            false
+        };
+        let before = other.snapshot();
+        drop(release);
+        let (timely, joined) = joined_within(Duration::from_secs(5), &mut taking).await;
+        if joined.is_err() {
+            taking.abort();
+            let _ = taking.await;
+        }
+        let after = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+        let stopped = claude.stops.load(Ordering::SeqCst);
+        let backstop = held.backstop_expired.load(Ordering::SeqCst);
+        core.stop().await;
+        assert!(
+            reached && saved && timely && !backstop,
+            "actual held stop/update/join before original budget"
+        );
+        assert_eq!(stopped, 1);
+        let result = joined
+            .expect("owned timely join")
+            .expect("takeover task did not panic");
+        if phase == "absent" {
+            assert!(
+                matches!(result,Err(ref e) if e.data.kind==ErrorKind::NotFound && e.message.contains("no longer present") && !e.message.contains("registration was kept"))
+            );
+            assert_eq!(after, before, "missing row/token not recreated or marked");
+        } else if phase == "replacement" {
+            assert!(
+                matches!(result,Err(ref e) if e.data.kind==ErrorKind::Busy && e.message.contains("registration was kept"))
+            );
+            assert_eq!(
+                after, before,
+                "whole replacement and its credential preserved"
+            );
+        } else {
+            result.unwrap();
+            let row = after.registration_named("c1").unwrap();
+            assert_eq!(after.tokens.get("c1"), Some(&token));
+            assert!(row.spawn.as_ref().unwrap().taken_over_at.is_some());
+            assert!(row.spawn.as_ref().unwrap().process.is_none());
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}

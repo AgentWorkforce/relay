@@ -3273,6 +3273,25 @@ async fn bad_files_are_refused_before_anything_is_sent() {
         error.message
     );
     assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    let keyed = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to":"alice","text":"x","files":[ok_path]}),
+            "earlier-upload-key",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(keyed.code, "attachment_upload_failed");
+    assert!(keyed.message.contains("a.txt"));
+    assert!(keyed.message.contains("This attempt did not send"));
+    assert!(
+        keyed.message.contains("Earlier use")
+            && keyed.message.contains("same key and exact request")
+    );
+    assert!(!keyed.message.contains("Nothing was sent"));
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
     h.stop().await;
 }
 
@@ -5211,13 +5230,60 @@ async fn subscribed_channel_posts_in_one_pass_become_one_turn_with_reply_instruc
     assert_eq!(dms.len(), 1);
     assert!(dms[0].text.starts_with("[via Agent Relay — from @alice"));
 
-    // Both posts' threads may be answered through the socket.
+    // A key from an unresolved generated ordinary DM cannot become a
+    // channel reply. Seed only passive evidence, never route authority.
+    use sha2::{Digest, Sha256};
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let (actor, origin) = h.core.store.read(|s| {
+        let owner = s
+            .registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap();
+        (owner.agent_id.clone(), owner.base_url.clone())
+    });
+    let key = "generated-dm-scope";
+    let key_hash = digest(key.as_bytes());
+    let history = json!({"records": {(format!("{actor}:{key_hash}")): [{
+        "scope":{"actorId":actor,"originSha256":digest(origin.as_bytes()),
+            "keySha256":key_hash,"operationSha256":digest(b"original DM operation")},
+        "generation":"original-dm-generation","notWritten":false
+    }]}});
+    h.core
+        .store
+        .update_current(|s| {
+            s.ordinary_fallback_history = Some(serde_json::from_value(history.clone()).unwrap())
+        })
+        .unwrap();
+    let refusal = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"channel":"swarm","thread_id":m1,"text":"Thanks."}),
+            key,
+        )
+        .await
+        .unwrap_err();
+    assert!(refusal.message.contains("recorded scope"));
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{m1}/replies"))
+        .is_empty());
+    assert_eq!(
+        h.core
+            .store
+            .read(|s| serde_json::to_value(&s.ordinary_fallback_history).unwrap()),
+        history
+    );
+    // A fresh, untracked key still sends through the actual authorized route.
     let sent = h
-        .call(
+        .call_with_key(
             IN_CODEX,
             "POST",
             "/send",
             json!({"channel": "#swarm", "thread_id": m1, "text": "Thanks."}),
+            "fresh-channel-key",
         )
         .await
         .unwrap();

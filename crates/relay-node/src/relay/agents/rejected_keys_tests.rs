@@ -3733,9 +3733,20 @@ fn responder_panic_retains_the_complete_request_evidence_before_join() {
     let mut bytes = Vec::new();
     let _ = stream.read_to_end(&mut bytes);
     let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(server)));
+    let exact_panic = joined.as_ref().err().is_some_and(|payload| {
+        payload
+            .downcast_ref::<&str>()
+            .is_some_and(|s| s.contains("fixed complete-request responder panic"))
+            || payload
+                .downcast_ref::<String>()
+                .is_some_and(|s| s.contains("fixed complete-request responder panic"))
+    });
+    if let Err(payload) = joined {
+        crate::relay::server::discard_panic_payload(payload);
+    }
     assert!(
-        joined.is_err(),
-        "responder failure cannot become healthy fixture shutdown"
+        exact_panic,
+        "teardown must propagate the exact responder failure, not an unrelated panic"
     );
     assert_eq!(
         *seen.lock().unwrap(),
@@ -9599,4 +9610,369 @@ async fn n39_workspace_absence_reports_the_exact_completed_fallback_attempt() {
         }
     }
     removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn n41_alias_recovery_rechecks_holders_after_the_actual_device_token_wait() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n41_alias_recovery_rechecks_holders_after_the_actual_device_token_wait"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    use crate::relay::store::{AgentAlias, GateEnrolment, StoreHandle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for phase in [
+        "same-id",
+        "same-name",
+        "alias-name",
+        "unrelated",
+        "absent",
+        "unreadable",
+    ] {
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let posts = registrations.clone();
+        let (base, seen, server) = relaycast(move |m, p, k| match (m, p, k) {
+            ("DELETE", "/v1/agent", "rg_expired_alias_fixture") => {
+                (401, r#"{"error":"relaygate_unauthenticated"}"#.into())
+            }
+            ("POST", "/v1/register", "sh_at_removal_fixture") => {
+                posts.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    serde_json::json!({"ok":true,"data":{
+                        "agent_id":"agent-old-alias","gid":1,"user_id":"fixture-user",
+                        "token":"rg_recovered_alias_fixture","expires_at":"2099-01-01T00:00:00Z"
+                    }})
+                    .to_string(),
+                )
+            }
+            ("DELETE", "/v1/agent", "rg_recovered_alias_fixture") => (204, String::new()),
+            _ => panic!("unexpected alias recovery fixture operation"),
+        });
+        let (template, _home) = core(&base);
+        let config = template.config.clone();
+        drop(template);
+        let cloud = Arc::new(N10RemovalDeviceCloud {
+            effect: Mutex::new(None),
+            hits: AtomicUsize::new(0),
+        });
+        let (core, _signals) = Core::with_plugins(
+            config,
+            crate::relay::daemon::Plugins {
+                cloud: cloud.clone(),
+                ..Default::default()
+            },
+        );
+        let alias = AgentAlias {
+            name: "old-alias".into(),
+            agent_id: "agent-old-alias".into(),
+            token: Secret::new("rg_expired_alias_fixture"),
+            registered_at: "2026-12-04T00:00:00Z".into(),
+            gate: Some(GateEnrolment {
+                recovery: Some(Secret::new("n41-alias-recovery-proof-fixture")),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                renew_at: "2098-01-01T00:00:00Z".into(),
+            }),
+        };
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let path = core.store.path();
+        let saved_bytes = std::fs::read(&path).unwrap();
+        let expected: Arc<Mutex<Option<crate::relay::store::Store>>> = Arc::default();
+        let captured = expected.clone();
+        let origin = base.clone();
+        let prefix = core.machine_prefix.clone();
+        *cloud.effect.lock().unwrap() = Some(Box::new(move || {
+            if phase == "unreadable" {
+                std::fs::write(&path, b"{not-a-readable-store").unwrap();
+            } else {
+                other
+                    .update_current(|s| {
+                        if phase != "absent" {
+                            let mut holder = registration(
+                                if phase == "same-name" {
+                                    "old-alias"
+                                } else {
+                                    "held"
+                                },
+                                "01a0c221-6806-7210-af25-97e104b15049",
+                                &origin,
+                            );
+                            holder.machine_prefix = Some(prefix.clone());
+                            holder.agent_id = if phase == "same-id" {
+                                "agent-old-alias"
+                            } else {
+                                "agent-held"
+                            }
+                            .into();
+                            if phase == "alias-name" {
+                                holder.alias = Some(AgentAlias {
+                                    name: "old-alias".into(),
+                                    agent_id: "different-alias-id".into(),
+                                    token: Secret::new("rg_holder_alias_fixture"),
+                                    registered_at: "2026-12-04T00:00:00Z".into(),
+                                    gate: None,
+                                });
+                            }
+                            s.add(holder, Secret::new("rg_holder_fixture"));
+                        }
+                    })
+                    .unwrap();
+                *captured.lock().unwrap() = Some(other.read(Clone::clone));
+            }
+        }));
+        // The expired DELETE actually reaches HTTP before the device future
+        // mutates another Store handle and yields pending before recovery.
+        let result = core.delete_gate_alias_result_for_test(&base, &alias).await;
+        let pending = core.pending_gate_cleanup_for_test();
+        let calls = seen.lock().unwrap().clone();
+        if phase == "unreadable" {
+            std::fs::write(core.store.path(), &saved_bytes).unwrap();
+        }
+        let final_store =
+            StoreHandle::open(core.store.path(), &core.machine_prefix).read(Clone::clone);
+        core.stop().await;
+        drop(server);
+        assert_eq!(
+            cloud.hits.load(Ordering::SeqCst),
+            1,
+            "{phase}: real awaited device boundary"
+        );
+        assert!(cloud.effect.lock().unwrap().is_none());
+        let recover = matches!(phase, "unrelated" | "absent");
+        assert_eq!(
+            registrations.load(Ordering::SeqCst),
+            usize::from(recover),
+            "{phase}: recovery POST veto"
+        );
+        let mut expected_calls = vec![(
+            "DELETE".into(),
+            "/v1/agent".into(),
+            "rg_expired_alias_fixture".into(),
+        )];
+        if recover {
+            expected_calls.extend([
+                (
+                    "POST".into(),
+                    "/v1/register".into(),
+                    "sh_at_removal_fixture".into(),
+                ),
+                (
+                    "DELETE".into(),
+                    "/v1/agent".into(),
+                    "rg_recovered_alias_fixture".into(),
+                ),
+            ]);
+        }
+        assert_eq!(
+            calls, expected_calls,
+            "{phase}: exact credential/ordered transport"
+        );
+        if phase == "unreadable" {
+            assert!(matches!(result,Err(ref e) if e.data.kind==ErrorKind::StoreFailed));
+            assert_eq!(pending.len(), 1, "unknown Store retains exact cleanup");
+            assert_eq!(pending[0].3, alias.token);
+            assert!(pending[0].4, "refused progress retained");
+        } else {
+            result.unwrap();
+            assert!(pending.is_empty());
+            assert_eq!(
+                final_store,
+                expected.lock().unwrap().clone().unwrap(),
+                "{phase}: full saved holder/token state retained"
+            );
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test]
+async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardown() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardown"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    use crate::relay::agents::removal::WorkspaceRemovalResource;
+    use crate::relay::store::{StoreHandle, Webhook};
+    for phase in [
+        "absent",
+        "replacement",
+        "related-target",
+        "related-agent",
+        "current",
+    ] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let change: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let at_proof = change.clone();
+        let (base, seen, server) = relaycast(move |m, p, k| {
+            if m == "GET" && p == "/v1/agents/gone" && k == CURRENT {
+                if let Some(f) = at_proof.lock().unwrap().take() {
+                    f();
+                }
+                return not_found();
+            }
+            if k == OLD {
+                return rejected();
+            }
+            if m == "DELETE" && p == "/v1/webhooks/wh_proof_fixture" && k == CURRENT {
+                return (204, String::new());
+            }
+            panic!("unexpected key-proof removal operation");
+        });
+        let (template, _home) = core(&base);
+        let config = template.config.clone();
+        drop(template);
+        let stopped = Arc::new(AbsentSpawnProbe::default());
+        let (core, _signals) = Core::with_plugins(
+            config,
+            crate::relay::daemon::Plugins {
+                spawner: stopped.clone(),
+                ..Default::default()
+            },
+        );
+        *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
+            key: Secret::new(CURRENT),
+            base_url: base.clone(),
+            workspace_id: None,
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        });
+        let mut owner = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+        owner.machine_prefix = Some(core.machine_prefix.clone());
+        owner.archived_at = Some("2026-12-03T00:00:00Z".into());
+        owner.spawn=Some(serde_json::from_value(serde_json::json!({
+            "nodeID":"node","nodeName":"desk","invocationID":"n41-proof-old-invocation","harness":"codex"
+        })).unwrap());
+        owner.webhook = Some(Webhook {
+            id: "wh_proof_fixture".into(),
+            url: "https://fixture.invalid/hook".into(),
+            token: Secret::new("wh_proof_token"),
+            channel_name: "proof-channel".into(),
+            channel_id: "proof-channel-id".into(),
+        });
+        core.store
+            .update_current(|s| s.add(owner.clone(), Secret::new("at_proof_owner")))
+            .unwrap();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let expected: Arc<Mutex<Option<crate::relay::store::Store>>> = Arc::default();
+        let captured = expected.clone();
+        let old = owner.clone();
+        *change.lock().unwrap() = Some(Box::new(move || {
+            other
+                .update_current(|s| {
+                    if phase != "current" {
+                        s.remove(&old.name);
+                        if phase != "absent" {
+                            let mut next = old.clone();
+                            next.agent_id = "new-proof-agent".into();
+                            next.target.id = "new-proof-target".into();
+                            next.spawn = None;
+                            next.webhook = None;
+                            next.workspace_key = Some(Secret::new(CURRENT));
+                            if phase != "replacement" {
+                                next.name = "kept".into();
+                            }
+                            if phase == "related-target" {
+                                next.target = old.target.clone();
+                            }
+                            if phase == "related-agent" {
+                                next.agent_id = old.agent_id.clone();
+                            }
+                            s.add(next, Secret::new("at_proof_new_owner"));
+                        }
+                    }
+                })
+                .unwrap();
+            *captured.lock().unwrap() = Some(other.read(Clone::clone));
+        }));
+        let result = core.unregister_archived("gone").await;
+        let calls = seen.lock().unwrap().clone();
+        let progress = core.workspace_removal_progress_for_test();
+        let final_store =
+            StoreHandle::open(core.store.path(), &core.machine_prefix).read(Clone::clone);
+        let stops = stopped.0.lock().unwrap().clone();
+        let hook_consumed = change.lock().unwrap().is_none();
+        core.stop().await;
+        drop(server);
+        assert!(
+            hook_consumed,
+            "{phase}: actual proof GET consumed independent Store change"
+        );
+        let mut expected_calls = vec![
+            (
+                "DELETE".into(),
+                "/v1/webhooks/wh_proof_fixture".into(),
+                OLD.into(),
+            ),
+            ("GET".into(), "/v1/agents/gone".into(), CURRENT.into()),
+        ];
+        if phase == "current" {
+            expected_calls.push((
+                "DELETE".into(),
+                "/v1/webhooks/wh_proof_fixture".into(),
+                CURRENT.into(),
+            ));
+        }
+        assert_eq!(
+            calls, expected_calls,
+            "{phase}: no subsequent by-name agent/channel DELETE"
+        );
+        if phase == "absent" {
+            assert!(
+                matches!(result,Err(ref e) if e.data.kind==ErrorKind::Busy && e.message.contains("retained unfinished"))
+            );
+            assert_eq!(
+                stops,
+                vec![owner.target.clone()],
+                "exact captured spawn release reached"
+            );
+            assert_eq!(
+                progress,
+                vec![(
+                    owner.clone(),
+                    vec![
+                        WorkspaceRemovalResource::Webhook("wh_proof_fixture".into()),
+                        WorkspaceRemovalResource::Channel {
+                            name: "proof-channel".into(),
+                            id: "proof-channel-id".into()
+                        },
+                        WorkspaceRemovalResource::Agent {
+                            name: "gone".into(),
+                            id: owner.agent_id.clone()
+                        },
+                    ]
+                )],
+                "full captured owner and pending resource suffix retained"
+            );
+            assert_eq!(final_store, expected.lock().unwrap().clone().unwrap());
+        } else if phase == "current" {
+            result.unwrap();
+            assert!(final_store.registration_named("gone").is_none());
+        } else {
+            assert!(matches!(result,Err(ref e) if e.data.kind==ErrorKind::Busy));
+            assert!(
+                stops.is_empty(),
+                "related/current replacement never stopped"
+            );
+            assert_eq!(
+                final_store,
+                expected.lock().unwrap().clone().unwrap(),
+                "full independent owner/token preserved"
+            );
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
 }

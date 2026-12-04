@@ -302,6 +302,19 @@ impl Outbound {
             }
             None => None,
         };
+        if let Some(key) = key.as_deref() {
+            // A caller cannot move an uncertain generated DM key to a new
+            // channel operation. Untracked caller-owned keys stay untracked.
+            super::begin_ordinary_fallback_history(
+                &self.core,
+                &registration.agent_id,
+                &registration.base_url,
+                key,
+                &json!({"channel_thread_reply": {"channel":channel,"thread":thread,"text":text}}),
+                true,
+            )
+            .await?;
+        }
         #[cfg(test)]
         {
             let path = self.core.store.path();
@@ -325,15 +338,18 @@ impl Outbound {
         // No await separates live admission from transferring its guards to
         // the writer owner. Request cancellation cannot release an in-flight
         // channel write or its renewal lock; daemon shutdown drains it too.
-        let sent = self.core.spawn_owned_write(async move {
-            let _renewal = _renewal;
-            let _admission = _admission;
-            if let Some(trace) = &trace {
-                trace.writing();
-            }
-            client::reply(&base, &token, &sent_thread, &text, key).await
-        }).await.map_err(|_| OutboundError::new(504, "send_in_doubt",
-            "The channel reply owner ended without a receipt. Delivery is unknown; preserve the same key, destination and text for any retry."))?;
+        let sent = self
+            .core
+            .spawn_owned_write(async move {
+                let _renewal = _renewal;
+                let _admission = _admission;
+                if let Some(trace) = &trace {
+                    trace.writing();
+                }
+                client::reply(&base, &token, &sent_thread, &text, key).await
+            })
+            .await
+            .map_err(|_| super::ordinary_uncertain_error(keyed))?;
         super::send_trace::mark(super::send_trace::Stage::Receipt);
         if sent
             .as_ref()

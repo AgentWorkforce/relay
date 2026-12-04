@@ -1425,6 +1425,41 @@ impl Core {
         ),
         RpcError,
     > {
+        self.claim_socket_reply_for_dispatch_with_history(
+            registration,
+            endpoint,
+            reply_to,
+            admission,
+            waiting,
+            admit,
+            history_scope,
+            None,
+            false,
+        )
+    }
+
+    /// Verify the credential actually retained by the ordinary dispatcher.
+    /// Generic claim callers still validate saved owner/alias lineage without
+    /// introducing a cached credential read before the cancellable Store wait.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_socket_reply_for_dispatch_with_history(
+        &self,
+        registration: &Registration,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        waiting: impl Fn() -> bool,
+        admit: impl FnOnce() -> bool,
+        history_scope: Option<crate::relay::store::ordinary_fallbacks::Scope>,
+        dispatch_token: Option<&Secret>,
+        require_tracked_history: bool,
+    ) -> Result<
+        (
+            bool,
+            Option<crate::relay::store::ordinary_fallbacks::Attempt>,
+        ),
+        RpcError,
+    > {
         // Tests only: this core's claim saves fail, as a full disk would.
         #[cfg(test)]
         if claim_save_failures::armed(&self.store.path()) {
@@ -1451,11 +1486,65 @@ impl Core {
         // name still sends, but its answers are already the new agent's.
         self.store
             .update_current_while(waiting, |store| {
-                let Some(current) = store.registration_for(&registration.target) else {
+                // A target alone cannot authorize a replacement identity. A
+                // genuine rename retains the captured name/id/time as an actual
+                // saved forwarding credential, even when its answer owner id
+                // changes. Titles, missing markers and workspace-key renewal
+                // are not sender identity; a different dispatch bearer is.
+                let mut holders = store.registrations.iter()
+                    .filter(|row| row.answers_to(&registration.name));
+                let current = holders.next();
+                let unique_holder = holders.next().is_none();
+                let credential = store.credential_named(&registration.name);
+                let valid_sender = current.zip(credential.as_ref()).is_some_and(|(owner, (fresh, token))| {
+                    let same_spawn = match (&registration.spawn, &fresh.spawn) {
+                        (None, None) => true,
+                        (Some(old), Some(now)) => old.invocation_id == now.invocation_id
+                            && old.harness == now.harness && old.gate_launch == now.gate_launch
+                            && old.process == now.process && old.taken_over_at == now.taken_over_at,
+                        _ => false,
+                    };
+                    unique_holder && owner.target == registration.target
+                        && fresh.name == registration.name && fresh.agent_id == registration.agent_id
+                        && fresh.registered_at == registration.registered_at
+                        && fresh.target == registration.target && fresh.base_url == registration.base_url
+                        && fresh.control_url == registration.control_url && fresh.route_binding == registration.route_binding
+                        && fresh.gate.is_some() == registration.gate.is_some() && same_spawn
+                        && dispatch_token.is_none_or(|captured| captured == token)
+                });
+                if !valid_sender {
                     return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
-                        "The admitted sender is no longer registered for this session. This attempt did not start a send."));
-                };
-                let owner = current.agent_id.clone();
+                        "The captured sender or its dispatch credential no longer owns this session. This attempt did not start a send."));
+                }
+                let owner = current.expect("validated unique current owner").agent_id.clone();
+                // A deciding callback's Err/false does not roll back Store
+                // mutations. Stage provenance on a private clone first.
+                // This passive history exists only for generated fallback keys;
+                // untracked caller keys must remain unknown, never KnownUnsent.
+                let (staged_history, history_attempt) = if let Some(scope) = history_scope {
+                    let mut staged = store.ordinary_fallback_history.clone();
+                    let attempt = match staged.as_mut() {
+                        Some(history) => history.begin(scope, true).map_err(|_|
+                            RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                                "The ordinary key's recorded scope is unavailable or different. This attempt did not start a send; preserve the exact original key, route/mode, recipient, parent and text."))?,
+                        None => None,
+                    };
+                    (staged, attempt)
+                } else { (None, None) };
+                if require_tracked_history && history_attempt.is_none() {
+                    return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                        "The captured ordinary retry history is no longer available. This attempt did not start a send; preserve the exact original key, route/mode, recipient, parent and text."));
+                }
+                if history_attempt.is_some() {
+                    // Every recorded ordinary key reaching this path is a
+                    // retry: its initial unkeyed claim preceded generated-key
+                    // fallback, or it originally had no answer to claim. Never
+                    // consume a newer opportunity, including after NoWrite.
+                    // This does not assert that any prior POST was accepted.
+                    if !admit() { return Ok((false, None)); }
+                    store.ordinary_fallback_history = staged_history;
+                    return Ok((true, history_attempt));
+                }
                 if store.socket_reply_reserved(&owner, endpoint, reply_to) {
                     return Err(RpcError::new(
                         crate::relay::protocol::ErrorKind::Conflict,
@@ -1489,27 +1578,11 @@ impl Core {
                         }
                     }
                 }
-                // A deciding callback's Err/false does not roll back Store
-                // mutations. Validate on a private clone, before admission;
-                // assigning it must wait until every refusal can no longer win.
-                let (staged_history, history_attempt) = if let Some(scope) = history_scope {
-                    let mut staged = store.ordinary_fallback_history.clone();
-                    let attempt = match staged.as_mut() {
-                        Some(history) => history.begin(scope, true).map_err(|_|
-                            RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
-                                "The ordinary key's recorded scope is unavailable or different. This attempt did not start a send; preserve the exact original key, route/mode, recipient, parent and text."))?,
-                        None => None,
-                    };
-                    (staged, attempt)
-                } else { (None, None) };
                 if !admit() {
                     return Ok((false, None));
                 }
                 store.claim_socket_reply(&owner, endpoint, reply_to);
-                if history_attempt.is_some() {
-                    store.ordinary_fallback_history = staged_history;
-                }
-                Ok((true, history_attempt))
+                Ok((true, None))
             })
             .map_err(|error| {
                 RpcError::new(
@@ -1535,17 +1608,11 @@ impl Core {
         crate::relay::op_sender::journal::AnswerPlan,
         crate::relay::op_sender::http::SendError,
     > {
-        use crate::relay::op_sender::journal::AnswerPlan;
-        let Some((registration, _)) = self.agent_credential(agent) else {
-            return Ok(AnswerPlan {
-                target: None,
-                pre_queue: false,
-            });
+        use crate::relay::op_sender::{
+            http::SendError,
+            journal::{AnswerPlan, Outbox},
+            SenderStates,
         };
-        use crate::relay::op_sender::{http::SendError, journal::Outbox, SenderStates};
-        if registration.agent_id != held_actor.actor() {
-            return Err(SendError::Unconfigured);
-        }
         let private = self
             .store
             .path()
@@ -1553,6 +1620,20 @@ impl Core {
             .map(std::path::Path::to_path_buf)
             .ok_or(SendError::Storage)?;
         let states = SenderStates::new(&private);
+        // A same actor label does not prove that this store still shares the
+        // directory and actual lock file acquired by the protected admission.
+        if !held_actor.owns(&states, held_actor.actor()) {
+            return Err(SendError::Unconfigured);
+        }
+        let Some((registration, _)) = self.agent_credential(agent) else {
+            return Ok(AnswerPlan {
+                target: None,
+                pre_queue: false,
+            });
+        };
+        if registration.agent_id != held_actor.actor() {
+            return Err(SendError::Unconfigured);
+        }
         let outbox = Outbox::new(&private);
         // Cross-alias actor guards are NONBLOCKING and retained through the
         // Core-file save/CAS. Never wait for another actor while holding the
@@ -1560,6 +1641,9 @@ impl Core {
         let mut retained_guards = Vec::new();
         self.store
             .update_current(|store| {
+                if !held_actor.owns(&states, &registration.agent_id) {
+                    return Err(SendError::Unconfigured);
+                }
                 let owner = store.reply_owner(&registration).agent_id.clone();
                 if store.socket_reply_reserved(&owner, endpoint, reply_to) {
                     return Err(SendError::AnswerReserved);
@@ -1615,6 +1699,11 @@ impl Core {
                             // answer, not another key's pending reservation.
                             return Err(SendError::AnswerReserved);
                         }
+                    }
+                    // Reservation settlement can invoke a sync callback; do
+                    // not mutate the claim if that displaced the held owner.
+                    if !held_actor.owns(&states, &registration.agent_id) {
+                        return Err(SendError::Unconfigured);
                     }
                     let intents = store.pre_queue_intents.get_or_insert_with(Vec::new);
                     intents.retain(|c| c.agent_id != owner || c.message_id != parent);

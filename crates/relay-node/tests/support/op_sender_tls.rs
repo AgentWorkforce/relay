@@ -153,6 +153,20 @@ fn field_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
+fn valid_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.bytes().any(|byte| {
+            !byte.is_ascii()
+                || byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+                || b"/?#@\\,".contains(&byte)
+        })
+    {
+        return false;
+    }
+    url::Url::parse(&format!("http://{host}/")).is_ok_and(|url| url.host().is_some())
+}
+
 /// Returns only a complete HTTP request; a closed TLS probe is not one.
 fn read_request(reader: &mut impl std::io::BufRead) -> Option<Seen> {
     read_request_observed(reader, None, None)
@@ -234,6 +248,19 @@ fn read_request_observed(
             name.to_string(),
             value.trim_matches([' ', '\t']).to_string(),
         ));
+    }
+    // RFC 9112 section 3.2: an HTTP/1.1 request needs exactly one valid
+    // Host. This origin-form fixture accepts a host with optional port,
+    // never user-info, a path, a list, or URL-parser whitespace repair.
+    let mut hosts = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"));
+    if let Some((_, host)) = hosts.next() {
+        if hosts.next().is_some() || !valid_host(host) {
+            return None;
+        }
+    } else if version == "HTTP/1.1" {
+        return None;
     }
     // This fixture implements fixed-length HTTP only. Never log a chunked
     // request as a complete bodyless mutation (including TE + CL).
@@ -978,19 +1005,19 @@ mod contract_tests {
             b"GET /v1/agent",
             b"GET /v1/agent HTTP/1.1\r\n",
             b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n",
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\n\r\nx",
-            b"POST /v1/dm HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
-            b"POST /v1/dm HTTP/1.1\r\ntRaNsFeR-EnCoDiNg: chunked\r\nContent-Length: 2\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{",
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 0\r\ncontent-length: 2\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\nCoNtEnT-LeNgTh: 0\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: invalid\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length :2\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\n: 2\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nBad Header: 2\r\n\r\n{}",
-            b"POST /v1/dm HTTP/1.1\r\nBad\tHeader: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\ntRaNsFeR-EnCoDiNg: chunked\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\ncontent-length: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nCoNtEnT-LeNgTh: 0\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\ncontent-length: invalid\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: +2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length :2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\n: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nBad Header: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nBad\tHeader: 2\r\n\r\n{}",
         ] {
             assert!(read_request(&mut std::io::Cursor::new(bytes)).is_none());
         }
@@ -1003,7 +1030,7 @@ mod contract_tests {
             ("GET", "/v1/agent", vec![])
         );
         let body = read_request(&mut std::io::Cursor::new(
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
         ))
         .unwrap();
         assert_eq!(body.body, b"{}");
@@ -1012,7 +1039,9 @@ mod contract_tests {
     #[test]
     fn oversized_bodies_are_refused_before_reading_and_small_requests_still_parse() {
         for length in [MAX_REQUEST_BODY + 1, (isize::MAX as usize) + 1, usize::MAX] {
-            let head = format!("POST /v1/dm HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+            let head = format!(
+                "POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n"
+            );
             let mut bytes = head.as_bytes().to_vec();
             bytes.push(b'x');
             let mut reader = std::io::Cursor::new(bytes);
@@ -1024,7 +1053,7 @@ mod contract_tests {
             );
         }
         let mut boundary = format!(
-            "POST /v1/dm HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            "POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
             MAX_REQUEST_BODY
         )
         .into_bytes();
@@ -1038,7 +1067,7 @@ mod contract_tests {
         );
         for bytes in [
             b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
         ] {
             assert!(
                 read_request(&mut std::io::Cursor::new(bytes)).is_some(),
@@ -1083,8 +1112,9 @@ mod contract_tests {
         assert!(read_request(&mut reader).is_none());
         assert_eq!(reader.position(), MAX_REQUEST_HEADERS as u64);
         for raw in [
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length:2\r\n\r\n{}".as_slice(),
-            b"POST /v1/dm HTTP/1.1\r\ncOnTeNt-LeNgTh:\t2 \t\r\n\r\n{}".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length:2\r\n\r\n{}".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh:\t2 \t\r\n\r\n{}"
+                .as_slice(),
         ] {
             assert_eq!(
                 read_request(&mut std::io::Cursor::new(raw)).unwrap().body,
@@ -1094,7 +1124,7 @@ mod contract_tests {
         let fake = start(Box::new(|_| ok(serde_json::json!({"complete":true}))));
         for raw in [
             b"GET /v1/agent HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length:2\r\n\r\n{}".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length:2\r\n\r\n{}".as_slice(),
         ] {
             let mut client = tls_client(&fake.url);
             client.write_all(raw).unwrap();
@@ -1148,7 +1178,7 @@ mod contract_tests {
     fn fixture_teardown_interrupts_partial_headers_and_bodies_without_timeout() {
         for raw in [
             b"GET /v1/agent HTTP/1.1\r\nX-Held: ".as_slice(),
-            b"POST /v1/dm HTTP/1.1\r\nContent-Length:9\r\n\r\nx".as_slice(),
+            b"POST /v1/dm HTTP/1.1\r\nHost: localhost\r\nContent-Length:9\r\n\r\nx".as_slice(),
         ] {
             let fake = start(Box::new(|_| panic!("incomplete request reached responder")));
             let mut client = tls_client(&fake.url);
@@ -2115,7 +2145,9 @@ mod contract_tests {
     #[test]
     fn fixture_request_method_requires_http_token_and_keeps_extension_methods() {
         for method in ["(", "GE(T", "PO:ST", "método"] {
-            let raw = format!("{method} /fixture HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            let raw = format!(
+                "{method} /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            );
             assert!(
                 read_request(&mut std::io::Cursor::new(raw.as_bytes())).is_none(),
                 "{method}"
@@ -2126,7 +2158,7 @@ mod contract_tests {
             "GET /fixture\u{a0}HTTP/1.1",
             "GET /fixture HTTP/1.1\u{a0}",
         ] {
-            let raw = format!("{line}\r\nContent-Length: 0\r\n\r\n");
+            let raw = format!("{line}\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
             assert!(
                 read_request(&mut std::io::Cursor::new(raw.as_bytes())).is_none(),
                 "non-HTTP whitespace: {line}"
@@ -2142,7 +2174,8 @@ mod contract_tests {
             "/fixture\u{a0}extra",
             "/fixture\u{2003}extra",
         ] {
-            let raw = format!("GET {target} HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            let raw =
+                format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
             assert!(
                 read_request(&mut std::io::Cursor::new(raw.as_bytes())).is_none(),
                 "whitespace/control inside request target: {target:?}"
@@ -2154,7 +2187,9 @@ mod contract_tests {
                 "/fixture?text=encoded%20space",
                 "/fixture%09encoded",
             ] {
-                let raw = format!("{method} {target} HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+                let raw = format!(
+                    "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                );
                 let got = read_request(&mut std::io::Cursor::new(raw.as_bytes())).unwrap();
                 assert_eq!(got.method, method);
                 assert_eq!(got.path, target);
@@ -2214,6 +2249,39 @@ mod contract_tests {
                 .unwrap()
                 .0,
             401
+        );
+    }
+    #[test]
+    fn n41_http11_requires_one_valid_host_and_http10_keeps_its_control() {
+        for host_lines in [
+            "",
+            "Host: \r\n",
+            "Host: localhost\r\nHost: localhost\r\n",
+            "Host: localhost\r\nhOsT: other\r\n",
+            "Host: a b\r\n",
+            "Host: host/path\r\n",
+            "Host: user@localhost\r\n",
+            "Host: [broken\r\n",
+            "Host: localhost:abc\r\n",
+            "Host: localhost,other\r\n",
+            "Host: localhost\\other\r\n",
+        ] {
+            let raw = format!("POST /v1/dm HTTP/1.1\r\n{host_lines}Content-Length: 2\r\n\r\n{{}}");
+            assert!(
+                read_request(&mut std::io::Cursor::new(raw)).is_none(),
+                "{host_lines:?}"
+            );
+        }
+        for host in ["localhost", "127.0.0.1:443", "[::1]:8080", "LOCALHOST"] {
+            let raw =
+                format!("POST /v1/dm HTTP/1.1\r\nhOsT: {host}\r\nContent-Length: 2\r\n\r\n{{}}");
+            assert_eq!(
+                read_request(&mut std::io::Cursor::new(raw)).unwrap().body,
+                b"{}"
+            );
+        }
+        assert!(
+            read_request(&mut std::io::Cursor::new(b"GET /v1/agent HTTP/1.0\r\n\r\n")).is_some()
         );
     }
 }

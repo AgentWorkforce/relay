@@ -272,3 +272,124 @@ async fn a_keyed_ordinary_claim_storage_failure_preserves_prior_delivery_uncerta
     drop(disarm);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn n41_channel_history_finishes_before_the_final_reply_route_authorization() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    use crate::relay::outbound::channels::prewrite_test_hold;
+    use crate::relay::store::ordinary_fallbacks::{History, Prior, Scope};
+    let Some(child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n41_channel_history_finishes_before_the_final_reply_route_authorization"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    super::super::fifo_test_child::loading(&child_home);
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["alice", "codex-api"]);
+    let (delivery, parent) = h.fake.queue(
+        "codex-api",
+        "message",
+        Some("ch_swarm"),
+        "alice",
+        "channel route boundary",
+    );
+    eventually(
+        "actual channel delivery settled before route-removal control",
+        || {
+            h.fake
+                .delivery_state(&delivery)
+                .map(|item| item.state)
+                .as_deref()
+                == Some("acked")
+        },
+    )
+    .await;
+    let registration = h
+        .core
+        .store
+        .read(|store| store.registration_named("codex-api").unwrap().clone());
+    let actor = registration.agent_id;
+    let route = crate::relay::outbound::channels::thread_route("swarm", &parent);
+    let key = "channel-history-route-boundary";
+    let text = "same frozen channel reply";
+    let operation = json!({"channel_thread_reply":{"channel":"swarm","thread":parent,"text":text}});
+    let scope = Scope::for_send(&actor, &registration.base_url, key, &operation).unwrap();
+    let mut history = History::default();
+    let initial = history.begin(scope, false).unwrap().unwrap();
+    history.not_written(&initial).unwrap();
+    assert_eq!(history.prior(&actor, key), Ok(Prior::KnownUnsent));
+    h.core
+        .store
+        .update_current(|store| {
+            store.record_reply_route(&actor, &route);
+            store.ordinary_fallback_history = Some(history.clone());
+        })
+        .unwrap();
+    let store_path = h.core.store.path();
+    let (hold, entered) = prewrite_test_hold::arm(&store_path);
+    let post_path = format!("/v1/messages/{parent}/replies");
+    let sending = within(
+        Duration::from_secs(15),
+        socket_send(
+            &h,
+            json!({"channel":"swarm","thread_id":parent,"text":text}),
+            key,
+        ),
+    );
+    let removal = async {
+        let arrived = within(Duration::from_secs(5), entered).await;
+        let decision = if matches!(arrived, Ok(Ok(()))) {
+            // update_current reloads disk under the real file lock. Inspect
+            // the new generation before removing the exact allowed route;
+            // this same Core handle also publishes the removal to its cache.
+            Some(h.core.store.update_current(|store| {
+                let changed = store.ordinary_fallback_history.as_ref() != Some(&history);
+                let possible = store
+                    .ordinary_fallback_history
+                    .as_ref()
+                    .is_some_and(|value| value.prior(&actor, key) == Ok(Prior::PossiblySent));
+                let allowed = store.reply_route(&actor, &route).is_some();
+                store.forget_reply_route(&actor, &route);
+                (changed, possible, allowed)
+            }))
+        } else {
+            None
+        };
+        drop(hold); // release on every bounded arrival/Store outcome
+        (arrived, decision)
+    };
+    let (result, (arrived, decision)) = tokio::join!(sending, removal);
+    let recorded = h.fake.call_recorder();
+    h.stop().await; // settle the actual connection/writers before asserting
+    assert!(
+        matches!(arrived, Ok(Ok(()))),
+        "actual channel prewrite hold reached"
+    );
+    assert!(
+        matches!(decision, Some(Ok((true, true, true)))),
+        "own history Start was saved before hold and exact route existed before fresh removal"
+    );
+    let error = result
+        .expect("actual socket request settled after hold release")
+        .unwrap_err();
+    assert_eq!(
+        (error.status, error.code.as_str()),
+        (403, "reply_target_not_allowed")
+    );
+    assert!(
+        recorded("POST", &post_path).is_empty(),
+        "no reply POST after route removal"
+    );
+    assert!(
+        recorded("POST", "/v1/dm").is_empty(),
+        "no alternate DM send"
+    );
+    super::super::fifo_test_child::complete(&child_home);
+}

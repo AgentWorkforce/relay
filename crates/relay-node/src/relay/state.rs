@@ -593,7 +593,7 @@ impl Hub {
         // A mere atomic once flag could let another caller expose stop first.
         let mut published = self.shutdown_notice.lock().unwrap();
         if published.is_none() {
-            *published = Some(self.publish(&ShutdownNotice {}));
+            *published = self.publish_retaining(&ShutdownNotice {}, true);
         }
     }
 
@@ -623,7 +623,13 @@ impl Hub {
     }
 
     /// Sends `data` on its own topic, the only one the registry allows it.
-    fn publish<E: EventData>(&self, data: &E) -> Event {
+    fn publish<E: EventData>(&self, data: &E) {
+        let _ = self.publish_retaining(data, false);
+    }
+
+    // Only shutdown needs a retained copy. Other publications transfer their
+    // owned payload to broadcast without cloning its JSON under the seq lock.
+    fn publish_retaining<E: EventData>(&self, data: &E, retain: bool) -> Option<Event> {
         let data = serde_json::to_value(data).expect("event payloads serialize");
         let mut seq = self.seq.lock().unwrap();
         *seq += 1;
@@ -632,8 +638,9 @@ impl Hub {
             seq: *seq,
             data,
         };
-        let _ = self.events.send(event.clone());
-        event
+        let retained = retain.then(|| event.clone());
+        let _ = self.events.send(event);
+        retained
     }
 }
 

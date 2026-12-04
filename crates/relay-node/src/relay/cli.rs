@@ -952,11 +952,46 @@ pub(crate) fn decode_socket_error(body: &[u8]) -> Option<Value> {
         code: String,
         message: String,
     }
+    // Derived structs also accept sequences; the wire contract is objects.
+    let shape: Value = serde_json::from_slice(body).ok()?;
+    shape.as_object()?.get("error")?.as_object()?;
     let decoded: Envelope = serde_json::from_slice(body).ok()?;
     let value = serde_json::json!({"ok":decoded.ok,"error":{
         "code":decoded.error.code,"message":decoded.error.message}});
     canonical_socket_error(&value)?;
     Some(value)
+}
+
+/// Preserve receipt-field multiplicity before Value discards duplicate keys.
+pub(crate) fn decode_socket_receipt(body: &[u8]) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    struct Data {
+        #[serde(default, rename = "message_id")]
+        _message_id: Option<Value>,
+        #[serde(default, rename = "from")]
+        _from: Option<Value>,
+        #[serde(default, rename = "to")]
+        _to: Option<Value>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        ok: bool,
+        #[serde(default, rename = "data")]
+        _data: Option<Data>,
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    if object.contains_key("error")
+        || object
+            .get("data")
+            .is_some_and(|data| !data.is_null() && !data.is_object())
+    {
+        return None;
+    }
+    // Known receipt fields retain derived duplicate-field rejection. Unknown
+    // future fields are still accepted; only the authenticated fields matter.
+    let decoded: Receipt = serde_json::from_slice(body).ok()?;
+    decoded.ok.then_some(value)
 }
 
 pub(crate) fn generated_recovery_key(response: &Value) -> Option<&str> {
@@ -1039,14 +1074,7 @@ fn socket_send_exchange_to(
     // EOF framing cannot establish a complete success envelope by itself.
     // Do not print an incomplete/untrusted body as a successful send receipt.
     if (200..300).contains(&status) {
-        let valid = serde_json::from_slice::<serde_json::Value>(&response)
-            .ok()
-            .is_some_and(|value| {
-                value.as_object().is_some_and(|object| {
-                    object.get("ok") == Some(&serde_json::Value::Bool(true))
-                        && !object.contains_key("error")
-                })
-            });
+        let valid = decode_socket_receipt(&response).is_some();
         if !valid {
             return Err(lost_receipt());
         }
@@ -1081,7 +1109,22 @@ fn socket_send_exchange_to(
             return Err(SafeError("This attempt timed out before it started. Prior use of this Idempotency-Key may have delivered; preserve the exact destination, parent and text on the same route/mode and the same Idempotency-Key for any retry. Earlier delivery remains uncertain.".into()).into());
         }
     }
-    print_socket_result_to(status, &response, output)
+    let printed = print_socket_result_to(status, &response, output);
+    if (200..300).contains(&status) {
+        printed.map_err(|error| {
+            let recovery = if idempotency_key.is_some() {
+                "Preserve the exact destination, parent and text and the same Idempotency-Key for any retry."
+            } else {
+                "Check the conversation before another send."
+            };
+            SafeError(format!(
+                "Core accepted this send request, but printing its receipt failed: {error}. {recovery}"
+            ))
+            .into()
+        })
+    } else {
+        printed
+    }
 }
 
 pub fn socket_response(
@@ -1229,7 +1272,7 @@ fn socket_response_with(
                 .into());
             }
             if name.eq_ignore_ascii_case("content-length") {
-                let value = value.trim();
+                let value = value.trim_matches(|ch| ch == ' ' || ch == '\t');
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
                     return Err(SafeError(
                         "The session socket returned invalid response framing.".into(),
@@ -1522,6 +1565,69 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_send_keeps_acceptance_when_receipt_output_fails() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "fixture sink closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for keyed in [false, true] {
+            let (_directory, socket, served) = serve_once(move |mut stream| async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert!(head.len() < 8192);
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let mut text = [0; 2];
+                stream.read_exact(&mut text).await.unwrap();
+                assert_eq!(&text, b"hi");
+                let body = r#"{"ok":true,"data":{"message_id":"123"}}"#;
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                String::from_utf8(head).unwrap()
+            });
+            let result = socket_send_exchange_to(
+                &socket,
+                "/send?to=alice",
+                b"hi",
+                Duration::from_secs(2),
+                keyed.then_some("accepted-output-fixture"),
+                &mut Broken,
+            );
+            let captured = served.join().unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(
+                captured.matches("POST /send?to=alice HTTP/1.1\r\n").count(),
+                1
+            );
+            assert_eq!(
+                captured
+                    .matches("Idempotency-Key: accepted-output-fixture")
+                    .count(),
+                usize::from(keyed)
+            );
+            let warning = error.to_string();
+            assert!(
+                warning.contains("Core accepted this send request")
+                    && warning.contains("printing its receipt failed")
+            );
+            assert_eq!(warning.contains("same Idempotency-Key"), keyed);
+            assert_eq!(warning.contains("Check the conversation"), !keyed);
+            assert!(
+                !warning.contains("receipt was lost")
+                    && !warning.contains("accepted-output-fixture")
+            );
+        }
+    }
+
+    #[test]
     fn ambiguous_send_responses_keep_uncertainty_and_only_canonical_errors_can_refuse() {
         struct Worker(Option<std::thread::JoinHandle<String>>);
         impl Drop for Worker {
@@ -1534,6 +1640,31 @@ mod tests {
         for keyed in [false, true] {
             for (kind, status, response) in [
                 ("plain", 504, "private unreadable timeout"),
+                (
+                    "array-error",
+                    504,
+                    r#"[false,["send_timed_out","nothing was sent"]]"#,
+                ),
+                (
+                    "array-inner-error",
+                    504,
+                    r#"{"ok":false,"error":["send_timed_out","nothing was sent"]}"#,
+                ),
+                (
+                    "duplicate-success-ok",
+                    200,
+                    r#"{"ok":false,"ok":true,"data":{"message_id":"123"}}"#,
+                ),
+                (
+                    "duplicate-success-data",
+                    200,
+                    r#"{"ok":true,"data":{"message_id":"999"},"data":{"message_id":"123"}}"#,
+                ),
+                (
+                    "duplicate-success-id",
+                    200,
+                    r#"{"ok":true,"data":{"message_id":"999","message_id":"123"}}"#,
+                ),
                 (
                     "duplicate-code",
                     504,
@@ -1684,6 +1815,8 @@ mod tests {
             "Transfer-Encoding: \r\n",
             "Content-Length: +11\r\n",
             "Content-Length: -11\r\n",
+            "Content-Length: \u{00a0}11\r\n",
+            "Content-Length:\t 11 \t\r\n",
             "Content-Length 40\r\n",
             "Broken-Header\r\n",
             ": missing-name\r\n",
@@ -1722,7 +1855,10 @@ mod tests {
                 Some("same-key"),
             );
             worker.join().unwrap();
-            if framing == "Content-Length: 11\r\n" || framing.is_empty() {
+            if framing == "Content-Length: 11\r\n"
+                || framing == "Content-Length:\t 11 \t\r\n"
+                || framing.is_empty()
+            {
                 assert!(result.is_ok());
             } else {
                 let message = result.unwrap_err().to_string();

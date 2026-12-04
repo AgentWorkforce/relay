@@ -433,6 +433,27 @@ async fn begin_ordinary_fallback_history(
     operation: &Value,
     only_if_tracked: bool,
 ) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    begin_ordinary_fallback_history_with_uploaded(
+        core,
+        actor,
+        origin,
+        key,
+        operation,
+        only_if_tracked,
+        None,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn begin_ordinary_fallback_history_with_uploaded(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    only_if_tracked: bool,
+    uploaded: Option<crate::relay::store::ordinary_fallbacks::Uploaded>,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
     use crate::relay::store::ordinary_fallbacks::{BeginError, History, Prior, Scope};
     let scope = Scope::for_send(actor, origin, key, operation)
         .map_err(|_| ordinary_history_error(key, only_if_tracked, true))?;
@@ -443,10 +464,15 @@ async fn begin_ordinary_fallback_history(
                 if only_if_tracked && store.ordinary_fallback_history.is_none() {
                     return Ok(None);
                 }
-                store
+                let mut staged = store
                     .ordinary_fallback_history
-                    .get_or_insert_with(History::default)
-                    .begin(scope, only_if_tracked)
+                    .clone()
+                    .unwrap_or_else(History::default);
+                let attempt = staged.begin_with_uploaded(scope, only_if_tracked, uploaded)?;
+                if attempt.is_some() {
+                    store.ordinary_fallback_history = Some(staged);
+                }
+                Ok(attempt)
             })
         })
         .await;
@@ -468,6 +494,7 @@ async fn begin_ordinary_fallback_history(
 }
 // Record the exact generated recovery identity before an owned Store writer
 // can outlive the request's wait. This helper itself never starts HTTP.
+#[cfg(all(test, unix))]
 async fn begin_generated_ordinary_fallback_history(
     core: &Arc<Core>,
     actor: &str,
@@ -475,8 +502,24 @@ async fn begin_generated_ordinary_fallback_history(
     key: &str,
     operation: &Value,
 ) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    begin_generated_ordinary_fallback_history_with_uploaded(
+        core, actor, origin, key, operation, None,
+    )
+    .await
+}
+async fn begin_generated_ordinary_fallback_history_with_uploaded(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    uploaded: Option<crate::relay::store::ordinary_fallbacks::Uploaded>,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
     send_trace::retry_key(key);
-    let result = begin_ordinary_fallback_history(core, actor, origin, key, operation, false).await;
+    let result = begin_ordinary_fallback_history_with_uploaded(
+        core, actor, origin, key, operation, false, uploaded,
+    )
+    .await;
     if let Err(error) = &result {
         send_trace::retry_not_written(error);
     }
@@ -2554,7 +2597,26 @@ impl Outbound {
         // automatic answer behind.
         let confine = (session.directory.clone(), &self.core.config);
         send_trace::mark(send_trace::Stage::Uploading);
-        let attached = upload_files(&registration.base_url, &token, paths, confine).await?;
+        let retry_uploads = if protected_op.is_none() {
+            idempotency_key
+                .as_deref()
+                .map(|key| (&self.core, registration.agent_id.as_str(), key))
+        } else {
+            None
+        };
+        let attached = upload_files(&registration.base_url, &token, paths, confine, retry_uploads)
+            .await
+            .map_err(|mut error| {
+                if idempotency_key.is_some() {
+                    // Upload failure rules out a message only for this attempt.
+                    // An earlier invocation under this key may have delivered.
+                    error.message = format!(
+                        "{} This attempt did not send a message. Earlier use of this Idempotency-Key may have delivered; preserve the same key and exact request, including files, for any retry.",
+                        error.message.trim_end_matches(" Nothing was sent.")
+                    );
+                }
+                error
+            })?;
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
         // A protected send already answered from the journal takes no new
         // side effect: no automatic-answer claim.
@@ -2575,6 +2637,29 @@ impl Outbound {
             "verified_reply_route":reply_binding,
             "text":text, "attachments":attachments, "owner_approval":owner_approval,
         });
+        // Retain known retry evidence across the passive read -> fresh claim
+        // interval. It is a veto only: missing newer evidence cannot silently
+        // downgrade reused uploaded IDs into a fresh answer claim/send.
+        let replay_scope = attached.first().and_then(|file| file.replay_scope.as_ref());
+        let require_tracked_upload_history = replay_scope.is_some();
+        if let Some(observed) = replay_scope {
+            let rebuilt = crate::relay::store::ordinary_fallbacks::Scope::for_send(
+                &registration.agent_id,
+                &registration.base_url,
+                idempotency_key.as_deref().unwrap_or_default(),
+                &ordinary_operation,
+            )
+            .map_err(|_| {
+                ordinary_history_error(idempotency_key.as_deref().unwrap_or_default(), true, true)
+            })?;
+            if observed != &rebuilt {
+                return Err(ordinary_history_error(
+                    idempotency_key.as_deref().unwrap_or_default(),
+                    true,
+                    true,
+                ));
+            }
+        }
         let mut ordinary_history_attempt = None;
         let ordinary_send = if let (Some(endpoint), None) = (&endpoint, &protected_op) {
             Some(ordinary_send::start(
@@ -2589,6 +2674,7 @@ impl Outbound {
                 owner_approval.clone(),
                 idempotency_key.clone(),
                 ordinary_operation.clone(),
+                require_tracked_upload_history,
                 renewals.clone(),
                 _ordinary_admission.take(),
             ))
@@ -2672,6 +2758,9 @@ impl Outbound {
                         true,
                     )
                     .await?;
+                    if require_tracked_upload_history && ordinary_history_attempt.is_none() {
+                        return Err(ordinary_history_error(key, true, true));
+                    }
                 }
             }
             send_trace::mark(send_trace::Stage::Writing);
@@ -3000,23 +3089,25 @@ impl Outbound {
                 ordinary_claim_probe::observe_after_connect_refusal(&self.core.store.path());
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
-                ordinary_history_attempt = match begin_generated_ordinary_fallback_history(
-                    &self.core,
-                    &registration.agent_id,
-                    base,
-                    &key,
-                    &ordinary_operation,
-                )
-                .await
-                {
-                    Ok(attempt) => attempt,
-                    Err(storage) => {
-                        // No fallback SDK call exists to settle; preserve the
-                        // initial definitely-refused connection's normal path.
-                        let _ = self.settle(Err(error), registration, endpoint).await;
-                        return Err(storage);
-                    }
-                };
+                ordinary_history_attempt =
+                    match begin_generated_ordinary_fallback_history_with_uploaded(
+                        &self.core,
+                        &registration.agent_id,
+                        base,
+                        &key,
+                        &ordinary_operation,
+                        send_files::uploaded_snapshot(&attached),
+                    )
+                    .await
+                    {
+                        Ok(attempt) => attempt,
+                        Err(storage) => {
+                            // No fallback SDK call exists to settle; preserve the
+                            // initial definitely-refused connection's normal path.
+                            let _ = self.settle(Err(error), registration, endpoint).await;
+                            return Err(storage);
+                        }
+                    };
                 generated_key = Some(key.clone());
                 ordinary_sdk_backed = true;
                 send(Some(key), token.clone()).await
@@ -4996,6 +5087,36 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn n41_key_substitution_changes_only_the_advised_header() {
+        let socket = Path::new("/run/relay-<stable-key>/relay.sock");
+        let hint = reply_hint(
+            socket,
+            Some("alice"),
+            None,
+            "123",
+            SessionKind::Codex,
+            false,
+        )
+        .unwrap();
+        let (_, _, advice) = parsed_reply_hint(&hint);
+        assert!(advice
+            .contains("Replace only the <stable-key> placeholder in the Idempotency-Key header"));
+        let command = advice
+            .split_once("conditional example before use: ")
+            .unwrap()
+            .1;
+        let chosen = command.replacen(
+            "Idempotency-Key: <stable-key>",
+            "Idempotency-Key: chosen-key",
+            1,
+        );
+        assert!(chosen.contains("/run/relay-<stable-key>/relay.sock"));
+        assert!(chosen.contains("Idempotency-Key: chosen-key"));
+        assert!(!chosen.contains("/run/relay-chosen-key/relay.sock"));
+    }
+
     // Parse only the two executable hint lines as commands. The third line
     // is conditional advice, not an executable command or a permission rule.
     fn parsed_reply_hint(hint: &str) -> (&str, &str, &str) {
@@ -5411,5 +5532,59 @@ mod generated_history_store_deadline_tests {
             }
         }
         fifo_test_child::complete(&home);
+    }
+}
+
+#[cfg(test)]
+mod generated_upload_start_tests {
+    use super::*;
+    #[tokio::test]
+    async fn n42_generated_start_copersists_original_upload_identity_before_returning() {
+        use crate::relay::store::ordinary_fallbacks::{Prior, Uploaded};
+        use sha2::{Digest, Sha256};
+        let home = tempfile::tempdir().unwrap();
+        let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+            home.path(),
+            crate::relay::daemon::Plugins::default(),
+        );
+        let fingerprints = vec![format!(
+            "{:x}",
+            Sha256::digest(b"uploaded fixture bytes and metadata")
+        )];
+        let ids = vec!["file-original-generated".to_owned()];
+        let key = "probe-send-v1-generated-upload-control";
+        let operation = json!({"to":"alice","text":"private text","attachments":ids});
+        let result = begin_generated_ordinary_fallback_history_with_uploaded(
+            &core,
+            "actor",
+            "http://127.0.0.1:9",
+            key,
+            &operation,
+            Some(Uploaded {
+                fingerprints: fingerprints.clone(),
+                file_ids: ids.clone(),
+            }),
+        )
+        .await;
+        let disk = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let actual = disk.read(|s| s.ordinary_fallback_history.clone());
+        let drained =
+            tokio::time::timeout(Duration::from_secs(2), core.blocking_writes_stopped()).await;
+        core.stop().await;
+        assert!(
+            matches!(drained, Ok(true)),
+            "actual owned Store writer settled"
+        );
+        assert!(matches!(result, Ok(Some(_))));
+        let history = actual.unwrap();
+        assert_eq!(
+            history.uploaded_for("actor", "http://127.0.0.1:9", key, &fingerprints),
+            Ok(Some(ids))
+        );
+        assert_eq!(
+            history.prior("actor", key),
+            Ok(Prior::PossiblySent),
+            "saved Start is uncertainty, not acceptance"
+        );
     }
 }

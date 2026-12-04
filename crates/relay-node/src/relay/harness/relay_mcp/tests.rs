@@ -421,6 +421,12 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                 true,
             ),
             (504, "gateway timed out", true),
+            (504, r#"[false,["send_timed_out","nothing was sent"]]"#, true),
+            (504, r#"{"ok":false,"error":["send_timed_out","nothing was sent"]}"#, true),
+            (200, r#"{"ok":false,"ok":true,"data":{"from":"devin-worker","to":"alice@laptop","message_id":"123456"}}"#, true),
+            (200, r#"{"ok":true,"data":{"from":"devin-worker","to":"alice@laptop","message_id":"999"},"data":{"from":"devin-worker","to":"alice@laptop","message_id":"123456"}}"#, true),
+            (200, r#"{"ok":true,"data":{"from":"devin-worker","to":"alice@laptop","message_id":"999","message_id":"123456"}}"#, true),
+
             (504, r#"{"ok":false,"error":{"code":"unknown","code":"send_timed_out","message":"nothing was sent"}}"#, true),
             (504, r#"{"ok":true,"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
             (504, r#"{"ok":false,"error":{"code":"send_in_doubt","message":"The generated retry may have delivered. Idempotency-Key: generated-fixture-key\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode."}}"#, true),

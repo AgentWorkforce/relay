@@ -313,7 +313,7 @@ async fn n38_actual_trusted_members_callback_panic_is_sanitized_and_retains_fail
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n38_startup_defaults_refuse_retained_stop_but_drain_prior_admission() {
     struct Direct(std::path::PathBuf);
     impl crate::relay::setup::DirectDelivery for Direct {
@@ -327,12 +327,15 @@ async fn n38_startup_defaults_refuse_retained_stop_but_drain_prior_admission() {
             None
         }
         fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+            let _held = watcher_write_probe::before(&self.0, "startup-default-test");
             std::fs::write(&self.0, b"actual startup default").map_err(|error| error.to_string())
         }
     }
     for stopped in [false, true] {
         let home = watcher_write_probe::RetainedHome::new();
         let marker = home.path().join("actual-default");
+        let held =
+            watcher_write_probe::Probe::new(home.clone(), &marker, "startup-default-test", true);
         let relay_send = crate::relay::outbound::RelaySend {
             socket: home.path().join("session.sock"),
             pointer: home.path().join("session.path"),
@@ -352,10 +355,30 @@ async fn n38_startup_defaults_refuse_retained_stop_but_drain_prior_admission() {
         }
         let socket = serve_relay_send(&core);
         let serving = socket.is_some();
+        let entered = if stopped {
+            false
+        } else {
+            within(Duration::from_secs(5), async {
+                while held.started() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+        core.request_shutdown();
+        let retained_after_stop = {
+            let writers = core.blocking_writes_stopped();
+            tokio::pin!(writers);
+            futures_util::poll!(&mut writers).is_pending()
+        };
+        let unchanged_while_held = !marker.exists();
+        // Probe Drop also releases on unwind; the actual callback retains its
+        // fixture home until completion. Always release before settlement.
+        held.release();
         let writers = within(Duration::from_secs(5), core.blocking_writes_stopped()).await;
         let activated = core.store.read(|s| s.auto_activates());
         let changed = marker.exists();
-        core.request_shutdown();
         let socket_stopped = match socket {
             Some(socket) => socket.stop().await,
             None => false,
@@ -367,6 +390,15 @@ async fn n38_startup_defaults_refuse_retained_stop_but_drain_prior_admission() {
         );
         assert_eq!((activated, changed), (!stopped, !stopped),
             "stop-before-admission never starts defaults; previously admitted healthy defaults finish");
+        assert_eq!(
+            entered, !stopped,
+            "only the admitted default reaches its held callback"
+        );
+        assert_eq!(
+            retained_after_stop, !stopped,
+            "actual writer fence stays pending after stop while the admitted callback is held"
+        );
+        assert!(unchanged_while_held && (stopped || held.finished() > 0));
         home.finish();
     }
 }

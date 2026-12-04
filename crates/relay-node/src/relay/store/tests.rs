@@ -7873,6 +7873,7 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
         "explicit-intent",
         "target-removed",
         "retiring-alias",
+        "same-target-without-alias",
         "positive",
     ] {
         let temp = tempfile::tempdir().unwrap();
@@ -7882,14 +7883,26 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
         );
         let mut captured = fresh("current-claim-owner");
         captured.reply_with_final_answer = Some(false);
-        if phase == "retiring-alias" {
+        if matches!(phase, "retiring-alias" | "same-target-without-alias") {
             captured.name = "old-name".into();
             captured.agent_id = "old-actor".into();
         }
         let mut canonical = captured.clone();
-        if phase == "retiring-alias" {
+        if matches!(phase, "retiring-alias" | "same-target-without-alias") {
             canonical.name = "new-name".into();
             canonical.agent_id = "new-actor".into();
+        }
+        if phase == "retiring-alias" {
+            canonical.retired_aliases = Some(vec![RetiredAlias {
+                alias: AgentAlias {
+                    name: captured.name.clone(),
+                    agent_id: captured.agent_id.clone(),
+                    token: token("retiring-alias-fixture"),
+                    registered_at: captured.registered_at.clone(),
+                    gate: None,
+                },
+                retired_at: iso8601_now(),
+            }]);
         }
         core.store
             .update_current(|s| {
@@ -7913,6 +7926,24 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
             })
             .unwrap();
         let before = core.store.read(|s| s.clone());
+        if phase == "retiring-alias" {
+            let holder = before
+                .registration_answering(&captured.name)
+                .expect("real saved alias holder");
+            assert_eq!(holder.name, canonical.name);
+            assert!(holder
+                .retired()
+                .any(|a| a.name == captured.name && a.agent_id == captured.agent_id));
+            assert!(
+                before.credential_named(&captured.name).is_some(),
+                "saved alias has its real credential view"
+            );
+        } else if phase == "same-target-without-alias" {
+            assert!(
+                before.registration_answering(&captured.name).is_none(),
+                "same-target replacement has no saved captured-name lineage"
+            );
+        }
         let selector_absent = before
             .socket_reply_target(
                 &canonical.agent_id,
@@ -7945,7 +7976,10 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
         );
         let after = core.store.read(|s| s.clone());
         core.stop().await;
-        if matches!(phase, "explicit-intent" | "target-removed") {
+        if matches!(
+            phase,
+            "explicit-intent" | "target-removed" | "same-target-without-alias"
+        ) {
             assert!(
                 matches!(result, Err(ref e) if e.data.kind == crate::relay::protocol::ErrorKind::Conflict),
                 "{phase}: fresh refusal"
@@ -8050,7 +8084,8 @@ fn current_implicit_dm_settlement_keeps_late_nonprivate_evidence_and_recovery_ow
 fn kind_only_nonprivate_parent_fact_survives_route_eviction_without_creating_a_route() {
     use crate::relay::links::Endpoint;
     for kind in ["channel", "mention", "message"] {
-        let owner = fresh("kind-only-parent");
+        let mut owner = fresh("kind-only-parent");
+        owner.integration_channel_id = Some("configured-integration-channel".into());
         let mut store = Store::default();
         let actor = owner.agent_id.clone();
         store.add(owner.clone(), token("at_fixture"));
@@ -8082,6 +8117,349 @@ fn kind_only_nonprivate_parent_fact_survives_route_eviction_without_creating_a_r
             decoded.reply_route(&actor, "parent").is_none(),
             "non-routable fact grants no destination"
         );
-        assert!(!decoded.reply_parent_targets_integration(&owner, "parent"));
+        assert_eq!(
+            owner.integration_channel_id.as_deref(),
+            Some("configured-integration-channel")
+        );
+        assert!(
+            !decoded.reply_parent_targets_integration(&owner, "parent"),
+            "{kind}: kind-only marker cannot authorize a real integration"
+        );
+        let mut matching = decoded.clone();
+        matching.reply_routes = Some(vec![ReplyRoute {
+            agent_id: actor.clone(),
+            message_id: "parent".into(),
+            kind: Some(kind.into()),
+            channel_id: owner.integration_channel_id.clone(),
+            ..Default::default()
+        }]);
+        matching.remember_reply_channel_evidence(&[]);
+        matching.reply_routes = None;
+        assert!(
+            matching.reply_parent_targets_integration(&owner, "parent"),
+            "actual exact channel evidence veto remains effective"
+        );
     }
+}
+
+#[test]
+fn n41_channel_kind_markers_never_match_an_empty_integration_identifier() {
+    use crate::relay::links::Endpoint;
+    for integration in [None, Some(""), Some("integration-C")] {
+        for evidence in [None, Some("integration-C"), Some("integration-D")] {
+            for row_channel in [None, Some(""), Some("integration-C")] {
+                let mut owner = fresh("n41-integration-marker-owner");
+                owner.integration_channel_id = integration.map(str::to_string);
+                let actor = owner.agent_id.clone();
+                let mut s = Store::default();
+                s.add(owner.clone(), token("fixture"));
+                let mut reply = automatic_row(&owner, "parent", false);
+                reply.channel_id = row_channel.map(str::to_string);
+                s.replies = Some(vec![reply.clone()]);
+                s.reply_routes = Some(vec![ReplyRoute {
+                    agent_id: actor.clone(),
+                    message_id: "parent".into(),
+                    kind: Some("mention".into()),
+                    channel_id: evidence.map(str::to_string),
+                    ..Default::default()
+                }]);
+                s.remember_reply_channel_evidence(&[]);
+                s.reply_routes = None;
+                let decoded: Store =
+                    serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+                let integration_match = integration == Some("integration-C")
+                    && (evidence == Some("integration-C") || row_channel == Some("integration-C"));
+                assert_eq!(
+                    reply.targets_integration(&owner),
+                    integration == Some("integration-C") && row_channel == Some("integration-C")
+                );
+                assert_eq!(
+                    decoded.reply_parent_targets_integration(&owner, "parent"),
+                    integration_match
+                );
+                assert_eq!(decoded.owes_automatic_reply(&actor),!integration_match,
+                    "integration={integration:?} fact={evidence:?} row={row_channel:?}: grace matches exact nonempty integration evidence");
+                assert!(
+                    decoded
+                        .socket_reply_parent(&actor, &Endpoint::Name("alice".into()), None)
+                        .is_none(),
+                    "kind-only empty marker still vetoes private-DM route inference"
+                );
+                assert!(
+                    decoded.reply_route(&actor, "parent").is_none(),
+                    "classification never invents a route"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn n42_cancellable_readonly_history_settles_before_actual_mutex_or_flock_unlock() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+    for memory in [true, false] {
+        let dir = Dir::new();
+        let owner = fresh("cancellable-current-owner");
+        let mut initial = Store::default();
+        initial.add(owner, token("fixture"));
+        dir.write(&initial);
+        let handle = Arc::new(StoreHandle::open(dir.path.clone(), PREFIX));
+        let original_bytes = fs::read(&dir.path).unwrap();
+        // Open applies normal decode/migration state (for example the desktop
+        // sync source ID). Cancellation must preserve that actual starting
+        // memory, as well as the separately captured complete on-disk bytes.
+        let original_memory = handle.read(Clone::clone);
+        let memory_lock = memory.then(|| handle.inner.lock().unwrap());
+        let mut lock_path = dir.path.clone().into_os_string();
+        lock_path.push(".lock");
+        let file_lock = (!memory).then(|| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(PathBuf::from(lock_path))
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&file).unwrap();
+            file
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let handle = handle.clone();
+            let cancelled = cancelled.clone();
+            let polls = polls.clone();
+            let callbacks = callbacks.clone();
+            std::thread::spawn(move || {
+                let failsafe = Instant::now() + Duration::from_secs(3);
+                let result = handle.read_current_while(
+                    || {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                        !cancelled.load(Ordering::SeqCst) && Instant::now() < failsafe
+                    },
+                    |s| {
+                        callbacks.fetch_add(1, Ordering::SeqCst);
+                        s.clone()
+                    },
+                );
+                let _ = tx.send(result);
+            })
+        };
+        // Repeated predicates while a real lock is held distinguish acquisition
+        // polling from merely cancelling before this worker starts.
+        let until = Instant::now() + Duration::from_secs(2);
+        while polls.load(Ordering::SeqCst) < 8 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let contended = polls.load(Ordering::SeqCst) >= 8;
+        cancelled.store(true, Ordering::SeqCst);
+        let before_unlock = rx.recv_timeout(Duration::from_secs(1));
+        let unchanged_while_held = fs::read(&dir.path).ok().as_ref() == Some(&original_bytes);
+        // Cleanup always precedes assertions, including the old blocking
+        // implementation's failure to answer before this release.
+        drop(memory_lock);
+        drop(file_lock);
+        let joined = worker.join();
+        assert!(joined.is_ok(), "owned lock waiter joined");
+        assert!(
+            contended,
+            "actual acquisition was contended: memory={memory}"
+        );
+        assert!(
+            matches!(before_unlock, Ok(Ok(None))),
+            "cancelled before unlock: memory={memory}"
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert!(unchanged_while_held);
+        assert_eq!(fs::read(&dir.path).unwrap(), original_bytes);
+        assert_eq!(handle.read(Clone::clone), original_memory);
+        let other = StoreHandle::open(dir.path.clone(), PREFIX);
+        other
+            .update_current(|s| s.registrations[0].title = "fresh disk only".into())
+            .unwrap();
+        let saved = fs::read(&dir.path).unwrap();
+        let fresh = handle
+            .read_current_while(|| true, Clone::clone)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.registrations[0].title, "fresh disk only");
+        assert_eq!(
+            handle.read(Clone::clone),
+            original_memory,
+            "readonly callback never adopts decoded state into cache"
+        );
+        assert_eq!(
+            fs::read(&dir.path).unwrap(),
+            saved,
+            "no merge/save or quarantine during read"
+        );
+    }
+}
+
+#[tokio::test]
+async fn n43_known_upload_reuse_refuses_lost_history_without_claiming_a_new_answer() {
+    use crate::relay::store::ordinary_fallbacks::{History, Scope, Uploaded};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+        temp.path(),
+        crate::relay::daemon::Plugins::default(),
+    );
+    let mut owner = fresh("known-upload-owner");
+    owner.reply_with_final_answer = Some(true);
+    let credential = token("known-upload-fixture");
+    let parent = "newer-automatic-parent";
+    let key = "probe-send-v1-lost-upload-history";
+    core.store
+        .update_current(|s| {
+            s.add(owner.clone(), credential.clone());
+            s.replies = Some(vec![automatic_row(&owner, parent, false)]);
+            s.reply_routes = Some(vec![ReplyRoute {
+                agent_id: owner.agent_id.clone(),
+                message_id: parent.into(),
+                kind: Some("dm".into()),
+                peer_id: Some("exact-peer".into()),
+                channel_id: Some("dmch_fixture".into()),
+                ..Default::default()
+            }]);
+        })
+        .unwrap();
+    let fingerprints = vec![format!(
+        "{:x}",
+        Sha256::digest(b"actual prior bytes and metadata")
+    )];
+    let ids = vec!["file-known-original".to_owned()];
+    let operation = serde_json::json!({"sender_target":owner.target,"channel":null,"endpoint":{"name":"alice"},
+        "parent":null,"verified_reply_route":null,"text":"known original operation","attachments":ids,"owner_approval":null});
+    let scope = Scope::for_send(&owner.agent_id, &owner.base_url, key, &operation).unwrap();
+    // No daemon supervisors run on this actual lifecycle-probe Core. Only the
+    // independent real Store writer sees history, so neither Core cache nor
+    // baseline can restore it after the explicit whole-file omission below.
+    let independent = StoreHandle::open(core.store.path(), &core.machine_prefix);
+    independent
+        .update_current(|s| {
+            s.ordinary_fallback_history
+                .get_or_insert_with(History::default)
+                .begin_with_uploaded(
+                    scope.clone(),
+                    false,
+                    Some(Uploaded {
+                        fingerprints: fingerprints.clone(),
+                        file_ids: ids.clone(),
+                    }),
+                )
+        })
+        .unwrap()
+        .unwrap();
+    let saved_history = independent.read(|s| s.ordinary_fallback_history.clone());
+    let observed = core
+        .store
+        .read_current_while(
+            || true,
+            |s| {
+                s.ordinary_fallback_history
+                    .as_ref()
+                    .unwrap()
+                    .uploaded_retry_for(&owner.agent_id, &owner.base_url, key, &fingerprints)
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let cache_was_absent = core.store.read(|s| s.ordinary_fallback_history.is_none());
+    let mut omitted: serde_json::Value =
+        serde_json::from_slice(&fs::read(core.store.path()).unwrap()).unwrap();
+    omitted
+        .as_object_mut()
+        .unwrap()
+        .remove("ordinaryFallbackHistory");
+    // Conditional legacy/external whole-file rewrite, not a normal merged
+    // Store writer. It grants no permission to restore or trust lost evidence.
+    fs::write(core.store.path(), serde_json::to_vec(&omitted).unwrap()).unwrap();
+    let before = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+    let admitted = AtomicUsize::new(0);
+    let refused = core.claim_socket_reply_for_dispatch_with_history(
+        &owner,
+        &Endpoint::Name("alice".into()),
+        None,
+        None,
+        || true,
+        || {
+            admitted.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+        Some(scope.clone()),
+        Some(&credential),
+        true,
+    );
+    let after = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+    independent
+        .update_current(|s| s.ordinary_fallback_history = saved_history.clone())
+        .unwrap();
+    let restored = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+    let retried = core.claim_socket_reply_for_dispatch_with_history(
+        &owner,
+        &Endpoint::Name("alice".into()),
+        None,
+        None,
+        || true,
+        || {
+            admitted.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+        Some(scope.clone()),
+        Some(&credential),
+        true,
+    );
+    let final_state = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+    core.stop().await;
+    assert!(
+        cache_was_absent,
+        "actual readonly observation did not adopt History"
+    );
+    let (observed_ids, observed_scope) = observed.expect("actual fresh uploaded retry data");
+    assert_eq!(observed_ids, ids);
+    assert_eq!(observed_scope, scope);
+    assert!(before.ordinary_fallback_history.is_none());
+    assert!(before.owes_automatic_reply(&owner.agent_id));
+    assert_eq!(
+        before.socket_reply_target(&owner.agent_id, &Endpoint::Name("alice".into()), None),
+        Some(parent.into()),
+        "real new opportunity was selectable"
+    );
+    assert!(
+        matches!(refused,Err(ref e) if e.data.kind==crate::relay::protocol::ErrorKind::Conflict)
+    );
+    assert_eq!(
+        after, before,
+        "lost evidence refusal preserves the complete actual Store"
+    );
+    assert!(matches!(retried, Ok((true, Some(_)))));
+    assert_eq!(
+        admitted.load(Ordering::SeqCst),
+        1,
+        "only restored retry reached admission; refused operation could not start dispatcher"
+    );
+    assert_eq!(final_state.replies, restored.replies);
+    assert_eq!(final_state.reply_routes, restored.reply_routes);
+    assert_eq!(final_state.reply_claims, restored.reply_claims);
+    assert_eq!(
+        final_state.automatic_reply_attempts,
+        restored.automatic_reply_attempts
+    );
+    assert!(
+        final_state.owes_automatic_reply(&owner.agent_id),
+        "restored exact retry still cannot claim the newer answer"
+    );
+    assert!(
+        final_state.ordinary_fallback_history != restored.ordinary_fallback_history,
+        "actual retry Start persisted"
+    );
 }

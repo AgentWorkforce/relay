@@ -1406,57 +1406,129 @@ impl MethodExtension for PanicPayloadMethod {
         })
     }
 }
+// These probes return failures as data so the actual server owner is always
+// stopped and joined (or its backing retained) before a predicate can panic.
+async fn fixture_write_call(
+    write: &mut Write,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<(), &'static str> {
+    let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    write
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .map_err(|_| "fixture request write")
+}
+async fn fixture_read_value(lines: &mut Lines) -> Result<Value, &'static str> {
+    let line = lines
+        .next_line()
+        .await
+        .map_err(|_| "fixture response read")?
+        .ok_or("fixture response EOF")?;
+    serde_json::from_str(&line).map_err(|_| "fixture response JSON")
+}
+async fn fixture_greeted(socket: &std::path::Path) -> Result<(Lines, Write), &'static str> {
+    let stream = CoreStream::connect(socket)
+        .await
+        .map_err(|_| "fixture connection")?;
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    fixture_write_call(
+        &mut write,
+        1,
+        "hello",
+        json!({"bridge_version":BRIDGE_VERSION}),
+    )
+    .await?;
+    let hello = fixture_read_value(&mut lines).await?;
+    if hello["id"] != 1 || hello.get("error").is_some() {
+        return Err("fixture hello response");
+    }
+    Ok((lines, write))
+}
+async fn fixture_server_settled(mut served: Served) -> (bool, Option<bool>) {
+    served.core.request_shutdown();
+    let _ = served.stop.send(true);
+    let (on_time, first) = joined_within(Duration::from_secs(5), &mut served.server).await;
+    let joined = match first {
+        Ok(joined) => Some(joined),
+        // Only pending handles can be awaited a second time; a late ready
+        // value was consumed and retains its original false timely flag.
+        Err(_) => joined_within(Duration::from_secs(5), &mut served.server)
+            .await
+            .1
+            .ok(),
+    };
+    let outcome = match joined {
+        Some(Ok(healthy)) => Some(healthy),
+        Some(Err(error)) => {
+            if error.is_panic() {
+                discard_panic_payload(error.into_panic());
+            }
+            Some(false)
+        }
+        None => {
+            let _ = served._home.keep();
+            None
+        }
+    };
+    (on_time, outcome)
+}
+
 #[tokio::test]
 async fn an_extension_panic_payload_cannot_stop_the_bridge_accept_loop() {
     use crate::relay::daemon::lifecycle_probe::within;
+    let Some(containment) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "an_extension_panic_payload_cannot_stop_the_bridge_accept_loop"
+        ),
+        Duration::from_secs(30),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&containment);
     let dropped = Arc::new(AtomicUsize::new(0));
-    let mut served = serve_with_preceding(vec![Arc::new(PanicPayloadMethod(dropped.clone()))]);
-    let (mut first, mut first_write) = greeted(&served.socket).await;
-    send(&mut first_write, 2, PayloadCall::NAME, json!({})).await;
+    let served = serve_with_preceding(vec![Arc::new(PanicPayloadMethod(dropped.clone()))]);
     let first_ended = within(Duration::from_secs(2), async {
+        let (mut first, mut write) = fixture_greeted(&served.socket).await?;
+        fixture_write_call(&mut write, 2, PayloadCall::NAME, json!({})).await?;
         loop {
             match first.next_line().await {
-                Ok(None) => break true,
-                Err(_) => break false,
+                Ok(None) => break Ok::<_, &'static str>(true),
+                Err(_) => break Err("first connection read"),
                 _ => {}
             }
         }
     })
-    .await
-    .unwrap_or(false);
-    drop((first, first_write));
+    .await;
     let next = within(Duration::from_secs(2), async {
-        let (mut lines, mut write) = greeted(&served.socket).await;
-        send(&mut write, 3, Ping::NAME, json!({})).await;
-        let result = reply(&mut lines).await;
-        drop((lines, write));
-        result
+        let (mut lines, mut write) = fixture_greeted(&served.socket).await?;
+        fixture_write_call(&mut write, 3, Ping::NAME, json!({})).await?;
+        fixture_read_value(&mut lines).await
     })
     .await;
-    served.core.request_shutdown();
-    let _ = served.stop.send(true);
-    let (joined_on_time, settled) = joined_within(Duration::from_secs(5), &mut served.server).await;
-    if settled.is_err() {
-        let _ = served._home.keep();
-        panic!("server fixture did not settle");
-    }
-    assert!(joined_on_time && first_ended);
-    assert!(
-        matches!(settled, Ok(Ok(false))),
-        "failure sticky after actual task cleanup: {settled:?}"
+    let (joined_on_time, settled) = fixture_server_settled(served).await;
+    assert!(joined_on_time && matches!(first_ended, Ok(Ok(true))));
+    assert_eq!(
+        settled,
+        Some(false),
+        "actual failure remains sticky after safe JoinError disposal"
     );
-    let next = next.expect("next actual connection remains served");
+    let next = next
+        .expect("next actual connection observed in time")
+        .expect("next actual connection remains served");
     assert_eq!(next["id"], 3);
     assert_eq!(next["result"], json!({}));
-    assert!(
-        next.get("error").is_none(),
-        "next Ping must actually succeed: {next}"
-    );
+    assert!(next.get("error").is_none(), "next Ping actually succeeds");
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         0,
-        "arbitrary Drop code never runs in accept supervisor"
+        "arbitrary Drop code never runs in the supervisor or assertion unwind"
     );
+    crate::relay::op_sender::fifo_test_child::complete(&containment);
 }
 
 #[tokio::test]
@@ -1576,4 +1648,100 @@ async fn n38_response_receiver_close_after_first_poll_keeps_the_admitted_handler
     assert!(outcome.0 && outcome.1 && matches!(outcome.2, Ok(None)));
     assert!(finished.load(Ordering::SeqCst) && !close_hook_failed);
     home.finish();
+}
+
+#[tokio::test]
+async fn n41_greeted_forwarders_replay_shutdown_without_a_live_event_or_lag() {
+    use crate::relay::daemon::lifecycle_probe::{core as fixture, within};
+    for late_subscription in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _signals) = fixture(home.path(), Plugins::default());
+        if late_subscription {
+            core.hub().shutting_down();
+        }
+        let events = core.hub().subscribe();
+        let (greeted_tx, greeted_rx) = watch::channel(false);
+        let (lines, mut received) = mpsc::channel(4);
+        let forward = forward_events(
+            core.clone(),
+            events,
+            Arc::new(Mutex::new(HashSet::new())),
+            greeted_rx,
+            lines,
+        );
+        tokio::pin!(forward);
+        let initially_pending = futures_util::poll!(&mut forward).is_pending();
+        if !late_subscription {
+            core.hub().shutting_down();
+        }
+        // Force the real forwarder to consume any available pre-hello event.
+        // The late-subscription phase has no event and no Lagged condition.
+        let pre_greeting_pending =
+            initially_pending && futures_util::poll!(&mut forward).is_pending();
+        let none_before_hello = received.try_recv().is_err();
+        let original = core.hub().shutdown_event();
+        let _ = greeted_tx.send(true);
+        let settled = if pre_greeting_pending {
+            within(Duration::from_secs(2), &mut forward).await.is_ok()
+        } else {
+            false // a completed future is already consumed; never poll again
+        };
+        drop(forward);
+        let notice = received
+            .try_recv()
+            .ok()
+            .and_then(|line| serde_json::from_str::<Value>(&line).ok());
+        let extra = received.try_recv().ok();
+        assert!(initially_pending && pre_greeting_pending && none_before_hello && settled);
+        assert_eq!(
+            notice.map(|v| v["params"].clone()),
+            original.and_then(|event| serde_json::to_value(event).ok())
+        );
+        assert!(
+            extra.is_none(),
+            "original terminal event appears once, with no status replay"
+        );
+    }
+}
+
+#[tokio::test]
+async fn n41_a_new_actual_connection_gets_retained_shutdown_after_hello() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    let Some(containment) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n41_a_new_actual_connection_gets_retained_shutdown_after_hello"
+        ),
+        Duration::from_secs(30),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&containment);
+    let served = serve();
+    // Keep this fixture's accept loop live across actual terminal Hub
+    // publication. This exercises late event subscription and wire ordering,
+    // without claiming a composed Core watch-write scheduling witness.
+    served.core.hub().shutting_down();
+    let original = served.core.hub().shutdown_event();
+    let observed = within(Duration::from_secs(3), async {
+        let (mut lines, write) = fixture_greeted(&served.socket).await?;
+        let notice = fixture_read_value(&mut lines).await?;
+        drop((lines, write));
+        Ok::<_, &'static str>(notice)
+    })
+    .await;
+    let (timely, outcome) = fixture_server_settled(served).await;
+    assert!(
+        timely && outcome == Some(true),
+        "actual connection owner settles normally"
+    );
+    let notice = observed
+        .expect("late connection completes within deadline")
+        .expect("real hello then shutdown notice");
+    assert_eq!(
+        Some(notice["params"].clone()),
+        original.and_then(|event| serde_json::to_value(event).ok())
+    );
+    crate::relay::op_sender::fifo_test_child::complete(&containment);
 }

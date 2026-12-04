@@ -853,6 +853,9 @@ async fn a_protected_reply_uses_authenticated_self_in_the_conversation_id_domain
             .cloned()
             .collect::<Vec<_>>()
     };
+    // Warm-up may reconnect with a minted node token. Settle that actual
+    // push work before the baseline; do not hide its requests by filtering.
+    h.core.sync_push(Vec::new()).await;
     let count = non_poll_requests().len();
     assert_eq!(
         sent["reply"]["recipient_checked"], true,
@@ -1439,11 +1442,19 @@ async fn a_forbidden_protected_send_does_not_renew_and_stays_recoverable() {
         .unwrap()
         .forbid
         .insert("forbidden".into());
+    let register_attempts_before = requests(&seen, "/v1/register", None)
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count();
     let body = json!({"to": "alice", "text": "forbidden"});
     let doubt = socket_send(&h, body.clone(), "forbidden")
         .await
         .expect_err("in doubt");
     assert_eq!((doubt.status, doubt.code.as_str()), (504, "send_in_doubt"));
+    let register_attempts_after_refusal = requests(&seen, "/v1/register", None)
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count();
     assert_eq!(
         model.state.lock().unwrap().registers,
         0,
@@ -1454,6 +1465,10 @@ async fn a_forbidden_protected_send_does_not_renew_and_stays_recoverable() {
     let sent = socket_send(&h, body, "forbidden").await.unwrap();
     assert_eq!(sent["message_id"], "500000000000000002");
     h.stop().await;
+    assert_eq!(
+        register_attempts_after_refusal, register_attempts_before,
+        "a refused registration still counts as an attempted renewal"
+    );
 }
 
 // Storage faults through /send, worded for their phase: before anything is
@@ -9486,3 +9501,63 @@ async fn fixture_successful_manual_runner_settlement_reenables_home_cleanup() {
 
 #[path = "channel_retained_tests.rs"]
 mod channel_retained_control;
+
+#[tokio::test]
+async fn n40_protected_reply_selection_refuses_a_replaced_actor_lock_before_any_store_claim() {
+    let Some(child_home) = super::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n40_protected_reply_selection_refuses_a_replaced_actor_lock_before_any_store_claim"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    super::fifo_test_child::loading(&child_home);
+    let (h, _model, private, seen, agent_id, _fake) = gate_over_https().await;
+    h.core.sync_push(Vec::new()).await;
+    let pumps_settled = crate::relay::daemon::lifecycle_probe::within(
+        Duration::from_secs(5),
+        h.core.deliveries_stopped(),
+    )
+    .await;
+    let states = super::enrollment::SenderStates::new(&private);
+    let owner = states.lock(&agent_id).unwrap();
+    let store_before = std::fs::read(h.core.store.path()).unwrap();
+    let lock = private
+        .join("op-sender-state")
+        .join(format!("{agent_id}.lock"));
+    let old = lock.with_extension("held-original");
+    std::fs::rename(&lock, &old).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    let first_origin = seen.lock().unwrap().len();
+    let ordinary_origin = h.fake.requests().len();
+    let refused = h.core.socket_reply_target(
+        "codex-api",
+        &crate::relay::links::Endpoint::Name("alice".into()),
+        Some("42"),
+        "physical-reply-selection",
+        &owner,
+    );
+    let store_after = std::fs::read(h.core.store.path()).unwrap();
+    let first_after = seen.lock().unwrap().len();
+    let ordinary_after = h.fake.requests().len();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::rename(&old, &lock).unwrap();
+    let restored = owner.owns(&states, &agent_id);
+    drop(owner);
+    h.stop().await;
+    assert!(matches!(pumps_settled, Ok(true)));
+    assert_eq!(refused, Err(super::http::SendError::Unconfigured));
+    assert!(
+        store_before == store_after,
+        "the actual Core selection cannot claim against a replacement lock"
+    );
+    assert_eq!(
+        (first_after, ordinary_after),
+        (first_origin, ordinary_origin)
+    );
+    assert!(restored);
+    super::fifo_test_child::complete(&child_home);
+}

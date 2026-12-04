@@ -840,7 +840,7 @@ impl Reply {
         registration
             .integration_channel_id
             .as_ref()
-            .is_some_and(|channel| self.channel_id.as_ref() == Some(channel))
+            .is_some_and(|channel| !channel.is_empty() && self.channel_id.as_ref() == Some(channel))
     }
 
     /// A thread reply queued by 2026.09.8 or earlier: its channel is
@@ -2577,7 +2577,11 @@ impl Store {
                     .flatten()
                     .filter(|e| {
                         e.agent_id == agent_id
-                            && owner.integration_channel_id.as_ref() == Some(&e.channel_id)
+                            && owner
+                                .integration_channel_id
+                                .as_deref()
+                                .filter(|channel| !channel.is_empty())
+                                == Some(e.channel_id.as_str())
                     })
                     .map(|e| e.message_id.as_str()),
             )
@@ -3311,17 +3315,32 @@ impl StoreFile {
         if let Some(blocked) = &self.blocked {
             return Err(blocked.clone());
         }
-        self.with_lock(|file| match file.read() {
+        self.with_lock(|file| file.read_current_locked(read))
+    }
+
+    fn read_current_locked<T>(&mut self, read: impl FnOnce(&Store) -> T) -> Result<T, StoreError> {
+        match self.read() {
             Contents::Missing => Ok(read(&Store::default())),
             Contents::Store(decoded) => Ok(read(&decoded.store)),
             Contents::Undecodable => Err(StoreError::ChangedUnreadable {
-                path: file.path.clone(),
+                path: self.path.clone(),
             }),
             Contents::Unreadable(reason) => Err(StoreError::Unreadable {
-                path: file.path.clone(),
+                path: self.path.clone(),
                 reason,
             }),
-        })
+        }
+    }
+
+    fn read_current_while<T>(
+        &mut self,
+        waiting: &impl Fn() -> bool,
+        read: impl FnOnce(&Store) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        if let Some(blocked) = &self.blocked {
+            return Err(blocked.clone());
+        }
+        self.with_lock_while(waiting, |file| file.read_current_locked(read))
     }
 
     /// [`StoreFile::save`], but `change` decides against the current file
@@ -3882,6 +3901,36 @@ impl StoreHandle {
         read: impl FnOnce(&Store) -> T,
     ) -> Result<T, StoreError> {
         blocking(|| self.inner.lock().unwrap().file.read_current(read))
+    }
+
+    /// A pre-admission read may stop waiting for this handle or the physical
+    /// writer lock. No cached merge, save, quarantine or authority adoption.
+    /// None means its finite read callback never began.
+    pub(crate) fn read_current_while<T>(
+        &self,
+        waiting: impl Fn() -> bool,
+        read: impl FnOnce(&Store) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        blocking(|| {
+            let mut state = loop {
+                if !waiting() {
+                    return Ok(None);
+                }
+                match self.inner.try_lock() {
+                    Ok(state) => break state,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::Unreadable {
+                            path: self.path.clone(),
+                            reason: "store mutex poisoned".into(),
+                        })
+                    }
+                }
+            };
+            state.file.read_current_while(&waiting, read)
+        })
     }
 
     /// Applies `change` and saves, adopting what another process wrote

@@ -1128,7 +1128,12 @@ impl Core {
                         .await;
                 }
                 KeyProof::Unreachable => {
-                    self.leave_unreachable(&verified, name, archived).await?;
+                    if !self.leave_unreachable(&verified, name, archived).await? {
+                        // Proof awaited; confirmed complete absence still owns
+                        // captured local teardown and unfinished exact resources.
+                        self.save_workspace_removal_progress(&verified, &attempt);
+                        return Ok(KeyRemoval::Absent(verified, attempt));
+                    }
                     // Existing explicit left-behind policy named these remote
                     // resources; it is not a confirmed remote deletion.
                     attempt.pending.clear();
@@ -1168,10 +1173,15 @@ impl Core {
         registration: &Registration,
         name: &str,
         archived: bool,
-    ) -> Result<(), RpcError> {
+    ) -> Result<bool, RpcError> {
         // Proof awaited: Unreachable describes the remote workspace, not the
         // current local lifecycle. Never turn it into a revived agent's cleanup.
-        self.removal_preflight(registration, archived)?;
+        if self
+            .removal_current_or_absent(registration, archived, |_| ())?
+            .is_none()
+        {
+            return Ok(false);
+        }
         let mut left = Vec::new();
         if let Some(webhook) = &registration.webhook {
             let current = self
@@ -1180,7 +1190,12 @@ impl Core {
             let revoked = match current {
                 Some(current) => {
                     let base = &registration.base_url;
-                    self.removal_preflight(registration, archived)?;
+                    if self
+                        .removal_current_or_absent(registration, archived, |_| ())?
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
                     let result = client::delete_once(
                         base,
                         &current.key,
@@ -1223,7 +1238,7 @@ impl Core {
             Level::Warning,
             format!("@{name}'s workspace no longer accepts the key it registered with, and this computer's workspace does not hold this agent, so it was taken off this computer only; whatever it has in the workspace it registered with stays there.{rest}"),
         );
-        Ok(())
+        Ok(true)
     }
 
     /// A fresh local decision before each remote request. This cannot bind

@@ -296,9 +296,6 @@ async fn connection(
                     }
                 }
             };
-            if session.greeted {
-                let _ = greeted_tx.send(true);
-            }
             if ending.is_some() {
                 session.closed = true;
             }
@@ -320,6 +317,11 @@ async fn connection(
             .await
             {
                 break;
+            }
+            if session.greeted {
+                // A retained shutdown notice must follow the hello response
+                // in this same FIFO, including a hello racing with shutdown.
+                let _ = greeted_tx.send(true);
             }
             let Some(ending) = ending else {
                 continue;
@@ -350,6 +352,9 @@ async fn connection(
                 .await
                 {
                     break;
+                }
+                if session.greeted {
+                    let _ = greeted_tx.send(true);
                 }
             }
             let error = match ending {
@@ -559,11 +564,29 @@ async fn forward_events(
     core: Arc<Core>,
     mut events: broadcast::Receiver<Event>,
     topics: Arc<Mutex<HashSet<Topic>>>,
-    greeted: watch::Receiver<bool>,
+    mut greeted: watch::Receiver<bool>,
     lines: mpsc::Sender<String>,
 ) {
     loop {
-        let event = match events.recv().await {
+        // A subscriber may arrive after the original terminal event, or the
+        // event may have arrived before this connection completed hello.
+        let retained = if *greeted.borrow() {
+            core.hub().shutdown_event()
+        } else {
+            None
+        };
+        let received = if let Some(event) = retained {
+            Ok(event)
+        } else {
+            tokio::select! {
+                changed = greeted.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                received = events.recv() => received,
+            }
+        };
+        let event = match received {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Skip the stale backlog: the snapshot replaces all of it,
@@ -599,9 +622,11 @@ async fn forward_events(
         if wanted && lines.send(event.notification().to_string()).await.is_err() {
             return;
         }
-        if shutdown {
+        if shutdown && wanted {
             return;
         }
+        // A pre-hello terminal event remains in Hub. Wait for actual greeting
+        // rather than ending the only forwarder before it can replay it.
     }
 }
 

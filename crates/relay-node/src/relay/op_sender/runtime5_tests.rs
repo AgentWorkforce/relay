@@ -349,6 +349,8 @@ async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
         .iter()
         .filter(|r| r.method == "POST")
         .count();
+    let protected_start = seen.lock().unwrap().len();
+    let ordinary_start = h.fake.requests().len();
     let sending = socket_send(&h, body.clone(), "runtime5-reserved");
     let competing = async {
         let reached = tokio::task::spawn_blocking(move || {
@@ -399,6 +401,21 @@ async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
         written
     };
     let (result, seeded) = tokio::join!(sending, competing);
+    let is_send = |method: &str, path: &str| {
+        let path = path.split('?').next().unwrap_or("");
+        method == "POST"
+            && (path == "/v1/dm" || path.starts_with("/v1/messages/") && path.ends_with("/replies"))
+    };
+    // Freeze BOTH origin histories before releasing the competing reservation.
+    // A fallback with another key or parent is still an unintended send.
+    let protected_blocked_sends = seen.lock().unwrap()[protected_start..]
+        .iter()
+        .filter(|r| is_send(&r.method, &r.path))
+        .count();
+    let ordinary_blocked_sends = h.fake.requests()[ordinary_start..]
+        .iter()
+        .filter(|r| is_send(&r.method, &r.path))
+        .count();
     assert!(
         seeded,
         "actual prepare barrier and competing persistent reservation reached"
@@ -448,6 +465,11 @@ async fn runtime5_first_callback_reservation_is_unsent_not_in_doubt() {
     assert_eq!(requests(&seen, &path, Some("runtime5-reserved")).len(), 1);
     drop(_automatic_owner);
     h.stop().await;
+    assert_eq!(
+        (protected_blocked_sends, ordinary_blocked_sends),
+        (0, 0),
+        "the blocked phase emits no DM or reply at either origin under any key"
+    );
 }
 
 #[tokio::test]

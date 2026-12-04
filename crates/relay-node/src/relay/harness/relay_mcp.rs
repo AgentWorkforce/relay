@@ -258,7 +258,8 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 fn receipt(body: &[u8], recipient: &str) -> Result<Value> {
-    let response: Value = serde_json::from_slice(body)?;
+    let response = crate::relay::cli::decode_socket_receipt(body)
+        .ok_or_else(|| anyhow::anyhow!("Agent Relay did not return a valid send receipt"))?;
     let data = &response["data"];
     let expected = crate::relay::links::Endpoint::parse(recipient)
         .map_err(|_| anyhow::anyhow!("Invalid recipient"))?;

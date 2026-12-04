@@ -46,6 +46,16 @@ impl Core {
 
     /// Asks Relaycast which workspace the key belongs to.
     pub async fn verify_workspace(&self) -> Result<WorkspaceStatus, RpcError> {
+        self.verify_workspace_with_identity()
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// Internal migration proof: only this exact credential's successful
+    /// publication carries identity. A fallback snapshot grants no proof.
+    pub(super) async fn verify_workspace_with_identity(
+        &self,
+    ) -> Result<(WorkspaceStatus, Option<Workspace>), RpcError> {
         let mut workspace = self.workspace.lock().unwrap().clone().ok_or_else(|| {
             RpcError::new(
                 ErrorKind::NotSignedIn,
@@ -115,7 +125,10 @@ impl Core {
                     status.workspace.workspace_plan = info.plan.clone();
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
-                Ok(status.unwrap_or_else(|| self.status()).workspace)
+                Ok(match status {
+                    Some(published) => (published.workspace, Some(workspace)),
+                    None => (self.status().workspace, None),
+                })
             }
             Err(error) => {
                 let (mapped, verification) = if recovery_interrupted {
@@ -137,7 +150,7 @@ impl Core {
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
                 if published.is_none() {
-                    return Ok(self.status().workspace);
+                    return Ok((self.status().workspace, None));
                 }
                 self.hub.activity(Level::Warning, mapped.message.clone());
                 Err(mapped)
@@ -154,7 +167,7 @@ impl Core {
     async fn verify_gate_workspace(
         &self,
         workspace: &crate::relay::workspace::Workspace,
-    ) -> Result<WorkspaceStatus, RpcError> {
+    ) -> Result<(WorkspaceStatus, Option<Workspace>), RpcError> {
         let signed_in = self.device_token().await;
         let checked_at_ms = Some(now_ms());
         // Decided in the same update as it is written: a rediscovery (a
@@ -174,7 +187,10 @@ impl Core {
                     }
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
-                Ok(status.unwrap_or_else(|| self.status()).workspace)
+                Ok(match status {
+                    Some(published) => (published.workspace, Some(workspace.clone())),
+                    None => (self.status().workspace, None),
+                })
             }
             Err(error) => {
                 let published = self.update_current_workspace(Some(workspace), |status| {
@@ -185,7 +201,7 @@ impl Core {
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
                 if published.is_none() {
-                    return Ok(self.status().workspace);
+                    return Ok((self.status().workspace, None));
                 }
                 self.hub.activity(Level::Warning, error.message.clone());
                 Err(error)
@@ -481,6 +497,7 @@ mod recovery_retry_tests {
 
     const OLD: &str = "rk_fixture_recovery_original";
     const NEW: &str = "rk_fixture_recovery_replacement";
+    const LATER: &str = "rk_fixture_recovery_later";
     const NODE: &str = "sh_wk_fixture_recovery_node";
     const ID: &str = "rw_recovery_fixture";
 
@@ -648,7 +665,9 @@ mod recovery_retry_tests {
             assert_eq!(request.method, "GET");
             assert!(request.path == "/v1/workspace" || request.path == "/relay-node/v1/workspace");
             let authorization = request.header("authorization").unwrap_or_default();
-            if authorization == format!("Bearer {NEW}") {
+            if authorization == format!("Bearer {NEW}")
+                || authorization == format!("Bearer {LATER}")
+            {
                 Some((
                     200,
                     serde_json::json!({"ok": true, "data": {"id": ID, "name": "Recovered"}})
@@ -933,6 +952,277 @@ mod recovery_retry_tests {
             settled.as_ref().is_none_or(Vec::is_empty),
             "verified refresh settles the owed entry"
         );
+    }
+
+    #[tokio::test]
+    async fn n41_migration_keeps_the_exact_verified_http_identity_and_owed_copies() {
+        let f = fixture(false, false, false);
+        let owed = crate::relay::store::PendingKeyMigration {
+            base_url: f.workspace.base_url.clone(),
+            old_key: Secret::new(OLD),
+            workspace_id: ID.into(),
+        };
+        let foreign = crate::relay::store::PendingKeyMigration {
+            base_url: "https://other.invalid".into(),
+            ..owed.clone()
+        };
+        let observed: Result<_, &'static str> = async {
+            let registration = |name: &str, base: &str| {
+                serde_json::from_value::<crate::relay::store::Registration>(serde_json::json!({
+                    "name": name, "agentID": format!("agent-{name}"),
+                    "target": crate::relay::store::Target::new(
+                        crate::relay::store::SessionKind::Codex, format!("session-{name}")),
+                    "baseURL": base, "registeredAt": "2026-12-04T00:00:00Z",
+                    "workspaceKey": OLD
+                }))
+                .map_err(|_| "valid saved registration fixture")
+            };
+            let primary = registration("migration-primary", &owed.base_url)?;
+            let other = registration("migration-foreign", &foreign.base_url)?;
+            f.core
+                .store
+                .update_current(|store| {
+                    store.registrations.extend([primary, other]);
+                    store.record_pending_key_migration(owed.clone());
+                    store.record_pending_key_migration(foreign.clone());
+                })
+                .map_err(|_| "seed exact saved copies and debts")?;
+            let saved = || {
+                crate::relay::store::StoreHandle::open(f.core.store.path(), &f.core.machine_prefix)
+                    .snapshot()
+            };
+            let untouched = || {
+                let store = saved();
+                store
+                    .pending_key_migrations
+                    .as_ref()
+                    .is_some_and(|entries| {
+                        entries.len() == 2 && entries.contains(&owed) && entries.contains(&foreign)
+                    })
+                    && store
+                        .registrations
+                        .iter()
+                        .all(|r| r.workspace_key == Some(Secret::new(OLD)))
+            };
+            // The actual old-key GET is refused; account installation changes
+            // the live key but returns no verified replacement. Its losing
+            // publication must not attach identity to the current snapshot.
+            f.account.replace_unverified.store(true, Ordering::Release);
+            let (lost, lost_identity) = within(
+                Duration::from_secs(3),
+                f.core.verify_workspace_with_identity(),
+            )
+            .await
+            .map_err(|_| "losing verification deadline")?
+            .map_err(|_| "losing verification returned current snapshot")?;
+            let stale_has_no_identity = lost.verification == Verification::Pending
+                && lost_identity.is_none()
+                && gets(&f, NEW) == 0
+                && untouched();
+            let (verified, proof) = within(
+                Duration::from_secs(3),
+                f.core.verify_workspace_with_identity(),
+            )
+            .await
+            .map_err(|_| "replacement verification deadline")?
+            .map_err(|_| "replacement real HTTP GET")?;
+            let proof = proof.ok_or("own verified publication carries its identity")?;
+            let actual_new_verified = verified.verification == Verification::Verified
+                && proof.key == Secret::new(NEW)
+                && gets(&f, NEW) == 1;
+            // Matching key with a now-Pending status is still insufficient.
+            let _ = f.core.update_current_workspace(Some(&proof), |status| {
+                status.workspace.verification = Verification::Pending;
+            });
+            f.core.resolve_pending_key_migration(&proof, Some(ID));
+            let pending_preserved = untouched();
+            let (_, current_proof) = within(
+                Duration::from_secs(3),
+                f.core.verify_workspace_with_identity(),
+            )
+            .await
+            .map_err(|_| "same-key verification deadline")?
+            .map_err(|_| "same-key real HTTP GET")?;
+            let current_proof = current_proof.ok_or("same-key verified publication")?;
+            f.core
+                .resolve_pending_key_migration(&current_proof, Some("rw_other"));
+            let wrong_id_preserved = untouched();
+            // A real saved-key change goes through production discovery;
+            // it resets status while holding the same publication mutex.
+            f.core
+                .store
+                .update_current(|store| {
+                    if let Some(cloud) = &mut store.cloud {
+                        cloud.key = Secret::new(LATER);
+                    }
+                })
+                .map_err(|_| "save later discovered credential")?;
+            let changed = f.core.rediscover_workspace();
+            let later_unverified = changed
+                && f.core.status().workspace.verification == Verification::Pending
+                && gets(&f, LATER) == 0;
+            f.core.resolve_pending_key_migration(&proof, Some(ID));
+            let replacement_preserved = untouched();
+            let (later, later_proof) = within(
+                Duration::from_secs(3),
+                f.core.verify_workspace_with_identity(),
+            )
+            .await
+            .map_err(|_| "later verification deadline")?
+            .map_err(|_| "later real HTTP GET")?;
+            let later_proof = later_proof.ok_or("later own verified publication")?;
+            // Even a new independently verified key is not the old caller's
+            // identity. This distinguishes the exact-key fence from ID/status.
+            f.core.resolve_pending_key_migration(&proof, Some(ID));
+            let verified_replacement_preserved = untouched();
+            f.core
+                .resolve_pending_key_migration(&later_proof, later.workspace_id.as_deref());
+            let settled = saved();
+            let primary_key = settled
+                .registrations
+                .iter()
+                .find(|r| r.name == "migration-primary")
+                .and_then(|r| r.workspace_key.clone());
+            let foreign_key = settled
+                .registrations
+                .iter()
+                .find(|r| r.name == "migration-foreign")
+                .and_then(|r| r.workspace_key.clone());
+            Ok((
+                stale_has_no_identity,
+                actual_new_verified,
+                pending_preserved,
+                wrong_id_preserved,
+                later_unverified,
+                replacement_preserved,
+                verified_replacement_preserved,
+                later.verification,
+                settled.pending_key_migrations,
+                primary_key,
+                foreign_key,
+                gets(&f, OLD),
+                gets(&f, NEW),
+                gets(&f, LATER),
+            ))
+        }
+        .await;
+        finish(&f).await;
+        let (
+            stale,
+            verified,
+            pending,
+            wrong_id,
+            unverified,
+            replaced,
+            newer_verified,
+            final_verification,
+            debts,
+            primary_key,
+            foreign_key,
+            old_gets,
+            new_gets,
+            later_gets,
+        ) = observed.expect("actual migration observations settle before assertions");
+        assert!(
+            stale && verified,
+            "actual losing publication has no proof; new key verifies by GET"
+        );
+        assert!(
+            pending && wrong_id && unverified && replaced && newer_verified,
+            "every unverified, replaced or mismatched identity preserves exact saved debt/copies"
+        );
+        assert_eq!(final_verification, Verification::Verified);
+        assert_eq!(
+            debts,
+            Some(vec![foreign]),
+            "only the verified current origin settles"
+        );
+        assert_eq!(primary_key, Some(Secret::new(LATER)));
+        assert_eq!(foreign_key, Some(Secret::new(OLD)));
+        assert_eq!(
+            (old_gets, new_gets, later_gets),
+            (1, 2, 1),
+            "exact real HTTP verification witnesses"
+        );
+    }
+
+    #[tokio::test]
+    async fn n41_discovery_retains_the_key_mutex_through_actual_status_publication() {
+        let Some(containment) =
+            crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+                concat!(
+                    module_path!(),
+                    "::",
+                    "n41_discovery_retains_the_key_mutex_through_actual_status_publication"
+                ),
+                Duration::from_secs(20),
+            )
+        else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&containment);
+        let f = fixture(false, false, true);
+        let saved = f.core.store.update_current(|store| {
+            if let Some(cloud) = &mut store.cloud {
+                cloud.key = Secret::new(NEW);
+            }
+        });
+        let (status_held, key_fenced, holder_joined, discovery_joined) =
+            std::thread::scope(|scope| {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let owner = f.core.clone();
+                let holder = scope.spawn(move || {
+                    owner.hub.update(|_| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    });
+                    true
+                });
+                let status_held = entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+                let discovering = f.core.clone();
+                let discovery = scope.spawn(move || discovering.rediscover_workspace());
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                let key_fenced = loop {
+                    if matches!(
+                        f.core.workspace.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ) {
+                        break true;
+                    }
+                    if std::time::Instant::now() >= until {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                // Always release and join both OS workers before any assertion.
+                let _ = release_tx.send(());
+                let settled = |result: std::thread::Result<bool>| match result {
+                    Ok(done) => done,
+                    Err(payload) => {
+                        crate::relay::server::discard_panic_payload(payload);
+                        false
+                    }
+                };
+                (
+                    status_held,
+                    key_fenced,
+                    settled(holder.join()),
+                    settled(discovery.join()),
+                )
+            });
+        let current = f.core.workspace();
+        let status = f.core.status().workspace;
+        finish(&f).await;
+        assert!(saved.is_ok() && status_held && holder_joined && discovery_joined);
+        assert!(
+            key_fenced,
+            "real discovery keeps its key mutex while actual Hub publication is blocked"
+        );
+        assert_eq!(current.map(|w| w.key), Some(Secret::new(NEW)));
+        assert_eq!(status.verification, Verification::Pending);
+        assert_eq!(gets(&f, NEW), 0, "discovery is not verification");
+        crate::relay::op_sender::fifo_test_child::complete(&containment);
     }
 
     #[tokio::test]

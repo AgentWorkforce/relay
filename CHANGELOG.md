@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `agent-relay-node`: ordinary fallback history retains uncertain sends and refuses new history entries at 4,096 starts or a 4 MiB reserved serialization budget. Exact known-unsent settlement remains available at the limit; existing evidence is retained.
+- `agent-relay-node`: ordinary fallback history retains uncertain sends and refuses new history entries at 4,096 starts or a 4 MiB reserved serialization budget. Exact known-unsent settlement remains available at the limit; existing evidence is retained. Exact retries with matching files reuse recorded upload IDs; recorded retries leave newer automatic answers available. Legacy file history without those IDs remains uncertain.
 
 - `agent-relay-node`: operators can opt agents into protected direct messages and replies (OP sender v3); this is off by default. Protected sending requires a private local store with supported durable directory synchronization and fails closed on unsupported storage or platforms.
 - `agent-relay-node`: protected session-socket DMs and replies (`agent-relay-node send`, `send_relay_message`) require an `Idempotency-Key` and never fall back to unsigned sends. Channel posts, channel-thread replies, files and owner approvals are refused with `sender_proof_unsupported` (409), after the usual request checks (a reply carrying files is still `invalid_files` (400) first).

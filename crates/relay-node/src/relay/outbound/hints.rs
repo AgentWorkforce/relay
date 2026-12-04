@@ -101,7 +101,7 @@ pub fn reply_hint_with_token(
         "your reply",
     ];
     Some(format!(
-        "[reply: {}]\n[agents: {}]\n[protected sending: choose the key once and reuse it with the exact recipient, parent and text on every retry. For this shell example use only ASCII letters, digits, '.', '_' and '-' in the key; other valid keys need shell quoting instead of textual substitution. Replace <stable-key> in this conditional example before use: {}]",
+        "[reply: {}]\n[agents: {}]\n[protected sending: choose the key once and reuse it with the exact recipient, parent and text on every retry. For this shell example use only ASCII letters, digits, '.', '_' and '-' in the key; other valid keys need shell quoting instead of textual substitution. Replace only the <stable-key> placeholder in the Idempotency-Key header; keep the socket path unchanged. This is a conditional example before use: {}]",
         curl_hint(&send, kind),
         curl_hint(&agents, kind),
         curl_hint(&keyed_send, kind)

@@ -126,6 +126,7 @@ pub(super) fn start(
     owner_approval: Option<Map<String, Value>>,
     key: Option<String>,
     history_operation: Value,
+    require_tracked_history: bool,
     renewals: RenewalGuard,
     admission: Option<Admission>,
 ) -> Pending {
@@ -141,6 +142,7 @@ pub(super) fn start(
         let _renewals = renewals;
         let claim_core = owned_core.clone();
         let claim_request = owned_request.clone();
+        let dispatch_token = token.clone();
         let history_scope = key
             .as_deref()
             .map(|key| {
@@ -161,7 +163,7 @@ pub(super) fn start(
                 #[cfg(test)]
                 super::ordinary_claim_probe::observe(&claim_core.store.path());
                 let claim = || {
-                    claim_core.claim_socket_reply_with_history_for_waiting_request(
+                    claim_core.claim_socket_reply_for_dispatch_with_history(
                         &registration,
                         &endpoint,
                         parent.as_deref(),
@@ -169,6 +171,8 @@ pub(super) fn start(
                         || claim_request.waiting(),
                         || claim_request.admit(),
                         history_scope,
+                        Some(&dispatch_token),
+                        require_tracked_history,
                     )
                 };
                 #[cfg(test)]
@@ -197,8 +201,9 @@ pub(super) fn start(
         // the /send deadline. Admission is not proof that HTTP already began.
         // It performs ONE bounded HTTP attempt; outer live-request logic alone
         // may renew/retry. Never invoke SDK-hidden retries after cancellation.
-        // History Start and answer claim are already co-persisted. There is
-        // no second fallible Store operation before this initial HTTP attempt.
+        // Fresh answer claims or a retry's passive Start are already saved.
+        // A recorded retry never claims a newer automatic answer. There is no
+        // second fallible Store operation before this initial HTTP attempt.
         if let Some(trace) = &owned_request.trace {
             trace.writing();
         }

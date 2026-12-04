@@ -235,14 +235,21 @@ pub struct ActorLock {
 // Lifecycle transport/sync callbacks may reenter under the same physical
 // guard. Unlike protected dispatch callbacks, lifecycle publication cannot
 // overlap another lifecycle mutation, even on the same thread.
-struct LifecycleLease<'a>(&'a std::sync::atomic::AtomicBool);
+struct LifecycleLease<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+    _dispatch: ActorDispatchLease,
+}
 impl Drop for LifecycleLease<'_> {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 impl ActorLock {
     fn try_lifecycle(&self) -> Option<LifecycleLease<'_>> {
+        // Share dispatch's nonwaiting thread ownership for the full lifecycle.
+        // Another thread cannot retire authority while admitted HTTP can send;
+        // same-thread callbacks may still change it and are revalidated later.
+        let dispatch = self.dispatch.try_enter()?;
         self.lifecycle
             .compare_exchange(
                 false,
@@ -251,7 +258,10 @@ impl ActorLock {
                 std::sync::atomic::Ordering::Relaxed,
             )
             .ok()
-            .map(|_| LifecycleLease(&self.lifecycle))
+            .map(|_| LifecycleLease {
+                flag: &self.lifecycle,
+                _dispatch: dispatch,
+            })
     }
 }
 
@@ -286,8 +296,13 @@ pub(super) struct ActorDispatchLease {
 }
 impl ActorLockLease {
     pub(super) fn try_dispatch(&self) -> Option<ActorDispatchLease> {
+        self.dispatch.try_enter()
+    }
+}
+impl DispatchGate {
+    fn try_enter(self: &std::sync::Arc<Self>) -> Option<ActorDispatchLease> {
         let thread = std::thread::current().id();
-        let mut held = match self.dispatch.0.try_lock() {
+        let mut held = match self.0.try_lock() {
             Ok(held) => held,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
@@ -300,7 +315,7 @@ impl ActorLockLease {
             None => *held = Some((thread, 1)),
         }
         Some(ActorDispatchLease {
-            gate: self.dispatch.clone(),
+            gate: self.clone(),
             thread,
         })
     }
@@ -612,6 +627,12 @@ impl SenderStates {
             let _ = std::fs::remove_file(&temp);
             EnrollError::State("OP sender state could not be saved")
         })?;
+        // write_private runs caller-supplied directory sync callbacks. A
+        // displaced actual actor lock cannot publish through the new path.
+        if !owner.owns(self, agent) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(EnrollError::Unconfigured);
+        }
         std::fs::rename(&temp, &path).map_err(|_| {
             let _ = std::fs::remove_file(&temp);
             EnrollError::State("OP sender state could not be saved")
@@ -2836,5 +2857,138 @@ mod dispatch_gate_tests {
         drop(owner);
         let released = states.lock("callback-actor").is_ok();
         assert!(callback_panicked && !poisoned && fresh_dispatch && released);
+    }
+    #[test]
+    fn n40_lifecycle_and_dispatch_share_cross_thread_exclusion_but_preserve_same_thread_reentry() {
+        let home = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(home.path(), |_| Ok(()));
+        let owner = states.lock("shared-lifetime").unwrap();
+        let lease = owner.proof().lease(&states, "shared-lifetime").unwrap();
+        let dispatch = lease.try_dispatch().unwrap();
+        let lifecycle_refused =
+            std::thread::scope(|scope| scope.spawn(|| owner.try_lifecycle().is_none()).join())
+                .unwrap();
+        let same_thread_lifecycle = owner.try_lifecycle().unwrap();
+        let lifecycle_reentry_refused = owner.try_lifecycle().is_none();
+        drop(same_thread_lifecycle);
+        drop(dispatch);
+        let lifecycle = owner.try_lifecycle().unwrap();
+        let dispatch_refused =
+            std::thread::scope(|scope| scope.spawn(|| lease.try_dispatch().is_none()).join())
+                .unwrap();
+        let same_thread_dispatch = lease.try_dispatch().is_some();
+        drop(lifecycle);
+        let other_dispatch =
+            std::thread::scope(|scope| scope.spawn(|| lease.try_dispatch().is_some()).join())
+                .unwrap();
+        let other_lifecycle =
+            std::thread::scope(|scope| scope.spawn(|| owner.try_lifecycle().is_some()).join())
+                .unwrap();
+        drop(lease);
+        drop(owner);
+        let released = states.lock("shared-lifetime").is_ok();
+        assert!(lifecycle_refused && lifecycle_reentry_refused && dispatch_refused);
+        assert!(same_thread_dispatch && other_dispatch && other_lifecycle && released);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod state_publication_owner_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    type Action = (PathBuf, Box<dyn FnOnce()>);
+    thread_local! { static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) }; }
+    fn prepublish_sync(path: &Path) -> std::io::Result<()> {
+        sync_dir(path)?;
+        let action = ACTION.with(|slot| {
+            let mut held = slot.borrow_mut();
+            if held.as_ref().is_some_and(|(expected, _)| expected == path) {
+                held.take().map(|(_, action)| action)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            action();
+        }
+        Ok(())
+    }
+    struct Restore {
+        lock: PathBuf,
+        old: PathBuf,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTION.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            if self.old.exists() {
+                let _ = std::fs::remove_file(&self.lock);
+                let _ = std::fs::rename(&self.old, &self.lock);
+            }
+        }
+    }
+    #[test]
+    fn n40_actual_prerename_state_sync_rechecks_actor_lock_and_removes_refused_temporary_state() {
+        for replaced in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let states = SenderStates::with_sync(home.path(), prepublish_sync);
+            states
+                .set_approved_ref("publication-owner", Some("original-ref"))
+                .unwrap();
+            let owner = states.lock("publication-owner").unwrap();
+            let file = states.path("publication-owner").unwrap();
+            let original = std::fs::read(&file).unwrap();
+            let mut next = states.load("publication-owner").unwrap();
+            next.approved_enrollment_ref = Some("next-ref".into());
+            let lock = states.dir.join("publication-owner.lock");
+            let old = lock.with_extension("held-original");
+            let restore = Restore {
+                lock: lock.clone(),
+                old: old.clone(),
+            };
+            let hit = Arc::new(AtomicUsize::new(0));
+            let actual = hit.clone();
+            ACTION.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    states.dir.clone(),
+                    Box::new(move || {
+                        actual.fetch_add(1, Ordering::SeqCst);
+                        if replaced {
+                            std::fs::rename(&lock, &old).unwrap();
+                            std::fs::write(&lock, b"").unwrap();
+                        }
+                    }),
+                ));
+            });
+            let result = states.save("publication-owner", &next, &owner);
+            let visible = std::fs::read(&file).unwrap();
+            let temporaries = std::fs::read_dir(&states.dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+                .count();
+            drop(restore);
+            let original_owner_restored = owner.owns(&states, "publication-owner");
+            let loaded = states.load("publication-owner").unwrap();
+            drop(owner);
+            assert_eq!(
+                hit.load(Ordering::SeqCst),
+                1,
+                "actual write_private pre-rename sync callback"
+            );
+            assert_eq!(temporaries, 0);
+            assert!(original_owner_restored);
+            if replaced {
+                assert_eq!(result, Err(EnrollError::Unconfigured));
+                assert!(visible == original);
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(loaded, next);
+            }
+        }
     }
 }

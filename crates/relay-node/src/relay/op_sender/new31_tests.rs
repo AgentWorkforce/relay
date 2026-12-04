@@ -646,8 +646,15 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
         let fault = holder.clone();
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = posts.clone();
+        let frozen_key = Arc::new(Mutex::new(None::<String>));
+        let seen_key = frozen_key.clone();
         let (h, agent, _, _, _fake) = opted_in_with_reply_driver(false, Box::new(move |r| {
             if r.path == "/v1/messages/4824/replies" {
+                let key = r.headers.iter().find(|(name,_)| name.eq_ignore_ascii_case("idempotency-key")).map(|(_,value)| value.clone()).expect("each actual POST carries its frozen key");
+                let mut frozen = seen_key.lock().unwrap();
+                if let Some(original) = frozen.as_ref() { assert_eq!(&key, original); }
+                else { assert!(!key.is_empty()); *frozen = Some(key); }
+                assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap(), json!({"text":"terminal answer"}));
                 count.fetch_add(1, Ordering::SeqCst);
                 let core = fault.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
                 if phase == "write" { core.store.fail_writes(true); }
@@ -4277,6 +4284,7 @@ async fn ordinary_history_refusal_preserves_the_answer_and_success_copersists_be
         "before-write-fault",
         "cancelled-admission",
         "healthy-tracked",
+        "healthy-closed-tracked",
         "healthy-untracked",
     ] {
         let (h, private, seen, actor, fake) = n10_ordinary_fixture(Box::new(|r| {
@@ -4317,7 +4325,8 @@ async fn ordinary_history_refusal_preserves_the_answer_and_success_copersists_be
                     if phase == "conflicting-history" {
                         recorded["text"] = json!("older frozen text");
                     }
-                    s.ordinary_fallback_history
+                    let recorded_attempt = s
+                        .ordinary_fallback_history
                         .get_or_insert_with(History::default)
                         .begin(
                             Scope::for_send(&actor, &registration.base_url, KEY, &recorded)
@@ -4326,6 +4335,13 @@ async fn ordinary_history_refusal_preserves_the_answer_and_success_copersists_be
                         )
                         .unwrap()
                         .expect("fixture has one tracked generation");
+                    if phase == "healthy-closed-tracked" {
+                        s.ordinary_fallback_history
+                            .as_mut()
+                            .unwrap()
+                            .not_written(&recorded_attempt)
+                            .unwrap();
+                    }
                     if phase == "capacity-history" {
                         // Seed valid immutable observations directly; the
                         // actual socket call must hit the real production cap.
@@ -4520,17 +4536,40 @@ async fn ordinary_history_refusal_preserves_the_answer_and_success_copersists_be
             );
             assert_eq!(request.header("Idempotency-Key"), Some(KEY));
             assert!(request.header("Relay-Sender-Proof").is_none());
-            let tracked = phase == "healthy-tracked";
-            assert_eq!(witness, Some((true, tracked, tracked, true, true)),
-                "{phase}: saved answer and own Start observed together before HTTP while actual guards remain held");
+            let tracked = phase != "healthy-untracked";
+            assert_eq!(witness, Some((!tracked, tracked, tracked, true, true)),
+                "{phase}: fresh sends claim; recorded retries persist only their own Start before HTTP with actual guards held");
             assert_eq!(observed_entries, 1);
+            let expected_claim = if tracked {
+                baseline
+                    .replies
+                    .iter()
+                    .flatten()
+                    .find(|r| r.agent_id == actor && r.message_id == PARENT)
+                    .filter(|r| r.claimed != Some(true))
+                    .expect("tracked retry began with this exact unclaimed baseline row")
+                    .claimed
+            } else {
+                Some(true)
+            };
             assert!(after
                 .replies
                 .iter()
                 .flatten()
                 .find(|r| r.agent_id == actor && r.message_id == PARENT)
-                .is_some_and(|r| r.claimed == Some(true)));
+                .is_some_and(|r| r.claimed == expected_claim));
             if tracked {
+                assert!(
+                    after.owes_automatic_reply(&actor),
+                    "retry cannot consume the newer opportunity"
+                );
+                assert_eq!(after.replies, baseline.replies);
+                assert_eq!(after.reply_routes, baseline.reply_routes);
+                assert_eq!(after.reply_claims, baseline.reply_claims);
+                assert_eq!(
+                    after.automatic_reply_attempts,
+                    baseline.automatic_reply_attempts
+                );
                 assert!(after.ordinary_fallback_history != baseline.ordinary_fallback_history);
                 assert_eq!(
                     after
@@ -4633,4 +4672,456 @@ async fn n40_ordinary_pruned_reply_keeps_prior_key_uncertainty_without_a_journal
         recorded("POST", "/v1/dm").is_empty(),
         "no replacement DM or new key"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n42_ordinary_captured_sender_refuses_replacement_and_keeps_saved_alias_lineage() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n42_ordinary_captured_sender_refuses_replacement_and_keeps_saved_alias_lineage"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    use crate::relay::outbound::ordinary_claim_probe;
+    use crate::relay::store::{AgentAlias, RetiredAlias, StoreHandle};
+    use crate::relay::workspace::Secret;
+    const PARENT: &str = "captured-ordinary-parent";
+    const KEY: &str = "captured-ordinary-key";
+    for phase in [
+        "same",
+        "metadata",
+        "workspace-renewal",
+        "replacement",
+        "token-change",
+        "route-change",
+        "retired-alias",
+    ] {
+        let (h, _private, seen, actor, fake) = n10_ordinary_fixture(Box::new(|r| {
+            if r.method == "POST" && r.path == "/v1/dm" {
+                return support::op_sender_tls::ok(json!({"id":"500000000000009742"}));
+            }
+            None
+        }))
+        .await;
+        seed_unclaimed(&h, &actor, PARENT);
+        h.core
+            .store
+            .update_current(|s| {
+                record_private_dm_route(s, &actor, PARENT);
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+            })
+            .unwrap();
+        let captured = h
+            .core
+            .store
+            .read(|s| s.credential_named("codex-api").unwrap());
+        let original_token = captured.1.clone();
+        let mutation = Arc::new(Mutex::new(None));
+        let saved = mutation.clone();
+        let path = h.core.store.path();
+        let prefix = h.core.machine_prefix.clone();
+        let captured_registration = captured.0.clone();
+        // This is the real ordinary worker boundary after it captured sender
+        // and token but before its fresh Store lock/read/claim. Only an actual
+        // independent Store writer changes the canonical row.
+        let preclaim = ordinary_claim_probe::arm(&path.clone(), move || {
+            let other = StoreHandle::open(path, &prefix);
+            let changed = other.update_current(|s| {
+                let row = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == captured_registration.agent_id)
+                    .unwrap();
+                match phase {
+                    "metadata" => {
+                        row.title = "harmless updated title".into();
+                        row.missing_since = Some("2099-01-01T00:00:00Z".into());
+                    }
+                    "workspace-renewal" => {
+                        row.workspace_key = Some(Secret::new("rk_live_updated_metadata"))
+                    }
+                    "replacement" | "retired-alias" => {
+                        let old_name = row.name.clone();
+                        if phase == "retired-alias" {
+                            row.retired_aliases = Some(vec![RetiredAlias {
+                                alias: AgentAlias {
+                                    name: old_name.clone(),
+                                    agent_id: row.agent_id.clone(),
+                                    token: original_token.clone(),
+                                    registered_at: row.registered_at.clone(),
+                                    gate: None,
+                                },
+                                retired_at: crate::relay::store::iso8601_now(),
+                            }]);
+                        }
+                        row.name = "renamed-ordinary".into();
+                        row.agent_id = "renamed-ordinary-actor".into();
+                        s.tokens.remove(&old_name);
+                        s.tokens
+                            .insert("renamed-ordinary".into(), Secret::new("at_fixture_renamed"));
+                        for reply in s.replies.iter_mut().flatten() {
+                            if reply.agent_id == captured_registration.agent_id {
+                                reply.agent_id = "renamed-ordinary-actor".into();
+                            }
+                        }
+                        for route in s.reply_routes.iter_mut().flatten() {
+                            if route.agent_id == captured_registration.agent_id {
+                                route.agent_id = "renamed-ordinary-actor".into();
+                            }
+                        }
+                    }
+                    "token-change" => {
+                        s.tokens
+                            .insert(row.name.clone(), Secret::new("at_fixture_replaced"));
+                    }
+                    "route-change" => row.route_binding = Some("replacement-route-binding".into()),
+                    _ => {}
+                }
+            });
+            let snapshot = other.snapshot();
+            *saved.lock().unwrap() = Some((changed.is_ok(), snapshot));
+        });
+        let before = requests(&seen, "/v1/dm", None).len();
+        let result = socket_send(
+            &h,
+            json!({"to":"alice","text":"captured ordinary sender"}),
+            KEY,
+        )
+        .await;
+        let actual = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+        let changed = mutation.lock().unwrap().clone();
+        let posts = requests(&seen, "/v1/dm", None);
+        let old_origin = h.fake.calls("POST", "/v1/dm").len();
+        drop(preclaim);
+        h.stop().await;
+        drop(fake);
+        let (saved_ok, baseline) = changed.expect("real preclaim boundary observed");
+        assert!(saved_ok, "{phase}: independent fresh mutation saved");
+        let refused = matches!(phase, "replacement" | "token-change" | "route-change");
+        assert_eq!(
+            old_origin, 0,
+            "{phase}: no escape to original fixture origin"
+        );
+        if refused {
+            assert!(
+                matches!(result,Err(ref e) if e.status==504 && e.code=="send_in_doubt"),
+                "{phase}: captured keyed sender refused before dispatch"
+            );
+            assert_eq!(
+                posts.len(),
+                before,
+                "{phase}: zero actual DM POSTs under every key"
+            );
+            assert_eq!(actual.replies, baseline.replies);
+            assert_eq!(actual.reply_routes, baseline.reply_routes);
+            assert_eq!(actual.reply_claims, baseline.reply_claims);
+            assert_eq!(
+                actual.automatic_reply_attempts,
+                baseline.automatic_reply_attempts
+            );
+            assert!(
+                actual.ordinary_fallback_history == baseline.ordinary_fallback_history,
+                "refused sender preserves the complete passive history"
+            );
+            assert_eq!(actual.registrations, baseline.registrations);
+            assert_eq!(actual.tokens, baseline.tokens);
+        } else {
+            assert_eq!(
+                result.unwrap()["message_id"],
+                "500000000000009742",
+                "{phase}"
+            );
+            assert_eq!(
+                posts.len(),
+                before + 1,
+                "{phase}: exactly one actual ordinary attempt"
+            );
+            let post = posts.last().unwrap();
+            assert_eq!(
+                post.header("Authorization"),
+                Some(format!("Bearer {}", captured.1.expose()).as_str())
+            );
+            assert_eq!(post.header("Idempotency-Key"), Some(KEY));
+            assert!(post.header("Relay-Sender-Proof").is_none());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&post.body).unwrap(),
+                json!({"to":"alice","text":"captured ordinary sender","mode":"wait"})
+            );
+            let answer_owner = if phase == "retired-alias" {
+                "renamed-ordinary-actor"
+            } else {
+                actor.as_str()
+            };
+            assert!(
+                actual
+                    .replies
+                    .iter()
+                    .flatten()
+                    .find(|r| r.agent_id == answer_owner && r.message_id == PARENT)
+                    .is_some_and(|r| r.claimed == Some(true)),
+                "{phase}: correct canonical owner claimed"
+            );
+            assert!(
+                actual.ordinary_fallback_history.is_none(),
+                "untracked caller key stays unknown"
+            );
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n43_recorded_attachment_retry_reuses_original_ids_and_exact_backend_body() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n43_recorded_attachment_retry_reuses_original_ids_and_exact_backend_body"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    use crate::relay::store::ordinary_fallbacks::{History, Scope, Uploaded};
+    use crate::relay::store::StoreHandle;
+    use sha2::{Digest, Sha256};
+    const KEY: &str = "probe-send-v1-recorded-attachments";
+    const TEXT: &str = "same uploaded operation";
+    let upload_targets = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let targets = upload_targets.clone();
+    let upload_index = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let uploaded = upload_index.clone();
+    let recovering = Arc::new(AtomicBool::new(false));
+    let recovery = recovering.clone();
+    // The fake has a real key/body-bound result cache. Its initial POST creates
+    // one effect but returns 503; subsequent exact requests retain that same
+    // effect and eventually return the original receipt. Different wire bodies
+    // under that key are refused, never silently accepted as a cached send.
+    let cache = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, Value>::new(),
+    ));
+    let effects = cache.clone();
+    let (h, _private, seen, actor, fake) = n10_ordinary_fixture(Box::new(move |r| {
+        if r.method == "POST" && r.path == "/v1/files/upload" {
+            let n = uploaded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return targets.lock().unwrap().get(n).map(|(id, url)| {
+                support::op_sender_tls::ok(json!({"file_id":id,"upload_url":url})).unwrap()
+            });
+        }
+        if r.method == "POST" && r.path.starts_with("/v1/files/") && r.path.ends_with("/complete") {
+            return support::op_sender_tls::ok(json!({}));
+        }
+        if r.method == "POST" && r.path == "/v1/dm" {
+            let key = r.header("Idempotency-Key").unwrap_or_default().to_owned();
+            let body = serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null);
+            let mut cache = effects.lock().unwrap();
+            if let Some(original) = cache.get(&key) {
+                if original != &body {
+                    return Some((409, json!({"error":"idempotency_key_reused"}).to_string()));
+                }
+            } else {
+                cache.insert(key.clone(), body);
+            }
+            if key == KEY && !recovery.load(std::sync::atomic::Ordering::SeqCst) {
+                return Some((503, json!({"error":"unavailable"}).to_string()));
+            }
+            return support::op_sender_tls::ok(json!({"id":"500000000000009743"}));
+        }
+        None
+    }))
+    .await;
+    // Upload bytes go through the existing actual controlled upload-URL
+    // fake, not a synthesized local upload outcome. This fixture does not
+    // authenticate a URL signature. Each fresh upload is assigned a
+    // distinct remote ID, so an accidental re-upload is observable.
+    for n in 0..8 {
+        let id = h
+            .fake
+            .seed_file(&format!("upload-{n}.txt"), "text/plain", b"");
+        upload_targets
+            .lock()
+            .unwrap()
+            .push((id.clone(), format!("{}/blob/{id}", h.fake.base_url)));
+    }
+    let dir = sendable_dir();
+    let one = dir.path().join("first.txt");
+    let two = dir.path().join("second.txt");
+    std::fs::write(&one, b"first bytes").unwrap();
+    std::fs::write(&two, b"second bytes").unwrap();
+    let request =
+        json!({"to":"alice","text":TEXT,"files":[one.to_str().unwrap(),two.to_str().unwrap()]});
+    let first = socket_send(&h, request.clone(), KEY).await;
+    let first_posts = requests(&seen, "/v1/dm", Some(KEY));
+    let first_wire = first_posts
+        .first()
+        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
+    let ids = first_wire
+        .as_ref()
+        .and_then(|wire| wire["attachments"].as_array())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let registration = h
+        .core
+        .store
+        .read(|s| s.registration_named("codex-api").unwrap().clone());
+    let fingerprint = |name: &str, bytes: &[u8]| {
+        let bytes_sha256 = format!("{:x}", Sha256::digest(bytes));
+        let metadata = json!([name, "text/plain", bytes.len(), bytes_sha256]);
+        format!("{:x}", Sha256::digest(metadata.to_string().as_bytes()))
+    };
+    let fingerprints = vec![
+        fingerprint("first.txt", b"first bytes"),
+        fingerprint("second.txt", b"second bytes"),
+    ];
+    let operation = json!({"sender_target":registration.target,"channel":null,
+        "endpoint":{"name":"alice"},"parent":null,"verified_reply_route":null,
+        "text":TEXT,"attachments":ids,"owner_approval":null});
+    // Explicit passive evidence setup: the backend acceptance above is real,
+    // but this is not a literal refused-connect/generated-key creation journey.
+    // A separate actual generated helper regression covers co-persistence.
+    let recorded = h.core.store.update_current(|s| {
+        s.ordinary_fallback_history
+            .get_or_insert_with(History::default)
+            .begin_with_uploaded(
+                Scope::for_send(&actor, &registration.base_url, KEY, &operation).unwrap(),
+                false,
+                Some(Uploaded {
+                    fingerprints: fingerprints.clone(),
+                    file_ids: ids.clone(),
+                }),
+            )
+    });
+    recovering.store(true, std::sync::atomic::Ordering::SeqCst);
+    let retried = socket_send(&h, request.clone(), KEY).await;
+    let after_retry_uploads = upload_index.load(std::sync::atomic::Ordering::SeqCst);
+    let retry_posts = requests(&seen, "/v1/dm", Some(KEY));
+    let before_negative = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count();
+    let before_state = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+    std::fs::write(&one, b"other bytes").unwrap();
+    let changed = socket_send(&h, request.clone(), KEY).await;
+    std::fs::write(&one, b"first bytes").unwrap();
+    let reordered = socket_send(
+        &h,
+        json!({"to":"alice","text":TEXT,"files":[two.to_str().unwrap(),one.to_str().unwrap()]}),
+        KEY,
+    )
+    .await;
+    let stripped = socket_send(&h, json!({"to":"alice","text":TEXT}), KEY).await;
+    let after_negative = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count();
+    let after_state = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+    let fresh = socket_send(&h, request, "fresh-attachment-key").await;
+    let all_uploads = upload_index.load(std::sync::atomic::Ordering::SeqCst);
+    let fresh_posts = requests(&seen, "/v1/dm", Some("fresh-attachment-key"));
+    let effect_count = cache.lock().unwrap().len();
+    let file_bytes: Vec<_> = ids
+        .iter()
+        .map(|id| h.fake.file(id).and_then(|f| f.bytes))
+        .collect();
+    let history = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix)
+        .read(|s| s.ordinary_fallback_history.clone());
+    let recorder = h.fake.call_recorder();
+    h.stop().await;
+    drop(fake);
+    assert!(
+        matches!(first,Err(ref e) if e.status==504&&e.code=="send_in_doubt"),
+        "actual keyed 503 remains uncertain"
+    );
+    assert!(matches!(recorded, Ok(Ok(Some(_)))));
+    assert_eq!(ids.len(), 2);
+    assert_eq!(first_posts.len(), 3, "existing exact ordinary retry cap");
+    assert_eq!(retried.unwrap()["message_id"], "500000000000009743");
+    assert_eq!(after_retry_uploads, 2, "no re-upload of either exact file");
+    assert_eq!(
+        retry_posts.len(),
+        4,
+        "same exact key reaches cached original result"
+    );
+    assert!(
+        retry_posts
+            .iter()
+            .all(|r| r.header("Idempotency-Key") == Some(KEY)
+                && r.header("Relay-Sender-Proof").is_none()
+                && serde_json::from_slice::<Value>(&r.body).ok() == first_wire),
+        "full backend wire body/key/mode stays identical"
+    );
+    assert_eq!(
+        file_bytes,
+        vec![
+            Some(b"first bytes".to_vec()),
+            Some(b"second bytes".to_vec())
+        ],
+        "actual PUT bytes at original IDs"
+    );
+    for error in [changed, reordered, stripped] {
+        assert!(
+            matches!(error,Err(ref e) if e.status==504&&e.code=="send_in_doubt"),
+            "changed operation never reuses open key"
+        );
+    }
+    assert_eq!(
+        after_negative, before_negative,
+        "all-route POST count unchanged by changed/reordered/stripped retries"
+    );
+    assert!(
+        after_state.ordinary_fallback_history == before_state.ordinary_fallback_history,
+        "entire immutable history unchanged across each refused-file request slice"
+    );
+    assert_eq!(after_state.replies, before_state.replies);
+    assert_eq!(after_state.reply_routes, before_state.reply_routes);
+    assert_eq!(after_state.reply_claims, before_state.reply_claims);
+    assert_eq!(
+        after_state.automatic_reply_attempts,
+        before_state.automatic_reply_attempts
+    );
+    assert_eq!(fresh.unwrap()["message_id"], "500000000000009743");
+    assert_eq!(
+        all_uploads, 4,
+        "fresh untracked key still uploads its own new IDs"
+    );
+    assert_eq!(fresh_posts.len(), 1);
+    let fresh_wire = serde_json::from_slice::<Value>(&fresh_posts[0].body).unwrap();
+    assert_ne!(
+        fresh_wire["attachments"],
+        first_wire.as_ref().unwrap()["attachments"],
+        "fresh key actually carries distinct newly allocated file IDs"
+    );
+    assert_eq!(
+        effect_count, 2,
+        "one original effect for old key plus one fresh operation"
+    );
+    assert!(
+        recorder("POST", "/v1/dm").is_empty(),
+        "no message escape to old fixture origin after owned cleanup"
+    );
+    assert_eq!(
+        history
+            .unwrap()
+            .uploaded_for(&actor, &registration.base_url, KEY, &fingerprints),
+        Ok(Some(ids))
+    );
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
 }

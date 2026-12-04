@@ -389,8 +389,10 @@ impl FakeRelaycast {
             .collect()
     }
 
-    /// Own only recorded evidence, so tests can sample after the consuming
-    /// Harness shutdown has joined all admitted work and stopped this fake.
+    /// Own a live recorded log, including after this fake is dropped. Drop
+    /// stops the accept task but does not join connection handlers: a held
+    /// request released later can still append. Callers must separately prove
+    /// relevant requests completed before treating a snapshot as final.
     pub fn call_recorder(&self) -> impl Fn(&str, &str) -> Vec<Recorded> + Send + 'static {
         let shared = self.shared.clone();
         move |method, path| {
@@ -1956,56 +1958,36 @@ fn route(
             let Some(me) = caller else {
                 return error(401, "unauthorized");
             };
-            let mut peers: Vec<String> = world
-                .messages
-                .iter()
-                .filter(|m| m.sender == me.name || m.recipient == me.name)
-                .map(|m| {
-                    if m.sender == me.name {
-                        m.recipient.clone()
-                    } else {
-                        m.sender.clone()
-                    }
-                })
-                .collect();
-            peers.sort();
-            peers.dedup();
-            // A conversation `me` was added to is listed to it too.
-            let mut listed: Vec<Value> = Vec::new();
-            for (conversation, ((a, b), added)) in &world.added_participants {
-                // By immutable id, as Relaycast lists them: an agent that
-                // later takes the name does not inherit the conversation.
-                if added.iter().any(|(_, id)| *id == me.id) {
-                    {
-                        let mut participants: Vec<Value> = [a.as_str(), b.as_str()]
-                            .iter()
-                            .map(|name| json!({"agent_id": world.agents.get(*name).map(|x| x.id.clone()), "agent_name": name}))
-                            .collect();
-                        participants.extend(added.iter().map(|(name, id)| json!({"agent_id": id, "agent_name": name})));
-                        listed.push(json!({"id": conversation, "type": "1:1", "unread_count": 0, "participants": participants}));
-                    }
+            // A reply inherits its root's canonical conversation, even when
+            // a third participant authored it. Never invent a new 1:1 from
+            // that reply's sender/recipient pair.
+            let mut roots = std::collections::BTreeMap::new();
+            for message in &world.messages {
+                let known_channel = message.channel_id.as_ref().is_some_and(|id| {
+                    world.channels.values().any(|(channel_id, _)| channel_id == id)
+                });
+                if !known_channel && !world.channels.contains_key(&message.recipient) {
+                    roots.entry(message.conversation.clone())
+                        .or_insert((message.sender.clone(), message.recipient.clone()));
                 }
             }
-            let list: Vec<Value> = peers
-                .iter()
-                .map(|peer| {
-                    let peer_id = world.agents.get(peer).map(|a| a.id.clone());
-                    let conversation = conversation_id(&me.name, peer);
-                    let mut participants = vec![json!({"agent_id": me.id, "agent_name": me.name}),
-                                                json!({"agent_id": peer_id, "agent_name": peer})];
-                    for (name, id) in world
-                        .added_participants
-                        .get(&conversation)
-                        .into_iter()
-                        .flat_map(|(_, added)| added)
-                    {
-                        participants.push(json!({"agent_id": id, "agent_name": name}));
-                    }
-                    json!({"id": conversation, "type": "1:1", "unread_count": 0,
-                        "participants": participants})
-                })
-                .chain(listed)
-                .collect();
+            for (id, (pair, _)) in &world.added_participants {
+                roots.entry(id.clone()).or_insert(pair.clone());
+            }
+            let mut list = Vec::new();
+            for (id, (a, b)) in roots {
+                let added = world.added_participants.get(&id).map(|(_, added)| added);
+                if me.name != a && me.name != b
+                    && !added.into_iter().flatten().any(|(_, actor)| actor == &me.id) {
+                    continue;
+                }
+                let mut participants: Vec<Value> = [&a, &b].into_iter().map(|name|
+                    json!({"agent_id":world.agents.get(name).map(|agent|agent.id.clone()),"agent_name":name})
+                ).collect();
+                participants.extend(added.into_iter().flatten().map(|(name, actor)|
+                    json!({"agent_id":actor,"agent_name":name})));
+                list.push(json!({"id":id,"type":"1:1","unread_count":0,"participants":participants}));
+            }
             ok(json!(list))
         }
         ("GET", ["v1", "dm", conversation, "messages"]) => {
@@ -2275,6 +2257,74 @@ mod fixture_identity_tests {
     use super::*;
 
     #[test]
+    fn n41_channel_roots_and_replies_do_not_create_dm_conversation_rows() {
+        let mut shared = Shared::default();
+        let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+        let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+        shared.world.channels.insert(
+            "swarm".into(),
+            (
+                "ch_swarm".into(),
+                vec![alice.name.clone(), bob.name.clone()],
+            ),
+        );
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            "/v1/channels/swarm/messages",
+            "",
+            &alice.token,
+            &json!({"text":"channel root"}),
+        );
+        assert_eq!(status, 200);
+        let parent = answer["data"]["id"].as_str().unwrap().to_string();
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            &format!("/v1/messages/{parent}/replies"),
+            "",
+            &bob.token,
+            &json!({"text":"channel reply"}),
+        );
+        assert_eq!(status, 200);
+        let reply_id = answer["data"]["id"].as_str().unwrap();
+        let root = shared
+            .world
+            .messages
+            .iter()
+            .find(|message| message.id == parent)
+            .unwrap();
+        let reply = shared
+            .world
+            .messages
+            .iter()
+            .find(|message| message.id == reply_id)
+            .unwrap();
+        assert_eq!(root.channel_id.as_deref(), Some("ch_swarm"));
+        assert_eq!(reply.channel_id, root.channel_id);
+        assert_eq!(reply.conversation, root.conversation);
+        assert_eq!(
+            reply.recipient, alice.name,
+            "reply recipient is an agent, not a channel name"
+        );
+        for participant in [&alice, &bob] {
+            let (status, listed) = route(
+                &mut shared,
+                "GET",
+                "/v1/dm/conversations",
+                "",
+                &participant.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            assert!(
+                listed["data"].as_array().unwrap().is_empty(),
+                "neither the channel root nor its inherited-channel reply is a DM conversation"
+            );
+        }
+    }
+
+    #[test]
     fn a_seeded_dm_root_keeps_its_channel_when_a_third_participant_replies() {
         for mode in ["default", "stored", "null"] {
             let mut shared = Shared::default();
@@ -2313,6 +2363,46 @@ mod fixture_identity_tests {
             assert_eq!(reply.conversation, root.conversation);
             assert_eq!(json!(reply.channel_id), expected);
             assert_eq!(reply.null_channel, mode == "null");
+            let reply_id = reply.id.clone();
+            for participant in [&alice, &bob, &carol] {
+                let (status, listed) = route(
+                    &mut shared,
+                    "GET",
+                    "/v1/dm/conversations",
+                    "",
+                    &participant.token,
+                    &Value::Null,
+                );
+                assert_eq!(status, 200);
+                let conversations = listed["data"].as_array().unwrap();
+                assert_eq!(
+                    conversations.len(),
+                    1,
+                    "one canonical row for every participant"
+                );
+                assert_eq!(conversations[0]["id"], root.conversation);
+                assert_eq!(
+                    conversations[0]["participants"].as_array().unwrap().len(),
+                    3
+                );
+                assert!(!conversations
+                    .iter()
+                    .any(|row| row["id"] == "dm_alice_carol"));
+                let (status, history) = route(
+                    &mut shared,
+                    "GET",
+                    &format!("/v1/dm/{}/messages", root.conversation),
+                    "",
+                    &participant.token,
+                    &Value::Null,
+                );
+                assert_eq!(status, 200);
+                assert!(history["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message["id"] == reply_id));
+            }
         }
     }
 

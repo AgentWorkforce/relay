@@ -468,6 +468,22 @@ impl Core {
         });
         match requester_name_status(registration, &name.value, agent_id).await {
             Some(RequesterName::Same) => true,
+            Some(RequesterName::Unverified) => {
+                // Missing lookup authority is not evidence the requester left.
+                // Keep the frozen reply/attempt, including possible dispatch.
+                let mut message = format!(
+                    "@{} cannot verify its requester @{} yet; its final answer remains retained until the requester can be verified.",
+                    registration.name, name.value
+                );
+                if observed
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.may_have_sent)
+                {
+                    message.push_str(" Earlier delivery may remain uncertain.");
+                }
+                self.hub.activity(Level::Warning, message);
+                false
+            }
             Some(status) => {
                 let possible_dispatch = self.cancel_requester_reply(
                     reply,
@@ -903,5 +919,209 @@ mod tests {
         assert_eq!(reply.sender_name.as_deref(), Some("grokbot"));
         assert!(matches!(reply.destination, Destination::Dm(ref to) if to.value == "grokbot"));
         assert!(!reply.is_unattributed_legacy_thread_reply());
+    }
+
+    #[tokio::test]
+    async fn n41_missing_requester_key_keeps_the_entire_reply_and_attempt_until_verified() {
+        use crate::relay::store::{AutomaticReplyAttempt, StoreHandle};
+        use std::io::{BufRead, Write};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n41_missing_requester_key_keeps_the_entire_reply_and_attempt_until_verified"
+            ),
+            std::time::Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&child_home);
+        struct Server {
+            stop: Arc<AtomicBool>,
+            worker: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                if let Some(worker) = self.worker.take() {
+                    let result = worker.join();
+                    if !std::thread::panicking() {
+                        result.expect("owned requester fixture worker");
+                    }
+                }
+            }
+        }
+        for phase in ["unreserved", "reserved-unsent", "possible-dispatch"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let requests: Arc<std::sync::Mutex<Vec<(String, String, String)>>> = Arc::default();
+            let seen = requests.clone();
+            let worker = std::thread::spawn(move || {
+                while !stopping.load(Ordering::SeqCst) {
+                    let (stream, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(e) => panic!("requester fixture accept: {e}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0 && line.ends_with("\r\n"));
+                    let request = line.clone();
+                    let mut bearer = String::new();
+                    let mut complete = false;
+                    for _ in 0..32 {
+                        line.clear();
+                        assert!(
+                            reader.read_line(&mut line).unwrap() > 0 && line.ends_with("\r\n"),
+                            "complete requester headers before EOF"
+                        );
+                        if line == "\r\n" {
+                            complete = true;
+                            break;
+                        }
+                        if let Some((k, v)) = line.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") {
+                                bearer = v.trim().into();
+                            }
+                        }
+                    }
+                    assert!(complete, "bounded requester header count");
+                    let mut parts = request.split_whitespace();
+                    let method = parts.next().unwrap().to_owned();
+                    let path = parts.next().unwrap().to_owned();
+                    seen.lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), bearer.clone()));
+                    assert_eq!(
+                        (method.as_str(), path.as_str(), bearer.as_str()),
+                        (
+                            "GET",
+                            "/v1/agents/grokbot",
+                            "Bearer rk_live_requester_fixture"
+                        )
+                    );
+                    let body = r#"{"ok":true,"data":{"id":"agent_grokbot","name":"grokbot","type":"agent","status":"online"}}"#;
+                    write!(reader.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                }
+            });
+            let server = Server {
+                stop,
+                worker: Some(worker),
+            };
+            let home = tempfile::tempdir_in(&child_home).unwrap();
+            let (core, _signals) = crate::relay::daemon::lifecycle_probe::core(
+                home.path(),
+                crate::relay::daemon::Plugins::default(),
+            );
+            let mut owner = spawned(SessionKind::Codex, Some("grokbot"));
+            owner.machine_prefix = Some(core.machine_prefix.clone());
+            owner.base_url = base;
+            owner.workspace_key = None;
+            let mut reply = owed(&owner.agent_id, "spawn-inv_1", "grokbot");
+            let attempt = (phase != "unreserved").then(|| {
+                reply.claimed = Some(true);
+                AutomaticReplyAttempt {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: reply.message_id.clone(),
+                    nonce: crate::relay::store::random_uuid(),
+                    sender_agent_id: owner.agent_id.clone(),
+                    invocation_id: Some("inv_1".into()),
+                    base_url: owner.base_url.clone(),
+                    target: owner.target.clone(),
+                    destination: reply.destination.clone(),
+                    text: "frozen final answer".into(),
+                    request_key: "desktop-reply-requester-fixture".into(),
+                    may_have_sent: phase == "possible-dispatch",
+                }
+            });
+            core.store
+                .update_current(|s| {
+                    s.add(owner.clone(), Secret::new("at_requester_sender_fixture"));
+                    s.replies = Some(vec![reply.clone()]);
+                    s.automatic_reply_attempts = attempt.clone().map(|a| vec![a]);
+                })
+                .unwrap();
+            let before = core.store.snapshot();
+            let raw_before = std::fs::read(core.store.path()).unwrap();
+            let mut events = core.hub.subscribe();
+            let sender = (owner.agent_id.clone(), Some("inv_1".into()));
+            let allowed = core.requester_still_named(&reply, &owner, &sender).await;
+            let after = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+            let raw_after = std::fs::read(core.store.path()).unwrap();
+            let before_requests = requests.lock().unwrap().clone();
+            let mut uncertain = false;
+            let mut complete_drain = true;
+            loop {
+                match events.try_recv() {
+                    Ok(event) => {
+                        uncertain |= event.data["message"]
+                            .as_str()
+                            .is_some_and(|m| m.contains("Earlier delivery may remain uncertain"))
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(_) => {
+                        complete_drain = false;
+                        break;
+                    }
+                }
+            }
+            core.store
+                .update_current(|s| {
+                    s.registrations[0].workspace_key =
+                        Some(Secret::new("rk_live_requester_fixture"))
+                })
+                .unwrap();
+            let restored = core.store.snapshot();
+            let current = restored.registration_named("w1").unwrap().clone();
+            let verified = core.requester_still_named(&reply, &current, &sender).await;
+            let final_state = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+            let calls = requests.lock().unwrap().clone();
+            core.stop().await;
+            drop(server);
+            assert!(
+                !allowed && before_requests.is_empty(),
+                "{phase}: missing key withholds every transport"
+            );
+            assert_eq!(
+                after, before,
+                "{phase}: full reply, exact nonce/key/body/possible-dispatch retained"
+            );
+            assert!(
+                raw_after == raw_before,
+                "no cancellation write on unknown identity"
+            );
+            assert!(complete_drain);
+            assert_eq!(uncertain, phase == "possible-dispatch");
+            assert!(verified, "restored key permits actual same-identity lookup");
+            assert_eq!(
+                calls,
+                vec![(
+                    "GET".into(),
+                    "/v1/agents/grokbot".into(),
+                    "Bearer rk_live_requester_fixture".into()
+                )]
+            );
+            assert_eq!(
+                final_state, restored,
+                "verification alone preserves all frozen work"
+            );
+        }
+        crate::relay::op_sender::fifo_test_child::complete(&child_home);
     }
 }

@@ -294,10 +294,33 @@ async fn dropped_async_setup_awaiter_keeps_writer_panic_health_sticky() {
         panic!("fixed owned async setup panic");
     });
     drop(task);
-    let _ = entered.await;
-    assert!(!core.blocking_writes_stopped().await);
+    let entered =
+        crate::relay::daemon::lifecycle_probe::within(std::time::Duration::from_secs(2), entered)
+            .await;
+    let first = crate::relay::daemon::lifecycle_probe::within(
+        std::time::Duration::from_secs(2),
+        core.blocking_writes_stopped(),
+    )
+    .await;
+    let repeated = crate::relay::daemon::lifecycle_probe::within(
+        std::time::Duration::from_secs(2),
+        core.blocking_writes_stopped(),
+    )
+    .await;
+    if entered.is_err() || first.is_err() || repeated.is_err() {
+        // An ownership regression must not drop backing while work is unknown.
+        let _ = home.keep();
+    }
     assert!(
-        !core.blocking_writes_stopped().await,
-        "repeated zero-count observation retains failure"
+        matches!(entered, Ok(Ok(()))),
+        "actual setup panic task started within budget"
+    );
+    assert!(
+        matches!(first, Ok(false)),
+        "first real writer fence is timely and failed"
+    );
+    assert!(
+        matches!(repeated, Ok(false)),
+        "repeated timely observation retains failure"
     );
 }

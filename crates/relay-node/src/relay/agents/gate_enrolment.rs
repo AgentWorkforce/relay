@@ -416,6 +416,18 @@ impl Core {
             .await
     }
 
+    // Keep the production helper private while sibling regressions observe
+    // its Result rather than discarding it through the public alias wrapper.
+    #[cfg(test)]
+    pub(super) async fn delete_gate_alias_result_for_test(
+        &self,
+        base_url: &str,
+        alias: &AgentAlias,
+    ) -> Result<(), RpcError> {
+        self.delete_gate_alias_conditionally(base_url, alias, None)
+            .await
+    }
+
     async fn delete_gate_alias_conditionally(
         &self,
         base_url: &str,
@@ -560,16 +572,18 @@ impl Core {
                     .register_gate_name_again(
                         &cleanup.base_url,
                         &name,
+                        &cleanup.agent_id,
                         &recovery,
                         cleanup.absent_owner.as_ref(),
                     )
                     .await?
                 {
-                    Ok(token) => {
+                    Ok(Some(token)) => {
                         cleanup.token = token;
                         cleanup.refused = false;
                         renewed = true;
                     }
+                    Ok(None) => return Ok(None), // A fresh holder keeps its enrollment.
                     Err(error) if gate_delete_retryable(&error) => return Ok(Some(error)),
                     Err(error) => {
                         self.gate_left_behind(&name, &error);
@@ -603,17 +617,24 @@ impl Core {
         &self,
         base_url: &str,
         name: &str,
+        agent_id: &str,
         recovery: &Secret,
         absent_owner: Option<&Registration>,
-    ) -> Result<Result<Secret, GateError>, RpcError> {
+    ) -> Result<Result<Option<Secret>, GateError>, RpcError> {
         let device = match self.device_token().await {
             Ok(device) => device,
             Err(_) => return Ok(Err(GateError::Unauthenticated)),
         };
         self.check_absent_gate_cleanup_owner(absent_owner)?;
+        // Device-token lookup awaited after the caller's holder preflight.
+        // A newly saved holder must veto recovery itself, not just DELETE.
+        // This is a finite local read, not server-atomic deletion authority.
+        if self.gate_name_held(base_url, name, agent_id)? {
+            return Ok(Ok(None));
+        }
         Ok(gate_register(base_url, &device, name, recovery.expose())
             .await
-            .map(|issued| issued.token))
+            .map(|issued| Some(issued.token)))
     }
 
     fn gate_agent_held(&self, agent_id: &str) -> bool {

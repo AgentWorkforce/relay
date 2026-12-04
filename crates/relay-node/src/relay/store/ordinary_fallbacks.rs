@@ -74,12 +74,36 @@ impl Scope {
             && valid_digest(&self.operation_sha256)
     }
 }
+/// Passive exact-wire retry data, never dispatch/receipt/credential authority.
+/// The ordered fingerprints cover read bytes and upload metadata; only remote
+/// uploaded IDs are retained. No local path, filename, body or token is stored.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Uploaded {
+    pub(crate) fingerprints: Vec<String>,
+    pub(crate) file_ids: Vec<String>,
+}
+impl Uploaded {
+    fn valid(&self) -> bool {
+        !self.file_ids.is_empty()
+            && self.file_ids.len() <= crate::relay::files::MAX_SEND_FILES
+            && self.file_ids.len() == self.fingerprints.len()
+            && self.fingerprints.iter().all(|value| valid_digest(value))
+            && self
+                .file_ids
+                .iter()
+                .all(|id| !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Event {
     scope: Scope,
     generation: String,
     not_written: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uploaded: Option<Uploaded>,
 }
 #[derive(Clone)]
 pub(crate) struct Attempt(Event, bool);
@@ -119,6 +143,10 @@ impl History {
         let mut groups: BTreeMap<&str, (&Scope, bool, bool)> = BTreeMap::new();
         for event in events {
             if !event.scope.valid()
+                || event
+                    .uploaded
+                    .as_ref()
+                    .is_some_and(|uploaded| !uploaded.valid())
                 || event.scope.actor_id != actor
                 || event.scope.key_sha256 != key
                 || event.generation.is_empty()
@@ -204,6 +232,21 @@ impl History {
         scope: Scope,
         only_if_tracked: bool,
     ) -> Result<Option<Attempt>, BeginError> {
+        self.begin_with_uploaded(scope, only_if_tracked, None)
+    }
+
+    /// Attach original upload IDs only to a real new generated Start, under
+    /// the same save as that Start. Existing metadata remains immutable in
+    /// Event unions, and its future NoWrite bytes count against capacity.
+    pub(crate) fn begin_with_uploaded(
+        &mut self,
+        scope: Scope,
+        only_if_tracked: bool,
+        uploaded: Option<Uploaded>,
+    ) -> Result<Option<Attempt>, BeginError> {
+        if uploaded.as_ref().is_some_and(|value| !value.valid()) {
+            return Err(BeginError::Unavailable);
+        }
         if !scope.valid() {
             return Err(BeginError::Unavailable);
         }
@@ -231,6 +274,7 @@ impl History {
             scope,
             generation: super::random_uuid(),
             not_written: false,
+            uploaded,
         };
         self.reserve_start_capacity(&event)
             .map_err(|()| BeginError::Capacity(prior))?;
@@ -240,6 +284,58 @@ impl History {
             .push(event.clone());
         Ok(Some(Attempt(event, prior_possible)))
     }
+    /// Recover only an exact uploaded wire identity for an already-tracked
+    /// key. This does not establish acceptance or authorize a protected send.
+    /// Legacy tracked file operations without metadata, conflicting snapshots,
+    /// changed origin/files and historical scope mixtures remain unavailable.
+    #[cfg(test)]
+    pub(crate) fn uploaded_for(
+        &self,
+        actor: &str,
+        origin: &str,
+        key: &str,
+        fingerprints: &[String],
+    ) -> Result<Option<Vec<String>>, ()> {
+        self.uploaded_retry_for(actor, origin, key, fingerprints)
+            .map(|value| value.map(|(ids, _)| ids))
+    }
+
+    pub(crate) fn uploaded_retry_for(
+        &self,
+        actor: &str,
+        origin: &str,
+        key: &str,
+        fingerprints: &[String],
+    ) -> Result<Option<(Vec<String>, Scope)>, ()> {
+        let key_digest = digest(key.as_bytes());
+        let groups = self.generations(actor, &key_digest)?;
+        if groups.is_empty() {
+            return Ok(None);
+        }
+        let events = self.records.get(&index(actor, &key_digest)).ok_or(())?;
+        let mut snapshots = events.iter().filter_map(|event| {
+            event
+                .uploaded
+                .as_ref()
+                .map(|uploaded| (&event.scope, uploaded))
+        });
+        let Some((scope, uploaded)) = snapshots.next() else {
+            return if fingerprints.is_empty() {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        };
+        if scope.origin_sha256 != digest(origin.as_bytes())
+            || fingerprints != uploaded.fingerprints.as_slice()
+            || snapshots.any(|pair| pair != (scope, uploaded))
+            || groups.iter().any(|(other, _)| *other != scope)
+        {
+            return Err(());
+        }
+        Ok(Some((uploaded.file_ids.clone(), scope.clone())))
+    }
+
     /// Append only the exact owner's positively established prewrite outcome.
     pub(crate) fn not_written(&mut self, attempt: &Attempt) -> Result<(), ()> {
         self.generations(&attempt.0.scope.actor_id, &attempt.0.scope.key_sha256)?;
@@ -690,6 +786,7 @@ mod capacity_tests {
             scope: scope(&actor),
             generation: "legacy-capacity-fixture".into(),
             not_written: false,
+            uploaded: None,
         };
         let key = index(&legacy.scope.actor_id, &legacy.scope.key_sha256);
         let mut history = History {
@@ -714,6 +811,226 @@ mod capacity_tests {
         assert!(
             encoded_len_bounded(&history).is_err(),
             "terminal completion does not claim legacy shrinkage"
+        );
+    }
+}
+
+#[cfg(test)]
+mod uploaded_retry_tests {
+    use super::*;
+    use crate::relay::store::StoreHandle;
+    use serde_json::json;
+    const KEY: &str = "probe-send-v1-uploaded-wire-fixture";
+    const ORIGIN: &str = "http://127.0.0.1:9";
+    fn frozen(ids: &[&str]) -> Scope {
+        Scope::for_send(
+            "actor",
+            ORIGIN,
+            KEY,
+            &json!({"to":"alice","text":"private upload text","attachments":ids}),
+        )
+        .unwrap()
+    }
+    fn uploaded() -> Uploaded {
+        Uploaded {
+            fingerprints: vec![
+                digest(b"first bytes and metadata"),
+                digest(b"second bytes and metadata"),
+            ],
+            file_ids: vec!["file-original-first".into(), "file-original-second".into()],
+        }
+    }
+    #[test]
+    fn n42_upload_identity_survives_stale_omission_and_preserves_unknown_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        let first = StoreHandle::open(path.clone(), "fixture");
+        let stale = StoreHandle::open(path.clone(), "fixture");
+        let data = uploaded();
+        let scope = frozen(&["file-original-first", "file-original-second"]);
+        first
+            .update_current(|s| {
+                s.ordinary_fallback_history
+                    .get_or_insert_with(History::default)
+                    .begin_with_uploaded(scope.clone(), false, Some(data.clone()))
+                    .unwrap()
+            })
+            .unwrap();
+        stale
+            .update(|s| {
+                s.auto_activate = Some(false);
+                s.ordinary_fallback_history = None;
+            })
+            .unwrap();
+        let reopened = StoreHandle::open(path.clone(), "fixture");
+        let history = reopened.read(|s| s.ordinary_fallback_history.clone().unwrap());
+        assert_eq!(
+            history.uploaded_for("actor", ORIGIN, KEY, &data.fingerprints),
+            Ok(Some(data.file_ids.clone()))
+        );
+        assert_eq!(history.prior("actor", KEY), Ok(Prior::PossiblySent));
+        let mut retry = history.clone();
+        let attempt = retry.begin(scope.clone(), true).unwrap().unwrap();
+        retry.not_written(&attempt).unwrap();
+        assert_eq!(
+            retry.prior("actor", KEY),
+            Ok(Prior::PossiblySent),
+            "later NoWrite never clears old possible acceptance"
+        );
+        assert_eq!(
+            retry.uploaded_for("actor", ORIGIN, KEY, &data.fingerprints),
+            Ok(Some(data.file_ids.clone()))
+        );
+        let mut legacy = History::default();
+        legacy.begin(scope, true).unwrap();
+        assert_eq!(legacy.prior("actor", KEY), Ok(Prior::Untracked));
+        let bytes = std::fs::read_to_string(path).unwrap();
+        assert!(
+            !bytes.contains(KEY)
+                && !bytes.contains(ORIGIN)
+                && !bytes.contains("private upload text")
+        );
+    }
+    #[test]
+    fn n42_upload_identity_refuses_changed_legacy_conflicting_and_overlarge_metadata() {
+        let data = uploaded();
+        let scope = frozen(&["file-original-first", "file-original-second"]);
+        let mut history = History::default();
+        history
+            .begin_with_uploaded(scope.clone(), false, Some(data.clone()))
+            .unwrap();
+        let before = history.clone();
+        for changed in [
+            vec![data.fingerprints[1].clone(), data.fingerprints[0].clone()],
+            vec![digest(b"changed bytes"), data.fingerprints[1].clone()],
+            Vec::new(),
+        ] {
+            assert!(history
+                .uploaded_for("actor", ORIGIN, KEY, &changed)
+                .is_err());
+        }
+        assert!(history
+            .uploaded_for("actor", "https://other.invalid", KEY, &data.fingerprints)
+            .is_err());
+        assert_eq!(
+            history.uploaded_for("other", ORIGIN, KEY, &data.fingerprints),
+            Ok(None),
+            "foreign actor is untracked, not borrowed authority"
+        );
+        assert_eq!(
+            history.uploaded_for("actor", ORIGIN, "new-key", &data.fingerprints),
+            Ok(None)
+        );
+        let mut legacy = History::default();
+        legacy.begin(scope.clone(), false).unwrap();
+        assert!(legacy
+            .uploaded_for("actor", ORIGIN, KEY, &data.fingerprints)
+            .is_err());
+        assert_eq!(
+            legacy.uploaded_for("actor", ORIGIN, KEY, &[]),
+            Ok(None),
+            "no-file legacy retry remains available"
+        );
+        let mut other = History::default();
+        let mut changed = data.clone();
+        changed.file_ids[0] = "different-upload".into();
+        other
+            .begin_with_uploaded(scope.clone(), false, Some(changed))
+            .unwrap();
+        let merged = History::merged([Some(&history), Some(&other), Some(&legacy)]).unwrap();
+        assert!(
+            merged
+                .uploaded_for("actor", ORIGIN, KEY, &data.fingerprints)
+                .is_err(),
+            "immutable conflict is retained, never last-writer-wins"
+        );
+        let mut invalid = data.clone();
+        invalid.file_ids[0] = "x".repeat(1025);
+        assert!(matches!(
+            history.begin_with_uploaded(scope, true, Some(invalid)),
+            Err(BeginError::Unavailable)
+        ));
+        assert!(history == before, "refusals retain entire evidence");
+        let encoded = encoded_len_bounded(&history).unwrap();
+        let mut no_metadata = history.clone();
+        for events in no_metadata.records.values_mut() {
+            for e in events {
+                e.uploaded = None;
+            }
+        }
+        assert!(
+            encoded > encoded_len_bounded(&no_metadata).unwrap(),
+            "actual upload metadata counts toward bounded serialization"
+        );
+    }
+}
+
+#[cfg(test)]
+mod uploaded_capacity_tests {
+    use super::*;
+    #[test]
+    fn n43_uploaded_metadata_hits_real_encoded_cap_without_evicting_closed_history() {
+        let actor = "uploaded-capacity-actor";
+        let key = "probe-send-v1-upload-capacity";
+        let scope = Scope::for_send(
+            actor,
+            "https://fixture.invalid",
+            key,
+            &serde_json::json!({"attachments":["original"]}),
+        )
+        .unwrap();
+        let uploaded = Uploaded {
+            fingerprints: vec![
+                digest(b"file bytes and metadata");
+                crate::relay::files::MAX_SEND_FILES
+            ],
+            file_ids: vec!["f".repeat(1024); crate::relay::files::MAX_SEND_FILES],
+        };
+        let mut start = Event {
+            scope: scope.clone(),
+            generation: "00000000".into(),
+            not_written: false,
+            uploaded: Some(uploaded.clone()),
+        };
+        let mut terminal = start.clone();
+        terminal.not_written = true;
+        let index = index(actor, &scope.key_sha256);
+        let mut history = History {
+            records: BTreeMap::from([(index.clone(), Vec::new())]),
+        };
+        let overhead = encoded_len_bounded(&history).unwrap();
+        let pair_bytes =
+            encoded_len_bounded(&start).unwrap() + encoded_len_bounded(&terminal).unwrap() + 2;
+        let pairs = (MAX_HISTORY_BYTES - overhead) / pair_bytes;
+        for n in 0..pairs {
+            start.generation = format!("{n:08}");
+            terminal.generation = start.generation.clone();
+            history
+                .records
+                .get_mut(&index)
+                .unwrap()
+                .extend([start.clone(), terminal.clone()]);
+        }
+        let baseline = history.clone();
+        assert!(
+            encoded_len_bounded(&history).is_ok(),
+            "actual retained image is within encoded cap"
+        );
+        assert!(
+            pairs > 0 && pairs < MAX_HISTORY_STARTS,
+            "byte cap, not Start-count cap"
+        );
+        assert_eq!(history.prior(actor, key), Ok(Prior::KnownUnsent));
+        assert!(
+            matches!(
+                history.begin_with_uploaded(scope, true, Some(uploaded)),
+                Err(BeginError::Capacity(Prior::KnownUnsent))
+            ),
+            "real metadata plus future NoWrite reservation crosses encoded cap"
+        );
+        assert!(
+            history == baseline,
+            "closed immutable observations and upload identities are never evicted to admit growth"
         );
     }
 }

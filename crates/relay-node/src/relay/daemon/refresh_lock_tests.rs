@@ -387,6 +387,17 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
     }
 }
 
+fn settled_listener_absent(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        !path.exists()
+    }
+    #[cfg(windows)]
+    {
+        !crate::relay::transport::is_served(path)
+    }
+}
+
 #[tokio::test]
 async fn shutdown_during_actual_startup_sync_settles_started_workers_without_starting_services() {
     use crate::relay::push::PushState;
@@ -415,6 +426,8 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
     // refresher are spawned first, so they can supply independent witnesses.
     let push_guard = core.push.lock().await;
     let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    #[cfg(windows)]
+    let endpoint_was_served = crate::relay::transport::is_served(&core.config.paths.socket);
     let mut events = core.hub.subscribe();
     let settlement = super::settlement_probe::SettlementProbe::new(&core.store.path());
     let service_probe = super::lifecycle_probe::SyncProbe::new(&core.store.path());
@@ -482,8 +495,13 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
         "stop after sync must not announce/start later services"
     );
     assert!(gate.finished.load(Ordering::SeqCst) && marker.exists());
+    #[cfg(windows)]
     assert!(
-        !core.config.paths.socket.exists(),
+        endpoint_was_served,
+        "cleanup follows an actual bound named-pipe positive"
+    );
+    assert!(
+        settled_listener_absent(&core.config.paths.socket),
         "actual bound listener is cleaned up"
     );
     assert!(
@@ -521,6 +539,8 @@ async fn actual_blocking_refresh_panic_is_failed_daemon_settlement() {
         configured_core_with_settings(&home, Arc::new(PanickingRefreshSettings(entered.clone())));
     let _stop_on_panic = StopOnDrop(core.clone());
     let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    #[cfg(windows)]
+    let endpoint_was_served = crate::relay::transport::is_served(&core.config.paths.socket);
     let running = core.clone();
     let mut runner = tokio::spawn(async move { run_with(running, bound, signals, None).await });
     let callback_ran = tokio::time::timeout(Duration::from_secs(5), async {
@@ -542,7 +562,12 @@ async fn actual_blocking_refresh_panic_is_failed_daemon_settlement() {
         matches!(result, Some(Ok(Err(ref e))) if e.to_string().contains("background work did not settle")),
         "actual blocking JoinError must reach daemon settlement: {result:?}"
     );
-    assert!(!core.config.paths.socket.exists());
+    #[cfg(windows)]
+    assert!(
+        endpoint_was_served,
+        "cleanup follows an actual bound named-pipe positive"
+    );
+    assert!(settled_listener_absent(&core.config.paths.socket));
     drop(core);
     drop(retained.0.take().unwrap());
 }
@@ -791,6 +816,8 @@ async fn actual_greeted_bridge_observes_shutdown_before_held_refresh_finishes() 
     let _stop = StopOnDrop(core.clone());
     let outer = InstanceLock::acquire(&core.config.paths).unwrap();
     let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    #[cfg(windows)]
+    let endpoint_was_served = crate::relay::transport::is_served(&core.config.paths.socket);
     let socket = core.config.paths.socket.clone();
     let written_at_exit = Arc::new(AtomicBool::new(false));
     let exit = written_at_exit.clone();
@@ -860,7 +887,12 @@ async fn actual_greeted_bridge_observes_shutdown_before_held_refresh_finishes() 
     assert!(matches!(result, Ok(Ok(Ok(())))));
     assert!(written_at_exit.load(Ordering::SeqCst));
     assert!(InstanceLock::acquire(&core.config.paths).is_ok());
-    assert!(!socket.exists());
+    #[cfg(windows)]
+    assert!(
+        endpoint_was_served,
+        "cleanup follows an actual bound named-pipe positive"
+    );
+    assert!(settled_listener_absent(&socket));
     drop(retained.0.take().unwrap());
 }
 

@@ -791,7 +791,7 @@ async fn n31_scheduled_exit_keeps_observation_owned_until_real_queue_bookkeeping
     let requests = Arc::new(AtomicUsize::new(0));
     let gets = requests.clone();
     let (base, server) = fake_engine(Box::new(move |request| {
-        if request.path.split('?').next() != Some("/v1/deliveries") {
+        if request.method != "GET" || request.path.split('?').next() != Some("/v1/deliveries") {
             return Some((404, "{\"ok\":false}".into()));
         }
         gets.fetch_add(1, Ordering::SeqCst);
@@ -1134,14 +1134,7 @@ async fn n7_end_bookkeeping_retries_after_unknown_store_but_discards_revived_or_
         }
         std::fs::write(core.store.path(), &bytes).unwrap();
         let held = core.ledger().lock().unfinished_ends.get("w1").cloned();
-        let notices_before = std::iter::from_fn(|| events.try_recv().ok())
-            .filter(|e| {
-                e.topic == crate::relay::protocol::Topic::Activity
-                    && e.data["message"]
-                        .as_str()
-                        .is_some_and(|line| line.contains("Spawned agent @w1 is no longer running"))
-            })
-            .count();
+        let notices_before = n39_ended_notices(&mut events);
         if phase == "replacement" {
             persist_replacement(&core, &replacement(&old, false));
             observer.set("w1", ProcessLiveness::Running, WorkState::Idle, false);
@@ -1170,25 +1163,11 @@ async fn n7_end_bookkeeping_retries_after_unknown_store_but_discards_revived_or_
             core.observe_spawned().await;
         }
         let unfinished = core.ledger().lock().unfinished_ends.get("w1").cloned();
-        let notices_after = std::iter::from_fn(|| events.try_recv().ok())
-            .filter(|e| {
-                e.topic == crate::relay::protocol::Topic::Activity
-                    && e.data["message"]
-                        .as_str()
-                        .is_some_and(|line| line.contains("Spawned agent @w1 is no longer running"))
-            })
-            .count();
+        let notices_after = n39_ended_notices(&mut events);
         if phase == "same" && timely {
             core.observe_spawned().await;
         }
-        let duplicate_notices = std::iter::from_fn(|| events.try_recv().ok())
-            .filter(|e| {
-                e.topic == crate::relay::protocol::Topic::Activity
-                    && e.data["message"]
-                        .as_str()
-                        .is_some_and(|line| line.contains("Spawned agent @w1 is no longer running"))
-            })
-            .count();
+        let duplicate_notices = n39_ended_notices(&mut events);
         core.stop().await;
         assert!(
             reached && timely,
@@ -1200,15 +1179,20 @@ async fn n7_end_bookkeeping_retries_after_unknown_store_but_discards_revived_or_
             Some((&SpawnStopScope::of(&old).unwrap(), true))
         );
         assert_eq!(
-            notices_before, 0,
+            notices_before,
+            Some(0),
             "failed fresh read is not a completed end"
         );
         assert!(
             unfinished.is_none(),
             "fresh successful pass settles or retires exact pending work"
         );
-        assert_eq!(notices_after, usize::from(phase == "same"), "{phase}");
-        assert_eq!(duplicate_notices, 0, "settled bookkeeping is not repeated");
+        assert_eq!(notices_after, Some(usize::from(phase == "same")), "{phase}");
+        assert_eq!(
+            duplicate_notices,
+            Some(0),
+            "settled bookkeeping is not repeated"
+        );
         drop(core);
         drop(home.0.take());
     }
@@ -1516,21 +1500,7 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             .map(|(scope, _)| scope.clone());
         let no_delete = seen.lock().unwrap().iter().all(|r| r.path != "/v1/agent");
         let held_gate = core.store.launch_gates(|g| g.0.get("w1").cloned());
-        let notices =
-            |events: &mut tokio::sync::broadcast::Receiver<crate::relay::protocol::Event>| {
-                let mut n = 0;
-                while let Ok(e) = events.try_recv() {
-                    if e.topic == crate::relay::protocol::Topic::Activity
-                        && e.data["message"].as_str().is_some_and(|line| {
-                            line.contains("Spawned agent @w1 is no longer running")
-                        })
-                    {
-                        n += 1;
-                    }
-                }
-                n
-            };
-        let first_notices = notices(&mut events);
+        let first_notices = n39_ended_notices(&mut events);
         restore.restore().unwrap();
         if phase == "store-failed-unknown" {
             observer.set("w1", ProcessLiveness::Unknown, WorkState::Unknown, false);
@@ -1539,7 +1509,7 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             core.observe_spawned().await;
             core.observe_spawned().await;
         }
-        let repeat_notices = notices(&mut events);
+        let repeat_notices = n39_ended_notices(&mut events);
         let waiting_scope = core
             .ledger()
             .lock()
@@ -1560,7 +1530,7 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             core.observe_spawned().await;
             core.observe_spawned().await;
         }
-        let settled_notices = notices(&mut events);
+        let settled_notices = n39_ended_notices(&mut events);
         let final_pending = core.ledger().lock().unfinished_ends.contains_key("w1");
         let calls = seen.lock().unwrap().clone();
         let left = core.store.launch_gates(|g| g.0.contains_key("w1"));
@@ -1584,21 +1554,24 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
         let store_was_unknown = phase.starts_with("store-failed");
         assert_eq!(
             first_notices,
-            usize::from(!store_was_unknown),
+            Some(usize::from(!store_was_unknown)),
             "an unreadable current Store cannot publish the old holder's end notice"
         );
         assert_eq!(
             repeat_notices,
-            usize::from(store_was_unknown),
+            Some(usize::from(store_was_unknown)),
             "the preserved exact end publishes once after current ownership can be verified again"
         );
         assert_eq!(
-            first_notices + repeat_notices,
-            1,
+            first_notices
+                .zip(repeat_notices)
+                .map(|(first, repeat)| first + repeat),
+            Some(1),
             "owed and Store-unknown paths both converge to exactly one verified notice"
         );
         assert_eq!(
-            settled_notices, 0,
+            settled_notices,
+            Some(0),
             "later cleanup never repeats the ended notice"
         );
         assert!(!final_pending && !left);

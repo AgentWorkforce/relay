@@ -91,14 +91,20 @@ impl Core {
         // Gone: only now is it taken over. (Should saving fail, it is seen
         // to have ended.)
         let saved = self.store.update_current(|store| {
-            let current=store.registrations.iter_mut().find(|r| r.name==*name)?;
+            let Some(current)=store.registrations.iter_mut().find(|r| r.name==*name) else {
+                return Err(RpcError::new(ErrorKind::NotFound,format!(
+                    "@{name}'s process stopped, but its local registration is no longer present. No replacement was marked taken over.")));
+            };
             if current.archived_at.is_some()
-                || !crate::relay::spawn::same_observed_spawn_scope(current,&registration) { return None; }
-            let spawn=current.spawn.as_mut()?;
+                || !crate::relay::spawn::same_observed_spawn_scope(current,&registration) {
+                return Err(RpcError::new(ErrorKind::Busy,format!(
+                    "@{name} changed while its process was stopping; its current registration was kept.")));
+            }
+            let spawn=current.spawn.as_mut().ok_or_else(||RpcError::new(ErrorKind::Busy,format!(
+                "@{name} changed while its process was stopping; its current registration was kept.")))?;
             spawn.taken_over_at=Some(lifecycle::iso(Utc::now()));spawn.process=None;
-            Some(current.clone())
-        }).map_err(|error| RpcError::new(ErrorKind::StoreFailed,format!("Could not save @{name}: {error}")))?
-            .ok_or_else(||RpcError::new(ErrorKind::Busy,format!("@{name} changed while its process was stopping; its current registration was kept.")))?;
+            Ok(current.clone())
+        }).map_err(|error| RpcError::new(ErrorKind::StoreFailed,format!("Could not save @{name}: {error}")))??;
         // The Store save succeeded before the ledger transition. No ledger
         // mutex is held through file I/O, harness stop or remote work. A
         // later replacement cannot lose its distinct exact binding here.

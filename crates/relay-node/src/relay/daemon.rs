@@ -521,10 +521,18 @@ impl Core {
             let mut current = self.workspace.lock().unwrap();
             let changed = *current != found;
             *current = found.clone();
+            if changed {
+                // Publish Pending while the same credential lock still owns
+                // the install: no observer may pair this key with the prior
+                // key's Verified status.
+                self.hub.update(|status| {
+                    status.workspace = WorkspaceStatus::discovered(found.as_ref())
+                        .keeping_plan_of(&status.workspace);
+                });
+            }
             changed
         };
         if changed {
-            self.publish_rediscovered_workspace(found.as_ref());
             match &found {
                 Some(workspace) => self.hub.activity(
                     Level::Info,
@@ -1605,6 +1613,23 @@ mod key_migration_tests {
         }
     }
 
+    // These bookkeeping controls model a completed verification explicitly.
+    // The HTTP/race controls use the actual verifier instead of this setup.
+    fn resolve_verified_migration(core: &Core, key: &str, id: &str) {
+        let expected = workspace(key);
+        {
+            let current = core.workspace.lock().unwrap();
+            if current.as_ref() == Some(&expected) {
+                core.hub.update(|status| {
+                    status.workspace = WorkspaceStatus::discovered(Some(&expected));
+                    status.workspace.verification = Verification::Verified;
+                    status.workspace.workspace_id = Some(id.into());
+                });
+            }
+        }
+        core.resolve_pending_key_migration(&expected, Some(id));
+    }
+
     fn registration(name: &str, key: &str) -> Registration {
         Registration {
             name: name.into(),
@@ -1711,7 +1736,7 @@ mod key_migration_tests {
         // The verify this refresh was about to make failed: nothing ran, the
         // record stays. A later refresh verifies the replacement to the same
         // workspace — the saved copy follows it now.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert!(core
             .store
             .read(|store| store.pending_key_migrations.is_none()));
@@ -1744,7 +1769,7 @@ mod key_migration_tests {
             .store
             .read(|store| store.pending_key_migrations.is_some()));
 
-        core.resolve_pending_key_migration(Some("rw_two"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_two");
 
         assert!(core
             .store
@@ -1756,7 +1781,7 @@ mod key_migration_tests {
         );
 
         // Back on the debt's workspace: the record still resolves.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert!(core
             .store
             .read(|store| store.pending_key_migrations.is_none()));
@@ -1780,7 +1805,7 @@ mod key_migration_tests {
             .read(|store| store.pending_key_migrations.is_some()));
 
         *core.workspace.lock().unwrap() = None;
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
 
         assert!(core
             .store
@@ -1828,7 +1853,7 @@ mod key_migration_tests {
             .read(|store| store.pending_key_migrations.is_some()));
 
         // The resolve attempt while storage is still down keeps the debt.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert_eq!(
             core.store
                 .read(|store| store.registrations[0].workspace_key.clone()),
@@ -1837,7 +1862,7 @@ mod key_migration_tests {
 
         // Storage recovers: the unchanged-refresh resolve migrates the copy.
         fs::set_permissions(&app_data, fs::Permissions::from_mode(0o755)).unwrap();
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert_eq!(
             core.store
                 .read(|store| store.registrations[0].workspace_key.clone()),
@@ -1894,7 +1919,7 @@ mod key_migration_tests {
             .any(|m| m.old_key == Secret::new("rk_live_b")));
 
         // C verifies to the same workspace: both owed sources migrate.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_c", "rw_one");
         assert!(core
             .store
             .read(|store| store.pending_key_migrations.is_none()));

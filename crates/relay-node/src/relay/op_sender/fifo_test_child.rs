@@ -14,7 +14,14 @@ impl Drop for OwnedChild {
         let reaped = match self.0.as_mut() {
             Some(child) => {
                 let _ = child.kill();
-                child.wait().is_ok()
+                match child.wait() {
+                    Ok(status) => {
+                        #[cfg(test)]
+                        actual_reap_probe::observed(child.id(), status);
+                        true
+                    }
+                    Err(_) => false,
+                }
             }
             None => true,
         };
@@ -26,6 +33,23 @@ impl Drop for OwnedChild {
                 let _ = home.keep();
             }
         }
+    }
+}
+
+// A test-only witness of the actual owned wait result, not home removal or
+// a timer. A caller cannot fabricate completion merely by dropping Child.
+#[cfg(test)]
+mod actual_reap_probe {
+    thread_local! { static REAPED: std::cell::RefCell<Vec<(u32, std::process::ExitStatus)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    pub fn observed(pid: u32, status: std::process::ExitStatus) {
+        REAPED.with(|slot| slot.borrow_mut().push((pid, status)));
+    }
+    pub fn take(pid: u32) -> Option<std::process::ExitStatus> {
+        REAPED.with(|slot| {
+            let mut held = slot.borrow_mut();
+            let at = held.iter().position(|(child, _)| *child == pid)?;
+            Some(held.remove(at).1)
+        })
     }
 }
 
@@ -236,12 +260,21 @@ fn failure_diagnostics(output: &mut std::fs::File) -> String {
     const LIMIT: u64 = 16_384;
     let mut read = || -> std::io::Result<String> {
         let length = output.metadata()?.len();
-        output.seek(SeekFrom::Start(length.saturating_sub(LIMIT)))?;
+        let start = length.saturating_sub(LIMIT);
+        let begins_line = if start == 0 {
+            true
+        } else {
+            output.seek(SeekFrom::Start(start - 1))?;
+            let mut previous = [0u8; 1];
+            output.read_exact(&mut previous)?;
+            previous[0] == b'\n'
+        };
+        output.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
         output.take(LIMIT).read_to_end(&mut bytes)?;
         // Never expose the suffix of a credential whose prefix was outside
         // the bounded tail. Drop the first incomplete line before redaction.
-        if length > LIMIT {
+        if !begins_line {
             if let Some(newline) = bytes.iter().position(|b| *b == b'\n') {
                 bytes.drain(..=newline);
             } else {
@@ -378,8 +411,21 @@ mod phase_budget_tests {
             "n39_owned_fifo_home_is_removed_after_actual_child_reap_on_ack_failure_or_unwind"
         );
         let name = full_name.split_once("::").unwrap().1;
+        const CONTROL_HOME: &str = "RELAY_FIFO_REAP_CLEANUP_CONTROL_HOME";
         if std::env::var(CONTROL).as_deref() == Ok(name) {
-            return; // This exact owned child never starts another process.
+            // Stay alive until its actual supervisor starts cleanup. The
+            // control has its own finite failure bound; no child is detached.
+            let path = PathBuf::from(std::env::var_os(CONTROL_HOME).expect("owned control home"));
+            std::fs::write(path.join("control-ready"), b"ready").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !path.join("control-release").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "owned control was not cleaned up"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return;
         }
         for ack_failure in [false, true] {
             let home = tempfile::tempdir().unwrap();
@@ -390,12 +436,26 @@ mod phase_budget_tests {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--test-threads=1"])
                 .env(CONTROL, name)
+                .env(CONTROL_HOME, &path)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
+            let pid = child.id();
+            let mut owned = OwnedChild(Some(child), Some(home));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let ready = loop {
+                if path.join("control-ready").is_file() {
+                    break Instant::now() < deadline;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let alive_before_cleanup = matches!(owned.0.as_mut().unwrap().try_wait(), Ok(None));
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _owned = OwnedChild(Some(child), Some(home));
+                let _owned = owned;
                 if ack_failure {
                     std::fs::write(path.join("fifo-start-ack"), b"start\n")
                         .expect("controlled ACK write refuses an existing directory");
@@ -404,6 +464,15 @@ mod phase_budget_tests {
                 }
             }))
             .is_err();
+            let exact_reap = actual_reap_probe::take(pid);
+            assert!(
+                ready && alive_before_cleanup,
+                "the exact control child remains live until supervisor cleanup"
+            );
+            assert!(
+                exact_reap.is_some(),
+                "actual wait returned a status for this exact PID"
+            );
             assert!(
                 unwound && !path.exists(),
                 "confirmed actual child reap owns home cleanup on both exceptional paths"
@@ -520,5 +589,28 @@ mod phase_budget_tests {
             "",
             "an unbounded partial credential line has no safe excerpt"
         );
+    }
+    #[test]
+    fn failure_excerpt_keeps_a_complete_limit_sized_line_but_drops_a_partial_credential_line() {
+        use std::io::Write as _;
+        let tail = b" assert fixture.rs:88 expected=1 actual=2\n";
+        let mut line = vec![b'x'; 16_384 - tail.len()];
+        line.extend_from_slice(tail);
+        for boundary in [false, true] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(if boundary { b"boot\n" } else { b"rg_prefix/" })
+                .unwrap();
+            file.write_all(&line).unwrap();
+            let text = failure_diagnostics(&mut file);
+            if boundary {
+                assert!(text.contains("fixture.rs:88 expected=1 actual=2"));
+            } else {
+                assert!(
+                    text.is_empty(),
+                    "a partial credential line has no safe excerpt"
+                );
+            }
+            assert!(text.chars().count() <= 4096);
+        }
     }
 }

@@ -243,6 +243,54 @@ mod maintenance_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn n41_maintenance_timeout_is_pending_before_its_exact_deadline_and_then_drops_the_callback(
+    ) {
+        struct Cancelled(std::sync::Arc<AtomicBool>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let (core, _signals) = lifecycle_probe::core(home.path(), Plugins::default());
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let callback = cancelled.clone();
+        let (started_pending, early_pending, early_live, exact_timeout, dropped_on_timeout) = {
+            let bounded = bounded_account_maintenance(&core, async move {
+                let _cancelled = Cancelled(callback);
+                std::future::pending::<()>().await;
+            });
+            tokio::pin!(bounded);
+            let started_pending = futures_util::poll!(&mut bounded).is_pending();
+            tokio::time::advance(Duration::from_millis(29_999)).await;
+            let early_pending = started_pending && futures_util::poll!(&mut bounded).is_pending();
+            let early_live = !cancelled.load(Ordering::SeqCst);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let exact_timeout = early_pending
+                && matches!(
+                    futures_util::poll!(&mut bounded),
+                    std::task::Poll::Ready(MaintenanceOutcome::TimedOut)
+                );
+            (
+                started_pending,
+                early_pending,
+                early_live,
+                exact_timeout,
+                cancelled.load(Ordering::SeqCst),
+            )
+        }; // Even a regressed pending future is owned and dropped before assertions.
+        core.request_shutdown();
+        assert!(
+            started_pending && early_pending && early_live,
+            "actual bounded helper remains pending before the independent30s deadline"
+        );
+        assert!(
+            exact_timeout && dropped_on_timeout,
+            "actual30s observation is TimedOut and has dropped the callback"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn n7_periodic_account_maintenance_cancels_on_stop_and_deadline() {
         assert_eq!(ACCOUNT_MAINTENANCE_BUDGET, Duration::from_secs(30));
         for phase in ["stop", "deadline", "complete"] {

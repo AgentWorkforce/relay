@@ -951,9 +951,21 @@ mod tests {
     }
     #[test]
     fn a_policy_change_after_capture_cannot_reserve_or_admit_the_old_body() {
-        use crate::relay::store::{Destination, StoreHandle};
+        use crate::relay::store::Destination;
         let folder = tempfile::tempdir().unwrap();
-        let store = StoreHandle::open(folder.path().join("store.json"), "test");
+        let (core, _signals) = Core::new(crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(folder.path().join("core.sock"))
+                .unwrap(),
+            home: folder.path().into(),
+            app_data_dir: folder.path().join("app-data"),
+            env: Default::default(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        });
+        let store = &core.store;
         let owner:Registration=serde_json::from_value(serde_json::json!({"name":"worker","agentID":"owner","baseURL":"https://gate.example","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},"registeredAt":"2026-12-02T00:00:00Z","replyWithFinalAnswer":true})).unwrap();
         let reply = Reply {
             agent_id: owner.agent_id.clone(),
@@ -995,7 +1007,12 @@ mod tests {
             !store.read(|s| current_scope(s, &registration, &attempt)),
             "admission uses the same fresh policy predicate"
         );
-        assert!(!store.read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent));
+        assert!(
+            !core.admit_automatic_reply(&attempt, &registration),
+            "actual admission CAS refuses the policy disabled after reservation"
+        );
+        let persisted = crate::relay::store::StoreHandle::open(store.path(), "test");
+        assert!(!persisted.read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].may_have_sent));
     }
 
     // Actual reserve and actual Core admission, no HTTP/provider claim.

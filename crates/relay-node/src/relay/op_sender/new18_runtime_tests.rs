@@ -516,7 +516,20 @@ async fn new18_post_callback_reload_preserves_nested_terminal_and_possible_dispa
                 "recover nested original, never another POST"
             );
         }
+        let all_phase_dms: Vec<_> = seen.lock().unwrap()[request_start..]
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+            .cloned()
+            .collect();
         h.stop().await;
+        assert_eq!(
+            all_phase_dms.len(),
+            usize::from(phase != "fresh-taken"),
+            "{phase}: no outer, cached, or recovered DM under ANY key"
+        );
+        assert!(all_phase_dms
+            .iter()
+            .all(|r| r.header("Idempotency-Key") == Some(key.as_str())));
     }
 }
 

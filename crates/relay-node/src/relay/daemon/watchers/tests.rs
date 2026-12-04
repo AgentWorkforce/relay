@@ -451,7 +451,7 @@ async fn watcher_stop_accepts_normal_cancel_but_retains_prior_panic() {
         assert_eq!(stopped.unwrap(), mode == "cancel");
         assert!(
             second_stopped.load(Ordering::Acquire),
-            "later watcher actually joined"
+            "later watcher drop was observed; production stop separately awaits both handles"
         );
         assert!(
             !dropped_payload.load(Ordering::Acquire),
@@ -561,6 +561,7 @@ async fn n38_both_early_runner_stops_fence_the_real_prestarted_cleanup_producer(
         let core = core(home.path());
         let (root, codex) = fixture(home.path(), &core);
         let producer = Probe::new(home.clone(), &core.store.path(), "codex-producer", true);
+        let sql = Probe::new(home.clone(), &codex, "codex-cleanup", true);
         let observed = SyncProbe::new(&core.store.path());
         let watching_core = core.clone();
         let mut watching = tokio::spawn(async move {
@@ -587,9 +588,20 @@ async fn n38_both_early_runner_stops_fence_the_real_prestarted_cleanup_producer(
         let outer = InstanceLock::acquire(&core.config().paths).unwrap();
         let running = core.clone();
         let (tx, signals) = tokio::sync::mpsc::unbounded_channel();
+        let effect_before_unlock = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let at_exit = effect_before_unlock.clone();
+        let exit_root = root.clone();
+        let exit_codex = codex.clone();
+        let exit_paths = core.config().paths.clone();
         let mut runner = tokio::spawn(async move {
             let outcome =
                 super::super::run_with_replies(running, bound, signals, None, false).await;
+            at_exit.store(
+                completed(&exit_root, &exit_codex, "codex-cleanup")
+                    && InstanceLock::acquire(&exit_paths).is_err()
+                    && outcome.is_ok(),
+                std::sync::atomic::Ordering::Release,
+            );
             drop(outer);
             outcome
         });
@@ -618,6 +630,25 @@ async fn n38_both_early_runner_stops_fence_the_real_prestarted_cleanup_producer(
             && InstanceLock::acquire(&core.config().paths).is_err()
             && !completed(&root, &codex, "codex-cleanup");
         producer.release();
+        let sql_entered = within(Duration::from_secs(5), async {
+            while sql.started() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let actual_writer_pending = {
+            let writers = core.blocking_writes_stopped();
+            tokio::pin!(writers);
+            futures_util::poll!(&mut writers).is_pending()
+        };
+        let held_through_sql = sql_entered
+            && actual_writer_pending
+            && !runner.is_finished()
+            && InstanceLock::acquire(&core.config().paths).is_err()
+            && !completed(&root, &codex, "codex-cleanup");
+        // Always release this separately held SQL closure before task joins.
+        sql.release();
         let (watch_timely, mut watch) = joined_within(Duration::from_secs(5), &mut watching).await;
         if watch.is_err() {
             // Only Err means pending, never a consumed late Ready result.
@@ -660,8 +691,11 @@ async fn n38_both_early_runner_stops_fence_the_real_prestarted_cleanup_producer(
         assert!(entered && sync_entered && actual_pending && before_release,
             "each real early runner waits at its producer fence before any cleanup write: after_sync={after_sync}");
         assert!(
-            actual_cleanup && unlocked,
-            "queued SQL effect finishes before name/outer release"
+            actual_cleanup
+                && unlocked
+                && held_through_sql
+                && effect_before_unlock.load(std::sync::atomic::Ordering::Acquire),
+            "actual SQL is held behind the writer fence, then observed before outer unlock"
         );
         home.finish();
     }
