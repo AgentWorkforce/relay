@@ -685,19 +685,26 @@ mod tests {
     #[test]
     fn windows_a_codex_exe_holding_a_writer_lock_is_seen() {
         if let Some(lock) = std::env::var_os(FAKE_CODEX_LOCK) {
-            // The child: hold the lock until told to stop.
+            // Release the handle before the process exits, as a retained
+            // app-server does when its last subscriber unloads the thread.
             let lock = PathBuf::from(lock);
-            let _held = std::fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock)
-                .unwrap();
+            let mut held = Some(
+                std::fs::File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&lock)
+                    .unwrap(),
+            );
             let folder = lock.parent().unwrap();
             std::fs::write(folder.join("ready"), b"").unwrap();
             let stop = folder.join("stop");
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             while !stop.exists() && std::time::Instant::now() < deadline {
+                if held.is_some() && folder.join("release").exists() {
+                    drop(held.take());
+                    std::fs::write(folder.join("released"), b"").unwrap();
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
             return;
@@ -766,6 +773,18 @@ mod tests {
             assert!(crate::relay::codex::processes::thread_is_live(
                 &table, uid, &thread
             ));
+            std::fs::write(locks.join("release"), b"").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !locks.join("released").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "writer did not unload"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(table.process(pid).is_some(), "the host stays alive");
+            assert!(lock.exists(), "the on-disk lock can remain after unload");
+            assert!(crate::relay::process::codex_locked_threads(&table, pid).is_empty());
         }));
         std::fs::write(locks.join("stop"), b"").unwrap();
         let _ = child.wait();

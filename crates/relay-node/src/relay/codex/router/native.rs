@@ -57,6 +57,66 @@ fn outcome(state: &State) -> Option<InjectOutcome> {
 }
 
 impl CodexRouter {
+    pub(super) fn t3_turn(&self, thread: &str, id: &str, text: &str) -> Option<InjectOutcome> {
+        let path = receipt_path(&self.routes.native_receipts()?, thread, id);
+        let key = thread.to_ascii_lowercase();
+        let claim = match self.claim_host_probe(id) {
+            Ok(claim) => claim,
+            Err(result) => return Some(result),
+        };
+        let mut save = None;
+        let result = self.routes.t3_turn(thread, text, &mut || {
+            if !valid_input(thread, id, text) {
+                save = Some(Err("Invalid T3 Code message.".to_string()));
+                return false;
+            }
+            save = Some(journal::edit(&path, |store| {
+                let entry = store.claim(&key, id, &digest(text.as_bytes()))?;
+                if entry.state != State::Unsent {
+                    return Ok(false);
+                }
+                store
+                    .entry(&key, id)
+                    .ok_or("T3 Code receipt disappeared.")?
+                    .state = State::InDoubt;
+                Ok(true)
+            }));
+            matches!(save, Some(Ok(true)))
+        });
+        match save {
+            Some(Ok(false)) => self.previous_native(thread, id),
+            Some(Err(reason)) => Some(InjectOutcome::InDoubt(reason)),
+            Some(Ok(true)) => Some(match result {
+                // T3 only returns success after persisting the exact message
+                // and its run, even if that run waits behind another turn.
+                Ok(true) => match self.save_native(&path, &key, id, State::Started) {
+                    Ok(_) => InjectOutcome::Delivered,
+                    Err(reason) => InjectOutcome::InDoubt(reason),
+                },
+                Err(TurnError::Refused(reason)) => {
+                    match self.save_native(&path, &key, id, State::Refused) {
+                        Ok(_) => InjectOutcome::Refused(reason),
+                        Err(reason) => InjectOutcome::InDoubt(reason),
+                    }
+                }
+                Err(TurnError::InDoubt(reason)) => InjectOutcome::InDoubt(reason),
+                Ok(false) => {
+                    InjectOutcome::InDoubt("T3 Code did not confirm the turn handoff".into())
+                }
+            }),
+            None => match result {
+                Ok(false) => self.release_host_probe(id, claim).err(),
+                Err(TurnError::Refused(reason)) => self
+                    .release_host_probe(id, claim)
+                    .err()
+                    .or(Some(InjectOutcome::Waiting(reason))),
+                _ => Some(InjectOutcome::InDoubt(
+                    "T3 Code did not confirm the turn handoff".into(),
+                )),
+            },
+        }
+    }
+
     pub(crate) fn mobile_control(
         &self,
         config: &CodexConfig,

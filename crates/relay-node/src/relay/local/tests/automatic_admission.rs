@@ -118,6 +118,116 @@ async fn a_retained_closed_codex_row_cannot_create_an_automatic_registration() {
         .read(|store| store.registrations.iter().any(|row| row.target == target)));
 }
 
+#[tokio::test]
+async fn windows_t3_activates_the_top_level_claude_chat_and_excludes_nested_runs() {
+    let world = world_with_clock(StartClock::Windows);
+    let home = world._temp.path();
+    let host = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\T3 Code (Beta).exe";
+    let entry = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\server.asar\apps\server\dist\bin.mjs";
+    world.table.insert(
+        280,
+        FakeProcess {
+            executable: Some(host.into()),
+            ..process(1, 80)
+        },
+    );
+    world.table.insert(
+        290,
+        FakeProcess {
+            executable: Some(host.into()),
+            arguments: vec![
+                host.into(),
+                entry.into(),
+                "--bootstrap-fd".into(),
+                "3".into(),
+            ],
+            ..process(280, 90)
+        },
+    );
+
+    let nested = "22222222-3333-4444-5555-666666666666";
+    for (id, pid, parent, start) in [(CLAUDE, 300, 290, 100), (nested, 400, 300, 140)] {
+        std::fs::write(
+            home.join(format!(".claude/sessions/{pid}.json")),
+            serde_json::json!({
+                "sessionId": id, "pid": pid, "procStart": start, "peerProtocol": 1,
+                "messagingSocketPath": home.join(format!("{pid}.sock")),
+                "cwd": "C:/Users/me/api", "kind": "interactive", "entrypoint": "t3-code",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        world.table.insert(
+            pid,
+            FakeProcess {
+                arguments: vec![
+                    "claude.exe".into(),
+                    "--input-format=stream-json".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                ],
+                has_terminal: true,
+                ..process(parent, start)
+            },
+        );
+    }
+    assert_eq!(
+        world
+            .sessions
+            .auto_activation_sessions()
+            .iter()
+            .map(|row| row.target.id.as_str())
+            .collect::<Vec<_>>(),
+        [CLAUDE]
+    );
+    assert_eq!(
+        target_of(&world, 320),
+        Some(Target::new(SessionKind::ClaudeTerminal, CLAUDE))
+    );
+    // The command from a nested run still resolves to that run; it cannot
+    // borrow the registered top-level chat's identity.
+    world.table.insert(410, process(400, 150));
+    assert_eq!(
+        target_of(&world, 410),
+        Some(Target::new(SessionKind::ClaudeTerminal, nested))
+    );
+    let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let data = home.join("app-data");
+    fake_relaycast::sign_in_store(&data, fake_relaycast::WORKSPACE_KEY, &server.base_url);
+    let (core, _signals) = Core::with_plugins(
+        Config {
+            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+            home: home.into(),
+            app_data_dir: data,
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: DeliveryTiming::default(),
+        },
+        Plugins {
+            sessions: Arc::new(world.sessions),
+            ..Default::default()
+        },
+    );
+    core.rediscover_workspace();
+    core.store
+        .update(|store| store.auto_activate = Some(true))
+        .unwrap();
+    let failures = core.activate_new_sessions().await;
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(server.calls("POST", "/v1/agents").len(), 1);
+    assert_eq!(
+        core.store.read(|store| store
+            .registrations
+            .iter()
+            .map(|row| row.target.id.clone())
+            .collect::<Vec<_>>()),
+        [CLAUDE]
+    );
+}
+
 const PI_SESSION: &str = "12345678-1234-4234-8234-123456789abc";
 
 /// A live Pi session in `world`'s Pi runtime, as Agent Relay's extension

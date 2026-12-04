@@ -227,7 +227,7 @@ fn write_input(input: &mut ProxyInput, bytes: &[u8], deadline: Instant) -> io::R
 
 impl CodexRunner for SystemRunner {
     fn run(&self, executable: &Path, arguments: &[String], timeout: Duration) -> RunOutcome {
-        self.run_command(command(executable, arguments), timeout)
+        self.run_command(command(executable, arguments), timeout, None)
     }
 
     fn run_in_home(
@@ -245,7 +245,7 @@ impl CodexRunner for SystemRunner {
         // The daemon this may start outlives the core (on Linux, a
         // systemd-run scope does the same).
         crate::platform::process::leave_job(&mut command);
-        self.run_command(command, timeout)
+        self.run_command(command, timeout, None)
     }
 
     fn proxy(&self, executable: &Path) -> io::Result<Box<dyn ProxyStream>> {
@@ -277,10 +277,29 @@ impl SystemRunner {
     ) -> RunOutcome {
         let mut command = command(executable, arguments);
         command.envs(env.iter().map(|(key, value)| (*key, value)));
-        self.run_command(command, timeout)
+        self.run_command(command, timeout, None)
     }
 
-    fn run_command(&self, mut command: Command, timeout: Duration) -> RunOutcome {
+    pub(super) fn run_t3_thread(
+        &self,
+        executable: &Path,
+        arguments: &[String],
+        timeout: Duration,
+        input: &str,
+    ) -> RunOutcome {
+        let mut command = command(executable, arguments);
+        command
+            .env("ELECTRON_RUN_AS_NODE", "1")
+            .stdin(Stdio::piped());
+        self.run_command(command, timeout, Some(input))
+    }
+
+    fn run_command(
+        &self,
+        mut command: Command,
+        timeout: Duration,
+        input: Option<&str>,
+    ) -> RunOutcome {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -296,6 +315,12 @@ impl SystemRunner {
             Err(error) => return RunOutcome::NotStarted(error.to_string()),
         };
         let group = Group::of(&child);
+        if let Some((input, mut stdin)) = input.zip(child.stdin.take()) {
+            let input = input.as_bytes().to_owned();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            });
+        }
         let stdout = collect(child.stdout.take());
         let stderr = collect(child.stderr.take());
         let Some(code) = wait_until(&mut child, Instant::now() + timeout) else {

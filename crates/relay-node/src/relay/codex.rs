@@ -29,6 +29,7 @@ pub mod router;
 pub mod runner;
 pub mod stall;
 pub mod stop_hook;
+mod t3;
 pub mod threads;
 pub mod turn_hook;
 // Exact-binding check for Cloud's post-send voice attestation.
@@ -685,6 +686,8 @@ fn discover_with_signals(
             Err(error) => signals.app_router = Probe::Failed(error),
         }
     }
+    let t3_threads = t3::threads(config, table, uid, &ids, &process_sessions);
+    live.extend(t3_threads.into_keys());
     signals.live = live.len();
     let found = threads
         .into_iter()
@@ -776,12 +779,23 @@ pub fn thread_is_live(
 /// The `threads` (lowercased) for which `thread_is_live` holds, from one
 /// pass over the process table.
 pub fn live_threads<'a>(
-    _config: &CodexConfig,
+    config: &CodexConfig,
     table: &dyn ProcessTable,
     uid: u32,
     threads: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<String> {
-    processes::reply_capable_threads(table, uid, threads)
+    let threads: Vec<_> = threads.into_iter().collect();
+    let mut live = processes::reply_capable_threads(table, uid, threads.iter().copied());
+    if table.start_clock() == crate::relay::process::StartClock::Windows {
+        let remaining = threads
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .filter(|id| !live.contains(id) && self::threads::read_one(config, id).is_some())
+            .collect();
+        let held = processes::process_sessions(table, uid, &remaining);
+        live.extend(t3::threads(config, table, uid, &remaining, &held).into_keys());
+    }
+    live
 }
 
 /// The person's most recently updated Codex threads, newest first (see

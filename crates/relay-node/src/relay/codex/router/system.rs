@@ -222,6 +222,30 @@ impl CodexRoutes for SystemCodexRoutes {
         )
     }
 
+    fn t3_supported(&self) -> bool {
+        self.table.start_clock() == crate::relay::process::StartClock::Windows
+    }
+
+    fn t3_turn(
+        &self,
+        thread: &str,
+        text: &str,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, TurnError> {
+        if super::super::threads::read_one(&self.config, thread).is_none() {
+            return Ok(false);
+        }
+        let ids = std::collections::BTreeSet::from([thread.to_ascii_lowercase()]);
+        let table = self.table.as_ref();
+        let held = processes::process_sessions(table, self.uid, &ids);
+        let Some(target) = super::super::t3::threads(&self.config, table, self.uid, &ids, &held)
+            .remove(&thread.to_ascii_lowercase())
+        else {
+            return Ok(false);
+        };
+        target.send(table, text, admit)
+    }
+
     fn terminal_live(&self, thread: &str) -> bool {
         processes::terminal_thread_is_live(self.table.as_ref(), self.uid, thread)
     }

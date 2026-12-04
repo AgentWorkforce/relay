@@ -160,6 +160,7 @@ pub mod spawn;
 pub mod state;
 pub mod store;
 pub mod store_settings;
+mod t3_code;
 #[doc(hidden)]
 pub mod test_account;
 pub mod transport;
