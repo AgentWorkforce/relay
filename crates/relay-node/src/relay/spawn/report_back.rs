@@ -181,6 +181,13 @@ fn plain_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn plain_agent_id(agent_id: &str) -> bool {
+    (1..=128).contains(&agent_id.len())
+        && agent_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// The identity a spawn invocation records under `name_key` and `id_key`:
 /// a plain agent name and a non-empty immutable id, both or none.
 pub(crate) fn identity_at(
@@ -192,11 +199,7 @@ pub(crate) fn identity_at(
         .as_str()
         .filter(|name| plain_name(name))?;
     let agent_id = invocation[id_key].as_str()?;
-    let plain = (1..=128).contains(&agent_id.len())
-        && agent_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    plain.then(|| SpawnRequester {
+    plain_agent_id(agent_id).then(|| SpawnRequester {
         name: name.to_string(),
         agent_id: agent_id.to_string(),
     })
@@ -346,7 +349,7 @@ async fn requester_name_status(
     );
     let http = sdk_gaps::route_http(&route).ok()?;
     match sdk_gaps::get_agent(&http, name).await {
-        Ok(Some(agent)) => match agent["id"].as_str().filter(|id| !id.is_empty()) {
+        Ok(Some(agent)) => match agent["id"].as_str().filter(|id| plain_agent_id(id)) {
             Some(id) if id == agent_id => Some(RequesterName::Same),
             Some(_) => Some(RequesterName::Different),
             // A malformed success is not evidence of absence or replacement.

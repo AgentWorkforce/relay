@@ -193,14 +193,15 @@ fn redacted_excerpt(captured: &str) -> String {
     let mut at = 0;
     while at < captured.len() {
         let rest = &captured[at..];
-        // Keep prefix, boundary and full credential alphabet aligned with the
-        // frozen owned-process helper's TOKEN scrubber. A slash/plus/equals or
+        // Keep boundary and full credential alphabet aligned with the frozen
+        // owned-process helper's TOKEN scrubber, plus the actual ar_ag_ family.
+        // A slash/plus/equals or
         // tilde is part of a token, never a safe point to expose its suffix.
         let boundary = at == 0 || !captured.as_bytes()[at - 1].is_ascii_alphanumeric();
         let token_byte = |b: u8| b.is_ascii_alphanumeric() || b"._~+/=-".contains(&b);
         if boundary
             && [
-                "sh_at_", "sh_wk_", "sh_lt_", "ar_ws_", "rg_", "rgn_", "at_", "rk_",
+                "sh_at_", "sh_wk_", "sh_lt_", "ar_ws_", "ar_ag_", "rg_", "rgn_", "at_", "rk_",
             ]
             .iter()
             .any(|prefix| {
@@ -292,10 +293,15 @@ mod phase_budget_tests {
                 done_tx.send(()).unwrap();
             });
             let deadline = Instant::now() + Duration::from_secs(1);
-            while !path.join("fifo-loading").exists() && Instant::now() < deadline {
+            let announced = loop {
+                let observed = std::fs::read(path.join("fifo-loading")).ok();
+                if observed.as_deref() == Some(b"loading\n".as_slice())
+                    || Instant::now() >= deadline
+                {
+                    break observed;
+                }
                 std::thread::sleep(Duration::from_millis(1));
-            }
-            let announced = std::fs::read(path.join("fifo-loading")).ok();
+            };
             let before = done_rx.try_recv();
             // The parent always releases its exact worker, then joins before
             // assertions or TempDir cleanup, including a missing-marker failure.
@@ -343,6 +349,7 @@ mod phase_budget_tests {
             "sh_wk_abc/def+ghi=~._-",
             "sh_lt_abc/def+ghi=~._-",
             "ar_ws_abc/def+ghi=~._-",
+            "ar_ag_abc/def+ghi=~._-",
             "rg_abc/def+ghi=~._-",
             "rgn_abc/def+ghi=~._-",
             "at_abc/def+ghi=~._-",
@@ -351,7 +358,11 @@ mod phase_budget_tests {
         let text = redacted_excerpt(&format!("assert café.rs:42 [{}] prefix_rg_nested/secret+tail== wordrg_identifier 1rg_identifier", tokens.join(" ")));
         assert!(text.contains("café.rs:42"));
         assert!(text.contains("wordrg_identifier 1rg_identifier"));
-        assert_eq!(text.matches("[REDACTED_TEST_BEARER]").count(), 9);
+        assert_eq!(text.matches("[REDACTED_TEST_BEARER]").count(), 10);
+        assert_eq!(
+            redacted_excerpt("é ar_ag_abc/def+ghi=~._- prefix_ar_ag_nested/secret+tail== wordar_ag_identifier 1ar_ag_identifier"),
+            "é [REDACTED_TEST_BEARER] prefix_[REDACTED_TEST_BEARER] wordar_ag_identifier 1ar_ag_identifier"
+        );
         for raw in tokens {
             assert!(!text.contains(raw));
         }

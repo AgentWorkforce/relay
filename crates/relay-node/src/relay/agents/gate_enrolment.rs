@@ -80,6 +80,9 @@ pub(crate) struct GateRenewals {
     /// resets a completed pair. A fully settled memo is removed; a later fresh
     /// cleanup capture must prove current ownership again.
     pub(super) absent_alias_cleanups: Vec<super::removal::AbsentGateAliasCleanup>,
+    /// Exact unfinished workspace-key removal, independent of Gate renewals.
+    /// No absent-owner remote retry authority; retained only for this Core run.
+    pub(super) workspace_removal_cleanups: Vec<super::removal::WorkspaceRemovalCleanup>,
 }
 
 /// How a renewal ended.
@@ -109,6 +112,32 @@ pub(crate) struct GateCleanup {
     /// next delete.
     refused: bool,
     not_before: Instant,
+}
+
+/// Owns both the local name claim and the exact unfinished remote cleanup.
+/// Cancellation may leave the remote outcome unknown; it must neither strand
+/// the name nor discard the token/progress needed by the existing retry queue.
+struct GateCleanupAttempt<'a> {
+    core: &'a Core,
+    name: String,
+    cleanup: Option<GateCleanup>,
+}
+impl Drop for GateCleanupAttempt<'_> {
+    fn drop(&mut self) {
+        if let Some(mut cleanup) = self.cleanup.take() {
+            cleanup.not_before = Instant::now() + RENEW_RETRY;
+            self.core
+                .gate_cleanups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(cleanup);
+        }
+        self.core
+            .claiming
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.name);
+    }
 }
 
 impl GateCleanup {
@@ -256,6 +285,14 @@ impl Core {
     /// ([`Core::retry_gate_cleanups`]); a gate that still refuses leaves an
     /// agent that expires with its token.
     pub(super) async fn delete_gate_alias(&self, base_url: &str, alias: &AgentAlias) {
+        // A cancelled earlier attempt may already have transferred this exact
+        // resource to the owned queue. Preserve that token/refusal progress;
+        // the caller's pending alias memo must not start a duplicate attempt.
+        if self.gate_cleanups.lock().unwrap().iter().any(|held| {
+            held.base_url == base_url && held.name == alias.name && held.agent_id == alias.agent_id
+        }) {
+            return;
+        }
         let recovery = self
             .store
             .read(|s| s.gate_recovery(base_url, &alias.name))
@@ -291,20 +328,50 @@ impl Core {
             self.gate_cleanups.lock().unwrap().push(cleanup);
             return;
         }
+        let mut attempt = GateCleanupAttempt {
+            core: self,
+            name: name.clone(),
+            cleanup: Some(cleanup),
+        };
         let failed = {
             let lock = self.gate_locks.get(&name);
             let _removing = lock.lock().await;
-            self.gate_cleanup_step(&mut cleanup).await
+            self.gate_cleanup_step(attempt.cleanup.as_mut().expect("owned cleanup"))
+                .await
         };
-        self.release_name(&name);
         if let Some(error) = failed {
+            let mut cleanup = attempt.cleanup.take().expect("owned cleanup");
             cleanup.wait_after(&error);
             self.gate_cleanups.lock().unwrap().push(cleanup);
             self.hub.activity(
                 Level::Warning,
                 format!("@{name} could not be removed from relaygate yet: {error}."),
             );
+        } else {
+            // Finished or currently held elsewhere: existing policy settles it.
+            attempt.cleanup.take();
         }
+        // Drop releases the claim only after responsibility settled/transferred.
+    }
+
+    #[cfg(test)]
+    pub(in crate::relay::agents) fn pending_gate_cleanup_for_test(
+        &self,
+    ) -> Vec<(String, String, String, Secret, bool)> {
+        self.gate_cleanups
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c.base_url.clone(),
+                    c.name.clone(),
+                    c.agent_id.clone(),
+                    c.token.clone(),
+                    c.refused,
+                )
+            })
+            .collect()
     }
 
     /// One attempt at `cleanup`, under its name's claim and gate lock: the

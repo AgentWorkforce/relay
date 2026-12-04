@@ -794,7 +794,10 @@ pub(super) mod rename_save_probe {
     pub(in crate::relay::agents) fn arm(path: &Path, name: &str, callback: Callback) -> Guard {
         let identity = Arc::new(());
         let mut next = NEXT.lock().unwrap();
-        assert!(!next.iter().any(|entry| entry.0 == path && entry.1 == name));
+        if next.iter().any(|entry| entry.0 == path && entry.1 == name) {
+            drop(next);
+            panic!("duplicate exact rename-save probe");
+        }
         next.push((path.into(), name.into(), identity.clone(), callback));
         Guard {
             path: path.into(),
@@ -821,5 +824,40 @@ pub(super) mod rename_save_probe {
                     && Arc::ptr_eq(&entry.2, &self.identity))
             });
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_rename_save_probe_preserves_the_original_without_poisoning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("state");
+        let called = Arc::new(AtomicBool::new(false));
+        let observed = called.clone();
+        let first = arm(
+            &path,
+            "alias",
+            Box::new(move || {
+                Box::pin(async move {
+                    observed.store(true, Ordering::SeqCst);
+                })
+            }),
+        );
+        let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            arm(&path, "alias", Box::new(|| Box::pin(async {})))
+        }));
+        assert!(duplicate.is_err());
+        run(&path, "alias").await;
+        assert!(
+            called.load(Ordering::SeqCst),
+            "original callback remains installed"
+        );
+        let replacement = arm(&path, "alias", Box::new(|| Box::pin(async {})));
+        drop(first);
+        run(&path, "alias").await;
+        drop(replacement);
+        assert!(
+            !NEXT.is_poisoned(),
+            "guard cleanup remains usable after rejection"
+        );
     }
 }

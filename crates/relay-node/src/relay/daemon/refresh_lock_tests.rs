@@ -241,8 +241,8 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
         // before charging any virtual grace budget (startup may have awaited).
         let armed = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(deadline) = settlement.deadline() {
-                    break deadline;
+                if let Some(timing) = settlement.timing() {
+                    break timing;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -253,7 +253,7 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
             tokio::time::pause();
         }
         let shutdown_started = armed
-            .map(|d| d - Duration::from_secs(10))
+            .map(|(started, _)| started)
             .unwrap_or_else(tokio::time::Instant::now);
         let mut early_exit = None;
         let mut deadline_seen = false;
@@ -363,8 +363,10 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
             );
         }
         assert!(
-            armed.is_some(),
-            "actual daemon settlement deadline was created"
+            armed
+                .is_some_and(|(started, deadline)| deadline.duration_since(started)
+                    == Duration::from_secs(10)),
+            "actual advertised deadline is ten seconds after its independently captured start"
         );
         assert!(worker_finished && late_write_finished && joined);
         assert!(
@@ -568,6 +570,7 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
         configured_core_with_settings(home.0.as_ref().unwrap().path(), settings.clone());
     let _stop = StopOnDrop(core.clone());
     let mut events = core.hub.subscribe();
+    let submissions = super::lifecycle_probe::SyncProbe::new(&core.store.path());
     // Paused BEFORE interval construction: no late first tick can shift Delay.
     let next_tick = tokio::time::Instant::now() + core.config.rediscover_every;
     let mut refresh = tokio::spawn(super::refresh::run(core.clone()));
@@ -603,6 +606,7 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
         .await
         .unwrap_or(false);
     let count_before_tick = settings.0.load(Ordering::SeqCst);
+    let submitted_before_tick = submissions.refresh_submissions();
     tokio::time::advance(Duration::from_millis(2)).await;
     let retried = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), async {
         while settings.0.load(Ordering::SeqCst) < 2 {
@@ -611,12 +615,27 @@ async fn a_failed_real_refresh_pass_logs_retries_next_tick_and_still_fails_settl
     })
     .await
     .is_ok();
+    let submitted = submissions.refresh_submissions();
     tokio::time::resume();
     core.request_shutdown();
     let result = tokio::time::timeout(Duration::from_secs(5), &mut refresh).await;
     assert!(
         warned && !early_retry && count_before_tick == 1 && retried,
         "failed pass must wait for the next tick: warned={warned} early_retry={early_retry} count_before_tick={count_before_tick} retried={retried}"
+    );
+    assert_eq!(
+        submitted_before_tick.len(),
+        1,
+        "no retry was submitted before the tick, even if a worker starts late"
+    );
+    assert_eq!(
+        submitted.len(),
+        2,
+        "both actual blocking refresh submissions observed"
+    );
+    assert!(
+        submitted[1] >= next_tick,
+        "retry task submission must honor virtual cadence, independently of callback execution"
     );
     assert!(
         matches!(result, Ok(Ok(Err(())))),

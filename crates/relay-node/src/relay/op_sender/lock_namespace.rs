@@ -39,7 +39,20 @@ fn identity(file: &File) -> io::Result<Identity> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+    checked_windows_identity(info.VolumeSerialNumber, info.FileId.Identifier)
+}
+
+#[cfg(windows)]
+fn checked_windows_identity(volume: u64, file_id: [u8; 16]) -> io::Result<Identity> {
+    // Microsoft specifies zero/ignored for unsupported 128-bit file IDs.
+    // A successful query is not evidence when all such objects compare equal.
+    if file_id == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "app-data storage has no usable physical file identity",
+        ));
+    }
+    Ok((volume, file_id))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -178,6 +191,20 @@ mod windows_identity_tests {
             "volume must retain all 64 bits"
         );
     }
+    #[test]
+    fn zero_windows_file_identity_is_unsupported_without_truncating_real_ids() {
+        assert_eq!(
+            checked_windows_identity(7, [0; 16]).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let mut high = [0; 16];
+        high[15] = 1;
+        assert_eq!(
+            checked_windows_identity(1u64 << 40, high).unwrap(),
+            (1u64 << 40, high)
+        );
+    }
+
     #[test]
     fn actual_windows_file_ids_are_stable_and_distinct_for_two_live_files() {
         let dir = tempfile::tempdir().unwrap();

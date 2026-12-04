@@ -196,10 +196,6 @@ async fn ordinary_watch_rings_and_socket_stop_alone_closes_it_and_frees_listener
     let settled = matches!(&stopped, Ok(Ok(true)));
     let core_kept_running = !core.stopping();
     let owned_socket_removed = !socket_path.exists();
-    if settled {
-        drop(core);
-        drop(retained.0.take());
-    }
     assert!(peer_closed_without_client_drop && listener_freed_before_client_drop);
     assert!(
         settled,
@@ -213,4 +209,8 @@ async fn ordinary_watch_rings_and_socket_stop_alone_closes_it_and_frees_listener
         owned_socket_removed,
         "socket path gone before deleting its fixture home"
     );
+    // A successful fallback stop cannot authorize deletion before the
+    // original server-driven closure and listener assertions succeed.
+    drop(core);
+    drop(retained.0.take());
 }

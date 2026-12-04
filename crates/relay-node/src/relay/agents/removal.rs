@@ -53,6 +53,12 @@ enum KeyRemoval {
     Absent(Registration),
 }
 
+enum RemovalPreparation {
+    Proceed,
+    Deferred,
+    Absent,
+}
+
 enum RemovalCommit {
     Removed,
     AlreadyAbsent,
@@ -146,6 +152,95 @@ pub(super) struct AbsentGateAliasCleanup {
     owner: Registration,
     pending: Vec<crate::relay::store::AgentAlias>,
     started: Vec<(String, String)>,
+}
+
+// Captured Relaycast work is separate from local spawn/Gate cleanup. The
+// legacy channel/agent DELETE routes accept mutable names, not expected IDs.
+// Retaining their exact IDs is evidence for a later same-owner removal, NEVER
+// authority to DELETE while the local owner is absent, related or replaced.
+// Memory only: restart/crash recovery and remote atomic fencing are not claimed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceRemovalResource {
+    Webhook(String),
+    Channel { name: String, id: String },
+    Agent { name: String, id: String },
+}
+
+impl WorkspaceRemovalResource {
+    fn path(&self) -> String {
+        let (kind, name) = match self {
+            Self::Webhook(id) => ("webhooks", id),
+            Self::Channel { name, .. } => ("channels", name),
+            Self::Agent { name, .. } => ("agents", name),
+        };
+        format!("/v1/{kind}/{}", crate::relay::sdk_gaps::segment(name))
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Webhook(id) => format!("webhook {id}"),
+            Self::Channel { name, id } => format!("channel #{name} ({id})"),
+            Self::Agent { name, id } => format!("agent @{name} ({id})"),
+        }
+    }
+}
+
+pub(super) struct WorkspaceRemovalCleanup {
+    identity: std::sync::Arc<()>,
+    owner: Registration,
+    // Includes the actual legacy fallback key when owner.workspace_key is None.
+    key: Option<Secret>,
+    pending: Vec<WorkspaceRemovalResource>,
+}
+
+struct WorkspaceRemovalAttempt {
+    identity: std::sync::Arc<()>,
+    key: Option<Secret>,
+    pending: Vec<WorkspaceRemovalResource>,
+}
+
+fn workspace_removal_resources(owner: &Registration) -> Vec<WorkspaceRemovalResource> {
+    let mut pending = Vec::new();
+    if let Some(webhook) = &owner.webhook {
+        pending.push(WorkspaceRemovalResource::Webhook(webhook.id.clone()));
+        pending.push(WorkspaceRemovalResource::Channel {
+            name: webhook.channel_name.clone(),
+            id: webhook.channel_id.clone(),
+        });
+    }
+    if let Some(name) = &owner.integration_channel_name {
+        let resource = WorkspaceRemovalResource::Channel {
+            name: name.clone(),
+            id: owner.integration_channel_id.clone().unwrap_or_default(),
+        };
+        if !pending.contains(&resource) {
+            pending.push(resource);
+        }
+    }
+    for alias in owner.alias.iter().chain(owner.retired()) {
+        let resource = WorkspaceRemovalResource::Agent {
+            name: alias.name.clone(),
+            id: alias.agent_id.clone(),
+        };
+        if !pending.contains(&resource) {
+            pending.push(resource);
+        }
+    }
+    pending.push(WorkspaceRemovalResource::Agent {
+        name: owner.name.clone(),
+        id: owner.agent_id.clone(),
+    });
+    pending
+}
+
+fn same_workspace_removal_scope(a: &Registration, b: &Registration) -> bool {
+    same_absent_gate_alias_scope(a, b)
+        && same_archived_removal_identity(a, b)
+        && a.workspace_key == b.workspace_key
+        && a.webhook == b.webhook
+        && a.integration_channel_id == b.integration_channel_id
+        && a.integration_channel_name == b.integration_channel_name
+        && a.integrations == b.integrations
 }
 
 fn same_absent_gate_alias_scope(a: &Registration, b: &Registration) -> bool {
@@ -387,11 +482,13 @@ impl Core {
                     "Removal ownership changed during the alias delivery wait; the current registration was kept.")),
             }
         }
-        if !self
+        match self
             .prepare_removal(&registration, name, mode, before_end)
             .await?
         {
-            return Ok(());
+            RemovalPreparation::Proceed => {}
+            RemovalPreparation::Deferred => return Ok(()),
+            RemovalPreparation::Absent => return self.finish_absent_removal(&registration).await,
         }
         if mode.removes_integrations() {
             // Carry only this helper's initial/pending/final exact-CAS
@@ -463,7 +560,7 @@ impl Core {
         match commit {
             RemovalCommit::Removed => {}
             RemovalCommit::AlreadyAbsent => {
-                return self.finish_absent_removal(&registration).await;
+                return self.finish_absent_removal(&cleanup_scope).await;
             }
             RemovalCommit::Kept { same_owner } => {
                 // Resync only the current saved identities/credentials. Never
@@ -483,6 +580,7 @@ impl Core {
                 return Err(error);
             }
         }
+        self.forget_workspace_removal_progress(&cleanup_scope);
         self.stop_spawned(&registration);
         self.forget_agent_and_alias(&registration);
         self.forget_gate_renewal(name);
@@ -505,6 +603,103 @@ impl Core {
         };
         self.hub.activity(Level::Info, left);
         Ok(())
+    }
+
+    // Called with the original removal guards held. A later exact-owner retry
+    // reuses only confirmed progress; no memo can supply a fresh registration,
+    // credential, route, resource or permission to send while absent.
+    fn workspace_removal_attempt(
+        &self,
+        owner: &Registration,
+        key: Option<Secret>,
+    ) -> WorkspaceRemovalAttempt {
+        let mut held = self.gate_renewals.lock().unwrap();
+        if let Some(cleanup) = held.workspace_removal_cleanups.iter().find(|cleanup| {
+            same_workspace_removal_scope(&cleanup.owner, owner) && cleanup.key == key
+        }) {
+            return WorkspaceRemovalAttempt {
+                identity: cleanup.identity.clone(),
+                key: cleanup.key.clone(),
+                pending: cleanup.pending.clone(),
+            };
+        }
+        let identity = std::sync::Arc::new(());
+        let pending = workspace_removal_resources(owner);
+        held.workspace_removal_cleanups
+            .push(WorkspaceRemovalCleanup {
+                identity: identity.clone(),
+                owner: owner.clone(),
+                key: key.clone(),
+                pending: pending.clone(),
+            });
+        WorkspaceRemovalAttempt {
+            identity,
+            key,
+            pending,
+        }
+    }
+
+    // Reporting/retention only: no current key can reset already captured
+    // progress while the owner is absent. An actual retry also matches key.
+    fn workspace_removal_for_absence(&self, owner: &Registration) -> WorkspaceRemovalAttempt {
+        if let Some(attempt) = self
+            .gate_renewals
+            .lock()
+            .unwrap()
+            .workspace_removal_cleanups
+            .iter()
+            .find(|cleanup| same_workspace_removal_scope(&cleanup.owner, owner))
+            .map(|cleanup| WorkspaceRemovalAttempt {
+                identity: cleanup.identity.clone(),
+                key: cleanup.key.clone(),
+                pending: cleanup.pending.clone(),
+            })
+        {
+            return attempt;
+        }
+        self.workspace_removal_attempt(owner, self.key_for(owner))
+    }
+
+    fn save_workspace_removal_progress(
+        &self,
+        owner: &Registration,
+        attempt: &WorkspaceRemovalAttempt,
+    ) {
+        let mut held = self.gate_renewals.lock().unwrap();
+        if let Some(cleanup) = held
+            .workspace_removal_cleanups
+            .iter_mut()
+            .find(|cleanup| std::sync::Arc::ptr_eq(&cleanup.identity, &attempt.identity))
+        {
+            // Only the original attempt's proved key/own alias-save progress.
+            // Never adopt an arbitrary post-await Store row.
+            cleanup.owner = owner.clone();
+            cleanup.key = attempt.key.clone();
+            cleanup.pending = attempt.pending.clone();
+        }
+    }
+
+    fn forget_workspace_removal_progress(&self, owner: &Registration) {
+        self.gate_renewals
+            .lock()
+            .unwrap()
+            .workspace_removal_cleanups
+            .retain(|cleanup| {
+                !same_workspace_removal_scope(&cleanup.owner, owner) || !cleanup.pending.is_empty()
+            });
+    }
+
+    #[cfg(test)]
+    pub(in crate::relay::agents) fn workspace_removal_progress_for_test(
+        &self,
+    ) -> Vec<(Registration, Vec<WorkspaceRemovalResource>)> {
+        self.gate_renewals
+            .lock()
+            .unwrap()
+            .workspace_removal_cleanups
+            .iter()
+            .map(|cleanup| (cleanup.owner.clone(), cleanup.pending.clone()))
+            .collect()
     }
 
     /// Captured only after a fresh absence decision while removal's guards
@@ -722,17 +917,45 @@ impl Core {
     /// The memo precedes all later awaits/fallible checks, and never becomes
     /// permission to stop a current/reattached registration.
     async fn finish_absent_removal(&self, registration: &Registration) -> Result<(), RpcError> {
+        // Retain responsibility BEFORE fallible local teardown. This is not a
+        // remote retry: name-only cleanup cannot be authorized by absence.
+        let workspace = (registration.gate.is_none()
+            && !registration
+                .spawn
+                .as_ref()
+                .is_some_and(|spawn| spawn.gate_launch))
+        .then(|| self.workspace_removal_for_absence(registration));
         self.remember_absent_spawn_cleanup(registration);
-        if registration.gate.is_some()
-            && registration
-                .alias
-                .iter()
-                .chain(registration.retired())
-                .next()
-                .is_some()
-        {
+        if registration.gate.is_some() {
             self.remember_absent_gate_alias_cleanup(registration);
-            self.resume_absent_gate_alias_cleanup(registration).await?;
+            let pending = self
+                .pending_absent_gate_aliases(registration)
+                .unwrap_or_default();
+            let mut held_names: std::collections::HashSet<_> =
+                registration.names().into_iter().collect();
+            let mut _retained_deliveries = Vec::new();
+            // The caller already owns this capture's canonical/alias names.
+            // Older unfinished captures may contain extra names. Acquire each
+            // once without waiting under these guards; a busy name keeps ALL
+            // unstarted work and local teardown for the next maintenance pass.
+            for alias in &pending {
+                if !held_names.insert(alias.name.clone()) {
+                    continue;
+                }
+                let held = self.agent_locks.get(&alias.name).try_lock_owned().map_err(|_|
+                    RpcError::new(ErrorKind::Busy,
+                        "A retained alias still has a delivery in flight; its exact cleanup and local teardown were kept."))?;
+                _retained_deliveries.push(held);
+            }
+            if !pending.is_empty() {
+                self.resume_absent_gate_alias_cleanup(registration).await?;
+            }
+            if self.has_absent_gate_alias_cleanup(registration) {
+                return Err(RpcError::new(
+                    ErrorKind::Busy,
+                    "Retained alias cleanup is still pending; the captured spawn was not stopped.",
+                ));
+            }
         }
         let stopped = self.stop_absent_spawned(registration).map_err(|_| RpcError::new(
             ErrorKind::StoreFailed,
@@ -751,6 +974,21 @@ impl Core {
             return Err(RpcError::new(ErrorKind::Busy,
                 "Remote resources may already be removed, but a current local launch or registration was kept; exact old teardown remains deferred, not applied by name."));
         }
+        if let Some(workspace) = workspace {
+            if !workspace.pending.is_empty() {
+                let resources = workspace
+                    .pending
+                    .iter()
+                    .map(WorkspaceRemovalResource::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let error = RpcError::new(ErrorKind::Busy, format!(
+                    "The captured local owner is absent. This Core retained unfinished Relaycast cleanup for {resources}. No remaining by-name DELETE was attempted; inspect these exact resources in their original workspace, or retry only after the same owner is restored. Restarting this Core loses this in-memory cleanup record."));
+                self.hub.activity(Level::Warning, error.message.clone());
+                return Err(error);
+            }
+            self.forget_workspace_removal_progress(registration);
+        }
         Ok(())
     }
 
@@ -766,8 +1004,9 @@ impl Core {
         // scope actually proved by this removal, never a fresh arbitrary row.
         let mut verified = registration.clone();
         let key = self.key_for(registration).ok_or_else(|| key_gone(name))?;
+        let mut attempt = self.workspace_removal_attempt(&verified, Some(key.clone()));
         let mut removed = self
-            .remove_remotely(&mut verified, name, &key, archived)
+            .remove_remotely(&mut verified, name, &key, archived, &mut attempt)
             .await;
         if let Err(RemovalFailure::Remote(error)) = &removed {
             match self.prove_rejected_key(&verified, &key, error).await {
@@ -777,17 +1016,23 @@ impl Core {
                 } => {
                     verified.workspace_key = Some(current.clone());
                     verified.control_url = control_url;
+                    attempt.key = Some(current.clone());
+                    self.save_workspace_removal_progress(&verified, &attempt);
                     removed = self
-                        .remove_remotely(&mut verified, name, &current, archived)
+                        .remove_remotely(&mut verified, name, &current, archived, &mut attempt)
                         .await;
                 }
                 KeyProof::Unreachable => {
                     self.leave_unreachable(&verified, name, archived).await?;
+                    // Existing explicit left-behind policy named these remote
+                    // resources; it is not a confirmed remote deletion.
+                    attempt.pending.clear();
                     removed = Ok(());
                 }
                 KeyProof::Unknown => {}
             }
         }
+        self.save_workspace_removal_progress(&verified, &attempt);
         match removed {
             Ok(()) => Ok(KeyRemoval::Current(verified)),
             Err(RemovalFailure::Absent) => Ok(KeyRemoval::Absent(verified)),
@@ -970,8 +1215,9 @@ impl Core {
         &self,
         registration: &Registration,
         key: &Secret,
-        path: String,
+        resource: WorkspaceRemovalResource,
         archived: bool,
+        attempt: &mut WorkspaceRemovalAttempt,
     ) -> Result<(), RemovalFailure> {
         if self
             .removal_current_or_absent(registration, archived, |_| ())?
@@ -979,12 +1225,20 @@ impl Core {
         {
             return Err(RemovalFailure::Absent);
         }
-        let result = delete_once(&registration.base_url, key, &path).await;
+        // Even a previously completed step must pass the fresh owner fence
+        // before its caller advances local alias bookkeeping.
+        if !attempt.pending.contains(&resource) {
+            return Ok(());
+        }
+        let result = delete_once(&registration.base_url, key, &resource.path()).await;
         self.observe_relaycast_write_result(
             &self.relaycast_scope(&registration.base_url, key),
             &result,
         );
-        result.map_err(RemovalFailure::Remote)
+        result.map_err(RemovalFailure::Remote)?;
+        attempt.pending.retain(|pending| pending != &resource);
+        self.save_workspace_removal_progress(registration, attempt);
+        Ok(())
     }
 
     async fn remove_resources(
@@ -992,37 +1246,14 @@ impl Core {
         registration: &Registration,
         key: &Secret,
         archived: bool,
+        attempt: &mut WorkspaceRemovalAttempt,
     ) -> Result<(), RemovalFailure> {
-        if let Some(webhook) = &registration.webhook {
-            self.remove_one_checked(
-                registration,
-                key,
-                format!(
-                    "/v1/webhooks/{}",
-                    crate::relay::sdk_gaps::segment(&webhook.id)
-                ),
-                archived,
-            )
-            .await?;
-            self.remove_one_checked(
-                registration,
-                key,
-                format!(
-                    "/v1/channels/{}",
-                    crate::relay::sdk_gaps::segment(&webhook.channel_name)
-                ),
-                archived,
-            )
-            .await?;
-        }
-        if let Some(channel) = &registration.integration_channel_name {
-            self.remove_one_checked(
-                registration,
-                key,
-                format!("/v1/channels/{}", crate::relay::sdk_gaps::segment(channel)),
-                archived,
-            )
-            .await?;
+        for resource in workspace_removal_resources(registration) {
+            if matches!(&resource, WorkspaceRemovalResource::Agent { .. }) {
+                continue;
+            }
+            self.remove_one_checked(registration, key, resource, archived, attempt)
+                .await?;
         }
         Ok(())
     }
@@ -1033,8 +1264,10 @@ impl Core {
         name: &str,
         key: &Secret,
         archived: bool,
+        attempt: &mut WorkspaceRemovalAttempt,
     ) -> Result<(), RemovalFailure> {
-        self.remove_resources(remaining, key, archived).await?;
+        self.remove_resources(remaining, key, archived, attempt)
+            .await?;
         let aliases: Vec<_> = remaining
             .alias
             .iter()
@@ -1045,11 +1278,12 @@ impl Core {
             self.remove_one_checked(
                 remaining,
                 key,
-                format!(
-                    "/v1/agents/{}",
-                    crate::relay::sdk_gaps::segment(&alias.name)
-                ),
+                WorkspaceRemovalResource::Agent {
+                    name: alias.name.clone(),
+                    id: alias.agent_id.clone(),
+                },
                 archived,
+                attempt,
             )
             .await?;
             self.forget_removed_alias(remaining, &alias.name, &alias.agent_id)?;
@@ -1070,12 +1304,18 @@ impl Core {
                     remaining.retired_aliases = None;
                 }
             }
+            self.save_workspace_removal_progress(remaining, attempt);
         }
+        self.save_workspace_removal_progress(remaining, attempt);
         self.remove_one_checked(
             remaining,
             key,
-            format!("/v1/agents/{}", crate::relay::sdk_gaps::segment(name)),
+            WorkspaceRemovalResource::Agent {
+                name: name.into(),
+                id: remaining.agent_id.clone(),
+            },
             archived,
+            attempt,
         )
         .await
     }
@@ -1255,23 +1495,29 @@ impl Core {
         name: &str,
         mode: RemovalMode,
         before_end: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<RemovalPreparation, RpcError> {
         if mode == RemovalMode::Archived {
             let ended = self.spawned_seen_ended();
             let now = chrono::Utc::now();
-            let allowed = self
-                .store
-                .update_current(|s| {
-                    let Some(current) = s.registrations.iter().find(|r| r.name == name) else {
-                        return false;
-                    };
-                    same_archived_removal_identity(current, registration)
+            #[cfg(test)]
+            preparation_probe::run(&self.store.path());
+            let decision = self.store.update_current(|s| {
+                match s.registration_named(name) {
+                    Some(current) if same_archived_removal_identity(current, registration)
                         && !s.has_pending_refusal_for(current)
                         && super::roster_publication::current_removal_due(s, current, &ended, now)
-                })
-                .unwrap_or(false);
-            if !allowed {
-                return Ok(false);
+                        => RemovalPreparation::Proceed,
+                    None if !s.registrations.iter().any(|current|
+                        current.answers_to(name) || current.agent_id == registration.agent_id
+                            || current.target == registration.target)
+                        => RemovalPreparation::Absent,
+                    _ => RemovalPreparation::Deferred,
+                }
+            }).map_err(|_| RpcError::new(ErrorKind::StoreFailed,
+                "Current removal preparation could not be read safely; no cleanup or teardown was started."))?;
+            match decision {
+                RemovalPreparation::Proceed => {}
+                decision => return Ok(decision),
             }
         }
         if registration.has_integrations() && !mode.removes_integrations() {
@@ -1296,7 +1542,7 @@ impl Core {
         }
         if let RemovalMode::IdleGrok { mark } = mode {
             if !self.idle_grok_unchanged(registration, mark) {
-                return Ok(false);
+                return Ok(RemovalPreparation::Deferred);
             }
             // The count in reconcile is already stale: this waited for the
             // delivery locks. A message Relaycast accepted in that gap is
@@ -1308,7 +1554,7 @@ impl Core {
                 .filter(|pending| *pending == 0)
                 .is_none()
             {
-                return Ok(false);
+                return Ok(RemovalPreparation::Deferred);
             }
             // Queue awaits can finish after an already dispatched automatic
             // request publishes a local refusal/recovery memo. Drain that
@@ -1316,7 +1562,7 @@ impl Core {
             // Our target guard excludes new producers in this Core. This is
             // not evidence of another process's exit or invisible memo.
             let Some(_automatic) = self.automatic_owner_lock(&registration.agent_id) else {
-                return Ok(false);
+                return Ok(RemovalPreparation::Deferred);
             };
             let keep = self
                 .store
@@ -1339,12 +1585,12 @@ impl Core {
                 })
                 .unwrap_or(true);
             if keep || !self.idle_grok_unchanged(registration, mark) {
-                return Ok(false);
+                return Ok(RemovalPreparation::Deferred);
             }
             // Drop before keep_spawn_receipt/end_spawned or any remote await.
         }
         if before_end.as_ref().is_some_and(|check| !check()) {
-            return Ok(false);
+            return Ok(RemovalPreparation::Deferred);
         }
         self.keep_spawn_receipt(registration)?;
         if mode.ends_owned_spawn() {
@@ -1358,10 +1604,10 @@ impl Core {
                     )
                 })?;
             if !ended {
-                return Ok(false);
+                return Ok(RemovalPreparation::Deferred);
             }
         }
-        Ok(true)
+        Ok(RemovalPreparation::Proceed)
     }
 
     /// Whether `registration` is still the quiet Grok stretch `mark` named.
@@ -1627,5 +1873,48 @@ pub(super) mod integration_wait_probe {
             closed.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
+    }
+}
+
+#[cfg(test)]
+pub(super) mod preparation_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    type Callback = Box<dyn FnOnce() + Send>;
+    static NEXT: Mutex<Vec<(PathBuf, Arc<()>, Callback)>> = Mutex::new(Vec::new());
+    pub(in crate::relay::agents) struct Guard(PathBuf, Arc<()>);
+    pub(in crate::relay::agents) fn arm(path: &Path, callback: Callback) -> Guard {
+        let mut next = NEXT.lock().unwrap();
+        if next.iter().any(|entry| entry.0 == path) {
+            drop(next);
+            panic!("duplicate exact removal preparation probe");
+        }
+        let identity = Arc::new(());
+        next.push((path.into(), identity.clone(), callback));
+        Guard(path.into(), identity)
+    }
+    pub(super) fn run(path: &Path) {
+        let entry = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|entry| entry.0 == path)
+                .map(|i| next.remove(i))
+        };
+        if let Some((_, _, callback)) = entry {
+            callback();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let removed = {
+                let mut next = NEXT.lock().unwrap();
+                next.iter()
+                    .position(|entry| entry.0 == self.0 && Arc::ptr_eq(&entry.1, &self.1))
+                    .map(|i| next.remove(i))
+            };
+            drop(removed);
+        }
     }
 }

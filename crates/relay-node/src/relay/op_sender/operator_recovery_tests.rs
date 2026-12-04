@@ -66,14 +66,13 @@ async fn explicit_operator_recovery_is_pinned_and_never_discards_uncertain_signe
     let status = recovery_cli_call(&h, "sender_proof.status", json!({"name":"codex-api"}))
         .await
         .unwrap();
-    assert_eq!(status["local_agent_id"], agent);
-    assert_eq!(status["pending"]["enrollment_request_id"], pending_id);
-    assert_eq!(status["pending"]["abandonable"], true);
-    let fields = status["pending"].as_object().unwrap();
     assert_eq!(
-        fields.len(),
-        3,
-        "status exposes only operation, request ID and safe classification"
+        status,
+        json!({
+            "local_agent_id": agent.clone(),
+            "pending": {"operation":"renew", "enrollment_request_id":pending_id.clone(), "abandonable":true}
+        }),
+        "status exposes only the exact safe recovery envelope"
     );
     let params = |actor: &str, id: &str| json!({"name":"codex-api","expected_local_agent_id":actor,"expected_enrollment_request_id":id});
     let wrong_actor = recovery_cli_call(

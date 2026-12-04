@@ -1100,8 +1100,27 @@ fn socket_response_with(
     // framing only when the peer supplied no length at all.
     let mut declared = None;
     for line in std::str::from_utf8(&response[..split])?.lines().skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(
+                SafeError("The session socket returned invalid response framing.".into()).into(),
+            );
+        };
+        // A malformed field line must never silently select legacy EOF
+        // framing. Field names are tokens; no whitespace precedes the colon.
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || value
+                .bytes()
+                .any(|byte| byte == 0x7f || (byte < 0x20 && byte != b'\t'))
+        {
+            return Err(
+                SafeError("The session socket returned invalid response framing.".into()).into(),
+            );
+        }
+        {
+            if name.eq_ignore_ascii_case("content-length") {
                 let value = value.trim();
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
                     return Err(SafeError(
@@ -1370,6 +1389,12 @@ mod tests {
         for framing in [
             "Content-Length: +11\r\n",
             "Content-Length: -11\r\n",
+            "Content-Length 40\r\n",
+            "Broken-Header\r\n",
+            ": missing-name\r\n",
+            "Content-Length : 11\r\n",
+            " Content-Length: 11\r\n",
+            "X-Test: bad\0value\r\n",
             "Content-Length: \r\n",
             "Content-Length: 11\r\n",
             "",

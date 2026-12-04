@@ -2135,50 +2135,34 @@ impl Store {
                 if !matched {
                     return false;
                 }
-                // Positive row evidence survives a missing or partial legacy
-                // route. Unknown route fields cannot erase a known channel.
-                if r.channel_id
-                    .as_deref()
-                    .is_some_and(|c| !c.starts_with("dmch_"))
-                    || self.reply_channel_evidence.iter().flatten().any(|e| {
-                        e.agent_id == agent_id
-                            && e.message_id == r.message_id
-                            && !e.channel_id.starts_with("dmch_")
-                    })
-                {
-                    return false;
-                }
-                let Some(route) = self.reply_route(agent_id, &r.message_id) else {
-                    return true;
-                };
-                if route
-                    .channel_id
-                    .as_deref()
-                    .is_some_and(|c| !c.starts_with("dmch_"))
-                {
-                    return false;
-                }
-                match route.kind.as_deref() {
-                    Some("channel" | "mention" | "message") => false,
-                    Some("thread-reply")
-                        if route
-                            .channel_id
-                            .as_deref()
-                            .is_some_and(|c| !c.starts_with("dmch_")) =>
-                    {
-                        false
-                    }
-                    _ if route
-                        .channel_id
-                        .as_deref()
-                        .is_some_and(|c| c.starts_with("gdm_")) =>
-                    {
-                        false
-                    }
-                    _ => true,
-                }
+                !self.reply_has_nonprivate_channel_evidence(agent_id, &r.message_id)
             })
             .map(|r| r.message_id.clone())
+    }
+
+    /// Positive channel evidence must be checked in the deciding Store,
+    /// including when a plain-DM operation froze its parent earlier.
+    fn reply_has_nonprivate_channel_evidence(&self, agent_id: &str, message_id: &str) -> bool {
+        self.replies.iter().flatten().any(|r| {
+            r.agent_id == agent_id
+                && r.message_id == message_id
+                && r.channel_id
+                    .as_deref()
+                    .is_some_and(|c| !c.starts_with("dmch_"))
+        }) || self.reply_channel_evidence.iter().flatten().any(|e| {
+            e.agent_id == agent_id
+                && e.message_id == message_id
+                && !e.channel_id.starts_with("dmch_")
+        }) || self.reply_route(agent_id, message_id).is_some_and(|route| {
+            route
+                .channel_id
+                .as_deref()
+                .is_some_and(|c| !c.starts_with("dmch_"))
+                || matches!(
+                    route.kind.as_deref(),
+                    Some("channel" | "mention" | "message")
+                )
+        })
     }
 
     /// A retained attempt still owns its answer, including an uncertain
@@ -2302,6 +2286,12 @@ impl Store {
             // its original outcome can settle the uncertainty.
             (Some(true), _) => return TargetClaim::Gone,
             (Some(false), None) => {
+                // Do not turn newly learned channel work into a private
+                // answer. Existing same-key ownership above still recovers
+                // its original outcome; this gate applies to a new claim.
+                if self.reply_has_nonprivate_channel_evidence(agent_id, target) {
+                    return TargetClaim::Gone;
+                }
                 for reply in self.replies.iter_mut().flatten() {
                     if reply.agent_id == agent_id && reply.message_id == target {
                         reply.claimed = Some(true);

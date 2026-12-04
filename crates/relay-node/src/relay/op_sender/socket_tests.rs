@@ -4809,7 +4809,17 @@ async fn a_reply_resent_after_a_gate_renewal_rechecks_its_destination() {
     )) {
         return;
     }
-    let (h, model, _, seen, agent, _fake) = gate_over_https().await;
+    let (h, model, private, seen, agent, _fake) = gate_over_https().await;
+    let engine_actor = crate::relay::op_sender::SenderStates::new(&private)
+        .load(&agent)
+        .unwrap()
+        .incarnation
+        .unwrap()
+        .agent_id;
+    assert_ne!(
+        engine_actor, agent,
+        "Gate-local and authenticated Engine domains stay distinct"
+    );
     let route_agent = agent.clone();
     h.core
         .store
@@ -4820,7 +4830,7 @@ async fn a_reply_resent_after_a_gate_renewal_rechecks_its_destination() {
     {
         let mut g = model.state.lock().unwrap();
         g.expire_after_binding = true;
-        g.conversations_after_register = Some(shared_listing(&agent));
+        g.conversations_after_register = Some(shared_listing(&engine_actor));
     }
     let body = json!({"to": "alice", "text": "cdd2", "reply_to": "892"});
     let doubt = socket_send(&h, body, "cdd2").await.expect_err("not resent");
@@ -8604,6 +8614,7 @@ mod b609_four_regressions;
 
 #[tokio::test]
 async fn fixture_restart_refuses_failed_old_daemon_before_editing() {
+    use futures_util::FutureExt as _;
     if run_with_clean_tls_roots(concat!(
         module_path!(),
         "::",
@@ -8627,17 +8638,24 @@ async fn fixture_restart_refuses_failed_old_daemon_before_editing() {
         }));
         let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let witness = edited.clone();
-        let result = tokio::spawn(async move {
-            h.restart_after(move |_| {
-                witness.store(true, std::sync::atomic::Ordering::SeqCst);
-            })
-            .await;
-            h.stop().await;
-        })
+        // Original real daemon joined; retain until synthetic join is known.
+        h._temp.disable_cleanup(true);
+        let result = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
+            witness.store(true, std::sync::atomic::Ordering::SeqCst);
+        }))
+        .catch_unwind()
         .await;
+        let synthetic_consumed = h.runner_failed && h.task.is_none();
+        if result.is_err() && synthetic_consumed {
+            h._temp.disable_cleanup(false);
+        }
         assert!(
-            result.unwrap_err().is_panic(),
+            result.is_err(),
             "failed runner cannot authorize state reuse"
+        );
+        assert!(
+            synthetic_consumed,
+            "only consumed synthetic task permits cleanup"
         );
         assert!(!edited.load(std::sync::atomic::Ordering::SeqCst));
     }

@@ -101,7 +101,11 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
                 let result = daemon::run_with_manual_replies(core.clone(), bound, signals).await;
                 saved.store(
                     expected.lock().unwrap().as_ref().is_some_and(|id| {
-                        core.store.read(|s| s.injected_delivery_ids.contains(id))
+                        crate::relay::store::StoreHandle::open(
+                            core.store.path(),
+                            &core.machine_prefix,
+                        )
+                        .read(|s| s.injected_delivery_ids.contains(id))
                     }),
                     Ordering::SeqCst,
                 );
@@ -268,9 +272,11 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
     let (restarted, saw_pending_drain, held_at_drain, unedited_at_drain, runner_waiting_at_drain) = {
         let attempted = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
             edit_witness.store(
-                edit_core
-                    .store
-                    .read(|s| s.injected_delivery_ids.contains(&expected_delivery)),
+                crate::relay::store::StoreHandle::open(
+                    edit_core.store.path(),
+                    &edit_core.machine_prefix,
+                )
+                .read(|s| s.injected_delivery_ids.contains(&expected_delivery)),
                 Ordering::SeqCst,
             );
             ack_witness.store(

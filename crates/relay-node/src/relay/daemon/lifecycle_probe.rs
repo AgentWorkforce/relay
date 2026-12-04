@@ -18,6 +18,7 @@ struct State {
     refresh_stop_after_workspace: AtomicBool,
     refresh_completed: AtomicUsize,
     refresh_maintenance: AtomicUsize,
+    refresh_submissions: Mutex<Vec<tokio::time::Instant>>,
     outbound: Mutex<Option<bool>>,
     notice_at_stop: Mutex<Option<bool>>,
     retained: AtomicUsize,
@@ -71,6 +72,9 @@ impl SyncProbe {
     }
     pub(crate) fn refresh_maintenance(&self) -> usize {
         self.1.refresh_maintenance.load(Ordering::Acquire)
+    }
+    pub(crate) fn refresh_submissions(&self) -> Vec<tokio::time::Instant> {
+        self.1.refresh_submissions.lock().unwrap().clone()
     }
     pub(crate) fn outbound(&self) -> Option<bool> {
         *self.1.outbound.lock().unwrap()
@@ -147,8 +151,9 @@ pub(crate) async fn within<F: Future>(
 }
 
 /// Preserve a consumed join result even when its observation was late.
-/// The error result here means the task is still pending and may be joined
-/// again; a completed-but-late task returns its result with `false` health.
+/// An error means this helper did not consume the join result, so the caller
+/// may join again; the task may have finished since its last pending poll.
+/// A consumed-but-late result is retained with `false` health and must not be repolled.
 pub(crate) async fn joined_within<T>(
     duration: Duration,
     task: &mut tokio::task::JoinHandle<T>,
@@ -190,6 +195,18 @@ async fn late_join_observation_retains_the_result_and_pending_observation_can_re
     release.send(23).unwrap();
     let (on_time, result) = joined_within(Duration::from_secs(2), &mut pending).await;
     assert!(on_time && matches!(result, Ok(Ok(23))));
+}
+
+// The refresh task records admission BEFORE submitting blocking work.
+// Callback execution time cannot distinguish early submission from pool delay.
+pub(crate) fn refresh_submitted(path: &Path) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        state
+            .refresh_submissions
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+    }
 }
 
 pub(crate) fn refresh_workspace_finished(path: &Path) -> bool {

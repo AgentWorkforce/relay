@@ -256,7 +256,7 @@ async fn sessions_list_deadline_and_other_rpcs_survive_blocked_filesystem() {
     assert_eq!(calls.load(Ordering::SeqCst), WORKERS);
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
@@ -296,6 +296,7 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
     // This current-thread test has no await between the live observation and
     // actual caller drop; only then do we await the independent deadline.
     drop(lookup);
+    tokio::time::advance(names.deadline).await;
     // The independent task must actually time out WHILE no worker slot can
     // be acquired, not merely decline stale work after slots are released.
     let completed_while_held = tokio::time::timeout(Duration::from_secs(1), completed.1.notified())

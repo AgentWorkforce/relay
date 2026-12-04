@@ -141,8 +141,6 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                         "raced-nonce" => {
                             let a = &mut s.automatic_reply_attempts.as_mut().unwrap()[0];
                             a.nonce = "newer-nonce".into();
-                            a.text = "newer body".into();
-                            a.request_key = "newer-key".into();
                         }
                         "raced-invocation" => {
                             s.registrations[0].spawn.as_mut().unwrap().invocation_id =
@@ -268,9 +266,12 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                 assert!(s.replies.is_some());
                 let kept = &s.automatic_reply_attempts.as_ref().unwrap()[0];
                 if phase == "raced-nonce" {
-                    assert_eq!(kept.nonce, "newer-nonce");
-                    assert_eq!(kept.text, "newer body");
-                    assert_eq!(kept.request_key, "newer-key");
+                    let mut newer = attempt.clone();
+                    newer.nonce = "newer-nonce".into();
+                    assert_eq!(
+                        kept, &newer,
+                        "only nonce changed; body/key cannot mask the nonce guard"
+                    );
                 } else if phase == "raced-dispatch-witness" {
                     let mut possibly_sent = attempt.clone();
                     possibly_sent.may_have_sent = true;

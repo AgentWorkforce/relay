@@ -190,6 +190,7 @@ async fn local_defaults_and_nested_bootstrap_keep_outer_lock_until_actual_writes
         let acquired = instance.is_ok();
         let instance = instance.ok();
         let owned = core.clone();
+        let owned_marker = marker.clone();
         let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
         let mut owner = tokio::spawn(async move {
             let waiting = owned.blocking_writes_stopped();
@@ -200,8 +201,19 @@ async fn local_defaults_and_nested_bootstrap_keep_outer_lock_until_actual_writes
                 std::task::Poll::Ready(health) => health,
                 std::task::Poll::Pending => waiting.await,
             };
+            // Read actual bytes without a StoreHandle/flock that could itself
+            // wait for the producer and mask an early fence completion.
+            let marker_before_unlock = std::fs::read(&owned_marker).ok().as_deref()
+                == Some(b"actual defaults write".as_slice());
+            let bootstrap_before_unlock = !nested
+                || std::fs::read(owned.store.path())
+                    .ok()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<crate::relay::store::Store>(&bytes).ok()
+                    })
+                    .is_some_and(|store| store.agent_led_defaults_applied == Some(true));
             drop(instance);
-            health
+            (health, marker_before_unlock, bootstrap_before_unlock)
         });
         let fence_observed_pending = matches!(
             crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), observed_rx)
@@ -245,7 +257,7 @@ async fn local_defaults_and_nested_bootstrap_keep_outer_lock_until_actual_writes
         );
         assert!(
             outer_healthy
-                && matches!(owner_result, Some(Ok(true)))
+                && matches!(owner_result, Some(Ok((true, true, true))))
                 && matches!(final_writers, Ok(true))
                 && marker.exists()
         );

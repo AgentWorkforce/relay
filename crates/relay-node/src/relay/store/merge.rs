@@ -485,8 +485,34 @@ impl Store {
         }
         let list = self.automatic_reply_attempts.get_or_insert_with(Vec::new);
         let old = std::mem::take(list);
+        // A complete parent subsequence already preserves every ordered
+        // witness. Keep its positions among other parents, avoiding a no-op
+        // decision rewriting an otherwise settled Store.
+        let mut present_by_parent: HashMap<_, Vec<_>> = HashMap::new();
+        for attempt in &old {
+            if wanted.contains_key(&automatic_attempt_identity(attempt)) {
+                present_by_parent
+                    .entry((attempt.agent_id.clone(), attempt.message_id.clone()))
+                    .or_default()
+                    .push(automatic_attempt_identity(attempt));
+            }
+        }
+        let complete: HashSet<_> = by_parent
+            .iter()
+            .filter_map(|(parent, witnesses)| {
+                let required: Vec<_> = witnesses.iter().map(automatic_attempt_identity).collect();
+                present_by_parent
+                    .get(parent)
+                    .is_some_and(|present| *present == required)
+                    .then(|| parent.clone())
+            })
+            .collect();
         for attempt in old {
-            if wanted.contains_key(&automatic_attempt_identity(&attempt)) {
+            let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
+            if complete.contains(&parent) {
+                by_parent.remove(&parent);
+                list.push(attempt);
+            } else if wanted.contains_key(&automatic_attempt_identity(&attempt)) {
                 let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
                 if let Some(witnesses) = by_parent.remove(&parent) {
                     list.extend(witnesses);

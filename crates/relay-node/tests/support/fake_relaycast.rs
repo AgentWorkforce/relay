@@ -1338,11 +1338,7 @@ async fn http(
     }
     let (status, payload, retry_after) = {
         let mut shared = shared.lock().unwrap();
-        let retry_after = shared
-            .api_errors
-            .contains_key(&request)
-            .then(|| shared.api_retry_after.clone())
-            .flatten();
+        let retry_after = configured_retry_after(&shared, &request, &body);
         shared.requests.push(Recorded {
             received_at: std::time::Instant::now(),
             method: method.clone(),
@@ -1393,6 +1389,25 @@ fn decode(segment: &str) -> String {
         .next()
         .map(|(_, v)| v.into_owned())
         .unwrap_or_default()
+}
+
+// Called under the same mutex immediately before route consumes its error.
+// A queued response has its own source and must not inherit a persistent hint.
+fn configured_retry_after(shared: &Shared, request: &str, body: &Value) -> Option<String> {
+    if shared
+        .api_error_sequences
+        .get(request)
+        .is_some_and(|responses| !responses.is_empty())
+    {
+        return None;
+    }
+    let persistent = shared.api_errors.contains_key(request)
+        || body["to"].as_str().is_some_and(|to| {
+            shared
+                .api_errors
+                .contains_key(&format!("{request} to={to}"))
+        });
+    persistent.then(|| shared.api_retry_after.clone()).flatten()
 }
 
 fn route(
@@ -2498,6 +2513,48 @@ mod fixture_identity_tests {
                 let reply = shared.world.messages.last().unwrap();
                 assert_eq!(json!(reply.channel_id), expected);
                 assert_eq!(reply.null_channel, kind == "null-dm");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_source_tests {
+    use super::*;
+    #[test]
+    fn queued_error_never_inherits_the_persistent_retry_after_hint() {
+        for recipient_specific in [false, true] {
+            for queued_status in [429, 503] {
+                let mut shared = Shared::default();
+                let request = "POST /v1/dm";
+                let persistent = if recipient_specific {
+                    "POST /v1/dm to=alice"
+                } else {
+                    request
+                };
+                shared
+                    .api_errors
+                    .insert(persistent.into(), (429, "persistent".into()));
+                shared.api_retry_after = Some("7".into());
+                shared
+                    .api_error_sequences
+                    .insert(request.into(), [(queued_status, "queued".into())].into());
+                let body = json!({"to":"alice","text":"fixture"});
+                let first_hint = configured_retry_after(&shared, request, &body);
+                let first = route(&mut shared, "POST", "/v1/dm", "", "", &body);
+                assert_eq!(first.0, queued_status);
+                assert_eq!(first.1["error"]["code"], "queued");
+                assert!(
+                    first_hint.is_none(),
+                    "a queued response did not configure persistent pacing"
+                );
+                let second_hint = configured_retry_after(&shared, request, &body);
+                let second = route(&mut shared, "POST", "/v1/dm", "", "", &body);
+                assert_eq!(second.0, 429);
+                assert_eq!(second.1["error"]["code"], "persistent");
+                assert_eq!(second_hint.as_deref(), Some("7"));
+                shared.api_errors.clear();
+                assert!(configured_retry_after(&shared, request, &body).is_none());
             }
         }
     }

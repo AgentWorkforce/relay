@@ -401,6 +401,7 @@ async fn new18_post_callback_reload_preserves_nested_terminal_and_possible_dispa
                 )
                 .unwrap(),
         );
+        let request_start = seen.lock().unwrap().len();
         let mut callbacks = 0;
         let result = outbox.dispatch_with(outer, &client, &mut || {
             callbacks += 1;
@@ -441,6 +442,17 @@ async fn new18_post_callback_reload_preserves_nested_terminal_and_possible_dispa
                 original
             );
             assert_eq!(requests(&seen, "/v1/dm", Some(&key)).len(), 1);
+            let all_posts: Vec<_> = seen.lock().unwrap()[request_start..]
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+                .cloned()
+                .collect();
+            assert_eq!(
+                all_posts.len(),
+                1,
+                "one nested DM, no outer/cached POST under any key"
+            );
+            assert_eq!(all_posts[0].header("Idempotency-Key"), Some(key.as_str()));
         } else if phase == "fresh-taken" {
             assert!(matches!(result, Err(SendError::AnswerTaken)));
             assert!(requests(&seen, "/v1/dm", Some(&key)).is_empty());

@@ -1857,6 +1857,24 @@ unavailable evidence stays in doubt. These
 checks retain each native platform's filesystem-settlement implementation;
 the Unix fault tests are not Windows power-loss qualification.
 
+### App-data storage and send admission
+
+Ordinary unsigned sends still take shared actor admission so opt-in and
+protected work cannot interleave with them. This admission requires a
+verifiable physical app-data directory, state directory and actor lock file;
+it cannot bypass an unknown journal or namespace. On Windows, the query must
+provide a usable full volume/128-bit file identity. Unsupported or zero IDs
+fail admission closed, including ordinary sends. This is an acknowledged
+availability limit, not ordinary-send support for FAT/FAT32/exFAT app-data.
+There is no legacy 64-bit fallback: ReFS does not guarantee its uniqueness.
+
+Microsoft documents the filesystem-specific
+[128-bit ID support table](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/d4bc551b-7aaf-4b4f-ba0e-3a75e7c528f0)
+and specifies that an unsupported
+[128-bit ID is zero and must be ignored](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-file_id_information).
+No actual unsupported-volume/native Windows qualification is claimed here.
+Directory-settlement requirements for protected signing remain separate.
+
 ### Sender delivery snapshots
 
 The session socket's direct `POST /send` result includes Relaycast's

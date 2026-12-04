@@ -338,6 +338,78 @@ fn retry_unkeyed_after(error: &relaycast::RelayError) -> bool {
     matches!(error, relaycast::RelayError::Http(source) if source.is_connect())
 }
 
+// Ordinary HTTP has no durable acceptance journal. The SDK-backed branches
+// can hide earlier keyed5xx behind any later result (including rejoin errors),
+// whereas send_ordinary_once's live outer loop retains that history itself.
+fn ordinary_send_uncertain(error: &relaycast::RelayError, keyed: bool, sdk_backed: bool) -> bool {
+    use relaycast::RelayError;
+    match error {
+        RelayError::Url(_) => false,
+        RelayError::Http(error) if error.is_builder() => false,
+        RelayError::Http(error) => (sdk_backed && keyed) || !error.is_connect(),
+        RelayError::Api {
+            code,
+            status,
+            details,
+            ..
+        } => {
+            // Exact local node-destination constructor, before HTTP. The SDK
+            // preserves a received API envelope in details, even for403.
+            if *status == 403
+                && code == crate::relay::node_credential::SCOPE_DENIED
+                && details.is_none()
+            {
+                return false;
+            }
+            (sdk_backed && keyed)
+                || matches!(
+                    code.as_str(),
+                    "invalid_response_body" | "response_too_large"
+                )
+                || ((500..=599).contains(status)
+                    && !matches!(
+                        code.as_str(),
+                        "workspace_busy" | "workspace_admission_unavailable"
+                    ))
+        }
+        RelayError::Json(_) => true, // typed response decode; request bodies here are infallible values/strings
+        RelayError::InvalidResponse(reason) => {
+            // These are the current raw-send/pinned SDK post-response data
+            // constructors. The distinct local platform-root refusal stays
+            // prewrite; do not turn a constructor failure into an acceptance.
+            matches!(
+                reason.as_str(),
+                "Send response requires a data field" | "Response missing data field"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn protected_admission_stopped(keyed: bool) -> OutboundError {
+    if keyed {
+        OutboundError::new(504, "send_in_doubt",
+            "Protected admission ended unexpectedly. Earlier use of this Idempotency-Key may have delivered; preserve the same key, recipient, parent and text for any exact retry.")
+    } else {
+        OutboundError::new(500, "send_failed", "The protected send stopped.")
+    }
+}
+
+fn ordinary_uncertain_error(keyed: bool) -> OutboundError {
+    let advice = if keyed {
+        "Preserve the same Idempotency-Key, recipient, parent and text for any exact retry."
+    } else {
+        "No idempotency key was supplied; inspect the conversation before deciding whether to send again."
+    };
+    OutboundError::new(
+        504,
+        "send_in_doubt",
+        format!(
+        "This ordinary send may have been accepted, but its outcome was not confirmed. {advice}"
+    ),
+    )
+}
+
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 #[derive(Clone)]
@@ -626,6 +698,11 @@ fn op_send_error(
             SendError::LifecycleUnsigned => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator can inspect sender_proof.status and explicitly abandon safe pending work with sender_proof.abandon_pending through agent-relay-node call; reuse the same Idempotency-Key to recover the original outcome."),
             SendError::LifecycleTerminal => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator must explicitly clear the definitively failed enroll or renew before resending; retry with the same Idempotency-Key to recover the original outcome."),
             SendError::AnswerTaken => ANSWERED,
+            SendError::Refused(Refusal::RateLimited) => (
+                504,
+                "send_in_doubt",
+                "This protected attempt was rate-limited and was not accepted. Earlier use of this Idempotency-Key may have delivered; preserve the same key, recipient, parent and text for any exact retry.",
+            ),
             SendError::Refused(refusal)
                 if !matches!(
                     refusal,
@@ -793,6 +870,16 @@ impl Outbound {
                     Admit::New => Ok((None, Some(admission), false)),
                 };
             }
+            // Generated ordinary retries have no OP journal and must not
+            // turn into a new signed operation after a later opt-in. Existing
+            // exact protected journals still recover through their own path.
+            if mode == Admit::New
+                && !admission.journaled()
+                && key.as_deref().is_some_and(|key| key.starts_with("probe-send-v1-"))
+            {
+                return Err(plain(OutboundError::new(504, "send_in_doubt",
+                    "This key belongs to an ordinary fallback whose outcome may already have been accepted. The sender is now protected; no new protected operation was prepared. Inspect the original conversation and restore the same ordinary route/mode before any same-key recovery; do not start a new send.")));
+            }
             // A protected reply that may be sent is decided against its
             // parent's route as it is now, under this lock: only the exact
             // route whose destination was verified (kind, peer, conversation)
@@ -896,8 +983,11 @@ impl Outbound {
             }
         })
         .await
-        .map_err(|_| {
-            plain(OutboundError::new(500, "send_failed", "The protected send stopped."))
+        .map_err(|error| {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            plain(protected_admission_stopped(idempotency_key.is_some()))
         })?
     }
 
@@ -2445,6 +2535,7 @@ impl Outbound {
             send_trace::mark(send_trace::Stage::Writing);
         }
         let was_protected = protected_op.is_some();
+        let mut ordinary_sdk_backed = ordinary_send.is_none();
         let attempted_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dispatch_recovery_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut first =
@@ -2741,6 +2832,7 @@ impl Outbound {
                 == crate::relay::agents::Renewal::Renewed
         {
             token = gate_token()?;
+            ordinary_sdk_backed = true;
             first = send(idempotency_key.clone(), token.clone()).await;
         }
         let sent = match first {
@@ -2750,10 +2842,24 @@ impl Outbound {
             // key. Timeouts and mid-response failures may have committed and
             // are returned to the caller instead of risking a second message.
             Err(error) if idempotency_key.is_none() && retry_unkeyed_after(&error) => {
+                #[cfg(test)]
+                ordinary_claim_probe::observe_after_connect_refusal(&self.core.store.path());
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
                 send_trace::retry_key(&key);
-                send(Some(key), token.clone()).await
+                match send(Some(key.clone()), token.clone()).await {
+                    Ok(sent) => Ok(sent),
+                    Err(_) => {
+                        // This SDK-backed keyed call may have retried a 5xx
+                        // before its final error. That final error cannot prove
+                        // the generated operation was never accepted. Return
+                        // its actual key, not only its diagnostic hash.
+                        send_trace::mark(send_trace::Stage::Receipt);
+                        return Err(OutboundError::new(504, "send_in_doubt", format!(
+                            "The generated keyed retry may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
+                        )));
+                    }
+                }
             }
             result => result,
         };
@@ -2761,6 +2867,13 @@ impl Outbound {
         if earlier_ordinary_uncertain && sent.is_err() {
             return Err(OutboundError::new(504, "send_in_doubt",
                 "An earlier send attempt may have been accepted. Retry with the same Idempotency-Key, recipient, parent and text to recover its outcome."));
+        }
+        if !was_protected
+            && sent.as_ref().is_err_and(|error| {
+                ordinary_send_uncertain(error, idempotency_key.is_some(), ordinary_sdk_backed)
+            })
+        {
+            return Err(ordinary_uncertain_error(idempotency_key.is_some()));
         }
         let sent = self.settle(sent, registration, endpoint).await?;
         let reply_binding = if was_protected {
@@ -4760,5 +4873,155 @@ mod uncertainty_scope_tests {
             assert!(!answer.message.contains("this message was not sent"));
             assert!(!answer.message.contains("new key"));
         }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_uncertainty_tests {
+    use super::*;
+    #[test]
+    fn ordinary_result_evidence_distinguishes_postdispatch_ambiguity_from_local_prewrite_refusal() {
+        for (status, code, raw, sdk_keyed) in [
+            (200, "invalid_response_body", true, true),
+            (200, "response_too_large", true, true),
+            (503, "internal_error", true, true),
+            (401, "unauthorized", false, true),
+            (403, "scope_denied", false, true),
+            (503, "workspace_admission_unavailable", false, true),
+            (429, "workspace_busy", false, true),
+        ] {
+            let mut error = relaycast::RelayError::api(code, "private response detail", status);
+            if let relaycast::RelayError::Api {
+                details, attempts, ..
+            } = &mut error
+            {
+                *details = Some(json!({"ok":false,"error":{"code":code}}));
+                *attempts = 2; // raw outer history is tracked separately; SDK history can be hidden
+            }
+            assert_eq!(
+                ordinary_send_uncertain(&error, true, false),
+                raw,
+                "{status}/{code}/raw"
+            );
+            assert_eq!(
+                ordinary_send_uncertain(&error, true, true),
+                sdk_keyed,
+                "{status}/{code}/sdk-keyed"
+            );
+            assert_eq!(
+                ordinary_send_uncertain(&error, false, true),
+                raw,
+                "{status}/{code}/sdk-unkeyed"
+            );
+        }
+        assert!(
+            !ordinary_send_uncertain(&crate::relay::node_credential::unavailable(), true, true),
+            "local node credential guard is before HTTP"
+        );
+        assert!(!ordinary_send_uncertain(
+            &relaycast::RelayError::InvalidResponse(
+                "Platform certificate file overrides are not supported".into()
+            ),
+            true,
+            true
+        ));
+        for reason in [
+            "Send response requires a data field",
+            "Response missing data field",
+        ] {
+            assert!(ordinary_send_uncertain(
+                &relaycast::RelayError::InvalidResponse(reason.into()),
+                false,
+                false
+            ));
+        }
+        let json_error = serde_json::from_str::<Value>("not-json").unwrap_err();
+        assert!(ordinary_send_uncertain(
+            &relaycast::RelayError::Json(json_error),
+            false,
+            false
+        ));
+        let url_error = url::Url::parse("http://[").unwrap_err();
+        assert!(!ordinary_send_uncertain(
+            &relaycast::RelayError::Url(url_error),
+            true,
+            true
+        ));
+        let builder_error = reqwest::Client::new().get("http://[").build().unwrap_err();
+        assert!(builder_error.is_builder());
+        assert!(!ordinary_send_uncertain(
+            &relaycast::RelayError::Http(builder_error),
+            true,
+            true
+        ));
+        for keyed in [false, true] {
+            let error = ordinary_uncertain_error(keyed);
+            assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+            assert!(!error.message.contains("private response detail"));
+            if keyed {
+                assert!(
+                    error.message.contains("same Idempotency-Key")
+                        && error.message.contains("recipient, parent and text")
+                );
+            } else {
+                assert!(
+                    error.message.contains("No idempotency key was supplied")
+                        && error.message.contains("inspect the conversation")
+                );
+                assert!(!error.message.contains("Preserve the same"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod current_attempt_guidance_tests {
+    use super::*;
+    #[test]
+    fn admission_join_and_rate_limit_guidance_preserve_key_history_without_claiming_current_acceptance(
+    ) {
+        let keyed = protected_admission_stopped(true);
+        assert_eq!((keyed.status, keyed.code.as_str()), (504, "send_in_doubt"));
+        assert!(
+            keyed.message.contains("Earlier use")
+                && keyed
+                    .message
+                    .contains("same key, recipient, parent and text")
+        );
+        let unkeyed = protected_admission_stopped(false);
+        assert_eq!(
+            (unkeyed.status, unkeyed.code.as_str()),
+            (500, "send_failed")
+        );
+        assert!(
+            !unkeyed.message.contains("key") && !unkeyed.message.contains("may have delivered")
+        );
+        let limited = op_send_error(
+            crate::relay::op_sender::http::SendError::Refused(
+                crate::relay::op_sender::Refusal::RateLimited,
+            ),
+            true,
+        );
+        assert_eq!(
+            (limited.status, limited.code.as_str()),
+            (504, "send_in_doubt")
+        );
+        assert!(limited
+            .message
+            .contains("This protected attempt was rate-limited and was not accepted"));
+        assert!(
+            limited.message.contains("Earlier use")
+                && limited
+                    .message
+                    .contains("same key, recipient, parent and text")
+        );
+        assert!(!limited
+            .message
+            .contains("protected send may have been accepted"));
+        let unknown = op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true);
+        assert!(
+            unknown.message.contains("may have been accepted"),
+            "genuine unknown dispatch keeps original uncertainty"
+        );
     }
 }

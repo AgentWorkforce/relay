@@ -15,6 +15,14 @@ pub(crate) fn arm_after_claim(path: &Path, action: impl FnOnce() + Send + 'stati
 pub(crate) fn arm_store_wait(path: &Path, action: impl FnOnce() + Send + 'static) -> Guard {
     arm_at(path, 2, action)
 }
+// Enables only this fixture's listener after the actual connect-refused branch.
+// The callback never manufactures a transport result or changes its retry key.
+pub(crate) fn arm_after_connect_refusal(
+    path: &Path,
+    action: impl FnOnce() + Send + 'static,
+) -> Guard {
+    arm_at(path, 3, action)
+}
 
 thread_local! {
     static CLAIM_LOCK: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -88,6 +96,9 @@ pub(super) fn observe(path: &Path) {
 }
 pub(super) fn observe_after_claim(path: &Path) {
     observe_at(path, 1);
+}
+pub(super) fn observe_after_connect_refusal(path: &Path) {
+    observe_at(path, 3);
 }
 fn observe_at(path: &Path, after: u8) {
     let action = {

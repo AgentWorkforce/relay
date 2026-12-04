@@ -171,7 +171,18 @@ impl Core {
             if !same_subject || !(known_old || already_proved) {
                 return None;
             }
-            Some(store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref()))
+            let changed =
+                store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref());
+            // A zero count can also mean a legacy None key was never saved,
+            // even when another copy migrated. Current describes this exact
+            // saved subject, not merely a successful proof GET or row count.
+            store
+                .registration_named(&registration.name)
+                .filter(|saved| {
+                    saved.workspace_key.as_ref() == Some(&current)
+                        && saved.control_url == control_url
+                })
+                .map(|_| changed)
         });
         match saved {
             // An earlier proof already moved every saved copy: nothing new.

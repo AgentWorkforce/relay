@@ -295,6 +295,7 @@ pub struct ReadyState {
     pub(super) still_bound: bool,
     pub(super) states: SenderStates,
     pub(super) keys: KeyStore,
+    pub(super) physical_owner: super::enrollment::ActorLockProof,
 }
 
 /// Journaled protected sends, beside the OP sender state.
@@ -637,6 +638,7 @@ impl Outbox {
                 still_bound,
                 states: states.clone(),
                 keys: keys.clone(),
+                physical_owner: owner.proof(),
             },
         ))
     }
@@ -689,6 +691,7 @@ impl Outbox {
         self.dispatch_inner(prepared, client, None, None, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn observe_and_reload(
         &self,
         observer: &mut Option<&mut dyn FnMut()>,
@@ -697,11 +700,18 @@ impl Outbox {
         states: &SenderStates,
         client: &Client,
         revision_advanced: &mut bool,
+        physical_owner: &super::enrollment::ActorLockProof,
     ) -> Result<Option<Result<Receipt, SendError>>, SendError> {
         let Some(observe) = observer.as_mut() else {
             return Ok(None);
         };
+        if !physical_owner.owns(states, &entry.agent) {
+            return Err(SendError::InDoubt);
+        }
         observe();
+        if !physical_owner.owns(states, &entry.agent) {
+            return Err(SendError::InDoubt);
+        }
         self.settle().map_err(|_| SendError::InDoubt)?;
         let current = self
             .load(file)
@@ -728,6 +738,9 @@ impl Outbox {
                     SendError::Unconfigured
                 },
             );
+        }
+        if !physical_owner.owns(states, &current.agent) {
+            return Err(SendError::InDoubt);
         }
         *entry = current;
         Ok(entry.terminal_result())
@@ -766,7 +779,7 @@ impl Outbox {
         mut on_outcome_only: Option<&mut dyn FnMut()>,
         classify_missing: bool,
     ) -> Result<Receipt, SendError> {
-        let (file, mut entry, still_bound, states, keys) = match prepared {
+        let (file, mut entry, still_bound, states, keys, physical_owner) = match prepared {
             Prepared::Done(crate::relay::op_sender::journal::Completed(result)) => return result,
             Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
                 file,
@@ -774,9 +787,15 @@ impl Outbox {
                 still_bound,
                 states,
                 keys,
+                physical_owner,
                 ..
-            }) => (file, entry, still_bound, states, keys),
+            }) => (file, entry, still_bound, states, keys, physical_owner),
         };
+        // The original guard can still lock a displaced file. Same logical
+        // enrollment data in a restored path is not the captured namespace.
+        if !physical_owner.owns(&states, &entry.agent) {
+            return Err(SendError::Unconfigured);
+        }
         // More than one Ready snapshot can exist under the same valid
         // caller-held guard. Use the latest durable witness/status, never
         // overwrite a dispatch recorded after this snapshot was prepared.
@@ -810,6 +829,9 @@ impl Outbox {
                 },
             );
         }
+        if !physical_owner.owns(&states, &entry.agent) {
+            return Err(SendError::Unconfigured);
+        }
         // A cached terminal result is still scoped to the current known
         // workspace/actor, but does not require a runtime key or callback.
         if let Some(result) = entry.terminal_result() {
@@ -824,6 +846,7 @@ impl Outbox {
                 &states,
                 client,
                 &mut revision_advanced,
+                &physical_owner,
             )? {
                 return result;
             }
@@ -837,6 +860,9 @@ impl Outbox {
         {
             return Err(SendError::AnswerUnknown);
         }
+        if !physical_owner.owns(&states, &entry.agent) {
+            return Err(SendError::Unconfigured);
+        }
         let result = if entry.dispatch_revision == Some(u64::MAX) {
             match frozen.outcome(client) {
                 Err(SendError::NotAccepted) => Err(SendError::InDoubt),
@@ -849,6 +875,9 @@ impl Outbox {
                 Some(claim) => (*claim)(),
                 None => Ok(()),
             };
+            if !physical_owner.owns(&states, &entry.agent) {
+                return Err(SendError::InDoubt);
+            }
             // Public split callers may dispatch another snapshot or perform
             // lifecycle work inside this callback under the same actor guard.
             // A terminal result and a possible-dispatch witness always win
@@ -885,6 +914,9 @@ impl Outbox {
                     },
                 );
             }
+            if !physical_owner.owns(&states, &entry.agent) {
+                return Err(SendError::InDoubt);
+            }
             if let Some(result) = entry.terminal_result() {
                 return result;
             }
@@ -897,6 +929,7 @@ impl Outbox {
                     &states,
                     client,
                     &mut revision_advanced,
+                    &physical_owner,
                 )? {
                     return result;
                 }
@@ -919,6 +952,7 @@ impl Outbox {
                     &states,
                     client,
                     &mut revision_advanced,
+                    &physical_owner,
                 )? {
                     return result;
                 }
@@ -946,6 +980,9 @@ impl Outbox {
                         );
                         entry.may_have_sent = Some(true);
                         self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
+                        if !physical_owner.owns(&states, &entry.agent) {
+                            return Err(SendError::InDoubt);
+                        }
                         match frozen.send(client) {
                             Err(SendError::Refused(
                                 refusal @ (Refusal::Forbidden
@@ -1013,6 +1050,11 @@ impl Outbox {
                 Err(other) => Err(other),
             }
         };
+        // A remote/observer callback can also rebind storage while HTTP is
+        // outstanding. Never persist its result into a replacement namespace.
+        if !physical_owner.owns(&states, &entry.agent) {
+            return Err(SendError::InDoubt);
+        }
         match result {
             Ok(receipt) => {
                 entry.status = Status::Accepted {
@@ -3995,5 +4037,177 @@ mod tests {
             count,
             "legacy absence keeps cached recovery"
         );
+    }
+
+    #[test]
+    fn n34_dispatch_retains_physical_owner_before_claim_and_after_each_callback() {
+        struct Rebind {
+            state: PathBuf,
+            old: PathBuf,
+            lock_only: bool,
+            replacement: Option<super::super::ActorLock>,
+        }
+        impl Rebind {
+            fn replace(&mut self, states: &SenderStates) {
+                assert!(self.replacement.is_none() && !self.old.exists());
+                if self.lock_only {
+                    std::fs::rename(self.state.join("local-1.lock"), &self.old).unwrap();
+                } else {
+                    std::fs::rename(&self.state, &self.old).unwrap();
+                    std::fs::create_dir(&self.state).unwrap();
+                    std::fs::copy(
+                        self.old.join("local-1.json"),
+                        self.state.join("local-1.json"),
+                    )
+                    .unwrap();
+                }
+                let replacement = states.lock("local-1").unwrap();
+                assert!(replacement.owns(states, "local-1"));
+                self.replacement = Some(replacement);
+            }
+            fn restore(&mut self) {
+                let replacement = self.replacement.take();
+                let changed = replacement.is_some();
+                drop(replacement);
+                if changed {
+                    if self.lock_only {
+                        std::fs::remove_file(self.state.join("local-1.lock")).unwrap();
+                        std::fs::rename(&self.old, self.state.join("local-1.lock")).unwrap();
+                    } else {
+                        std::fs::remove_dir_all(&self.state).unwrap();
+                        std::fs::rename(&self.old, &self.state).unwrap();
+                    }
+                }
+            }
+        }
+        impl Drop for Rebind {
+            fn drop(&mut self) {
+                self.restore();
+            }
+        }
+        for lock_only in [false, true] {
+            for phase in ["before", "claim-ok", "claim-refused", "observer"] {
+                let (url, seen, _) = engine(Arc::new(Mutex::new(false)), true);
+                let (folder, states, keys, client) = enrolled(&url);
+                let outbox = Outbox::new(folder.path());
+                let owner = states.lock("local-1").unwrap();
+                let key = "physical-dispatch";
+                let prepare = || {
+                    outbox
+                        .prepare_locked(
+                            &states,
+                            &keys,
+                            "local-1",
+                            "/v1/dm",
+                            &dm(),
+                            key,
+                            &client,
+                            &owner,
+                        )
+                        .unwrap()
+                };
+                let mut prepared = prepare();
+                let recovery = prepare();
+                let file = outbox.path("local-1", key).unwrap();
+                let journal = std::fs::read(&file).unwrap();
+                let original = states.load("local-1").unwrap();
+                let before = seen.lock().unwrap().len();
+                let mut rebound = Rebind {
+                    state: folder.path().join("op-sender-state"),
+                    old: folder.path().join(if lock_only {
+                        "old-actor.lock"
+                    } else {
+                        "old-state"
+                    }),
+                    lock_only,
+                    replacement: None,
+                };
+                let claims = std::cell::Cell::new(0);
+                let observes = std::cell::Cell::new(0);
+                let result = if phase == "observer" {
+                    // Narrow only the captured resend permission, exactly as
+                    // dispatch_for_rebind does; this grants no new authority.
+                    if let Prepared::Ready(ready) = &mut prepared {
+                        ready.still_bound = false;
+                    }
+                    outbox.dispatch_observed(
+                        prepared,
+                        &client,
+                        None,
+                        Some(&mut || {
+                            observes.set(observes.get() + 1);
+                            rebound.replace(&states);
+                        }),
+                    )
+                } else {
+                    if phase == "before" {
+                        rebound.replace(&states);
+                    }
+                    outbox.dispatch_with(prepared, &client, &mut || {
+                        claims.set(claims.get() + 1);
+                        if phase != "before" {
+                            rebound.replace(&states);
+                        }
+                        if phase == "claim-refused" {
+                            Err(SendError::AnswerTaken)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                };
+                let current_is_identical = states.load("local-1").unwrap() == original;
+                let replacement_owns = rebound
+                    .replacement
+                    .as_ref()
+                    .unwrap()
+                    .owns(&states, "local-1");
+                let old_refuses = !owner.owns(&states, "local-1");
+                let after_http = seen.lock().unwrap().len();
+                let after_journal = std::fs::read(&file).unwrap();
+                // Settle both actual lock owners and restore the owned fixture
+                // before any assertion/TempDir teardown, even on a failed oracle.
+                rebound.restore();
+                assert!(
+                    current_is_identical && replacement_owns && old_refuses,
+                    "{lock_only}/{phase}: physical replacement only; logical approval is unchanged"
+                );
+                assert_eq!(
+                    result,
+                    Err(if phase == "before" {
+                        SendError::Unconfigured
+                    } else {
+                        SendError::InDoubt
+                    })
+                );
+                assert_eq!(
+                    claims.get(),
+                    usize::from(matches!(phase, "claim-ok" | "claim-refused"))
+                );
+                assert_eq!(observes.get(), usize::from(phase == "observer"));
+                assert_eq!(
+                    after_http, before,
+                    "no POST or outcome lookup under displaced ownership"
+                );
+                assert_eq!(
+                    after_journal, journal,
+                    "no witness/terminal rewrite into the unlocked namespace"
+                );
+                assert!(owner.owns(&states, "local-1"));
+                let receipt = outbox.dispatch(recovery, &client).unwrap();
+                let posts = dm_requests(&seen);
+                assert_eq!(posts.len(), 1);
+                assert_eq!(posts[0].header("Idempotency-Key"), Some(key));
+                assert_eq!(posts[0].body, serde_json::to_vec(&dm()).unwrap());
+                keys.remove("local-1").unwrap();
+                let before_cached = seen.lock().unwrap().len();
+                let cached = outbox
+                    .dispatch_with(prepare(), &client, &mut || {
+                        panic!("same-namespace cached receipt needs neither key nor claim")
+                    })
+                    .unwrap();
+                assert_eq!(cached, receipt);
+                assert_eq!(seen.lock().unwrap().len(), before_cached);
+            }
+        }
     }
 }

@@ -839,32 +839,10 @@ mod one_shot_cleanup_tests {
     use super::*;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        Arc,
     };
     const THREAD: &str = "01a0bcd4-0b35-7d42-8d7d-6375f7732587";
     const REF: &str = "abcdef123456";
-    struct Controller {
-        release: Option<mpsc::Sender<()>>,
-        join: Option<std::thread::JoinHandle<bool>>,
-    }
-    impl Controller {
-        fn finish(&mut self) -> std::thread::Result<bool> {
-            if let Some(tx) = self.release.take() {
-                let _ = tx.send(());
-            }
-            self.join.take().unwrap().join()
-        }
-    }
-    impl Drop for Controller {
-        fn drop(&mut self) {
-            if let Some(tx) = self.release.take() {
-                let _ = tx.send(());
-            }
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
-        }
-    }
     fn setup(path: &Path) -> Connection {
         let db = Connection::open(path).unwrap();
         db.execute_batch("create table queued_items (id text,thread_id text,payload_json text,created_at_ms integer)").unwrap();
@@ -917,51 +895,43 @@ mod one_shot_cleanup_tests {
             drop(db);
             let writer = Connection::open(&path).unwrap();
             writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-            let (release_tx, release_rx) = mpsc::channel();
-            let signal = release_tx.clone();
-            let (ack_tx, ack_rx) = mpsc::channel();
-            let retained = home.clone();
-            let mut controller = Controller {
-                release: Some(release_tx),
-                join: Some(std::thread::spawn(move || {
-                    let _retained = retained;
-                    let released = release_rx.recv_timeout(Duration::from_secs(6)).is_ok();
-                    let edited = if change == "payload" {
-                        writer.execute("update queued_items set payload_json='person replacement' where id='copy-0'",[]).is_ok()
-                    } else if change == "thread" {
-                        writer.execute("update queued_items set thread_id='another-thread' where id='copy-0'",[]).is_ok()
-                    } else if change == "created" {
-                        writer
-                            .execute(
-                                "update queued_items set created_at_ms=NULL where id='copy-0'",
-                                [],
-                            )
-                            .is_ok()
-                    } else {
-                        true
-                    };
-                    let committed = writer.execute_batch("COMMIT").is_ok();
-                    let _ = ack_tx.send(committed);
-                    released && edited && committed
-                })),
-            };
             let hit = Arc::new(AtomicBool::new(false));
             let seen = hit.clone();
             let acknowledged = Arc::new(AtomicBool::new(false));
             let ack = acknowledged.clone();
-            let hook = cleanup_busy_probe::arm(move || {
+            let hook = cleanup_busy_probe::arm_controlled_busy(move || {
+                // The real DELETE has already returned SQLITE_BUSY. Rewrite
+                // synchronously on the other real connection: a scheduler
+                // handoff must not consume the unchanged four-second budget.
                 seen.store(true, Ordering::SeqCst);
-                let _ = signal.send(());
-                ack.store(
-                    matches!(ack_rx.recv_timeout(Duration::from_secs(2)), Ok(true)),
-                    Ordering::SeqCst,
-                );
+                let edited = if change == "payload" {
+                    writer.execute("update queued_items set payload_json='person replacement' where id='copy-0'",[]).is_ok()
+                } else if change == "thread" {
+                    writer
+                        .execute(
+                            "update queued_items set thread_id='another-thread' where id='copy-0'",
+                            [],
+                        )
+                        .is_ok()
+                } else if change == "created" {
+                    writer
+                        .execute(
+                            "update queued_items set created_at_ms=NULL where id='copy-0'",
+                            [],
+                        )
+                        .is_ok()
+                } else {
+                    true
+                };
+                let committed = writer.execute_batch("COMMIT").is_ok();
+                ack.store(edited && committed, Ordering::SeqCst);
             });
+            let busy = cleanup_busy_probe::busy_hits();
+            let callbacks = cleanup_busy_probe::busy_callback_hits();
             let start = std::time::Instant::now();
             remove_owned(&config, THREAD, REF);
             let elapsed = start.elapsed();
             drop(hook);
-            let joined = controller.finish();
             let check = Connection::open(&path).unwrap();
             let remaining: i64 = check
                 .query_row(
@@ -978,10 +948,18 @@ mod one_shot_cleanup_tests {
                 )
                 .unwrap();
             assert!(
-                matches!(joined, Ok(true))
-                    && hit.load(Ordering::SeqCst)
-                    && acknowledged.load(Ordering::SeqCst),
-                "real first SQL BUSY precedes explicit writer release"
+                hit.load(Ordering::SeqCst) && acknowledged.load(Ordering::SeqCst),
+                "real first SQL BUSY precedes the synchronous writer rewrite and commit"
+            );
+            assert_eq!(
+                cleanup_busy_probe::busy_hits(),
+                busy + 1,
+                "one real BUSY precedes retry of the same frozen identities"
+            );
+            assert_eq!(
+                cleanup_busy_probe::busy_callback_hits(),
+                callbacks + 1,
+                "actual SQLite contention, not a synthetic execute error"
             );
             assert!(
                 elapsed < Duration::from_secs(5),

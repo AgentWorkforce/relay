@@ -316,8 +316,15 @@ impl Outbound {
             ));
         }
         super::send_trace::mark(super::send_trace::Stage::Writing);
+        let keyed = key.is_some();
         let sent = client::reply(&registration.base_url, &token, &thread, &text, key).await;
         super::send_trace::mark(super::send_trace::Stage::Receipt);
+        if sent
+            .as_ref()
+            .is_err_and(|error| super::ordinary_send_uncertain(error, keyed, true))
+        {
+            return Err(super::ordinary_uncertain_error(keyed));
+        }
         let sent = sent.map_err(|error| OutboundError::relaycast(&error))?;
         Ok(json!({
             "from": registration.name,

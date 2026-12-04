@@ -1260,13 +1260,14 @@ async fn background_settlement(
     refresher: &mut Option<tokio::task::JoinHandle<std::result::Result<(), ()>>>,
     pumps: impl std::future::Future<Output = bool>,
 ) -> std::result::Result<bool, tokio::time::error::Elapsed> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(10);
     let settlement = tokio::time::timeout_at(
         deadline,
         settle_background(delivery, replies, refresher, pumps),
     );
     #[cfg(test)]
-    settlement_probe::armed(&core.store.path(), deadline);
+    settlement_probe::armed(&core.store.path(), started, deadline);
     #[cfg(not(test))]
     let _ = core;
     settlement.await

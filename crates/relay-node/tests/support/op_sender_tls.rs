@@ -190,7 +190,11 @@ fn read_request_observed(
     if read_header(&mut line, reader).is_none() {
         return None;
     }
-    let mut fields = line.split_whitespace();
+    // HTTP request-line separators are ASCII SP, never Unicode whitespace.
+    let request_line = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))?;
+    let mut fields = request_line.split(' ');
     let method = fields.next()?.to_string();
     let path = fields.next()?.to_string();
     let version = fields.next()?;
@@ -2102,6 +2106,17 @@ mod contract_tests {
             assert!(
                 read_request(&mut std::io::Cursor::new(raw.as_bytes())).is_none(),
                 "{method}"
+            );
+        }
+        for line in [
+            "GET\u{a0}/fixture HTTP/1.1",
+            "GET /fixture\u{a0}HTTP/1.1",
+            "GET /fixture HTTP/1.1\u{a0}",
+        ] {
+            let raw = format!("{line}\r\nContent-Length: 0\r\n\r\n");
+            assert!(
+                read_request(&mut std::io::Cursor::new(raw.as_bytes())).is_none(),
+                "non-HTTP whitespace: {line}"
             );
         }
         for method in ["GET", "POST", "X-CUSTOM"] {

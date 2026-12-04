@@ -25,11 +25,17 @@ pub(super) struct Probe(PathBuf, Arc<State>);
 impl Probe {
     pub(super) fn new(path: &Path) -> Self {
         let s = Arc::new(State::default());
-        assert!(registry()
-            .lock()
-            .unwrap()
-            .insert(path.into(), s.clone())
-            .is_none());
+        let inserted = {
+            let mut values = registry().lock().unwrap();
+            match values.entry(path.into()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(s.clone());
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
+        };
+        assert!(inserted, "duplicate exact-path server task probe");
         Self(path.into(), s)
     }
     pub(super) fn active(&self) -> (usize, usize) {
@@ -146,4 +152,42 @@ fn pending_writer_evidence_is_owned_per_writer_and_cleared_on_drop() {
         "dropping a pending writer releases its evidence"
     );
     assert_eq!(probe.active(), (0, 0));
+}
+
+#[test]
+fn duplicate_registration_preserves_the_original_server_probe_without_poisoning() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("duplicate-store");
+    let probe = Probe::new(&path);
+    let duplicate = std::panic::catch_unwind(|| Probe::new(&path));
+    let poisoned = registry().is_poisoned();
+    // On a broken implementation, retain diagnostics without allowing the
+    // original guard's Drop to trigger a second panic while asserting failure.
+    if poisoned {
+        registry().clear_poison();
+    }
+    let writer = running(&path, "writer");
+    let original_observed = probe.active();
+    drop(writer);
+    let original_settled = probe.active();
+    drop(probe);
+    let replacement = Probe::new(&path);
+    let replacement_empty = replacement.active();
+    drop(replacement);
+    assert!(duplicate.is_err());
+    assert!(
+        !poisoned,
+        "reporting a duplicate releases the registry guard first"
+    );
+    assert_eq!(
+        original_observed,
+        (1, 0),
+        "the live original entry was never replaced"
+    );
+    assert_eq!(original_settled, (0, 0));
+    assert_eq!(
+        replacement_empty,
+        (0, 0),
+        "normal retirement still permits a fresh probe"
+    );
 }

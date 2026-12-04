@@ -1073,3 +1073,116 @@ async fn n31_publication_defers_under_real_ledger_contention_and_releases_the_st
     drop(core);
     drop(home.0.take());
 }
+
+#[tokio::test]
+async fn n7_end_bookkeeping_retries_after_unknown_store_but_discards_revived_or_replaced_scope() {
+    for phase in ["same", "revived", "replacement", "archived", "absent"] {
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner);
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        core.observe_spawned().await;
+        let old = named(&core, "w1");
+        let mut events = core.hub.subscribe();
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, true);
+        let (mut release, entered) =
+            super::super::reconcile::end_bookkeeping_probe::arm(&core.store.path());
+        let watching = core.clone();
+        let mut pending = tokio::spawn(async move { watching.observe_spawned().await });
+        let reached = matches!(
+            tokio::time::timeout(Duration::from_secs(5), entered).await,
+            Ok(Ok(()))
+        );
+        let bytes = std::fs::read(core.store.path()).unwrap();
+        if reached {
+            std::fs::write(core.store.path(), b"{ malformed fixture").unwrap();
+        }
+        release.release();
+        let completed = tokio::time::timeout(Duration::from_secs(15), &mut pending).await;
+        let timely = matches!(&completed, Ok(Ok(())));
+        if completed.is_err() {
+            pending.abort();
+            let _ = pending.await;
+        }
+        std::fs::write(core.store.path(), &bytes).unwrap();
+        let held = core.ledger().lock().unfinished_ends.get("w1").cloned();
+        let notices_before = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| {
+                e.topic == crate::relay::protocol::Topic::Activity
+                    && e.data["message"]
+                        .as_str()
+                        .is_some_and(|line| line.contains("Spawned agent @w1 is no longer running"))
+            })
+            .count();
+        if phase == "replacement" {
+            persist_replacement(&core, &replacement(&old, false));
+            observer.set("w1", ProcessLiveness::Running, WorkState::Idle, false);
+        } else if phase == "revived" {
+            observer.set("w1", ProcessLiveness::Running, WorkState::Idle, false);
+        } else if phase == "archived" || phase == "absent" {
+            let independent = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            independent
+                .update_current(|s| {
+                    if phase == "absent" {
+                        s.remove("w1");
+                    } else {
+                        s.registrations
+                            .iter_mut()
+                            .find(|r| r.name == "w1")
+                            .unwrap()
+                            .archived_at = Some("2026-12-04T00:00:00Z".into());
+                    }
+                })
+                .unwrap();
+            core.store.update_current(|_| ()).unwrap();
+        } else {
+            core.store.update_current(|_| ()).unwrap();
+        }
+        if timely {
+            core.observe_spawned().await;
+        }
+        let unfinished = core.ledger().lock().unfinished_ends.get("w1").cloned();
+        let notices_after = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| {
+                e.topic == crate::relay::protocol::Topic::Activity
+                    && e.data["message"]
+                        .as_str()
+                        .is_some_and(|line| line.contains("Spawned agent @w1 is no longer running"))
+            })
+            .count();
+        if phase == "same" && timely {
+            core.observe_spawned().await;
+        }
+        let duplicate_notices = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| {
+                e.topic == crate::relay::protocol::Topic::Activity
+                    && e.data["message"]
+                        .as_str()
+                        .is_some_and(|line| line.contains("Spawned agent @w1 is no longer running"))
+            })
+            .count();
+        core.stop().await;
+        assert!(
+            reached && timely,
+            "real post-queue-read boundary settled before original bound"
+        );
+        assert_eq!(release.exited.load(Ordering::Acquire), 1);
+        assert_eq!(
+            held.as_ref().map(|(scope, turn)| (scope, *turn)),
+            Some((&SpawnStopScope::of(&old).unwrap(), true))
+        );
+        assert_eq!(
+            notices_before, 0,
+            "failed fresh read is not a completed end"
+        );
+        assert!(
+            unfinished.is_none(),
+            "fresh successful pass settles or retires exact pending work"
+        );
+        assert_eq!(notices_after, usize::from(phase == "same"), "{phase}");
+        assert_eq!(duplicate_notices, 0, "settled bookkeeping is not repeated");
+        drop(core);
+        drop(home.0.take());
+    }
+}

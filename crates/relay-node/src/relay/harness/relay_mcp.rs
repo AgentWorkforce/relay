@@ -170,6 +170,17 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
     })
 }
 
+// Test-only cross-module composition through the actual MCP dispatch and
+// already-pinned session socket. No production argument can choose a socket.
+#[cfg(test)]
+pub(crate) fn test_send_message_on_socket(arguments: &Value, socket: &Path) -> Value {
+    let request =
+        json!({"id":1,"method":"tools/call","params":{"name":TOOL,"arguments":arguments}});
+    dispatch(&request, &mut |arguments| {
+        send_message_on_socket(arguments, socket)
+    })
+}
+
 #[derive(Debug)]
 struct SocketUnavailable;
 impl std::fmt::Display for SocketUnavailable {

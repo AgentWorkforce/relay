@@ -103,6 +103,9 @@ pub(super) struct LedgerState {
     /// Missing bindings are unknown, never permission to delete by name.
     pub(super) record_spawn_scopes: HashMap<String, super::SpawnStopScope>,
     pub(super) reclaimed_spawn_scopes: HashMap<String, super::SpawnStopScope>,
+    /// Exited was recorded, but its asynchronous end bookkeeping has not
+    /// settled. Bound to the full spawn, not the short observation ticket.
+    pub(super) unfinished_ends: HashMap<String, (super::SpawnStopScope, bool)>,
     observation_tickets: Vec<ObservationTicket>,
     pub(super) node: Option<NodeSeen>,
     pub(super) observing: bool,
@@ -195,6 +198,11 @@ impl LedgerState {
                 binding.insert(scope.name.clone(), scope.clone());
             }
         }
+        if let Some((held, _)) = self.unfinished_ends.get_mut(&ticket.scope.name) {
+            if *held == ticket.scope {
+                *held = scope;
+            }
+        }
         Some(next)
     }
 
@@ -222,6 +230,7 @@ impl LedgerState {
             return false;
         }
         if self.record_spawn_scopes.get(&ticket.scope.name) != Some(&ticket.scope) {
+            self.unfinished_ends.remove(&ticket.scope.name);
             self.agents
                 .insert(ticket.scope.name.clone(), AgentRecord::default());
             self.record_spawn_scopes
@@ -265,6 +274,13 @@ impl LedgerState {
         // tuple only; unknown or newer evidence keeps its veto.
         let retire_history = exact_binding && no_newer_binding && no_competing_active;
         self.observation_tickets.retain(|held| held.scope != *scope);
+        if self
+            .unfinished_ends
+            .get(&scope.name)
+            .is_some_and(|(held, _)| held == scope)
+        {
+            self.unfinished_ends.remove(&scope.name);
+        }
         if self.record_spawn_scopes.get(&scope.name) == Some(scope) {
             self.agents.remove(&scope.name);
             self.record_spawn_scopes.remove(&scope.name);
@@ -322,6 +338,11 @@ impl LedgerState {
                 .get_mut(&old.name)
                 .filter(|held| held.same_invocation(&old))
             {
+                scope.node = new.node.clone();
+            }
+        }
+        if let Some((scope, _)) = self.unfinished_ends.get_mut(&old.name) {
+            if scope.same_invocation(&old) {
                 scope.node = new.node.clone();
             }
         }

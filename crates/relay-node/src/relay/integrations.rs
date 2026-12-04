@@ -365,7 +365,12 @@ fn rollback_unstarted_removal(
     }
     // Restore exact prior provenance. Unknown legacy cleanup is not ordinary
     // background authority; a verified no-effect rollback must not grant it.
-    let restored = original.clone();
+    let pending_entry = latest
+        .integrations
+        .iter()
+        .flatten()
+        .find(|i| i.id == original.id)?;
+    let restored = pending_entry.rolled_back_to(original);
     let mut current = latest;
     let entry = current
         .integrations
@@ -846,8 +851,13 @@ impl Core {
             if *current_entry != entry || (background && !background_cleanup_allowed(current_entry)) {
                 return None;
             }
-            current_entry.ready = Some(false);
-            current_entry.removal_cleanup = Some(removal_origin);
+            if removal_origin {
+                current_entry.hold_for_removal();
+            } else {
+                current_entry.ready = Some(false);
+                current_entry.removal_cleanup = Some(false);
+                current_entry.removal_cleanup_revision = None;
+            }
             Some((latest.clone(), token))
         }).map_err(|e| RpcError::store(&e))?.ok_or_else(|| RpcError::new(
             ErrorKind::Busy, "The integration's registration changed before cleanup. Inspect its current identity and retry."))?;
@@ -1066,7 +1076,8 @@ impl Core {
                         &entry,
                     )
                 })
-                .map_err(|e| RpcError::store(&e))?;
+                .ok()
+                .flatten();
             if let (Some(progress), Some(check)) = (restored, removal_check.as_mut()) {
                 *check.progress = Some(progress);
             }
@@ -1277,7 +1288,15 @@ mod removal_marker_tests {
             let after = StoreHandle::open(path, "fixture").read(Clone::clone);
             if allowed {
                 let mut expected = before;
-                expected.registrations[0].integrations = Some(vec![original.clone()]);
+                let restored_entry = &after.registrations[0].integrations.as_ref().unwrap()[0];
+                assert!(
+                    restored_entry.removal_cleanup_revision.is_some(),
+                    "successful rollback keeps merge lineage"
+                );
+                let mut expected_entry = original.clone();
+                expected_entry.removal_cleanup_revision =
+                    restored_entry.removal_cleanup_revision.clone();
+                expected.registrations[0].integrations = Some(vec![expected_entry]);
                 assert_eq!(after.registrations, expected.registrations);
                 assert_eq!(after.tokens, expected.tokens);
                 assert_eq!(
@@ -1325,13 +1344,13 @@ mod n10_rollback_unknown_tests {
                 .unwrap();
             let after = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
             assert_eq!(after.registrations[0], progress);
-            assert_eq!(
-                after.registrations[0].integrations.as_ref().unwrap()[0],
-                entry
-            );
+            let mut restored_entry =
+                after.registrations[0].integrations.as_ref().unwrap()[0].clone();
+            assert!(restored_entry.removal_cleanup_revision.take().is_some());
+            assert_eq!(restored_entry, entry);
             assert_eq!(background_cleanup_allowed(&entry), marker == Some(false));
-            // A legacy/stale row may conservatively restore a hold, but it
-            // cannot turn unknown provenance into ordinary background work.
+            // A stale row cannot resurrect the successfully rolled-back
+            // hold, or turn unknown provenance into ordinary background work.
             let mut stale = during.clone();
             stale.registrations[0].title = "late edit".into();
             for reverse in [false, true] {
@@ -1341,6 +1360,8 @@ mod n10_rollback_unknown_tests {
                     Store::merged(&during, &stale, &after)
                 };
                 let actual = &merged.registrations[0].integrations.as_ref().unwrap()[0];
+                assert_eq!(actual.removal_cleanup, marker);
+                assert_eq!(actual.ready, entry.ready);
                 if marker.is_none() {
                     assert!(!background_cleanup_allowed(actual));
                 } else {
@@ -1373,6 +1394,140 @@ mod n10_pending_cleanup_guidance_tests {
                 } else {
                     assert!(error.message.contains("Explicitly unsubscribe"));
                     assert!(!error.message.contains("Try again shortly"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod n7_rollback_lineage_tests {
+    use super::*;
+    use crate::relay::store::{Store, StoreHandle};
+
+    #[test]
+    fn n7_legacy_rollback_survives_stale_save_but_never_clears_a_later_removal() {
+        for ready in [false, true] {
+            for marker in [None, Some(false)] {
+                let home = tempfile::tempdir().unwrap();
+                let path = home.path().join("store.json");
+                let first = StoreHandle::open(path.clone(), "fixture");
+                let mut original = Integration::new("github", "owner/repo", "rw_fixture");
+                original.ready = Some(ready);
+                original.removal_cleanup = marker;
+                let mut row: Registration = serde_json::from_value(json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-04T00:00:00Z","machinePrefix":"fixture"})).unwrap();
+                row.integrations = Some(vec![original.clone()]);
+                let token = Secret::new("at_fixture");
+                first.update_current(|s| s.add(row, token.clone())).unwrap();
+                let pending = first
+                    .update_current(|s| {
+                        s.registrations[0].integrations.as_mut().unwrap()[0].hold_for_removal();
+                        s.registrations[0].clone()
+                    })
+                    .unwrap();
+                let stale = StoreHandle::open(path.clone(), "fixture");
+                let during = stale.read(Clone::clone);
+                first
+                    .update_current(|s| {
+                        rollback_unstarted_removal(s, &pending, Some(&token), &original)
+                    })
+                    .unwrap()
+                    .unwrap();
+                let rolled_back = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                stale
+                    .update(|s| s.registrations[0].title = "stale held metadata".into())
+                    .unwrap();
+                let restored = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                let e = &restored.registrations[0].integrations.as_ref().unwrap()[0];
+                assert_eq!((e.removal_cleanup, e.ready), (marker, Some(ready)));
+                assert_eq!(
+                    background_cleanup_allowed(e),
+                    !ready && marker == Some(false)
+                );
+                assert_ne!(e.removal_cleanup, Some(true), "same hold cannot resurrect");
+                // A genuinely later hold gets a new lineage. Even a writer
+                // replaying the prior successful rollback cannot erase it.
+                first
+                    .update_current(|s| {
+                        s.registrations[0].integrations.as_mut().unwrap()[0].hold_for_removal()
+                    })
+                    .unwrap();
+                let held_again = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                assert_ne!(
+                    held_again.registrations[0].integrations.as_ref().unwrap()[0]
+                        .removal_cleanup_revision,
+                    rolled_back.registrations[0].integrations.as_ref().unwrap()[0]
+                        .removal_cleanup_revision
+                );
+                stale
+                    .update(|s| {
+                        s.registrations[0].integrations =
+                            rolled_back.registrations[0].integrations.clone();
+                        s.registrations[0].title = "stale rollback metadata".into();
+                    })
+                    .unwrap();
+                let reopened = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                assert_eq!(
+                    reopened.registrations[0].integrations,
+                    held_again.registrations[0].integrations
+                );
+                for reverse in [false, true] {
+                    let merged = if reverse {
+                        Store::merged(&during, &held_again, &rolled_back)
+                    } else {
+                        Store::merged(&during, &rolled_back, &held_again)
+                    };
+                    assert_eq!(
+                        merged.registrations[0].integrations,
+                        held_again.registrations[0].integrations
+                    );
+                    let mut retired = rolled_back.clone();
+                    retired.registrations[0].integrations = None;
+                    let retired_merge = if reverse {
+                        Store::merged(&during, &held_again, &retired)
+                    } else {
+                        Store::merged(&during, &retired, &held_again)
+                    };
+                    assert!(retired_merge.registrations[0].integrations.is_none());
+                }
+                // Coexisting foreign owner carries a real rollback of the
+                // same entry ID, but cannot donate it to the positively kept
+                // owner's current hold. Both sides edit metadata (full merge).
+                let mut with_foreign = held_again.clone();
+                let mut foreign = rolled_back.registrations[0].clone();
+                foreign.name = "foreign-worker".into();
+                foreign.agent_id = "foreign-actor".into();
+                foreign.target.id = "foreign-session".into();
+                foreign.integrations = during.registrations[0].integrations.clone();
+                with_foreign.registrations.push(foreign);
+                let mut donor = with_foreign.clone();
+                donor.registrations[1].integrations =
+                    rolled_back.registrations[0].integrations.clone();
+                donor.registrations[0].title = "donor-side metadata".into();
+                let mut omitted = with_foreign.clone();
+                let omission = &mut omitted.registrations[0].integrations.as_mut().unwrap()[0];
+                omission.removal_cleanup = None;
+                omission.removal_cleanup_revision = None;
+                omitted.registrations[1].title = "omission-side metadata".into();
+                for reverse in [false, true] {
+                    let merged = if reverse {
+                        Store::merged(&with_foreign, &omitted, &donor)
+                    } else {
+                        Store::merged(&with_foreign, &donor, &omitted)
+                    };
+                    let owner = merged
+                        .registration_named("worker")
+                        .expect("live original owner retained");
+                    assert_eq!(owner.agent_id, "owner");
+                    assert_eq!(owner.integrations, held_again.registrations[0].integrations);
+                    let donor = merged
+                        .registration_named("foreign-worker")
+                        .expect("coexisting donor retained");
+                    assert_eq!(donor.agent_id, "foreign-actor");
+                    assert_eq!(
+                        donor.integrations,
+                        rolled_back.registrations[0].integrations
+                    );
                 }
             }
         }

@@ -839,7 +839,12 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
         drop(write);
         drop(lines);
         if result.is_err() {
-            let _ = joined_within(Duration::from_secs(5), &mut served.server).await;
+            let (_, retry) = joined_within(Duration::from_secs(5), &mut served.server).await;
+            if retry.is_err() {
+                // Pending after the second bounded observation: retain state
+                // instead of deleting it around a detached server task.
+                let _ = served._home.keep();
+            }
         }
         assert!(
             joined_on_time && blocked && held,
@@ -1208,12 +1213,13 @@ async fn a_forwarder_failure_preserves_an_admitted_reply_waiting_for_writer_capa
         let queued = answer_line(&lines, &mut stopped, &mut failed, &writer, response);
         tokio::pin!(queued);
         if failed_writer {
-            assert!(!crate::relay::daemon::lifecycle_probe::within(
-                Duration::from_secs(2),
-                &mut queued
-            )
-            .await
-            .expect("failed writer must never wait for response capacity"));
+            assert!(
+                matches!(
+                    futures_util::poll!(&mut queued),
+                    std::task::Poll::Ready(false)
+                ),
+                "failed writer must return on its first poll while capacity remains full"
+            );
             assert_eq!(outgoing.recv().await.as_deref(), Some("occupied"));
             assert!(outgoing.try_recv().is_err());
         } else {
@@ -1397,9 +1403,12 @@ async fn an_extension_panic_payload_cannot_stop_the_bridge_accept_loop() {
         matches!(settled, Ok(Ok(false))),
         "failure sticky after actual task cleanup: {settled:?}"
     );
-    assert_eq!(
-        next.expect("next actual connection remains served")["id"],
-        3
+    let next = next.expect("next actual connection remains served");
+    assert_eq!(next["id"], 3);
+    assert_eq!(next["result"], json!({}));
+    assert!(
+        next.get("error").is_none(),
+        "next Ping must actually succeed: {next}"
     );
     assert_eq!(
         dropped.load(Ordering::SeqCst),

@@ -396,12 +396,12 @@ mod tests {
     #[tokio::test]
     async fn recovery_rechecks_identity_after_the_gate_wait_before_creating_an_actor_lock() {
         for abandoning in [false, true] {
-            let (_home, core) = recovery_fixture("race-sender", "race-original");
+            let (home, core) = recovery_fixture("race-sender", "race-original");
             let gate = core.gate_locks.get("race-sender");
             let held = gate.clone().lock_owned().await;
             let references = std::sync::Arc::strong_count(&gate);
             let running = core.clone();
-            let task = tokio::spawn(async move {
+            let mut task = tokio::spawn(async move {
                 if abandoning {
                     running
                         .sender_proof_abandon_pending(SenderProofAbandonParams {
@@ -436,22 +436,34 @@ mod tests {
                 .update_current(|s| s.registrations[0].agent_id = "race-replacement".into())
                 .unwrap();
             drop(held); // cleanup before asserting any witness
-            let ended = crate::relay::daemon::lifecycle_probe::within(
+            let (on_time, ended) = crate::relay::daemon::lifecycle_probe::joined_within(
                 std::time::Duration::from_secs(5),
-                task,
+                &mut task,
             )
             .await;
+            if ended.is_err() {
+                // Pending supervisor only: abort/rejoin before writer drain.
+                task.abort();
+                let _ = task.await;
+            }
             let store_path = core.store.path();
             let states = store_path.parent().unwrap().join("op-sender-state");
             let no_actor_file = !states.join("race-original.lock").exists()
                 && !states.join("race-replacement.lock").exists();
             core.request_shutdown();
-            assert!(core.blocking_writes_stopped().await);
+            let writers_settled = core.blocking_writes_stopped().await;
+            if !writers_settled {
+                let _ = home.keep();
+            }
+            assert!(writers_settled, "uncertain writers retain backing state");
             assert!(
                 reached,
                 "actual preflight completed before the held Gate wait"
             );
-            assert!(matches!(ended, Ok(Ok(Err(error))) if error.data.kind == ErrorKind::Conflict));
+            assert!(
+                on_time
+                    && matches!(ended, Ok(Ok(Err(error))) if error.data.kind == ErrorKind::Conflict)
+            );
             assert!(
                 no_actor_file,
                 "the fresh post-wait mismatch precedes actor-file creation"

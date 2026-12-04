@@ -1894,9 +1894,15 @@ async fn n10_ordinary_reply_keeps_typed_receipt_contract_after_actual_post() {
         if receipt == "canonical" {
             assert_eq!(result.unwrap()["message_id"], "500000000000009104");
         } else {
+            let error = result.expect_err("malformed actual2xx cannot prove nonacceptance");
+            assert_eq!(
+                (error.status, error.code.as_str()),
+                (504, "send_in_doubt"),
+                "{receipt}"
+            );
             assert!(
-                result.is_err(),
-                "malformed actual2xx must never become a success: {receipt} {result:?}"
+                error.message.contains("same Idempotency-Key")
+                    && error.message.contains("recipient, parent and text")
             );
         }
         assert_eq!(posts.len(), 1, "one initial POST, no JSON-error retry");
@@ -2125,10 +2131,13 @@ async fn n19_ordinary_long_receipts_preserve_acceptance_and_bound_oversized_succ
             if oversized {
                 let error =
                     result.expect_err("receipt above established1m bound remains unconfirmed");
-                assert_eq!(
-                    (error.status, error.code.as_str()),
-                    (502, "response_too_large")
+                assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+                assert!(
+                    error.message.contains("same Idempotency-Key")
+                        && error.message.contains("recipient, parent and text"),
+                    "oversized keyed receipt keeps exact retry identity: {error:?}"
                 );
+                assert!(!error.message.contains("No idempotency key was supplied"));
             } else {
                 let result = result.unwrap();
                 assert_eq!(result["message_id"], "500000000000009119");
@@ -2345,7 +2354,9 @@ async fn n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_
             )
         });
         let before_http = seen.lock().unwrap().len();
-        let old_origin_posts = h.fake.calls("POST", "/v1/dm").len();
+        let original_reply_path = format!("/v1/messages/{parent}/replies");
+        let old_origin_posts =
+            h.fake.calls("POST", "/v1/dm").len() + h.fake.calls("POST", &original_reply_path).len();
         let result = socket_send(
             &h,
             json!({"to":"alice", "reply_to":parent,
@@ -2371,7 +2382,8 @@ async fn n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_
             )
         });
         let requests_after = seen.lock().unwrap()[before_http..].to_vec();
-        let old_after = h.fake.calls("POST", "/v1/dm").len();
+        let old_after =
+            h.fake.calls("POST", "/v1/dm").len() + h.fake.calls("POST", &original_reply_path).len();
         let journal_after = std::fs::read(&journal).ok();
         drop(foreign_guard);
         h.stop().await;
@@ -2740,4 +2752,680 @@ async fn n19_captured_integration_hints_veto_wrong_effects_and_fresh_pass_uses_c
             }
         }
     }
+}
+
+#[tokio::test]
+async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_recovery() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "generated_fallback_errors_return_the_exact_key_for_committed_outcome_recovery"
+    )) {
+        return;
+    }
+    use crate::relay::outbound::ordinary_claim_probe;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for mode in [
+        "all-server",
+        "server-then-auth",
+        "all-server-then-opt-in",
+        "healthy",
+    ] {
+        let h = Harness::start_inner_using(
+            true,
+            false,
+            true,
+            false,
+            true,
+            daemon::run_with_manual_replies,
+        )
+        .await;
+        h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+        // Invariant/fallible setup precedes ownership of the backend task.
+        let private = h.core.store.path().parent().unwrap().to_path_buf();
+        let actor = h.core.store.read(|s| {
+            s.registrations
+                .iter()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .agent_id
+                .clone()
+        });
+
+        // Reserve the physical port without listening. The initial real TCP
+        // connection is refused; only that actual production branch enables
+        // listen. No sleep or released-port race decides which attempt failed.
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        socket
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        let base = format!("http://{address}");
+        h.core
+            .store
+            .update_current(|s| {
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.name == "codex-api")
+                    .unwrap()
+                    .base_url = base;
+            })
+            .unwrap();
+        let (listening, ready) = tokio::sync::oneshot::channel::<std::net::TcpListener>();
+        let (stop, mut stopping) = tokio::sync::oneshot::channel::<()>();
+        let hit = Arc::new(AtomicBool::new(false));
+        let observed = hit.clone();
+        let probe =
+            ordinary_claim_probe::arm_after_connect_refusal(&h.core.store.path(), move || {
+                socket.listen(8).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                observed.store(true, Ordering::SeqCst);
+                let _ = listening.send(socket.into());
+            });
+        let mut server = tokio::spawn(async move {
+            let listener = tokio::select! {
+                _ = &mut stopping => return Ok::<_, String>((Vec::new(), 0usize)),
+                value = ready => tokio::net::TcpListener::from_std(value.map_err(|_| "refusal branch did not enable listener")?).map_err(|e| e.to_string())?,
+            };
+            let mut seen = Vec::new();
+            let mut committed = std::collections::HashSet::new();
+            loop {
+                let (mut stream, _) = tokio::select! {
+                    _ = &mut stopping => break,
+                    value = listener.accept() => value.map_err(|e| e.to_string())?,
+                };
+                let request = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut bytes = Vec::new();
+                    let (head, body_at, length) = loop {
+                        if bytes.len() > 65_536 { return Err("oversized fixture request".to_string()); }
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8(bytes[..end].to_vec()).map_err(|e| e.to_string())?;
+                            let method = head.lines().next().and_then(|line| line.split_ascii_whitespace().next()).unwrap_or("");
+                            let declared = head.lines().skip(1).find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length").then(|| value.trim())
+                            });
+                            let transfer_encoded = head.lines().skip(1).any(|line| line.split_once(':').is_some_and(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")));
+                            // The live Core also makes bodyless background reads.
+                            // They are not mutation candidates and have no JSON
+                            // body. Classify them before requiring POST framing.
+                            if method != "POST" {
+                                if !matches!(method, "GET" | "HEAD") || transfer_encoded || declared.is_some_and(|value| value != "0") {
+                                    return Err("unexpected non-POST fixture framing".to_string());
+                                }
+                                let response = r#"{"ok":true,"data":[]}"#;
+                                let body = if method == "HEAD" { "" } else { response };
+                                let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", response.len());
+                                stream.write_all(wire.as_bytes()).await.map_err(|e| e.to_string())?;
+                                return Ok::<_, String>(());
+                            }
+                            // SDK JSON mutations have known-size bodies. Never
+                            // default an absent POST length/body to an empty send.
+                            let length = declared.ok_or_else(|| format!("POST fixture requires Content-Length (transfer_encoded={transfer_encoded})"))?;
+                            if transfer_encoded || length.is_empty() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
+                                return Err("invalid POST fixture framing".to_string());
+                            }
+                            let length = length.parse::<usize>().map_err(|_| "invalid POST fixture length")?;
+                            if length > 65_536 { return Err("oversized fixture body".to_string()); }
+                            break (head, end + 4, length);
+                        }
+                        let mut part = [0u8; 4096];
+                        let count = stream.read(&mut part).await.map_err(|e| e.to_string())?;
+                        if count == 0 { return Err("incomplete fixture header".to_string()); }
+                        bytes.extend_from_slice(&part[..count]);
+                    };
+                    while bytes.len() < body_at + length {
+                        let mut part = [0u8; 4096];
+                        let count = stream.read(&mut part).await.map_err(|e| e.to_string())?;
+                        if count == 0 { return Err("incomplete fixture body".to_string()); }
+                        bytes.extend_from_slice(&part[..count]);
+                    }
+                    let key = head.lines().skip(1).find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("idempotency-key").then(|| value.trim().to_string())
+                    });
+                    let body: Value = serde_json::from_slice(&bytes[body_at..body_at+length]).map_err(|e| e.to_string())?;
+                    let method_path = head.lines().next().unwrap_or_default().to_string();
+                    let proof = head.lines().any(|line| line.to_ascii_lowercase().starts_with("relay-sender-proof:"));
+                    let attempt = seen.len();
+                    if let Some(key) = &key { committed.insert(key.clone()); }
+                    seen.push((method_path, key, body, proof));
+                    let status = match (mode, attempt) {
+                        ("all-server" | "all-server-then-opt-in", 0..=2) | ("server-then-auth", 0) => 503,
+                        ("server-then-auth", 1) => 401,
+                        _ => 200,
+                    };
+                    // The fake commits the exact keyed mutation before losing
+                    // its receipt, then answers the later same-key recovery.
+                    let response = if status == 200 {
+                        json!({"ok":true,"data":{"id":"500000000000009991","conversation_id":"dm_fallback"}})
+                    } else {
+                        json!({"ok":false,"error":{"code":if status == 401 {"unauthorized"} else {"internal_error"},"message":"fixture response lost after commit"}})
+                    }.to_string();
+                    let wire = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len());
+                    stream.write_all(wire.as_bytes()).await.map_err(|e| e.to_string())?;
+                    Ok::<_, String>(())
+                }).await.map_err(|_| "fixture I/O exceeded finite bound".to_string())?;
+                request?;
+            }
+            Ok((seen, committed.len()))
+        });
+        let payload = json!({"to":"alice","text":"exact generated fallback bytes"});
+        let first = h.call(IN_CODEX, "POST", "/send", payload.clone()).await;
+        let recovery_key = first.as_ref().err().and_then(|error| {
+            error
+                .message
+                .split("Idempotency-Key: ")
+                .nth(1)
+                .and_then(|tail| tail.split_whitespace().next())
+                .map(str::to_string)
+        });
+        let opt_in = if mode == "all-server-then-opt-in" {
+            // Record setup failure; the actual backend and Core must settle
+            // before it is asserted. No post-spawn setup unwrap can detach it.
+            Some(
+                super::super::SenderStates::new(&private)
+                    .set_approved_ref(&actor, Some("fixture-approved-after-fallback")),
+            )
+        } else {
+            None
+        };
+        let recovery = if let Some(key) = &recovery_key {
+            Some(
+                h.call_with_key(IN_CODEX, "POST", "/send", payload.clone(), key)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let _ = stop.send(());
+        let (server_on_time, server_result) = crate::relay::daemon::lifecycle_probe::joined_within(
+            Duration::from_secs(3),
+            &mut server,
+        )
+        .await;
+        // Always settle the actual server before assertions and fixture cleanup.
+        let server_result = match server_result {
+            Ok(result) => result,
+            Err(_) => {
+                server.abort();
+                server.await
+            }
+        };
+        drop(probe);
+        let journal_entries = match std::fs::read_dir(private.join("op-sender-outbox")) {
+            Ok(entries) => entries
+                .collect::<Result<Vec<_>, _>>()
+                .map(|entries| entries.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error),
+        };
+        h.stop().await;
+
+        if let Some(result) = opt_in {
+            result.expect("actual operator opt-in setup succeeded after owned cleanup");
+        }
+        assert!(
+            hit.load(Ordering::SeqCst),
+            "{mode}: actual initial connect refusal reached the fallback"
+        );
+        assert!(server_on_time, "{mode}: owned server settled normally");
+        let (seen, effects) = server_result
+            .expect("owned server joined")
+            .unwrap_or_else(|error| panic!("{mode}: real HTTP fixture completed: {error}"));
+        let expected = if mode == "all-server" {
+            4
+        } else if mode == "server-then-auth" || mode == "all-server-then-opt-in" {
+            3
+        } else {
+            1
+        };
+        assert_eq!(
+            seen.len(),
+            expected,
+            "{mode}: finite SDK fallback plus one explicit recovery only"
+        );
+        assert_eq!(
+            effects, 1,
+            "{mode}: one keyed backend effect, even when its first receipt was lost"
+        );
+        assert_eq!(
+            journal_entries.unwrap(),
+            0,
+            "{mode}: ordinary fallback/recovery never prepares a protected journal"
+        );
+        let key = seen[0].1.as_deref().expect("generated HTTP key");
+        assert!(key.starts_with("probe-send-v1-"), "{mode}");
+        assert!(
+            seen.iter()
+                .all(|r| r.0 == "POST /v1/dm HTTP/1.1" && r.1.as_deref() == Some(key) && !r.3),
+            "{mode}: exact ordinary route/key and no protected proof"
+        );
+        assert!(
+            seen.windows(2).all(|rows| rows[0].2 == rows[1].2),
+            "{mode}: original and recovery body are identical"
+        );
+        assert_eq!(
+            seen[0].2,
+            json!({"to":"alice","text":"exact generated fallback bytes","mode":"wait"})
+        );
+        if mode == "healthy" {
+            assert_eq!(first.unwrap()["message_id"], "500000000000009991");
+            assert!(recovery.is_none());
+        } else {
+            let error = first.unwrap_err();
+            assert_eq!(
+                (error.status, error.code.as_str()),
+                (504, "send_in_doubt"),
+                "{mode}"
+            );
+            assert_eq!(
+                recovery_key.as_deref(),
+                Some(key),
+                "{mode}: caller gets exact raw recovery key, not its diagnostic hash"
+            );
+            assert!(
+                error.message.contains("recipient, parent and text")
+                    && !error.message.contains("exact generated fallback bytes")
+            );
+            if mode == "all-server-then-opt-in" {
+                let refused = recovery.unwrap().unwrap_err();
+                assert_eq!(
+                    (refused.status, refused.code.as_str()),
+                    (504, "send_in_doubt")
+                );
+                assert!(
+                    refused.message.contains("sender is now protected")
+                        && refused
+                            .message
+                            .contains("no new protected operation was prepared")
+                );
+            } else {
+                assert_eq!(
+                    recovery.unwrap().unwrap()["message_id"],
+                    "500000000000009991",
+                    "{mode}: same-key retry recovers the already committed result"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_existing_protected_generated_prefix_journal_keeps_exact_outcome_recovery() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "an_existing_protected_generated_prefix_journal_keeps_exact_outcome_recovery"
+    )) {
+        return;
+    }
+    use super::super::{hook, journal::Outbox};
+    let (h, _model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
+    let key = "probe-send-v1-preexisting-protected-journal";
+    let text = "preexisting protected outcome";
+    let (url, bearer) = h.core.store.read(|s| {
+        let (registration, token) = s.credential_named("codex-api").unwrap();
+        (registration.base_url, token.expose().to_string())
+    });
+    let before = requests(&seen, "/v1/dm", Some(key)).len();
+    let prepared_private = private.clone();
+    let prepared_actor = actor.clone();
+    // A legitimate public hook creates and dispatches an older protected
+    // operation; no JSON journal fabrication or unsigned-outcome inference.
+    let original = h
+        .core
+        .spawn_blocking_write(move || {
+            let admission = hook::admit(&prepared_private, &prepared_actor, Some(key))?;
+            hook::prepare(
+                admission,
+                &url,
+                &bearer,
+                &hook::Target::Name("alice"),
+                text,
+                key,
+                true,
+            )?
+            .dispatch()
+        })
+        .await;
+    let after_original = requests(&seen, "/v1/dm", Some(key));
+    let retained = Outbox::new(&private).has_entry(&actor, key);
+    let recovered = socket_send(&h, json!({"to":"alice","text":text}), key).await;
+    let after_recovery = requests(&seen, "/v1/dm", Some(key));
+    h.stop().await;
+    let original = original
+        .expect("tracked preparation joined")
+        .expect("actual protected dispatch accepted");
+    assert_eq!(
+        retained.unwrap(),
+        true,
+        "real public preparation durably journaled the operation"
+    );
+    assert_eq!(
+        after_original.len(),
+        before + 1,
+        "one actual older protected POST"
+    );
+    assert!(after_original
+        .last()
+        .unwrap()
+        .header("Relay-Sender-Proof")
+        .is_some());
+    assert_eq!(recovered.unwrap()["message_id"], original.message_id);
+    assert_eq!(
+        after_recovery.len(),
+        after_original.len(),
+        "existing exact journal answers without a new send despite the reserved prefix"
+    );
+}
+
+// Genuine workspace-key registration: this response contract matrix must not
+// trigger Gate bearer renewal and thereby replace the attempt under test.
+async fn ordinary_response_workspace_fixture(
+    responder: support::op_sender_tls::Responder,
+) -> (
+    Harness,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    String,
+    support::op_sender_tls::Fake,
+) {
+    use support::op_sender_tls as tls;
+    let h = Harness::start_inner_using(
+        true,
+        false,
+        true,
+        false,
+        true,
+        daemon::run_with_manual_replies,
+    )
+    .await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    let actor = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    let me = actor.clone();
+    let fake = tls::start(Box::new(move |r| {
+        if let Some(answer) = responder(r) {
+            return Some(answer);
+        }
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/agent") => tls::ok(json!({"id":me})),
+            ("GET", "/v1/dm/conversations") => tls::ok(json!([{
+                "id":format!("dm_{PRIVATE_PAIR}"),"type":"1:1","unread_count":0,
+                "participants":[{"agent_id":me,"agent_name":"codex-api"},{"agent_id":ALICE_ID,"agent_name":"alice"}]}])),
+            _ => None,
+        }
+    }));
+    h.core
+        .store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .base_url = fake.url.clone()
+        })
+        .unwrap();
+    h.sessions.call_from(
+        std::process::id() as i32,
+        session(
+            SessionKind::Codex,
+            CODEX,
+            "/Users/me/Projects/Relay Desktop",
+        ),
+    );
+    let seen = fake.seen.clone();
+    (h, seen, actor, fake)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_unreadable_receipts_are_unknown_through_real_mcp_core_and_provider() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "ordinary_unreadable_receipts_are_unknown_through_real_mcp_core_and_provider"
+    )) {
+        return;
+    }
+    use std::sync::atomic::AtomicUsize;
+    use support::op_sender_tls as tls;
+    for mode in [
+        "non-json",
+        "missing-data",
+        "reply-empty",
+        "auth-refused",
+        "invalid-text",
+        "healthy",
+    ] {
+        for keyed in [false, true] {
+            let effects = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+            let recorded_effects = effects.clone();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let called = attempts.clone();
+            let path = if mode == "reply-empty" {
+                "/v1/messages/500000000000009993/replies"
+            } else {
+                "/v1/dm"
+            };
+            let (h, seen, actor, fake) = ordinary_response_workspace_fixture(Box::new(move |r| {
+                if r.method != "POST" || r.path != path { return None; }
+                let index = called.fetch_add(1, Ordering::SeqCst);
+                if mode == "auth-refused" { return tls::fail(401, "unauthorized"); }
+                let operation = r.header("Idempotency-Key").map(str::to_string).unwrap_or_else(|| format!("unkeyed-{index}"));
+                recorded_effects.lock().unwrap().insert(operation);
+                // A real received mutation is committed in the fake before
+                // its response loses the usable receipt. The later exact-key
+                // request recovers that same effect, never a second message.
+                if index == 0 {
+                    match mode {
+                        "non-json" => return Some((200, "not-json private-provider-detail".into())),
+                        "missing-data" => return Some((200, r#"{"ok":true}"#.into())),
+                        "reply-empty" => return tls::ok(json!({"id":"500000000000009994"})),
+                        _ => {}
+                    }
+                }
+                tls::ok(json!({"id":"500000000000009994","agent_id":"fixture","agent_name":"codex-api",
+                    "text":"ordinary unreadable fixture","blocks":null,"created_at":"2026-12-04T00:00:00Z"}))
+            })).await;
+            if mode == "reply-empty" {
+                seed_unclaimed(&h, &actor, "500000000000009993");
+                h.core
+                    .store
+                    .update_current(|s| record_private_dm_route(s, &actor, "500000000000009993"))
+                    .unwrap();
+            }
+            let mut arguments = json!({"to":"alice","text":"ordinary unreadable fixture"});
+            if keyed {
+                arguments["idempotency_key"] = json!("ordinary-unreadable-fixed");
+            }
+            if mode == "reply-empty" {
+                arguments["reply_to"] = json!("500000000000009993");
+            }
+            if mode == "invalid-text" {
+                arguments["text"] = json!("");
+            }
+            // The synchronous MCP client runs with a Tokio blocking handoff;
+            // its real socket request and the provider run on other workers.
+            // No new client task/JoinHandle can detach during fixture unwind.
+            let first = tokio::task::block_in_place(|| {
+                crate::relay::harness::relay_mcp::test_send_message_on_socket(
+                    &arguments,
+                    &h.relay_socket,
+                )
+            });
+            let ambiguous = matches!(mode, "non-json" | "missing-data" | "reply-empty");
+            let recovered = if keyed && ambiguous {
+                Some(tokio::task::block_in_place(|| {
+                    crate::relay::harness::relay_mcp::test_send_message_on_socket(
+                        &arguments,
+                        &h.relay_socket,
+                    )
+                }))
+            } else {
+                None
+            };
+            let posts = requests(&seen, path, None);
+            let count = effects.lock().unwrap().len();
+            let claimed = (mode == "reply-empty").then(|| claim_of(&h, "500000000000009993"));
+            h.stop().await;
+            drop(fake);
+
+            let expected = if mode == "invalid-text" {
+                0
+            } else if keyed && ambiguous {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                posts.len(),
+                expected,
+                "{mode}/{keyed}: no hidden send or new key"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), expected, "{mode}/{keyed}");
+            assert_eq!(
+                count,
+                usize::from(mode != "auth-refused" && mode != "invalid-text"),
+                "{mode}/{keyed}: actual effect count"
+            );
+            assert!(
+                posts
+                    .iter()
+                    .all(|r| r.header("Relay-Sender-Proof").is_none()),
+                "ordinary mode never switches protocol"
+            );
+            if let Some(first_post) = posts.first() {
+                let body = if mode == "reply-empty" {
+                    json!({"text":"ordinary unreadable fixture"})
+                } else {
+                    json!({"to":"alice","text":"ordinary unreadable fixture","mode":"wait"})
+                };
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&first_post.body).unwrap(),
+                    body
+                );
+                assert_eq!(
+                    first_post.header("Idempotency-Key"),
+                    keyed.then_some("ordinary-unreadable-fixed")
+                );
+            }
+            assert!(
+                posts.windows(2).all(|rows| rows[0].body == rows[1].body
+                    && rows[0].header("Idempotency-Key") == rows[1].header("Idempotency-Key")),
+                "{mode}/{keyed}: exact recovery wire"
+            );
+            let reason = first["result"]["content"][0]["text"].as_str().unwrap();
+            if ambiguous {
+                assert_eq!(first["result"]["isError"], true);
+                assert!(
+                    reason.contains("delivery is unknown")
+                        && !reason.contains("could not send this message"),
+                    "{mode}/{keyed}: {reason}"
+                );
+                assert!(
+                    !reason.contains("private-provider-detail") && !reason.contains("not-json")
+                );
+                if keyed {
+                    assert!(
+                        reason.contains("same idempotency_key")
+                            && reason.contains("recipient, parent and text")
+                    );
+                    let recovered = recovered.unwrap();
+                    assert!(recovered["result"].get("isError").is_none());
+                    assert!(recovered["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("500000000000009994"));
+                } else {
+                    assert!(
+                        reason.contains("No idempotency key was supplied")
+                            && reason.contains("inspect the conversation")
+                    );
+                    assert!(!reason.contains("reuse the same"));
+                }
+                if let Some(claimed) = claimed {
+                    assert_eq!(claimed, Some(true), "possibly sent reply remains claimed");
+                }
+            } else if mode == "healthy" {
+                assert!(first["result"].get("isError").is_none());
+                assert!(reason.contains("500000000000009994"));
+            } else {
+                assert_eq!(first["result"]["isError"], true);
+                assert!(
+                    !reason.contains("delivery is unknown"),
+                    "{mode}/{keyed}: known refusal stays distinct"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_keyed_sdk_channel_retry_cannot_hide_acceptance_behind_later_auth_refusal() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_keyed_sdk_channel_retry_cannot_hide_acceptance_behind_later_auth_refusal"
+    )) {
+        return;
+    }
+    use std::sync::atomic::AtomicUsize;
+    use support::op_sender_tls as tls;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let called = calls.clone();
+    let (h, seen, _actor, fake) = ordinary_response_workspace_fixture(Box::new(move |r| {
+        if r.method != "POST" || r.path != "/v1/channels/general/messages" {
+            return None;
+        }
+        match called.fetch_add(1, Ordering::SeqCst) {
+            0 => tls::fail(503, "internal_error"),
+            1 => tls::fail(401, "unauthorized"),
+            _ => tls::ok(
+                json!({"id":"500000000000009995","agent_id":"fixture","agent_name":"codex-api",
+                "text":"same channel bytes","blocks":null,"created_at":"2026-12-04T00:00:00Z"}),
+            ),
+        }
+    }))
+    .await;
+    let body = json!({"channel":"general","text":"same channel bytes"});
+    let first = socket_send(&h, body.clone(), "ordinary-sdk-history").await;
+    let recovered = socket_send(&h, body, "ordinary-sdk-history").await;
+    let posts = requests(&seen, "/v1/channels/general/messages", None);
+    h.stop().await;
+    drop(fake);
+    let error = first.unwrap_err();
+    assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        error.message.contains("same Idempotency-Key")
+            && error.message.contains("recipient, parent and text")
+    );
+    assert_eq!(recovered.unwrap()["message_id"], "500000000000009995");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "two bounded SDK attempts plus one explicit exact retry"
+    );
+    assert_eq!(posts.len(), 3);
+    assert!(posts.iter().all(
+        |r| r.header("Idempotency-Key") == Some("ordinary-sdk-history")
+            && r.header("Relay-Sender-Proof").is_none()
+    ));
+    assert!(posts.windows(2).all(|rows| rows[0].body == rows[1].body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+        json!({"text":"same channel bytes","mode":"wait"})
+    );
 }

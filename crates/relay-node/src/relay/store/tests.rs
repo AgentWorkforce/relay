@@ -7447,3 +7447,182 @@ fn n32_many_conflicted_parents_preserve_positions_occurrences_and_full_claim_tup
         assert!(!merged.owes_automatic_reply(&owner.agent_id));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn n7_frozen_plain_dm_rechecks_channel_evidence_in_the_claiming_store() {
+    for source in ["row", "fact", "route", "kind", "none", "dm", "foreign"] {
+        for existing_claim in [false, true] {
+            let dir = Dir::new();
+            let owner = fresh("n7-frozen-dm");
+            let actor = owner.agent_id.clone();
+            let endpoint = Endpoint::Name("alice".into());
+            let mut initial = Store::default();
+            initial.add(owner.clone(), token("at_fixture"));
+            initial.replies = Some(vec![automatic_row(&owner, "parent", false)]);
+            if source == "foreign" {
+                let foreign = fresh("other-actor");
+                initial.add(foreign.clone(), token("at_foreign_fixture"));
+                initial
+                    .replies
+                    .as_mut()
+                    .unwrap()
+                    .push(automatic_row(&foreign, "parent", false));
+            }
+            dir.write(&initial);
+            let claimant = StoreHandle::open(dir.path.clone(), PREFIX);
+            let frozen = claimant.read(|s| s.socket_reply_target(&actor, &endpoint, None));
+            assert_eq!(frozen.as_deref(), Some("parent"));
+            if existing_claim {
+                assert_eq!(
+                    claimant
+                        .update_current(|s| s.claim_socket_reply_target(
+                            &actor,
+                            &endpoint,
+                            None,
+                            frozen.as_deref(),
+                            "original-key",
+                            false,
+                            &actor
+                        ))
+                        .unwrap(),
+                    TargetClaim::Claimed
+                );
+            }
+            let independent = StoreHandle::open(dir.path.clone(), PREFIX);
+            independent
+                .update_current(|s| match source {
+                    "row" => s.replies.as_mut().unwrap()[0].channel_id = Some("channel".into()),
+                    "fact" | "foreign" => {
+                        s.reply_channel_evidence = Some(vec![ReplyChannelEvidence {
+                            agent_id: if source == "foreign" {
+                                initial
+                                    .registrations
+                                    .iter()
+                                    .find(|r| r.name == "other-actor")
+                                    .unwrap()
+                                    .agent_id
+                                    .clone()
+                            } else {
+                                actor.clone()
+                            },
+                            message_id: "parent".into(),
+                            channel_id: "channel".into(),
+                        }])
+                    }
+                    "route" | "kind" | "dm" => {
+                        s.reply_routes = Some(vec![ReplyRoute {
+                            agent_id: actor.clone(),
+                            message_id: "parent".into(),
+                            kind: Some(
+                                if source == "kind" {
+                                    "mention"
+                                } else {
+                                    "unknown"
+                                }
+                                .into(),
+                            ),
+                            channel_id: if source == "route" {
+                                Some("channel".into())
+                            } else if source == "dm" {
+                                Some("dmch_fixture".into())
+                            } else {
+                                None
+                            },
+                            ..Default::default()
+                        }])
+                    }
+                    _ => (),
+                })
+                .unwrap();
+            let baseline = StoreHandle::open(dir.path.clone(), PREFIX);
+            let before = baseline.read(Clone::clone);
+            if source == "foreign" {
+                let foreign_id = &initial
+                    .registrations
+                    .iter()
+                    .find(|r| r.name == "other-actor")
+                    .unwrap()
+                    .agent_id;
+                assert!(before
+                    .reply_channel_evidence
+                    .iter()
+                    .flatten()
+                    .any(|e| e.agent_id == *foreign_id
+                        && e.message_id == "parent"
+                        && e.channel_id == "channel"));
+            }
+            let excluded = matches!(source, "row" | "fact" | "route" | "kind");
+            let expected = if existing_claim {
+                TargetClaim::Owned
+            } else if excluded {
+                TargetClaim::Gone
+            } else {
+                TargetClaim::Claimed
+            };
+            assert_eq!(
+                claimant
+                    .update_current(|s| s.claim_socket_reply_target(
+                        &actor,
+                        &endpoint,
+                        None,
+                        frozen.as_deref(),
+                        "original-key",
+                        false,
+                        &actor
+                    ))
+                    .unwrap(),
+                expected,
+                "{source}/{existing_claim}"
+            );
+            let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+            reopened.read(|s| {
+                if excluded && !existing_claim {
+                    assert_eq!(s.replies, before.replies, "rejected parent stays unclaimed");
+                    assert_eq!(
+                        s.reply_claims, before.reply_claims,
+                        "no new owner fabricated"
+                    );
+                } else {
+                    assert_eq!(s.replies.as_ref().unwrap()[0].claimed, Some(true));
+                    assert_eq!(s.reply_claims.as_ref().unwrap().len(), 1);
+                }
+                assert_eq!(s.reply_routes, before.reply_routes);
+                assert_eq!(s.reply_channel_evidence, before.reply_channel_evidence);
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn n7_current_noop_preserves_interleaved_parent_witnesses_without_replacing_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = Dir::new();
+    let mut owner = fresh("n7-interleaved");
+    owner.reply_with_final_answer = Some(true);
+    let mut initial = Store::default();
+    initial.add(owner.clone(), token("at_fixture"));
+    initial.replies = Some(vec![
+        automatic_row(&owner, "P", true),
+        automatic_row(&owner, "Q", true),
+    ]);
+    let a = frozen_automatic(&owner, "P", true);
+    let x = frozen_automatic(&owner, "Q", true);
+    let mut b = a.clone();
+    b.nonce = "second-P-witness".into();
+    let expected = vec![a.clone(), x, b, a];
+    initial.automatic_reply_attempts = Some(expected.clone());
+    dir.write(&initial);
+    let handle = StoreHandle::open(dir.path.clone(), PREFIX);
+    let before = fs::read(&dir.path).unwrap();
+    let inode = fs::metadata(&dir.path).unwrap().ino();
+    handle.update_current(|_| ()).unwrap();
+    let after = StoreHandle::open(dir.path.clone(), PREFIX);
+    assert_eq!(
+        after.read(|s| s.automatic_reply_attempts.clone()),
+        Some(expected)
+    );
+    assert_eq!(fs::read(&dir.path).unwrap(), before);
+    assert_eq!(fs::metadata(&dir.path).unwrap().ino(), inode);
+}

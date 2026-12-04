@@ -226,9 +226,40 @@ pub struct ActorLock {
     _file: OwnedActorFile,
     actor: String,
     state_dir: PathBuf,
-    namespace: super::lock_namespace::Namespace,
+    namespace: std::sync::Arc<super::lock_namespace::Namespace>,
 }
+
+// Read-only acquisition evidence; this does not clone the flock descriptor or
+// extend its ownership. Split callers still retain their actual ActorLock.
+#[derive(Clone)]
+pub(super) struct ActorLockProof {
+    actor: String,
+    state_dir: PathBuf,
+    namespace: std::sync::Arc<super::lock_namespace::Namespace>,
+}
+impl ActorLockProof {
+    pub(super) fn owns(&self, states: &SenderStates, agent: &str) -> bool {
+        self.actor == agent
+            && states
+                .dir
+                .canonicalize()
+                .is_ok_and(|dir| dir == self.state_dir)
+            && states
+                .dir
+                .parent()
+                .is_some_and(|private| self.namespace.matches(private))
+    }
+}
+
 impl ActorLock {
+    pub(super) fn proof(&self) -> ActorLockProof {
+        ActorLockProof {
+            actor: self.actor.clone(),
+            state_dir: self.state_dir.clone(),
+            namespace: self.namespace.clone(),
+        }
+    }
+
     pub(crate) fn actor(&self) -> &str {
         &self.actor
     }
@@ -304,7 +335,7 @@ impl SenderStates {
             .dir
             .canonicalize()
             .map_err(|_| EnrollError::State("OP sender lock directory could not be resolved"))?;
-        let namespace = self.lock_namespace(agent, &file.0)?;
+        let namespace = std::sync::Arc::new(self.lock_namespace(agent, &file.0)?);
         Ok(ActorLock {
             namespace,
             _file: file,
@@ -342,7 +373,9 @@ impl SenderStates {
         ))?;
         let relative = PathBuf::from(state_name).join(format!("{}.lock", local_id(agent)?));
         super::lock_namespace::Namespace::capture(private, relative, held)
-            .map_err(|_| EnrollError::State("OP sender lock namespace changed"))
+            .map_err(|_| EnrollError::State(
+                "OP sender lock namespace could not be verified; app-data storage must support stable physical file identities",
+            ))
     }
 
     fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<OwnedActorFile, EnrollError> {

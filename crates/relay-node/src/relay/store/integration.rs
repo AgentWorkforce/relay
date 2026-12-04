@@ -59,6 +59,22 @@ pub struct Integration {
         skip_serializing_if = "Option::is_none"
     )]
     pub removal_cleanup: Option<bool>,
+    /// Local merge lineage only. This never authorizes background cleanup.
+    /// A successful no-effect rollback can restore legacy None without a
+    /// stale handle resurrecting that same hold, or clearing a later hold.
+    #[serde(
+        rename = "removalCleanupRevision",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub removal_cleanup_revision: Option<RemovalCleanupRevision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalCleanupRevision {
+    id: String,
+    #[serde(rename = "rolledBack")]
+    rolled_back: bool,
 }
 
 impl Integration {
@@ -78,7 +94,35 @@ impl Integration {
             ready: None,
             terminal: None,
             removal_cleanup: Some(false),
+            removal_cleanup_revision: None,
         }
+    }
+
+    pub(crate) fn hold_for_removal(&mut self) {
+        self.ready = Some(false);
+        self.removal_cleanup = Some(true);
+        self.removal_cleanup_revision = Some(RemovalCleanupRevision {
+            id: random_uuid(),
+            rolled_back: false,
+        });
+    }
+
+    /// Caller already proved exact owner, credentials and zero remote effect.
+    pub(crate) fn rolled_back_to(&self, original: &Self) -> Self {
+        let mut restored = original.clone();
+        if original.removal_cleanup == Some(true) {
+            return restored;
+        }
+        let mut revision =
+            self.removal_cleanup_revision
+                .clone()
+                .unwrap_or_else(|| RemovalCleanupRevision {
+                    id: random_uuid(),
+                    rolled_back: false,
+                });
+        revision.rolled_back = true;
+        restored.removal_cleanup_revision = Some(revision);
+        restored
     }
 
     /// Legacy records with no filter retain the broad subscription contract.
@@ -279,6 +323,65 @@ pub(super) fn normalize_removal_ready(store: &mut super::Store) {
 // Registration rows are merged as a whole. Reconcile this negative provenance
 // field separately so an unrelated stale metadata edit cannot erase it. A
 // deliberate false transition must have observed true in the common baseline.
+/// Choose only positive lineage. Omitting a revision cannot fabricate a
+/// rollback. Within a generation, its successful rollback beats a stale hold;
+/// a newly held distinct generation cannot be cleared by the older rollback.
+fn removal_revision_source<'a>(
+    before: Option<&'a Integration>,
+    sides: [Option<&'a Integration>; 2],
+) -> Option<&'a Integration> {
+    let valid = |entry: &&Integration| {
+        entry.removal_cleanup_revision.as_ref().is_some_and(|r| {
+            !r.id.is_empty() && (r.rolled_back == (entry.removal_cleanup != Some(true)))
+        })
+    };
+    let rows: Vec<_> = sides.into_iter().flatten().collect();
+    let revision_rows: Vec<_> = rows.iter().copied().filter(valid).collect();
+    let old_id = before
+        .and_then(|e| e.removal_cleanup_revision.as_ref())
+        .map(|r| r.id.as_str());
+    // Prefer the current-file side for concurrent unrelated generations.
+    // A rollback of the chosen same generation still settles its own hold.
+    let new_hold = revision_rows.iter().rev().copied().find(|e| {
+        let r = e.removal_cleanup_revision.as_ref().unwrap();
+        !r.rolled_back
+            && (old_id != Some(r.id.as_str())
+                || before.is_none_or(|old| old.removal_cleanup != Some(true)))
+    });
+    if let Some(held) = new_hold {
+        let id = &held.removal_cleanup_revision.as_ref().unwrap().id;
+        return revision_rows
+            .iter()
+            .rev()
+            .copied()
+            .find(|e| {
+                e.removal_cleanup_revision
+                    .as_ref()
+                    .is_some_and(|r| r.id == *id && r.rolled_back)
+            })
+            .or(Some(held));
+    }
+    // Preserve the existing explicit legacy clear protocol. An omission is
+    // never a clear. A legacy writer starting a true hold from a non-held
+    // baseline also retains its conservative hold rather than an old receipt.
+    if rows.iter().any(|e| {
+        e.removal_cleanup_revision.is_none()
+            && (e.removal_cleanup == Some(false)
+                || (before.is_none_or(|old| old.removal_cleanup != Some(true))
+                    && e.removal_cleanup == Some(true)))
+    }) {
+        return None;
+    }
+
+    revision_rows
+        .iter()
+        .rev()
+        .copied()
+        .find(|e| e.removal_cleanup_revision.as_ref().unwrap().rolled_back)
+        .or_else(|| revision_rows.last().copied())
+        .or_else(|| before.filter(valid))
+}
+
 pub(super) fn reconcile_removal_cleanup(
     result: &mut super::Store,
     base: &super::Store,
@@ -324,6 +427,21 @@ pub(super) fn reconcile_removal_cleanup(
                     })
             });
             for entry in entries.iter_mut() {
+                let original = before.and_then(|r| {
+                    r.integrations
+                        .iter()
+                        .flatten()
+                        .find(|i| same_entry(i, entry))
+                });
+                let side_entries = sides.map(|r| {
+                    r.and_then(|r| {
+                        r.integrations
+                            .iter()
+                            .flatten()
+                            .find(|i| same_entry(i, entry))
+                    })
+                });
+                let revision = removal_revision_source(original, side_entries);
                 let old = before
                     .and_then(|r| {
                         r.integrations
@@ -352,7 +470,10 @@ pub(super) fn reconcile_removal_cleanup(
                 } else {
                     old
                 };
-                if old == Some(true) && entry.removal_cleanup == Some(false) {
+                if (old == Some(true)
+                    || original.is_some_and(|i| i.removal_cleanup_revision.is_some()))
+                    && entry.removal_cleanup == Some(false)
+                {
                     // Clearing an observed hold restores the clearing side's
                     // readiness too. A stale true/ready=false row selected for
                     // an unrelated edit cannot turn an active rollback into
@@ -366,6 +487,13 @@ pub(super) fn reconcile_removal_cleanup(
                     {
                         entry.ready = cleared.ready;
                     }
+                }
+                if let Some(source) = revision {
+                    entry.removal_cleanup = source.removal_cleanup;
+                    entry.ready = source.ready;
+                    entry.removal_cleanup_revision = source.removal_cleanup_revision.clone();
+                } else {
+                    entry.removal_cleanup_revision = None;
                 }
                 // A delivered terminal event remains evidence for this same
                 // live owner/entry when a hold starts or persists too. Legacy

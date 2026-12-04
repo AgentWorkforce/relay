@@ -374,6 +374,17 @@ async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
             !registered(&core, "leader"),
             "no owed work or active producer permits ordinary idle end"
         );
+        assert_eq!(deleted.lock().unwrap().as_slice(), ["/v1/agents/leader"],
+            "released producer/refusal permits the actual remote cleanup, not only local forgetting");
+        assert!(
+            spawner
+                .stopped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target == &owner.target),
+            "idle ending actually stops the captured harness target"
+        );
     }
     std::fs::write(
         std::env::var_os(WITNESS).expect("private child completion witness"),

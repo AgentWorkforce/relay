@@ -56,10 +56,15 @@ async fn actual_push_consumer_panic_fails_normal_and_startup_stop_settlement() {
         })
         .await
         .is_ok();
+        #[cfg(windows)]
+        let endpoint_was_served = crate::relay::transport::is_served(&core.config.paths.socket);
         core.request_shutdown();
         drop(sync);
         let result = within(Duration::from_secs(15), &mut runner).await;
+        #[cfg(unix)]
         let socket_gone = !core.config.paths.socket.exists();
+        #[cfg(windows)]
+        let socket_gone = !crate::relay::transport::is_served(&core.config.paths.socket);
         if result.is_err() {
             let _ = home.keep();
             panic!("failed push fixture did not settle; backing state retained");
@@ -76,6 +81,11 @@ async fn actual_push_consumer_panic_fails_normal_and_startup_stop_settlement() {
                 "matching healthy pump: {result:?}"
             );
         }
+        #[cfg(windows)]
+        assert!(
+            endpoint_was_served,
+            "named-pipe cleanup requires an actual live endpoint before shutdown"
+        );
         assert!(socket_gone);
         assert_eq!(panic.hits(), usize::from(panics));
     }

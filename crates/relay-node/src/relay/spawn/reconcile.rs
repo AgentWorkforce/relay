@@ -213,7 +213,9 @@ impl Core {
                 .store
                 .update_current(|store| {
                     let current = store.registrations.iter_mut().find(|r| r.name == name)?;
-                    if !super::same_observed_spawn_scope(current, &registrations[index]) {
+                    if current.archived_at.is_some()
+                        || !super::same_observed_spawn_scope(current, &registrations[index])
+                    {
                         return None;
                     }
                     current.spawn.as_mut()?.process = Some(process);
@@ -259,6 +261,15 @@ impl Core {
             let Some(mut state) = ledger.try_lock() else {
                 return false;
             };
+            // This is a successful locked disk read: only positive current
+            // absence/replacement/archival retires an old unfinished end.
+            state.unfinished_ends.retain(|name, (scope, _)| {
+                current.iter().any(|r| {
+                    r.name == *name
+                        && r.archived_at.is_none()
+                        && super::SpawnStopScope::of(r).as_ref() == Some(scope)
+                })
+            });
             state.observed = Some(Instant::now());
             if observed.len() == registrations.len() {
                 for (((registration, observation), sample), ticket) in registrations
@@ -346,10 +357,15 @@ impl Core {
                             state
                                 .reclaimed_spawn_scopes
                                 .retain(|name, _| retained.contains(name));
+                            state.unfinished_ends.insert(
+                                registration.name.clone(),
+                                (ticket.scope.clone(), turn_in_progress),
+                            );
                             ended.push((registration.clone(), ticket.clone(), turn_in_progress));
                             places = true;
                         }
                         Transition::Revived => {
+                            state.unfinished_ends.remove(&registration.name);
                             if state.reclaimed_spawn_scopes.get(&registration.name)
                                 == Some(&ticket.scope)
                             {
@@ -358,7 +374,21 @@ impl Core {
                             }
                             places = true;
                         }
-                        Transition::Unchanged => {}
+                        Transition::Unchanged => {
+                            if observation.process == ProcessLiveness::Exited {
+                                if let Some((scope, turn_in_progress)) =
+                                    state.unfinished_ends.get(&registration.name)
+                                {
+                                    if *scope == ticket.scope {
+                                        ended.push((
+                                            registration.clone(),
+                                            ticket.clone(),
+                                            *turn_in_progress,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -395,6 +425,8 @@ impl Core {
                 .await
                 .ok()
                 .map(|n| n as u32);
+            #[cfg(test)]
+            end_bookkeeping_probe::wait(&self.store.path()).await;
             // Its launch is over: so is its relaygate registration, and
             // only that launch's (a new launch may hold the name by now).
             // An answer it still owes goes out with that registration, so
@@ -434,6 +466,7 @@ impl Core {
                 {
                     reclaimed.unfinished.pending_deliveries = pending;
                 }
+                state.unfinished_ends.remove(&registration.name);
             }
             self.hub.activity(
                 if turn_in_progress || pending.unwrap_or(0) > 0 {
@@ -641,6 +674,100 @@ pub(super) mod publication_probe {
             assert!(
                 released,
                 "publication probe expiry/closed channel is failure, not progress"
+            );
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let removed = {
+                let mut next = NEXT.lock().unwrap();
+                next.iter()
+                    .position(|held| held.0 == self.path && Arc::ptr_eq(&held.1, &self.identity))
+                    .map(|index| next.remove(index))
+            };
+            self.release();
+            drop(removed);
+        }
+    }
+}
+
+/// Test-owned pause after the real queue read, before its fresh Store fence.
+#[cfg(test)]
+pub(super) mod end_bookkeeping_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
+    use tokio::sync::oneshot;
+    type Entry = (
+        PathBuf,
+        Arc<()>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+        Arc<AtomicUsize>,
+    );
+    static NEXT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    pub(in crate::relay::spawn) struct Guard {
+        path: PathBuf,
+        identity: Arc<()>,
+        release: Option<oneshot::Sender<()>>,
+        pub(in crate::relay::spawn) exited: Arc<AtomicUsize>,
+    }
+    impl Guard {
+        pub(in crate::relay::spawn) fn release(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+    pub(in crate::relay::spawn) fn arm(path: &Path) -> (Guard, oneshot::Receiver<()>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let identity = Arc::new(());
+        let exited = Arc::new(AtomicUsize::new(0));
+        let mut next = NEXT.lock().unwrap();
+        if next.iter().any(|held| held.0 == path) {
+            drop(next);
+            panic!("duplicate exact end-bookkeeping probe");
+        }
+        next.push((
+            path.into(),
+            identity.clone(),
+            entered,
+            proceed,
+            exited.clone(),
+        ));
+        (
+            Guard {
+                path: path.into(),
+                identity,
+                release: Some(release),
+                exited,
+            },
+            waiting,
+        )
+    }
+    pub(in crate::relay::spawn) async fn wait(path: &Path) {
+        let entry = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|held| held.0 == path)
+                .map(|index| next.remove(index))
+        };
+        if let Some((_, _, entered, proceed, exited)) = entry {
+            let _ = entered.send(());
+            let released = matches!(
+                tokio::time::timeout(Duration::from_secs(10), proceed).await,
+                Ok(Ok(()))
+            );
+            exited.store(if released { 1 } else { 2 }, Ordering::Release);
+            assert!(
+                released,
+                "end bookkeeping probe expiry/closed channel is failure, not progress"
             );
         }
     }

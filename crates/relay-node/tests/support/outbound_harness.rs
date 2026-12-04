@@ -352,7 +352,7 @@ impl Harness {
                 },
             ],
         }));
-        let temp = tempfile::tempdir().unwrap();
+        let mut temp = tempfile::tempdir().unwrap();
         // Short, so the socket path fits sun_path on macOS.
         let home = temp.path().to_path_buf();
         let relay = home.join(".agentworkforce/relay");
@@ -468,6 +468,9 @@ impl Harness {
         let (core, signals) = Core::with_plugins(config.clone(), plugins);
         let runner: FixtureRunner =
             Arc::new(move |core, bound, signals| Box::pin(run(core, bound, signals)));
+        // Startup cancellation must not delete a still-running runner's home.
+        // Successful settle_runner/stop already re-enables owned cleanup.
+        temp.disable_cleanup(true);
         let task = tokio::spawn(runner(core.clone(), bound, signals));
         let clock = Clock::new();
         let ticking = clock.clone();

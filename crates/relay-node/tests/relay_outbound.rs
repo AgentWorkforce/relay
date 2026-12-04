@@ -7396,6 +7396,11 @@ async fn n32_ordinary_keyed_retry_keeps_earlier_uncertainty_and_healthy_recovery
                 .all(|call| call.idempotency_key.as_deref() == Some(key)),
             "{mode}: exact key survives each real HTTP retry"
         );
+        assert_eq!(
+            calls[0].body,
+            json!({"to":"alice","text":"retry-history-fixture","mode":"wait"}),
+            "{mode}: actual first body matches the requested operation"
+        );
         assert!(
             calls.windows(2).all(|pair| pair[0].body == pair[1].body),
             "{mode}: same body on every actual attempt"

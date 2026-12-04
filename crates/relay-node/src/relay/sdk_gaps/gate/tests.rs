@@ -445,6 +445,9 @@ async fn renewal_budget_counts_failed_transport_attempts_but_not_local_rejection
             .args(["relay::sdk_gaps::gate::tests::renewal_budget_counts_failed_transport_attempts_but_not_local_rejections", "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, "1").env(WITNESS, &witness)
             .env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR")
+            .env_remove("HTTP_PROXY").env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY").env_remove("https_proxy")
+            .env_remove("ALL_PROXY").env_remove("all_proxy")
             .kill_on_drop(true).spawn().unwrap();
         let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
             Ok(status) => status.unwrap(),
@@ -460,6 +463,19 @@ async fn renewal_budget_counts_failed_transport_attempts_but_not_local_rejection
     }
     assert!(std::env::var_os("SSL_CERT_FILE").is_none());
     assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        assert!(
+            std::env::var_os(name).is_none(),
+            "owned child excludes {name}"
+        );
+    }
     let device = Secret::new(DEVICE_TOKEN);
     let mut attempted = false;
     assert!(gate_register_counted(

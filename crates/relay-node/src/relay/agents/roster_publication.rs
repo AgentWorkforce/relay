@@ -50,12 +50,14 @@ fn awaits_reply(
     registration: &Registration,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let owed = store.owes_automatic_reply(&registration.agent_id);
-    owed && registration
+    // Once the existing grace expired, owed work cannot keep the owner.
+    // Check this cheap pure predicate before scanning retained reply evidence.
+    registration
         .missing_since
         .as_deref()
         .and_then(parse_time)
         .is_none_or(|gone| now.signed_duration_since(gone).num_seconds() < REPLY_WAIT_SECONDS)
+        && store.owes_automatic_reply(&registration.agent_id)
 }
 
 /// Whether this exact current registration is eligible for automatic removal.
