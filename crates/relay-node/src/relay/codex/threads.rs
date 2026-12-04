@@ -349,6 +349,30 @@ pub fn read_one(config: &CodexConfig, id: &str) -> Option<CodexThread> {
     read_thread(config, id, false)
 }
 
+/// Visible catalog rows matching a bounded set of already verified native IDs.
+pub(super) fn catalog_ids(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = String>,
+) -> HashSet<String> {
+    let ids: Vec<_> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return HashSet::new();
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT lower(t.id) FROM json_each(?1) AS requested
+             JOIN threads t ON t.id IN (requested.value, upper(requested.value))
+             WHERE +t.archived = 0 AND +t.source IN ('cli', 'vscode', 'exec')",
+            )
+            .ok()?;
+        let ids = serde_json::to_string(&ids).ok()?;
+        let rows = statement.query_map([ids], |row| row.get(0)).ok()?;
+        rows.collect::<Result<HashSet<_>, _>>().ok()
+    })
+    .unwrap_or_default()
+}
+
 /// The unarchived thread `id` of any source, for forking: a session an app
 /// server created is listed under its own source label, which
 /// [`read_one`] leaves out.
