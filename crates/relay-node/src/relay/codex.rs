@@ -633,6 +633,8 @@ fn discover_with_signals(
         app_router: Probe::NotAsked,
         live: 0,
     };
+    let t3_threads = t3::threads(config, table, uid, &ids, &process_sessions);
+    live.extend(t3_threads.into_keys());
     if live.len() < ids.len() {
         let held: Vec<_> = process_sessions
             .iter()
@@ -686,8 +688,6 @@ fn discover_with_signals(
             Err(error) => signals.app_router = Probe::Failed(error),
         }
     }
-    let t3_threads = t3::threads(config, table, uid, &ids, &process_sessions);
-    live.extend(t3_threads.into_keys());
     signals.live = live.len();
     let found = threads
         .into_iter()
@@ -776,8 +776,8 @@ pub fn thread_is_live(
     processes::reply_capable(table, uid, thread)
 }
 
-/// The `threads` (lowercased) for which `thread_is_live` holds, from one
-/// pass over the process table.
+/// The `threads` (lowercased) that can still reply, including an unloaded
+/// Windows T3 chat whose backend can reopen the exact thread.
 pub fn live_threads<'a>(
     config: &CodexConfig,
     table: &dyn ProcessTable,
@@ -790,10 +790,11 @@ pub fn live_threads<'a>(
         let remaining = threads
             .into_iter()
             .map(str::to_ascii_lowercase)
-            .filter(|id| !live.contains(id) && self::threads::read_one(config, id).is_some())
+            .filter(|id| !live.contains(id) && crate::relay::store::is_uuid(id))
             .collect();
         let held = processes::process_sessions(table, uid, &remaining);
-        live.extend(t3::threads(config, table, uid, &remaining, &held).into_keys());
+        let t3 = t3::threads(config, table, uid, &remaining, &held);
+        live.extend(self::threads::catalog_ids(config, t3.into_keys()));
     }
     live
 }

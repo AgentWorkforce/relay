@@ -29,8 +29,9 @@ pub fn is_app(executable: &Path) -> bool {
 /// users or for this one: the macOS bundle (`T3 Code.app` or
 /// `T3 Code (<Channel>).app`), the Linux package in
 /// `/opt/T3 Code (<Channel>)/t3code`, or a running Linux AppImage, which
-/// mounts itself at `$TMPDIR/.mount_<random>/t3code`. Its backend server is
-/// the same executable, so a chat's parent matches too.
+/// mounts itself at `$TMPDIR/.mount_<random>/t3code`. Windows uses the T3 Code
+/// executable in a default per-user or Program Files installation. Its
+/// backend server uses the same installed executable.
 pub fn is_t3_app(executable: &Path) -> bool {
     let Some(name) = executable.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -112,6 +113,7 @@ fn windows_t3_chat(table: &dyn ProcessTable, session: &TerminalSession) -> bool 
     if session.kind.as_deref() != Some("interactive") {
         return false;
     }
+    let table = table.uncached().unwrap_or(table);
     let Some(process) = table.process(session.pid) else {
         return false;
     };
@@ -126,6 +128,7 @@ fn windows_t3_chat(table: &dyn ProcessTable, session: &TerminalSession) -> bool 
         && table.is_trusted_claude(session.pid)
         && t3_code::windows_backend(table, process.uid, process.parent).is_some()
         && table.process(session.pid) == Some(process)
+        && !table.zombie(session.pid)
 }
 
 fn stream_json(arguments: &[String], option: &str) -> bool {

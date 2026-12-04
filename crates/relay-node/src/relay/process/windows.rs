@@ -697,6 +697,7 @@ mod tests {
                     .unwrap(),
             );
             let folder = lock.parent().unwrap();
+            let _witness = std::fs::File::create(folder.join("held-witness")).unwrap();
             std::fs::write(folder.join("ready"), b"").unwrap();
             let stop = folder.join("stop");
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
@@ -784,7 +785,16 @@ mod tests {
             }
             assert!(table.process(pid).is_some(), "the host stays alive");
             assert!(lock.exists(), "the on-disk lock can remain after unload");
-            assert!(crate::relay::process::codex_locked_threads(&table, pid).is_empty());
+            let files = table.open_files(pid);
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.file_name().is_some_and(|name| name == "held-witness")),
+                "the handle scan still sees the child's other held file"
+            );
+            assert!(files
+                .iter()
+                .all(|file| crate::relay::process::codex_thread_of_lock(file).is_none()));
         }));
         std::fs::write(locks.join("stop"), b"").unwrap();
         let _ = child.wait();

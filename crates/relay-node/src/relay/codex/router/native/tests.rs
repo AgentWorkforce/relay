@@ -7,16 +7,26 @@ const THREAD: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 fn windows_t3_uses_one_route_and_remembers_accepted_and_uncertain_handoffs() {
     let temp = tempfile::tempdir().unwrap();
     let fake = Fake::new(temp.path());
-    *fake.t3.lock().unwrap() = Some(Ok(true));
+    let receipt = T3Handoff {
+        thread: "t3-chat".into(),
+        message: "t3-message".into(),
+        run: "t3-run".into(),
+    };
+    *fake.t3.lock().unwrap() = Some(Ok(Some(receipt)));
     let router = CodexRouter::new(fake.clone());
-    assert_eq!(
+    assert!(matches!(
+        router.inject(THREAD, "t3-invalid", ""),
+        InjectOutcome::Refused(_)
+    ));
+    assert!(matches!(
         router.inject(THREAD, "t3-accepted", "hello"),
-        InjectOutcome::Delivered
-    );
-    assert_eq!(
+        InjectOutcome::Accepted(_)
+    ));
+    assert!(!router.native_choice(THREAD, "t3-accepted"));
+    assert!(matches!(
         router.observe(THREAD, "t3-accepted"),
-        InjectOutcome::Delivered
-    );
+        InjectOutcome::Accepted(_)
+    ));
 
     *fake.t3.lock().unwrap() = Some(Err(TurnError::InDoubt("lost T3 reply".into())));
     assert!(matches!(
@@ -25,8 +35,13 @@ fn windows_t3_uses_one_route_and_remembers_accepted_and_uncertain_handoffs() {
     ));
 
     let restarted = CodexRouter::new(fake.clone());
-    assert_eq!(
+    assert!(matches!(
         restarted.inject(THREAD, "t3-accepted", "hello"),
+        InjectOutcome::Accepted(_)
+    ));
+    fake.peer_recorded.store(true, Ordering::SeqCst);
+    assert_eq!(
+        restarted.observe(THREAD, "t3-accepted"),
         InjectOutcome::Delivered
     );
     assert!(matches!(
@@ -187,7 +202,7 @@ struct Fake {
     fast_native: Mutex<Vec<(String, String, String)>>,
     fast_deadlines: Mutex<Vec<std::time::Instant>>,
     peer: AtomicUsize,
-    t3: Mutex<Option<Result<bool, TurnError>>>,
+    t3: Mutex<Option<Result<Option<T3Handoff>, TurnError>>>,
     t3_sends: AtomicUsize,
 }
 
@@ -225,9 +240,9 @@ impl CodexRoutes for Fake {
         _: &str,
         _: &str,
         admit: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, TurnError> {
+    ) -> Result<Option<T3Handoff>, TurnError> {
         if !admit() {
-            return Ok(false);
+            return Ok(None);
         }
         self.t3_sends.fetch_add(1, Ordering::SeqCst);
         self.t3.lock().unwrap().clone().unwrap()

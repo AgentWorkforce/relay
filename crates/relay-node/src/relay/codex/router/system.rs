@@ -231,19 +231,19 @@ impl CodexRoutes for SystemCodexRoutes {
         thread: &str,
         text: &str,
         admit: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, TurnError> {
-        if super::super::threads::read_one(&self.config, thread).is_none() {
-            return Ok(false);
-        }
-        let ids = std::collections::BTreeSet::from([thread.to_ascii_lowercase()]);
+    ) -> Result<Option<T3Handoff>, TurnError> {
         let table = self.table.as_ref();
-        let held = processes::process_sessions(table, self.uid, &ids);
-        let Some(target) = super::super::t3::threads(&self.config, table, self.uid, &ids, &held)
-            .remove(&thread.to_ascii_lowercase())
+        let Some(target) = super::super::t3::verified_thread(&self.config, table, self.uid, thread)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         target.send(table, text, admit)
+    }
+
+    fn t3_run_ended(&self, thread: &str, handoff: &T3Handoff) -> bool {
+        let table = self.table.as_ref();
+        super::super::t3::verified_thread(&self.config, table, self.uid, thread)
+            .is_some_and(|target| target.run_ended(table, handoff))
     }
 
     fn terminal_live(&self, thread: &str) -> bool {
@@ -293,7 +293,7 @@ impl CodexRoutes for SystemCodexRoutes {
                 queue::Outcome::Queued { .. } => Ok(()),
                 queue::Outcome::Failed(reason) => Err(QueueError::Failed(reason)),
             },
-            RunOutcome::TimedOut => Err(QueueError::TimedOut),
+            RunOutcome::TimedOut | RunOutcome::InputIncomplete => Err(QueueError::TimedOut),
             RunOutcome::NotStarted(_) => Err(QueueError::NotInstalled),
         }
     }

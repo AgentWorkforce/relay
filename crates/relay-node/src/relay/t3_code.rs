@@ -62,6 +62,7 @@ pub(super) fn windows_backend(table: &dyn ProcessTable, uid: u32, pid: i32) -> O
     if table.start_clock() != StartClock::Windows {
         return None;
     }
+    let table = table.uncached().unwrap_or(table);
     let process = table
         .process(pid)
         .filter(|p| p.uid == uid && p.parent > 1)?;
@@ -76,8 +77,17 @@ pub(super) fn windows_backend(table: &dyn ProcessTable, uid: u32, pid: i32) -> O
     let arguments = table.arguments(pid);
     // The packaged backend optionally puts its compile-cache preload first.
     let argv = arguments.get(1..)?;
-    let packaged = if argv.first().is_some_and(|arg| arg == "--require") {
-        argv.get(2..)?
+    let packaged = if let [flag, preload, remaining @ ..] = argv {
+        if flag == "--require" {
+            if windows_path(Path::new(preload))
+                != format!("{directory}/resources/app.asar/dist-electron/compilecache.cjs")
+            {
+                return None;
+            }
+            remaining
+        } else {
+            argv
+        }
     } else {
         argv
     };
@@ -92,7 +102,9 @@ pub(super) fn windows_backend(table: &dyn ProcessTable, uid: u32, pid: i32) -> O
         .iter()
         .any(|archive| entry == format!("{directory}/resources/{archive}/{SERVER_ENTRY}"))
         && table.process(pid) == Some(process)
-        && table.process(app.pid) == Some(app))
+        && table.process(app.pid) == Some(app)
+        && !table.zombie(pid)
+        && !table.zombie(app.pid))
     .then_some(Backend {
         process,
         executable,

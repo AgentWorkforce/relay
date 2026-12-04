@@ -192,26 +192,7 @@ async fn windows_t3_activates_the_top_level_claude_chat_and_excludes_nested_runs
         Some(Target::new(SessionKind::ClaudeTerminal, nested))
     );
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
-    let data = home.join("app-data");
-    fake_relaycast::sign_in_store(&data, fake_relaycast::WORKSPACE_KEY, &server.base_url);
-    let (core, _signals) = Core::with_plugins(
-        Config {
-            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
-            home: home.into(),
-            app_data_dir: data,
-            env: Default::default(),
-            version: "test".into(),
-            host_name: "Test Desk.local".into(),
-            rediscover_every: Duration::from_secs(3600),
-            push_timing: PushTiming::default(),
-            delivery_timing: DeliveryTiming::default(),
-        },
-        Plugins {
-            sessions: Arc::new(world.sessions),
-            ..Default::default()
-        },
-    );
-    core.rediscover_workspace();
+    let (core, _signals) = core_over(home, &server, Arc::new(world.sessions));
     core.store
         .update(|store| store.auto_activate = Some(true))
         .unwrap();

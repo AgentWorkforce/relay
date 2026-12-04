@@ -57,6 +57,14 @@ impl std::fmt::Display for QueueError {
     }
 }
 
+/// Exact IDs returned by T3 after it persists a message and its run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct T3Handoff {
+    pub thread: String,
+    pub message: String,
+    pub run: String,
+}
+
 /// The routes into a thread and what the router reads about it.
 pub trait CodexRoutes: Send + Sync {
     /// An exact live desktop-window client, never merely a loaded thread.
@@ -218,8 +226,12 @@ pub trait CodexRoutes: Send + Sync {
         _thread: &str,
         _text: &str,
         _admit: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, TurnError> {
-        Ok(false)
+    ) -> Result<Option<T3Handoff>, TurnError> {
+        Ok(None)
+    }
+    /// Whether this exact T3 run ended without a confirmed Codex receipt.
+    fn t3_run_ended(&self, _thread: &str, _handoff: &T3Handoff) -> bool {
+        false
     }
     /// Whether a terminal Codex that drains the queue runs the thread.
     fn terminal_live(&self, thread: &str) -> bool;

@@ -2,12 +2,13 @@
 //! native Codex ID to the T3 thread that can reopen it and handle approvals.
 
 use super::app_server::TurnError;
+use super::router::T3Handoff;
 use super::runner::{RunOutcome, SystemRunner};
 use super::{processes, CodexConfig, CodexProcessSession};
 use crate::relay::process::{codex_runtime_proofs, file_birth_ns, ProcessTable, StartClock};
 use crate::relay::store::is_uuid;
 use crate::relay::t3_code::{self, Backend};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,23 @@ struct Host {
     base: PathBuf,
 }
 
+pub(super) fn verified_thread(
+    config: &CodexConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    thread: &str,
+) -> Option<Thread> {
+    if table.start_clock() != StartClock::Windows
+        || super::threads::read_one(config, thread).is_none()
+    {
+        return None;
+    }
+    let thread = thread.to_ascii_lowercase();
+    let ids = BTreeSet::from([thread.clone()]);
+    let held = processes::process_sessions(table, uid, &ids);
+    threads(config, table, uid, &ids, &held).remove(&thread)
+}
+
 pub(super) fn threads(
     config: &CodexConfig,
     table: &dyn ProcessTable,
@@ -35,20 +53,22 @@ pub(super) fn threads(
     if table.start_clock() != StartClock::Windows || ids.is_empty() {
         return BTreeMap::new();
     }
+    let scan = table;
+    let table = table.uncached().unwrap_or(table);
     let mut backends = BTreeMap::<i32, (Backend, BTreeSet<i32>)>::new();
-    for pid in table.all_pids() {
-        let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
+    for pid in scan.all_pids() {
+        let Some(process) = scan.process(pid).filter(|p| p.uid == uid) else {
             continue;
         };
-        if !table
+        if !scan
             .executable(pid)
             .is_some_and(|exe| table.is_trusted_codex(&exe))
-            || !processes::is_stdio_app_server(&table.arguments(pid))
+            || !processes::is_stdio_app_server(&scan.arguments(pid))
         {
             continue;
         }
         if let Some(backend) = t3_code::windows_backend(table, uid, process.parent) {
-            if table.process(pid) == Some(process) {
+            if table.process(pid) == Some(process) && !table.zombie(pid) {
                 backends
                     .entry(backend.process.pid)
                     .or_insert_with(|| (backend, BTreeSet::new()))
@@ -187,7 +207,7 @@ fn database(table: &dyn ProcessTable, backend: &Backend) -> Option<PathBuf> {
 
 /// The active provider row is the one T3 will resume, including after its
 /// idle unload closes the writer lock. Older or unknown schemas fail closed.
-fn bindings(path: &Path, ids: &BTreeSet<String>) -> Option<Vec<(String, String, bool)>> {
+fn read_catalog(path: &Path) -> Option<Connection> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -195,6 +215,11 @@ fn bindings(path: &Path, ids: &BTreeSet<String>) -> Option<Vec<(String, String, 
     .ok()?;
     db.busy_timeout(Duration::from_millis(50)).ok()?;
     db.pragma_update(None, "trusted_schema", false).ok()?;
+    Some(db)
+}
+
+fn bindings(path: &Path, ids: &BTreeSet<String>) -> Option<Vec<(String, String, bool)>> {
+    let db = read_catalog(path)?;
     let mut query = db
         .prepare(
             "SELECT lower(json_extract(p.payload_json, '$.nativeThreadRef.nativeId')), t.thread_id, p.status = 'active'
@@ -251,14 +276,14 @@ impl Thread {
         table: &dyn ProcessTable,
         text: &str,
         admit: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, TurnError> {
+    ) -> Result<Option<T3Handoff>, TurnError> {
         if !self.host.current_runtime(table) {
             return Err(TurnError::Refused(
                 "The T3 Code backend changed before delivery".into(),
             ));
         }
         if !admit() {
-            return Ok(false);
+            return Ok(None);
         }
         let outcome = SystemRunner.run_t3_thread(
             &self.host.backend.executable,
@@ -279,20 +304,31 @@ impl Thread {
         self.sent(outcome)
     }
 
-    fn sent(&self, outcome: RunOutcome) -> Result<bool, TurnError> {
+    fn sent(&self, outcome: RunOutcome) -> Result<Option<T3Handoff>, TurnError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Receipt {
+            thread_id: String,
+            message_id: String,
+            run_id: String,
+            delivery: String,
+        }
         match outcome {
             RunOutcome::Exited {
                 code: 0, stdout, ..
             } => {
-                let result = serde_json::from_str::<serde_json::Value>(&stdout).unwrap_or_default();
-                if result["threadId"] == self.id
-                    && result["messageId"]
-                        .as_str()
-                        .is_some_and(|id| !id.is_empty())
-                    && result["runId"].as_str().is_some_and(|id| !id.is_empty())
-                    && matches!(result["delivery"].as_str(), Some("queued" | "started"))
-                {
-                    return Ok(true);
+                if let Ok(receipt) = serde_json::from_str::<Receipt>(&stdout) {
+                    if receipt.thread_id == self.id
+                        && valid_app_id(&receipt.message_id)
+                        && valid_app_id(&receipt.run_id)
+                        && matches!(receipt.delivery.as_str(), "queued" | "started")
+                    {
+                        return Ok(Some(T3Handoff {
+                            thread: receipt.thread_id,
+                            message: receipt.message_id,
+                            run: receipt.run_id,
+                        }));
+                    }
                 }
             }
             RunOutcome::NotStarted(_) => {
@@ -307,6 +343,31 @@ impl Thread {
         Err(TurnError::InDoubt(
             "T3 Code did not confirm the turn handoff".into(),
         ))
+    }
+
+    /// T3 can take ownership before Codex writes its rollout. An exact
+    /// terminal run with no rollout receipt leaves delivery uncertain.
+    pub(super) fn run_ended(&self, table: &dyn ProcessTable, handoff: &T3Handoff) -> bool {
+        if handoff.thread != self.id {
+            return false;
+        }
+        let Some(path) = database(table, &self.host.backend) else {
+            return false;
+        };
+        let Some(db) = read_catalog(&path) else {
+            return false;
+        };
+        db.query_row(
+            "SELECT r.status IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
+             FROM orchestration_v2_projection_runs r
+             JOIN orchestration_v2_projection_messages m
+               ON m.run_id = r.run_id AND m.thread_id = r.thread_id
+             WHERE r.thread_id = ?1 AND r.run_id = ?2 AND m.message_id = ?3
+               AND m.role = 'user' AND json_extract(r.payload_json, '$.userMessageId') = ?3",
+            params![handoff.thread, handoff.run, handoff.message],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
     }
 }
 
@@ -415,7 +476,7 @@ mod tests {
                     arguments: [
                         HOST,
                         "--require",
-                        "compile-cache.cjs",
+                        r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\app.asar\dist-electron\compileCache.cjs",
                         ENTRY,
                         "--bootstrap-fd",
                         "3",
@@ -536,6 +597,27 @@ mod tests {
     }
 
     #[test]
+    fn unloaded_t3_chats_can_get_reply_instructions_only_with_visible_codex_rows() {
+        let fixture = Fixture::new();
+        let db = Connection::open(fixture.config.sqlite_home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, archived INTEGER, source TEXT);
+             CREATE INDEX threads_source ON threads (source);",
+        ).unwrap();
+        for (id, archived) in [(NATIVE, false), (SIBLING, true)] {
+            db.execute(
+                "INSERT INTO threads VALUES (?1,'Chat',NULL,?2,'vscode')",
+                params![id, archived],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            super::super::live_threads(&fixture.config, &fixture.table, 42, [NATIVE, SIBLING]),
+            BTreeSet::from([NATIVE.into()])
+        );
+    }
+
+    #[test]
     fn distinct_sqlite_home_and_stale_backend_cannot_claim_threads() {
         let mut fixture = Fixture::new();
         fixture.server.environment.remove("CODEX_SQLITE_HOME");
@@ -549,6 +631,21 @@ mod tests {
         fixture.table.insert(12, fixture.server.clone());
         let targets = fixture.targets();
         assert_eq!(targets.len(), 2);
+        for pid in [10, 11, 12] {
+            let set_zombie = |zombie| {
+                fixture
+                    .table
+                    .processes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&pid)
+                    .unwrap()
+                    .zombie = zombie;
+            };
+            set_zombie(true);
+            assert!(fixture.targets().is_empty(), "process {pid} exited");
+            set_zombie(false);
+        }
         std::fs::write(
             fixture.state.join("server-runtime.json"),
             r#"{"version":1,"pid":11,"port":4321,"origin":"https://example.invalid"}"#,
@@ -574,6 +671,38 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_t3_run_and_message_can_end_handoff_observation() {
+        let fixture = Fixture::new();
+        let target = &fixture.targets()[NATIVE];
+        let db = Connection::open(fixture.state.join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT, thread_id TEXT, status TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT, run_id TEXT, thread_id TEXT, role TEXT);
+             INSERT INTO orchestration_v2_projection_runs
+                VALUES ('run:1', 'thread:mcp:one', 'queued', '{"userMessageId":"message:1"}');
+             INSERT INTO orchestration_v2_projection_messages
+                VALUES ('message:1', 'run:1', 'thread:mcp:one', 'user');"#,
+        )
+        .unwrap();
+        let mut handoff = T3Handoff {
+            thread: target.id.clone(),
+            message: "message:1".into(),
+            run: "run:1".into(),
+        };
+        assert!(!target.run_ended(&fixture.table, &handoff));
+        db.execute(
+            "UPDATE orchestration_v2_projection_runs SET status='failed'",
+            [],
+        )
+        .unwrap();
+        assert!(target.run_ended(&fixture.table, &handoff));
+        handoff.message = "message:2".into();
+        assert!(!target.run_ended(&fixture.table, &handoff));
+    }
+
+    #[test]
     fn only_t3s_exact_queue_receipt_confirms_handoff() {
         let fixture = Fixture::new();
         let routes = fixture.targets();
@@ -586,7 +715,7 @@ mod tests {
         };
         assert!(matches!(
             routes[NATIVE].sent(receipt("thread:mcp:one")),
-            Ok(true)
+            Ok(Some(_))
         ));
         assert!(matches!(
             routes[NATIVE].sent(receipt("thread:two")),
