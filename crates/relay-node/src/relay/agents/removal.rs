@@ -49,8 +49,8 @@ impl From<relaycast::RelayError> for RemovalFailure {
 }
 
 enum KeyRemoval {
-    Current(Registration),
-    Absent(Registration),
+    Current(Registration, WorkspaceRemovalAttempt),
+    Absent(Registration, WorkspaceRemovalAttempt),
 }
 
 enum RemovalPreparation {
@@ -153,7 +153,7 @@ pub(super) struct AbsentGateAliasCleanup {
     identity: std::sync::Arc<()>,
     owner: Registration,
     pending: Vec<crate::relay::store::AgentAlias>,
-    started: Vec<(String, String)>,
+    started: Vec<(String, String, Secret)>,
 }
 
 // Captured Relaycast work is separate from local spawn/Gate cleanup. The
@@ -573,20 +573,24 @@ impl Core {
             .spawn
             .as_ref()
             .is_some_and(|spawn| spawn.gate_launch);
-        let cleanup_scope = if registration.gate.is_some() {
+        let (cleanup_scope, workspace_attempt) = if registration.gate.is_some() {
             self.remove_at_gate(&registration, name, mode == RemovalMode::Archived)
                 .await?;
-            registration.clone()
+            (registration.clone(), None)
         } else if !launched_at_gate {
             match self
                 .remove_with_key(&registration, name, mode == RemovalMode::Archived)
                 .await?
             {
-                KeyRemoval::Current(scope) => scope,
-                KeyRemoval::Absent(scope) => return self.finish_absent_removal(&scope).await,
+                KeyRemoval::Current(scope, attempt) => (scope, Some(attempt)),
+                KeyRemoval::Absent(scope, attempt) => {
+                    return self
+                        .finish_absent_removal_with_attempt(&scope, Some(attempt))
+                        .await
+                }
             }
         } else {
-            registration.clone()
+            (registration.clone(), None)
         };
         // A launched agent of a gate-only install has no workspace key: its
         // relaygate registration is ended with its own token once the
@@ -641,7 +645,9 @@ impl Core {
         match commit {
             RemovalCommit::Removed => {}
             RemovalCommit::AlreadyAbsent => {
-                return self.finish_absent_removal(&cleanup_scope).await;
+                return self
+                    .finish_absent_removal_with_attempt(&cleanup_scope, workspace_attempt)
+                    .await;
             }
             RemovalCommit::Kept { same_owner } => {
                 // Resync only the current saved identities/credentials. Never
@@ -784,8 +790,8 @@ impl Core {
     }
 
     /// Captured only after a fresh absence decision while removal's guards
-    /// are owned. A new capture may add exact pairs for this same immutable
-    /// subject, but never resets a pair already handed to Gate cleanup while
+    /// are owned. A new capture may add exact credentials for this same immutable
+    /// subject, but never resets a credential already handed to Gate cleanup while
     /// this memo has unfinished work. Once fully settled, a later fresh
     /// capture is a new cleanup request with fresh ownership checks.
     fn remember_absent_gate_alias_cleanup(&self, registration: &Registration) {
@@ -820,11 +826,14 @@ impl Core {
         };
         let held = &mut renewals.absent_alias_cleanups[index];
         for alias in aliases {
-            let pair = (alias.name.clone(), alias.agent_id.clone());
-            if !held.started.contains(&pair)
+            let credential = (
+                alias.name.clone(),
+                alias.agent_id.clone(),
+                alias.token.clone(),
+            );
+            if !held.started.contains(&credential)
                 && !held.pending.iter().any(|a| {
-                    (a.name.as_str(), a.agent_id.as_str())
-                        == (alias.name.as_str(), alias.agent_id.as_str())
+                    a.name == alias.name && a.agent_id == alias.agent_id && a.token == alias.token
                 })
             {
                 held.pending.push(alias);
@@ -902,22 +911,25 @@ impl Core {
                 .await?;
             // This helper completed or transferred the exact alias to its
             // existing owned retry queue. Do not retry it from this memo too.
-            let pair = (alias.name.clone(), alias.agent_id.clone());
+            let credential = (
+                alias.name.clone(),
+                alias.agent_id.clone(),
+                alias.token.clone(),
+            );
             let mut renewals = self.gate_renewals.lock().unwrap();
             // A real saved carryover may have changed only this memo's node
             // labels while the request was in flight. Complete this exact
-            // already-admitted pair by its stable memo identity. Every NEXT
+            // already-admitted credential by its stable memo identity. Every NEXT
             // effect still requires the full fresh scope check above.
             let held = renewals.absent_alias_cleanups.iter_mut()
                 .find(|held| std::sync::Arc::ptr_eq(&held.identity, &identity))
                 .ok_or_else(|| RpcError::new(ErrorKind::Busy,
                     "This completed alias request lost its retained cleanup identity; local teardown remains deferred."))?;
             held.pending.retain(|a| {
-                (a.name.as_str(), a.agent_id.as_str())
-                    != (alias.name.as_str(), alias.agent_id.as_str())
+                a.name != alias.name || a.agent_id != alias.agent_id || a.token != alias.token
             });
-            if !held.started.contains(&pair) {
-                held.started.push(pair);
+            if !held.started.contains(&credential) {
+                held.started.push(credential);
             }
         }
         let mut renewals = self.gate_renewals.lock().unwrap();
@@ -999,6 +1011,17 @@ impl Core {
     /// The memo precedes all later awaits/fallible checks, and never becomes
     /// permission to stop a current/reattached registration.
     async fn finish_absent_removal(&self, registration: &Registration) -> Result<(), RpcError> {
+        self.finish_absent_removal_with_attempt(registration, None)
+            .await
+    }
+
+    // A started workspace removal carries its exact credential/progress. A
+    // pre-attempt absence still cannot acquire remote authority from a memo.
+    async fn finish_absent_removal_with_attempt(
+        &self,
+        registration: &Registration,
+        attempt: Option<WorkspaceRemovalAttempt>,
+    ) -> Result<(), RpcError> {
         // Retain responsibility BEFORE fallible local teardown. This is not a
         // remote retry: name-only cleanup cannot be authorized by absence.
         let workspace = (registration.gate.is_none()
@@ -1006,7 +1029,7 @@ impl Core {
                 .spawn
                 .as_ref()
                 .is_some_and(|spawn| spawn.gate_launch))
-        .then(|| self.workspace_removal_for_absence(registration));
+        .then(|| attempt.unwrap_or_else(|| self.workspace_removal_for_absence(registration)));
         self.remember_absent_spawn_cleanup(registration);
         if registration.gate.is_some() {
             self.remember_absent_gate_alias_cleanup(registration);
@@ -1116,8 +1139,8 @@ impl Core {
         }
         self.save_workspace_removal_progress(&verified, &attempt);
         match removed {
-            Ok(()) => Ok(KeyRemoval::Current(verified)),
-            Err(RemovalFailure::Absent) => Ok(KeyRemoval::Absent(verified)),
+            Ok(()) => Ok(KeyRemoval::Current(verified, attempt)),
+            Err(RemovalFailure::Absent) => Ok(KeyRemoval::Absent(verified, attempt)),
             Err(RemovalFailure::Local(error)) => Err(error),
             Err(RemovalFailure::Remote(error)) => {
                 let mut mapped = RpcError::from_relaycast(&error);

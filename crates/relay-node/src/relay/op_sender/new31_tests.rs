@@ -1651,6 +1651,138 @@ async fn n10_ordinary_fixture_retry_after(
     (h, private, seen, actor, fake)
 }
 
+// The prequeue isolation control opts into real startup settlement only.
+async fn n19_settled_ordinary_fixture(
+    responder: support::op_sender_tls::Responder,
+    model: Arc<support::op_sender_tls::GateModel>,
+) -> (
+    Harness,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<support::op_sender_tls::Seen>>>,
+    String,
+    support::op_sender_tls::Fake,
+) {
+    use support::op_sender_tls as tls;
+    let h = Harness::start_inner_using(
+        true,
+        false,
+        true,
+        true,
+        true,
+        daemon::run_with_manual_replies,
+    )
+    .await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let actor = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    // Keep startup on the original, fully serving fake. A queue read can
+    // legitimately satisfy REST presence, so require the actual cohort's
+    // settlement rather than forcing an extra heartbeat POST.
+    let original = h
+        .core
+        .store
+        .read(|s| s.credential_named("codex-api").unwrap());
+    let original_identity = original.0.agent_id == actor && original.0.base_url == h.fake.base_url;
+    let initial_poll = crate::relay::daemon::lifecycle_probe::within(
+        Duration::from_secs(5),
+        Box::pin(h.core.poll_once()),
+    )
+    .await
+    .is_ok();
+    let expected_auth = format!("Bearer {}", original.1.expose());
+    let expected_node = format!("node_direct_{actor}");
+    let push_ready = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), async {
+        loop {
+            let minted = h
+                .fake
+                .calls("POST", "/v1/agent/node-token")
+                .iter()
+                .any(|r| {
+                    r.authorization.as_deref() == Some(expected_auth.as_str())
+                        && r.body == json!({})
+                });
+            let registered =
+                h.fake.frames().iter().any(|frame| {
+                    frame["type"] == "node.register" && frame["node_id"] == expected_node
+                });
+            let live = h.core.status().push.get("codex-api")
+                == Some(&agent_relay_node::relay::push::PushState::Live);
+            if minted && registered && live {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let queues_drained = matches!(
+        crate::relay::daemon::lifecycle_probe::within(
+            Duration::from_secs(5),
+            h.core.deliveries_stopped(),
+        )
+        .await,
+        Ok(true)
+    );
+    if !(original_identity && initial_poll && push_ready && queues_drained) {
+        h.stop().await;
+        assert!(original_identity && initial_poll && push_ready && queues_drained,
+            "n19 real initial setup must settle before retargeting: original_identity={original_identity}, initial_poll={initial_poll}, push_ready={push_ready}, queues_drained={queues_drained}");
+        unreachable!("failed setup never prepares a protected operation");
+    }
+    // This is the same actual saved identity/credential the n19 body already
+    // authenticates. Publish it before the origin cutover, never via a broad
+    // POST exception or a fabricated node/heartbeat success at the TLS fake.
+    {
+        let mut gate = model.state.lock().unwrap();
+        gate.agent_id = actor.clone();
+        gate.valid.insert("at_enroll".into());
+        gate.valid.insert(original.1.expose().to_string());
+    }
+    let me = actor.clone();
+    let responder: tls::Responder = Box::new(move |r| {
+        if let Some(answer) = responder(r) {
+            return Some(answer);
+        }
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/v1/agent") => tls::ok(json!({"id":me})),
+            ("GET", "/v1/dm/conversations") => tls::ok(json!([{
+                "id":format!("dm_{PRIVATE_PAIR}"), "type":"1:1", "unread_count":0,
+                "participants":[{"agent_id":me,"agent_name":"codex-api"},
+                    {"agent_id":ALICE_ID,"agent_name":"alice"}]}])),
+            _ => None,
+        }
+    });
+    let fake = tls::start(responder);
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    h.core
+        .store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .base_url = fake.url.clone()
+        })
+        .unwrap();
+    h.sessions.call_from(
+        std::process::id() as i32,
+        session(
+            SessionKind::Codex,
+            CODEX,
+            "/Users/me/Projects/Relay Desktop",
+        ),
+    );
+    let seen = fake.seen.clone();
+    (h, private, seen, actor, fake)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n10_admitted_ordinary_handoff_retains_initial_send_but_no_cancelled_retry() {
     if run_with_clean_tls_roots(concat!(
@@ -2190,36 +2322,39 @@ async fn n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_
     for phase in ["pending", "missing", "corrupt", "foreign-busy"] {
         let model = Arc::new(tls::GateModel::default());
         let backend = model.clone();
-        let (mut h, private, seen, actor, _fake) = n10_ordinary_fixture(Box::new(move |r| {
-            if r.method == "POST"
-                && r.path == "/v1/messages/500000000000019000/replies"
-                && r.header("Relay-Sender-Proof").is_none()
-                && r.header("Relay-Sender-Incarnation").is_none()
-            {
-                let g = backend.state.lock().unwrap();
-                let token = r
-                    .header("Authorization")
-                    .and_then(|v| v.strip_prefix("Bearer "));
-                if !token.is_some_and(|v| g.valid.contains(v)) {
-                    return tls::fail(401, "relaygate_unauthenticated");
-                }
-                if r.header("Idempotency-Key") != Some("n19-ordinary-competitor")
-                    || serde_json::from_slice::<Value>(&r.body).ok()
-                        != Some(json!({"text":"ordinary competitor"}))
+        let (mut h, private, seen, actor, _fake) = n19_settled_ordinary_fixture(
+            Box::new(move |r| {
+                if r.method == "POST"
+                    && r.path == "/v1/messages/500000000000019000/replies"
+                    && r.header("Relay-Sender-Proof").is_none()
+                    && r.header("Relay-Sender-Incarnation").is_none()
                 {
-                    return tls::fail(400, "unexpected_test_request");
-                }
-                return tls::ok(json!({"id":"500000000000019001", "agent_id":g.agent_id,
+                    let g = backend.state.lock().unwrap();
+                    let token = r
+                        .header("Authorization")
+                        .and_then(|v| v.strip_prefix("Bearer "));
+                    if !token.is_some_and(|v| g.valid.contains(v)) {
+                        return tls::fail(401, "relaygate_unauthenticated");
+                    }
+                    if r.header("Idempotency-Key") != Some("n19-ordinary-competitor")
+                        || serde_json::from_slice::<Value>(&r.body).ok()
+                            != Some(json!({"text":"ordinary competitor"}))
+                    {
+                        return tls::fail(400, "unexpected_test_request");
+                    }
+                    return tls::ok(json!({"id":"500000000000019001", "agent_id":g.agent_id,
                     "agent_name":"codex-api", "text":"ordinary competitor", "blocks":null,
                     "created_at":"2026-12-03T00:00:00Z"}));
-            }
-            // The owning fixture supplies the actual ordinary identity and
-            // conversation GETs. The model verifies only lifecycle requests.
-            if r.method == "GET" {
-                return None;
-            }
-            backend.answer(r)
-        }))
+                }
+                // The owning fixture supplies the actual ordinary identity and
+                // conversation GETs. The model verifies only lifecycle requests.
+                if r.method == "GET" {
+                    return None;
+                }
+                backend.answer(r)
+            }),
+            model.clone(),
+        )
         .await;
         h._temp.disable_cleanup(true);
         struct Shutdown(Arc<crate::relay::daemon::Core>);
@@ -2419,12 +2554,53 @@ async fn n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_
             .iter()
             .filter(|r| r.method == "POST")
             .collect();
+        // Failure-only diagnostics after Core settlement. Every value below
+        // is a closed label, count, Boolean or digest: never a raw path,
+        // authorization value, idempotency key, proof or message text.
+        use sha2::Digest as _;
+        let post_samples: Vec<_> = posts.iter().take(16).map(|request| {
+            let route = if request.path == original_reply_path {
+                "expected-reply"
+            } else {
+                match request.path.as_str() {
+                    "/v1/dm" => "dm",
+                    "/v1/agents/heartbeat" => "agent-heartbeat",
+                    "/v1/agent/node-token" => "node-token",
+                    "/v1/register" => "gate-register",
+                    "/v1/agent/sender-incarnation/challenge" => "sender-challenge",
+                    "/v1/agent/sender-incarnation/enroll" => "sender-enroll",
+                    "/v1/agent/sender-incarnation/outcome" => "sender-outcome",
+                    _ if request.path.starts_with("/v1/messages/") && request.path.ends_with("/replies") => "other-reply",
+                    _ => "other",
+                }
+            };
+            let parsed = serde_json::from_slice::<Value>(&request.body).ok();
+            json!({
+                "method":"POST", "route":route,
+                "path_sha256":format!("{:x}", sha2::Sha256::digest(request.path.as_bytes())),
+                "key_present":request.header("Idempotency-Key").is_some(),
+                "key_is_competitor":request.header("Idempotency-Key") == Some("n19-ordinary-competitor"),
+                "sender_proof_present":request.header("Relay-Sender-Proof").is_some(),
+                "sender_incarnation_present":request.header("Relay-Sender-Incarnation").is_some(),
+                "authorization_present":request.header("Authorization").is_some(),
+                "body_is_empty_object":parsed == Some(json!({})),
+                "body_is_competitor":parsed == Some(json!({"text":"ordinary competitor"})),
+                "body_sha256":format!("{:x}", sha2::Sha256::digest(&request.body)),
+            })
+        }).collect();
+        let post_diagnostic = json!({
+            "phase":phase, "captured_requests":requests_after.len(),
+            "post_count":posts.len(), "samples_truncated":posts.len() > post_samples.len(),
+            "relay_cli_feature":cfg!(feature = "relay-cli"),
+            "production_binaries_feature":cfg!(feature = "production-binaries"),
+            "post_samples":post_samples,
+        });
         if phase == "missing" {
             assert_eq!(result.unwrap()["message_id"], "500000000000019001");
             assert_eq!(
                 posts.len(),
                 1,
-                "only an obsolete journal permits the actual ordinary effect"
+                "only an obsolete journal permits the actual ordinary effect; classified_wire={post_diagnostic}"
             );
             assert_eq!(posts[0].path, "/v1/messages/500000000000019000/replies");
             assert_eq!(
@@ -2471,7 +2647,7 @@ async fn n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_
             assert!(!refusal.message.contains("recover it"));
             assert!(
                 posts.is_empty(),
-                "no DM, reply, lifecycle binding or renewal under any key: {phase}"
+                "no DM, reply, lifecycle binding or renewal under any key: {phase}; classified_wire={post_diagnostic}"
             );
             assert_eq!(
                 after, before,
@@ -2935,12 +3111,15 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
 
     for mode in [
         "all-server",
+        "mcp-all-server",
         "server-then-auth",
         "all-server-then-opt-in",
         "later-current-refused",
         "healthy",
         "marker-save-failed",
+        "history-capacity",
     ] {
+        eprintln!("[generated-fallback] mode={mode} stage=start");
         let h = Harness::start_inner_using(
             true,
             false,
@@ -2951,6 +3130,19 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         )
         .await;
         h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+        if mode == "mcp-all-server" {
+            // Real session HTTP derives the kernel caller PID. Attribute that
+            // actual process to the SAME registered Codex session, using the
+            // existing fixture SessionDirectory contract, never a header.
+            h.sessions.call_from(
+                std::process::id() as i32,
+                session(
+                    SessionKind::Codex,
+                    CODEX,
+                    "/Users/me/Projects/Relay Desktop",
+                ),
+            );
+        }
         // Invariant/fallible setup precedes ownership of the backend task.
         let private = h.core.store.path().parent().unwrap().to_path_buf();
         let actor = h.core.store.read(|s| {
@@ -2986,6 +3178,52 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                     .base_url = base;
             })
             .unwrap();
+        // Fill with valid prior keys before the initial request. The generated
+        // fallback key does not exist; only the actual post-refusal history
+        // admission decides capacity, with the real backend ready to observe
+        // any unintended fallback HTTP.
+        let capacity_baseline = if mode == "history-capacity" {
+            use crate::relay::store::ordinary_fallbacks::{History, Scope};
+            let mut history = History::default();
+            history
+                .begin(
+                    Scope::for_send(
+                        &actor,
+                        "https://capacity.invalid",
+                        "unrelated-capacity-fixture-key",
+                        &json!({"text":"older operation"}),
+                    )
+                    .unwrap(),
+                    false,
+                )
+                .unwrap()
+                .expect("one actual seed Start");
+            let mut value = serde_json::to_value(&history).unwrap();
+            let entries = value["records"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            let first = entries[0].clone();
+            for n in 1..4096 {
+                let mut event = first.clone();
+                event["generation"] = json!(format!("fallback-capacity-generation-{n}"));
+                entries.push(event);
+            }
+            let full: History = serde_json::from_value(value).unwrap();
+            h.core
+                .store
+                .update_current(|s| {
+                    s.ordinary_fallback_history = Some(full.clone());
+                })
+                .unwrap();
+            Some(full)
+        } else {
+            None
+        };
         // This real client control has a separately seeded valid fake token.
         // It cannot be mistaken for a naturally scheduled Core heartbeat.
         let heartbeat_agent = h
@@ -3077,7 +3315,7 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                         }
                     }
                     let status = match (mode, attempt) {
-                        ("all-server" | "all-server-then-opt-in" | "later-current-refused", 0..=2) | ("server-then-auth", 0) => 503,
+                        ("all-server" | "mcp-all-server" | "all-server-then-opt-in" | "later-current-refused", 0..=2) | ("server-then-auth", 0) => 503,
                         ("server-then-auth", 1) => 401,
                         ("later-current-refused", 3) => 404,
                         _ => 200,
@@ -3104,14 +3342,38 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             ))
         });
         let payload = json!({"to":"alice","text":"exact generated fallback bytes"});
-        // Both futures belong to this scope; no auxiliary task can detach.
+        // Both branches belong to this scope. Each synchronous MCP caller
+        // is directly awaited with its existing finite socket I/O timeout;
+        // no extra persistent task or fabricated Core response is used.
         // Start the control's I/O budget at its actual ready event, not at
         // earlier Core admission. A send that ends before that event cancels
         // the wait, so an early error cannot leave join! waiting forever.
         let (send_completed, send_completion) = tokio::sync::oneshot::channel::<()>();
-        let (first, controlled_heartbeat) = tokio::join!(
+        eprintln!("[generated-fallback] mode={mode} stage=first-request");
+        let ((first, first_mcp), controlled_heartbeat) = tokio::join!(
             async {
-                let result = h.call(IN_CODEX, "POST", "/send", payload.clone()).await;
+                let result = if mode == "mcp-all-server" {
+                    // Actual MCP dispatcher -> authenticated session socket ->
+                    // Core refused-first fallback -> real keyed backend.
+                    // No fabricated Core envelope, generated key or receipt.
+                    let arguments = payload.clone();
+                    let socket = h.relay_socket.clone();
+                    // Directly await this owned finite socket caller. Unlike
+                    // block_in_place in join!, this lets the sibling actual
+                    // heartbeat future run while the first receipt is held.
+                    let value = tokio::task::spawn_blocking(move || {
+                        crate::relay::harness::relay_mcp::test_send_message_on_socket(
+                            &arguments, &socket,
+                        )
+                    })
+                    .await;
+                    (None, Some(value))
+                } else {
+                    (
+                        Some(h.call(IN_CODEX, "POST", "/send", payload.clone()).await),
+                        None,
+                    )
+                };
                 let _ = send_completed.send(());
                 result
             },
@@ -3128,6 +3390,7 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                 }
             }
         );
+        eprintln!("[generated-fallback] mode={mode} stage=first-complete");
         // Restore the real per-Store failure seam before fixture settlement.
         // Keep the result until all owned server/Core work has stopped.
         let marker_reset = if fail_marker {
@@ -3136,9 +3399,19 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         } else {
             None
         };
-        let recovery_key = first.as_ref().err().and_then(|error| {
-            error
-                .message
+        let first_message = if let Some(response) = &first_mcp {
+            response
+                .as_ref()
+                .ok()
+                .and_then(|response| response["result"]["content"][0]["text"].as_str())
+        } else {
+            first
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .map(|error| error.message.as_str())
+        };
+        let recovery_key = first_message.and_then(|message| {
+            message
                 .split("Idempotency-Key: ")
                 .nth(1)
                 .and_then(|tail| tail.split_whitespace().next())
@@ -3154,14 +3427,38 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         } else {
             None
         };
-        let recovery = if let Some(key) = &recovery_key {
-            Some(
-                h.call_with_key(IN_CODEX, "POST", "/send", payload.clone(), key)
+        let recovery_mcp = if mode == "mcp-all-server" {
+            if let Some(key) = &recovery_key {
+                let mut arguments = payload.clone();
+                arguments["idempotency_key"] = json!(key);
+                let socket = h.relay_socket.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::relay::harness::relay_mcp::test_send_message_on_socket(
+                            &arguments, &socket,
+                        )
+                    })
                     .await,
-            )
+                )
+            } else {
+                None
+            }
         } else {
             None
         };
+        let recovery = if mode != "mcp-all-server" {
+            if let Some(key) = &recovery_key {
+                Some(
+                    h.call_with_key(IN_CODEX, "POST", "/send", payload.clone(), key)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        eprintln!("[generated-fallback] mode={mode} stage=recovery-complete");
         let _ = stop.send(());
         let (server_on_time, server_result) = crate::relay::daemon::lifecycle_probe::joined_within(
             Duration::from_secs(3),
@@ -3192,7 +3489,9 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                 crate::relay::store::StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
             reopened.read(|store| store.ordinary_fallback_history.clone())
         };
+        eprintln!("[generated-fallback] mode={mode} stage=core-stop");
         h.stop().await;
+        eprintln!("[generated-fallback] mode={mode} stage=core-stopped");
 
         if let Some(result) = opt_in {
             result.expect("actual operator opt-in setup succeeded after owned cleanup");
@@ -3209,6 +3508,35 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             server_result
                 .expect("owned server joined")
                 .unwrap_or_else(|error| panic!("{mode}: real HTTP fixture completed: {error}"));
+        if mode == "history-capacity" {
+            assert!(seen.is_empty() && created_effects.is_empty() && cache_hits == 0,
+                "fresh capacity refusal makes no fallback DM or effect, despite actual listener readiness");
+            assert!(
+                !controlled_before_receipt && controlled_heartbeat.is_err(),
+                "no fallback DM means no manufactured heartbeat readiness"
+            );
+            assert!(
+                recovery_key.is_none() && recovery.is_none(),
+                "a nonexistent fresh operation does not get conflicting-key recovery advice"
+            );
+            assert_eq!(journal_entries.unwrap(), 0);
+            let error = first.expect("actual direct Core fixture mode").unwrap_err();
+            assert_eq!(
+                (error.status, error.code.as_str()),
+                (503, "ordinary_history_full")
+            );
+            assert!(
+                error.message.contains("fallback did not start")
+                    && error.message.contains("nothing was sent by this attempt")
+                    && !error.message.contains("scope is unavailable or different")
+                    && !error.message.contains("Inspect the original conversation")
+            );
+            assert!(
+                persisted_history == capacity_baseline,
+                "fresh disk retains every older generation and has no new Start"
+            );
+            continue;
+        }
         if fail_marker {
             assert!(
                 seen.is_empty() && created_effects.is_empty() && cache_hits == 0,
@@ -3220,7 +3548,7 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             );
             assert!(recovery_key.is_none() && recovery.is_none());
             assert_eq!(journal_entries.unwrap(), 0);
-            let error = first.unwrap_err();
+            let error = first.expect("actual direct Core fixture mode").unwrap_err();
             assert_eq!((error.status, error.code.as_str()), (503, "save_failed"));
             assert!(
                 error.message.contains("fallback did not start")
@@ -3239,7 +3567,10 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         );
         assert!(controlled_before_receipt && heartbeat_count >= 1,
             "{mode}: exact heartbeat request classified/response written before first DM response, outside DM ordinal/effects");
-        let expected = if mode == "all-server" || mode == "later-current-refused" {
+        let expected = if matches!(
+            mode,
+            "all-server" | "mcp-all-server" | "later-current-refused"
+        ) {
             4
         } else if mode == "server-then-auth" || mode == "all-server-then-opt-in" {
             3
@@ -3328,6 +3659,52 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             seen[0].2,
             json!({"to":"alice","text":"exact generated fallback bytes","mode":"wait"})
         );
+        if mode == "mcp-all-server" {
+            let first = first_mcp
+                .expect("actual initial MCP response")
+                .expect("owned initial MCP caller joined");
+            let message = first["result"]["content"][0]["text"]
+                .as_str()
+                .expect("MCP text");
+            assert_eq!(first["result"]["isError"], true);
+            assert_eq!(
+                recovery_key.as_deref(),
+                Some(key),
+                "MCP preserves the actual generated HTTP key"
+            );
+            assert!(
+                message.contains("delivery is unknown")
+                    && !message.contains("could not send this message")
+                    && message.contains("recipient, parent and text")
+                    && message.contains("same ordinary route/mode")
+                    && message.contains("do not start a new unkeyed send")
+                    && !message.contains("No idempotency key was supplied")
+                    && !message.contains("nothing was sent")
+                    && !message.contains("exact generated fallback bytes")
+            );
+            let recovered = recovery_mcp
+                .expect("same-key actual MCP recovery")
+                .expect("owned recovery MCP caller joined");
+            assert!(recovered["result"].get("isError").is_none());
+            let receipt: Value = serde_json::from_str(
+                recovered["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("MCP receipt text"),
+            )
+            .unwrap();
+            assert_eq!(receipt["accepted"], true);
+            assert_eq!(receipt["message_id"], "500000000000009991");
+            assert_eq!(receipt["to"], "alice");
+            assert!(receipt["from"]
+                .as_str()
+                .is_some_and(|from| !from.is_empty()));
+            assert!(
+                recovery.is_none(),
+                "no extra direct Core recovery was issued"
+            );
+            continue;
+        }
+        let first = first.expect("actual direct Core fixture mode");
         if mode == "healthy" {
             assert_eq!(first.unwrap()["message_id"], "500000000000009991");
             assert!(recovery.is_none());
@@ -4168,4 +4545,92 @@ async fn ordinary_history_refusal_preserves_the_answer_and_success_copersists_be
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n40_ordinary_pruned_reply_keeps_prior_key_uncertainty_without_a_journal() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) =
+        h.fake
+            .send_private_dm("alice", "codex-api", "ordinary route recovery control");
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        while !h.core.reply_parents("codex-api").contains(&parent)
+            || h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() != Some("acked")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let actor = h
+        .core
+        .store
+        .read(|s| s.credential_named("codex-api").unwrap().0.agent_id);
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    let key = "ordinary-pruned-reply-fixture-key";
+    let payload = json!({"to":"alice","reply_to":parent,"text":"same ordinary reply bytes"});
+    // A genuinely accepted ordinary operation supplies the earlier possible
+    // effect. The client may lose that receipt; no journal or outcome is seeded.
+    let first = if delivered {
+        Some(socket_send(&h, payload.clone(), key).await)
+    } else {
+        None
+    };
+    let retry = if matches!(first, Some(Ok(_))) {
+        h.core
+            .store
+            .update_current(|s| s.forget_reply_route(&actor, &parent))
+            .unwrap();
+        Some(socket_send(&h, payload, key).await)
+    } else {
+        None
+    };
+    let state = crate::relay::op_sender::SenderStates::new(&private).load(&actor);
+    let journal = crate::relay::op_sender::journal::Outbox::new(&private).has_entry(&actor, key);
+    let recorded = h.fake.call_recorder();
+    h.stop().await;
+    assert!(
+        delivered && matches!(first, Some(Ok(_))),
+        "real delivered parent and accepted ordinary first reply: delivered={delivered}, first_status_code={:?}",
+        first.as_ref().map(|result| result.as_ref().map(|_| ()).map_err(|e| (e.status, e.code.as_str())))
+    );
+    let state = state.unwrap();
+    assert!(
+        state.approved_enrollment_ref.is_none()
+            && state.incarnation.is_none()
+            && state.pending.is_none(),
+        "ordinary sender was never enrolled"
+    );
+    assert_eq!(
+        journal,
+        Ok(false),
+        "no protected operation was invented for recovery"
+    );
+    let error = retry.unwrap().unwrap_err();
+    assert_eq!(
+        (error.status, error.code.as_str()),
+        (403, "reply_target_not_allowed")
+    );
+    assert!(error
+        .message
+        .contains("Earlier delivery with this Idempotency-Key remains uncertain"));
+    assert!(error
+        .message
+        .contains("same key and exact recipient, parent and text"));
+    assert!(!error.message.contains("nothing was sent"));
+    let posts = recorded("POST", &format!("/v1/messages/{parent}/replies"));
+    assert_eq!(
+        posts.len(),
+        1,
+        "pruned retry never dispatches a second reply"
+    );
+    assert_eq!(posts[0].idempotency_key.as_deref(), Some(key));
+    assert_eq!(posts[0].body, json!({"text":"same ordinary reply bytes"}));
+    assert!(
+        recorded("POST", "/v1/dm").is_empty(),
+        "no replacement DM or new key"
+    );
 }

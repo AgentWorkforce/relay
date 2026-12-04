@@ -389,6 +389,22 @@ impl FakeRelaycast {
             .collect()
     }
 
+    /// Own only recorded evidence, so tests can sample after the consuming
+    /// Harness shutdown has joined all admitted work and stopped this fake.
+    pub fn call_recorder(&self) -> impl Fn(&str, &str) -> Vec<Recorded> + Send + 'static {
+        let shared = self.shared.clone();
+        move |method, path| {
+            shared
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|call| call.method == method && call.path == path)
+                .cloned()
+                .collect()
+        }
+    }
+
     pub fn minted(&self) -> u32 {
         self.shared.lock().unwrap().minted
     }

@@ -348,7 +348,7 @@ fn clean_terminal(
         let name = registration.name.clone();
         tokio::spawn(async move {
             if let Err(error) = core
-                .unsubscribe_integration(&name, &provider, &resource)
+                .unsubscribe_terminal_integration(&name, &provider, &resource)
                 .await
             {
                 core.hub.activity(
@@ -1495,7 +1495,7 @@ impl Core {
                 let (staged_history, history_attempt) = if let Some(scope) = history_scope {
                     let mut staged = store.ordinary_fallback_history.clone();
                     let attempt = match staged.as_mut() {
-                        Some(history) => history.begin(scope, true).map_err(|()|
+                        Some(history) => history.begin(scope, true).map_err(|_|
                             RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
                                 "The ordinary key's recorded scope is unavailable or different. This attempt did not start a send; preserve the exact original key, route/mode, recipient, parent and text."))?,
                         None => None,
@@ -1739,6 +1739,7 @@ impl Core {
                     owner,
                     journal_actor,
                     verified_route,
+                    reply_to.is_none(),
                 ) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(TargetClaimError::Gone),

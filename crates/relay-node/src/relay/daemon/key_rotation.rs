@@ -39,7 +39,11 @@ impl Core {
             // copies owed a rewrite a later refresh can still perform.
             self.record_pending_key_migration(displaced.as_ref(), prior_workspace_id.as_deref());
             if let Ok(status) = self.verify_workspace().await {
-                self.resolve_pending_key_migration(status.workspace_id.as_deref());
+                // An old verification may lose publication to a concurrently
+                // installed, still-unverified key. Its claimed ID is not proof.
+                if status.verification == Verification::Verified {
+                    self.resolve_pending_key_migration(status.workspace_id.as_deref());
+                }
             }
             if displaced.is_none() {
                 // Signed in: the tools found here are connected now.

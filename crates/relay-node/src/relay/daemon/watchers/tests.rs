@@ -104,17 +104,21 @@ async fn held_actual_write(kind: &'static str) {
     core.request_shutdown();
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
     let (writer_wait_tx, mut writer_wait_rx) = tokio::sync::oneshot::channel();
+    let (producer_wait_tx, producer_wait_rx) = tokio::sync::oneshot::channel();
     let owned = core.clone();
     let root_at_exit = root.clone();
     let codex_at_exit = codex.clone();
     let mut owner = tokio::spawn(async move {
         let top = within(Duration::from_secs(5), watchers.stop()).await;
         let _ = stopped_tx.send(matches!(top, Ok(true)));
-        let producers = within(
-            Duration::from_secs(5),
-            owned.blocking_write_producers_stopped(),
-        )
-        .await;
+        let producers = owned.blocking_write_producers_stopped();
+        tokio::pin!(producers);
+        let first = futures_util::poll!(&mut producers);
+        let _ = producer_wait_tx.send(first.is_pending());
+        let producers = match first {
+            std::task::Poll::Ready(healthy) => Ok(healthy),
+            std::task::Poll::Pending => within(Duration::from_secs(5), &mut producers).await,
+        };
         let waiting = owned.blocking_writes_stopped();
         tokio::pin!(waiting);
         let first = futures_util::poll!(&mut waiting);
@@ -147,8 +151,11 @@ async fn held_actual_write(kind: &'static str) {
             Ok(Ok(true))
         )
     } else {
-        true
-    }; // nested producer reaches its writer fence only AFTER first release.
+        matches!(
+            within(Duration::from_secs(5), producer_wait_rx).await,
+            Ok(Ok(true))
+        )
+    }; // Require the actual producer fence Pending before first release.
     probe.release(); // explicit release even when the ownership assertion failed
     let mut second_handoff = true;
     if let Some(cleanup) = &cleanup_after_producer {
@@ -530,4 +537,133 @@ async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_sta
         "socket drain must exclude live daemon-maintenance leases"
     );
     home.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n38_both_early_runner_stops_fence_the_real_prestarted_cleanup_producer() {
+    use crate::relay::daemon::{
+        lifecycle_probe::{joined_within, SyncProbe},
+        BoundSocket,
+    };
+    let Some(containment) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n38_both_early_runner_stops_fence_the_real_prestarted_cleanup_producer"
+        ),
+        Duration::from_secs(45),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&containment);
+    for after_sync in [false, true] {
+        let home = RetainedHome::new();
+        let core = core(home.path());
+        let (root, codex) = fixture(home.path(), &core);
+        let producer = Probe::new(home.clone(), &core.store.path(), "codex-producer", true);
+        let observed = SyncProbe::new(&core.store.path());
+        let watching_core = core.clone();
+        let mut watching = tokio::spawn(async move {
+            crate::relay::local_methods::watch(watching_core).await;
+        });
+        // Probe Drop releases the real callback on any unwind; its Arc keeps
+        // fixture storage alive until that callback actually completes.
+        let entered = within(Duration::from_secs(5), async {
+            while producer.started() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let sync_guard = if after_sync {
+            Some(core.spawn_node.lock().await)
+        } else {
+            None
+        };
+        if !after_sync {
+            core.request_shutdown();
+        }
+        let bound = BoundSocket::bind(&core.config().paths).unwrap();
+        let outer = InstanceLock::acquire(&core.config().paths).unwrap();
+        let running = core.clone();
+        let (tx, signals) = tokio::sync::mpsc::unbounded_channel();
+        let mut runner = tokio::spawn(async move {
+            let outcome =
+                super::super::run_with_replies(running, bound, signals, None, false).await;
+            drop(outer);
+            outcome
+        });
+        let sync_entered = !after_sync
+            || within(Duration::from_secs(5), async {
+                while !observed.started() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+        core.request_shutdown();
+        drop(sync_guard);
+        let actual_pending = within(Duration::from_secs(5), async {
+            while observed.producer_fence_pending().is_none() {
+                if runner.is_finished() {
+                    return false;
+                }
+                tokio::task::yield_now().await;
+            }
+            observed.producer_fence_pending() == Some(true)
+        })
+        .await
+        .unwrap_or(false);
+        let before_release = !runner.is_finished()
+            && InstanceLock::acquire(&core.config().paths).is_err()
+            && !completed(&root, &codex, "codex-cleanup");
+        producer.release();
+        let (watch_timely, mut watch) = joined_within(Duration::from_secs(5), &mut watching).await;
+        if watch.is_err() {
+            // Only Err means pending, never a consumed late Ready result.
+            // This top-level read/maintenance supervisor is cancellable;
+            // any nested producer/writer retains its separate Core permit.
+            watching.abort();
+            let (_, cleanup) = joined_within(Duration::from_secs(5), &mut watching).await;
+            watch = cleanup;
+        }
+        let producers = within(
+            Duration::from_secs(5),
+            core.blocking_write_producers_stopped(),
+        )
+        .await;
+        let (run_timely, mut result) = joined_within(Duration::from_secs(15), &mut runner).await;
+        let written = within(Duration::from_secs(5), core.blocking_writes_stopped()).await;
+        if result.is_err() {
+            // Never abort the runner that owns the real outer lock. Keep it
+            // through producer/writer drains, then join only if still pending.
+            let (_, cleanup) = joined_within(Duration::from_secs(5), &mut runner).await;
+            result = cleanup;
+        }
+        // A regression that still cannot settle fails inside the existing
+        // exact-child supervisor: it cannot outlive that process or authorize
+        // home reuse. The parent kills/reaps before cleaning its owned home.
+        let cleanup_observed = watch.is_ok() && result.is_ok();
+        let actual_cleanup = completed(&root, &codex, "codex-cleanup");
+        let unlocked = InstanceLock::acquire(&core.config().paths).is_ok();
+        drop(tx);
+        assert!(
+            cleanup_observed
+                && watch_timely
+                && matches!(watch, Ok(Ok(())))
+                && run_timely
+                && matches!(result, Ok(Ok(Ok(()))))
+                && matches!(producers, Ok(true))
+                && matches!(written, Ok(true)),
+            "all actual owners settle before fixture cleanup: after_sync={after_sync}"
+        );
+        assert!(entered && sync_entered && actual_pending && before_release,
+            "each real early runner waits at its producer fence before any cleanup write: after_sync={after_sync}");
+        assert!(
+            actual_cleanup && unlocked,
+            "queued SQL effect finishes before name/outer release"
+        );
+        home.finish();
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&containment);
 }

@@ -937,6 +937,38 @@ pub(crate) fn canonical_socket_error(response: &Value) -> Option<(&str, &str)> {
     let message = error.get("message")?.as_str()?;
     (!code.is_empty() && !message.trim().is_empty()).then_some((code, message))
 }
+
+/// Decode before classification: Value alone loses duplicate field evidence.
+pub(crate) fn decode_socket_error(body: &[u8]) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        ok: bool,
+        error: Error,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Error {
+        code: String,
+        message: String,
+    }
+    let decoded: Envelope = serde_json::from_slice(body).ok()?;
+    let value = serde_json::json!({"ok":decoded.ok,"error":{
+        "code":decoded.error.code,"message":decoded.error.message}});
+    canonical_socket_error(&value)?;
+    Some(value)
+}
+
+pub(crate) fn generated_recovery_key(response: &Value) -> Option<&str> {
+    let (code, message) = canonical_socket_error(response)?;
+    if code != "send_in_doubt" {
+        return None;
+    }
+    let (_, remainder) = message.split_once("Idempotency-Key: ")?;
+    let (key, _) = remainder.split_once('\n')?;
+    crate::relay::session_cli::parse_idempotency_key(key).ok()?;
+    Some(key)
+}
 pub(crate) fn known_unsent_socket_timeout(status: u16, response: &Value) -> bool {
     status == 504
         && canonical_socket_error(response).is_some_and(|(code, _)| code == "send_timed_out")
@@ -1020,14 +1052,25 @@ fn socket_send_exchange_to(
         }
     }
     if !(200..300).contains(&status) {
-        let parsed: Value = serde_json::from_slice(&response).unwrap_or_default();
+        let parsed = decode_socket_error(&response).unwrap_or_default();
         let known_unsent = known_unsent_socket_timeout(status, &parsed);
         if parsed["error"]["code"].as_str() == Some("send_in_doubt") {
             if canonical_socket_error(&parsed).is_some() {
                 // Preserve Core's existing structured outcome/generation key
                 // for the requester; the CLI result itself remains uncertain.
-                output.write_all(&response)?;
-                output.write_all(b"\n")?;
+                if let Err(error) = output
+                    .write_all(&response)
+                    .and_then(|()| output.write_all(b"\n"))
+                {
+                    let recovery = generated_recovery_key(&parsed).map(|key| format!(
+                        " Delivery remains unknown. Idempotency-Key: {key}; retry only with this key, recipient, parent and text on the same ordinary route/mode."
+                    )).unwrap_or_default();
+                    return Err(SafeError(format!(
+                        "{}{recovery} Could not write the Core reply: {error}",
+                        lost_receipt()
+                    ))
+                    .into());
+                }
             }
             return Err(lost_receipt());
         }
@@ -1433,6 +1476,52 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_delivery_survives_a_broken_output_sink() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "fixture sink closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_directory, socket, served) = serve_once(move |mut stream| async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let mut text = [0; 2];
+            stream.read_exact(&mut text).await.unwrap();
+            let body = r#"{"ok":false,"error":{"code":"send_in_doubt","message":"Generated retry may have delivered. Idempotency-Key: output-fixture-key\nRetry only with this exact key, recipient, parent and text."}}"#;
+            stream.write_all(format!("HTTP/1.1 504 Timeout\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let error = socket_send_exchange_to(
+            &socket,
+            "/send?to=alice",
+            b"hi",
+            Duration::from_secs(2),
+            None,
+            &mut Broken,
+        )
+        .unwrap_err();
+        served.join().unwrap();
+        let warning = error.to_string();
+        assert!(
+            warning.contains("receipt was lost") && warning.contains("Delivery remains unknown")
+        );
+        assert!(
+            warning.contains("Idempotency-Key: output-fixture-key")
+                && warning.contains("recipient, parent and text")
+        );
+        assert!(warning.contains("Could not write the Core reply"));
+    }
+
+    #[test]
     fn ambiguous_send_responses_keep_uncertainty_and_only_canonical_errors_can_refuse() {
         struct Worker(Option<std::thread::JoinHandle<String>>);
         impl Drop for Worker {
@@ -1445,6 +1534,16 @@ mod tests {
         for keyed in [false, true] {
             for (kind, status, response) in [
                 ("plain", 504, "private unreadable timeout"),
+                (
+                    "duplicate-code",
+                    504,
+                    r#"{"ok":false,"error":{"code":"unknown","code":"send_timed_out","message":"nothing sent"}}"#,
+                ),
+                (
+                    "duplicate-ok",
+                    504,
+                    r#"{"ok":true,"ok":false,"error":{"code":"send_timed_out","message":"nothing sent"}}"#,
+                ),
                 ("empty", 504, "{}"),
                 (
                     "inner-receipt",

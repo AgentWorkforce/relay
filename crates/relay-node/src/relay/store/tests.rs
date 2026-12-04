@@ -6719,7 +6719,8 @@ fn n6_protected_settlement_checks_exact_route_in_the_current_locked_file() {
                     "parent",
                     "protected-key",
                     &actor,
-                    Some(&route)
+                    Some(&route),
+                    false,
                 )
                 .unwrap(),
             "initial exact route and known owner, including unclaimed projection"
@@ -6742,7 +6743,8 @@ fn n6_protected_settlement_checks_exact_route_in_the_current_locked_file() {
                     "parent",
                     "protected-key",
                     &actor,
-                    Some(&route)
+                    Some(&route),
+                    false,
                 )
                 .unwrap(),
             phase == "unchanged",
@@ -7974,5 +7976,112 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
             );
             assert_eq!(admitted.load(Ordering::SeqCst), 1);
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn current_implicit_dm_settlement_keeps_late_nonprivate_evidence_and_recovery_owner() {
+    for kind in ["channel", "mention", "message"] {
+        let dir = Dir::new();
+        let owner = fresh("strict-private-parent");
+        let actor = owner.agent_id.clone();
+        let mut store = Store::default();
+        store.add(owner.clone(), token("at_fixture"));
+        store.replies = Some(vec![automatic_row(&owner, "parent", false)]);
+        store.reply_claims = Some(vec![ReplyClaim {
+            agent_id: actor.clone(),
+            message_id: "parent".into(),
+            owner: "protected-key".into(),
+            journal_actor_id: Some(actor.clone()),
+        }]);
+        dir.write(&store);
+        let claimant = StoreHandle::open(dir.path.clone(), PREFIX);
+        assert!(claimant
+            .settle_protected_reply_claim_on_route(
+                &actor,
+                "parent",
+                "protected-key",
+                &actor,
+                None,
+                true
+            )
+            .unwrap());
+        let independent = StoreHandle::open(dir.path.clone(), PREFIX);
+        independent
+            .update_current(|s| {
+                s.reply_routes = Some(vec![ReplyRoute {
+                    agent_id: actor.clone(),
+                    message_id: "parent".into(),
+                    kind: Some(kind.into()),
+                    ..Default::default()
+                }]);
+            })
+            .unwrap();
+        assert!(
+            !claimant
+                .settle_protected_reply_claim_on_route(
+                    &actor,
+                    "parent",
+                    "protected-key",
+                    &actor,
+                    None,
+                    true
+                )
+                .unwrap(),
+            "{kind}: initial implicit DM cannot settle channel work"
+        );
+        assert!(
+            claimant
+                .settle_protected_reply_claim(&actor, "parent", "protected-key", &actor)
+                .unwrap(),
+            "exact outcome-only recovery remains possible"
+        );
+        let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+        assert_eq!(
+            reopened.read(|s| s.reply_claims.clone()),
+            store.reply_claims,
+            "no ownership evidence was erased"
+        );
+    }
+}
+
+#[test]
+fn kind_only_nonprivate_parent_fact_survives_route_eviction_without_creating_a_route() {
+    use crate::relay::links::Endpoint;
+    for kind in ["channel", "mention", "message"] {
+        let owner = fresh("kind-only-parent");
+        let mut store = Store::default();
+        let actor = owner.agent_id.clone();
+        store.add(owner.clone(), token("at_fixture"));
+        let mut row = automatic_row(&owner, "parent", false);
+        row.sender_name = Some("alice".into());
+        row.channel_id = None;
+        store.replies = Some(vec![row]);
+        assert_eq!(
+            store.socket_reply_parent(&actor, &Endpoint::Name("alice".into()), None),
+            Some("parent".into()),
+            "unknown remains conservative"
+        );
+        store.reply_routes = Some(vec![ReplyRoute {
+            agent_id: actor.clone(),
+            message_id: "parent".into(),
+            kind: Some(kind.into()),
+            ..Default::default()
+        }]);
+        store.remember_reply_channel_evidence(&[]);
+        store.reply_routes = None;
+        let decoded: Store = serde_json::from_value(serde_json::to_value(&store).unwrap()).unwrap();
+        assert!(
+            decoded
+                .socket_reply_parent(&actor, &Endpoint::Name("alice".into()), None)
+                .is_none(),
+            "{kind}: private DM cannot consume channel answer after eviction"
+        );
+        assert!(
+            decoded.reply_route(&actor, "parent").is_none(),
+            "non-routable fact grants no destination"
+        );
+        assert!(!decoded.reply_parent_targets_integration(&owner, "parent"));
     }
 }

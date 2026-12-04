@@ -734,20 +734,22 @@ mod admission_settlement_probe {
         sync::Mutex,
     };
     type Hook = Box<dyn FnOnce() + Send>;
-    static NEXT: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
-    pub(super) struct Guard(PathBuf);
+    static NEXT: Mutex<Vec<(PathBuf, u64, Hook)>> = Mutex::new(Vec::new());
+    static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    pub(super) struct Guard(PathBuf, u64);
     pub(super) fn once(path: &Path, hook: Hook) -> Guard {
         let mut next = NEXT.lock().unwrap();
-        assert!(!next.iter().any(|(p, _)| p == path));
-        next.push((path.into(), hook));
-        Guard(path.into())
+        assert!(!next.iter().any(|(p, _, _)| p == path));
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        next.push((path.into(), id, hook));
+        Guard(path.into(), id)
     }
     pub(super) fn run(path: &Path) {
         let hook = {
             let mut next = NEXT.lock().unwrap();
             next.iter()
-                .position(|(p, _)| p == path)
-                .map(|index| next.remove(index).1)
+                .position(|(p, _, _)| p == path)
+                .map(|index| next.remove(index).2)
         };
         if let Some(hook) = hook {
             hook();
@@ -755,8 +757,28 @@ mod admission_settlement_probe {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            NEXT.lock().unwrap().retain(|(p, _)| p != &self.0);
+            NEXT.lock()
+                .unwrap()
+                .retain(|(p, id, _)| p != &self.0 || *id != self.1);
         }
+    }
+    #[test]
+    fn stale_guard_cannot_remove_a_new_registration_for_the_same_path() {
+        let path = Path::new("probe-registration-identity-fixture");
+        let first = once(path, Box::new(|| {}));
+        run(path);
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = seen.clone();
+        let second = once(
+            path,
+            Box::new(move || {
+                set.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        drop(first);
+        run(path);
+        drop(second);
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
 

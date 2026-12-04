@@ -387,12 +387,19 @@ mod keyed_eval_tests {
             assert!(output.status.success());
             let text = String::from_utf8(output.stdout).unwrap();
             let args: Vec<_> = text.split('\0').filter(|s| !s.is_empty()).collect();
-            assert_eq!(args.iter().filter(|s| **s == "--header").count(), 1);
-            let header = args.iter().position(|s| *s == "--header").unwrap();
-            assert_eq!(args[header + 1], format!("Idempotency-Key: {key}"));
-            assert!(args.contains(&"/public fixture/relay.sock"));
-            assert!(args.contains(&"http://relay/send?to=alice&reply_to=42"));
-            assert!(args.contains(&"your reply"));
+            assert_eq!(
+                args,
+                vec![
+                    "-s",
+                    "--unix-socket",
+                    "/public fixture/relay.sock",
+                    "http://relay/send?to=alice&reply_to=42",
+                    "--header",
+                    &format!("Idempotency-Key: {key}"),
+                    "--data-binary",
+                    "your reply"
+                ]
+            );
         }
     }
 }

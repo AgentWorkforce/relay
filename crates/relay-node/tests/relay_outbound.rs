@@ -7461,8 +7461,9 @@ async fn n32_ordinary_keyed_retry_keeps_earlier_uncertainty_and_healthy_recovery
         let result = h
             .call_with_key(IN_CODEX, "POST", "/send", request.clone(), key)
             .await;
-        let calls = h.fake.calls("POST", "/v1/dm")[before..].to_vec();
+        let recorded = h.fake.call_recorder();
         h.stop().await;
+        let calls = recorded("POST", "/v1/dm")[before..].to_vec();
         assert_eq!(
             calls.len(),
             if mode == "all-server" { 3 } else { 2 },

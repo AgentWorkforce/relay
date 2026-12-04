@@ -96,6 +96,14 @@ pub(crate) enum Prior {
     PossiblySent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BeginError {
+    Unavailable,
+    // The key's state is captured before any new Start under the same decision.
+    // Capacity is not proof that an already-tracked operation never sent.
+    Capacity(Prior),
+}
+
 /// No raw key, origin, body or token is serialized. Separate live generations
 /// prevent one constructor failure from clearing a concurrent possible send.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,11 +203,13 @@ impl History {
         &mut self,
         scope: Scope,
         only_if_tracked: bool,
-    ) -> Result<Option<Attempt>, ()> {
+    ) -> Result<Option<Attempt>, BeginError> {
         if !scope.valid() {
-            return Err(());
+            return Err(BeginError::Unavailable);
         }
-        let groups = self.generations(&scope.actor_id, &scope.key_sha256)?;
+        let groups = self
+            .generations(&scope.actor_id, &scope.key_sha256)
+            .map_err(|()| BeginError::Unavailable)?;
         if groups.is_empty() && only_if_tracked {
             return Ok(None);
         }
@@ -207,15 +217,23 @@ impl History {
             .iter()
             .any(|(old, closed)| !*closed && *old != &scope)
         {
-            return Err(());
+            return Err(BeginError::Unavailable);
         }
-        let prior_possible = groups.iter().any(|(_, closed)| !*closed);
+        let prior = if groups.is_empty() {
+            Prior::Untracked
+        } else if groups.iter().all(|(_, closed)| *closed) {
+            Prior::KnownUnsent
+        } else {
+            Prior::PossiblySent
+        };
+        let prior_possible = prior == Prior::PossiblySent;
         let event = Event {
             scope,
             generation: super::random_uuid(),
             not_written: false,
         };
-        self.reserve_start_capacity(&event)?;
+        self.reserve_start_capacity(&event)
+            .map_err(|()| BeginError::Capacity(prior))?;
         self.records
             .entry(index(&event.scope.actor_id, &event.scope.key_sha256))
             .or_default()
@@ -552,6 +570,89 @@ mod capacity_tests {
             "a new key cannot escape the global Start budget"
         );
     }
+    #[test]
+    fn capacity_refusal_keeps_fresh_tracked_and_unknown_key_states_distinct() {
+        let mut history = History::default();
+        let current = scope("capacity-fixture-actor");
+        let first = history.begin(current.clone(), false).unwrap().unwrap();
+        let key = index(&current.actor_id, &current.key_sha256);
+        for n in 1..MAX_HISTORY_STARTS {
+            let mut event = first.0.clone();
+            event.generation = format!("typed-capacity-generation-{n}");
+            history.records.get_mut(&key).unwrap().push(event);
+        }
+        let baseline = history.clone();
+        assert!(matches!(
+            history.begin(scope("fresh-actor"), false),
+            Err(BeginError::Capacity(Prior::Untracked))
+        ));
+        for tracked in [false, true] {
+            assert!(matches!(
+                history.begin(current.clone(), tracked),
+                Err(BeginError::Capacity(Prior::PossiblySent))
+            ));
+        }
+        assert!(
+            matches!(history.begin(scope("caller-untracked"), true), Ok(None)),
+            "untracked caller keys do not acquire generated history at capacity"
+        );
+        let mut conflicting = current.clone();
+        conflicting.operation_sha256 = digest(b"different frozen operation");
+        assert!(
+            matches!(
+                history.begin(conflicting, true),
+                Err(BeginError::Unavailable)
+            ),
+            "scope conflict is not relabeled as capacity or definite no-send"
+        );
+        assert!(
+            history == baseline,
+            "all refusal decisions preserve exact evidence"
+        );
+
+        let mut unknown = baseline.clone();
+        unknown.records.get_mut(&key).unwrap()[0]
+            .scope
+            .origin_sha256 = "invalid".into();
+        let unknown_baseline = unknown.clone();
+        assert!(matches!(
+            unknown.begin(current.clone(), false),
+            Err(BeginError::Unavailable)
+        ));
+        assert!(
+            unknown == unknown_baseline,
+            "invalid tracked evidence stays unknown"
+        );
+
+        let starts = history.records.get(&key).unwrap().clone();
+        // Prepare valid closed legacy observations in linear time; exact
+        // terminal admission is exercised by the existing capacity controls.
+        for mut terminal in starts {
+            terminal.not_written = true;
+            history.records.get_mut(&key).unwrap().push(terminal);
+        }
+        let closed = history.clone();
+        assert_eq!(
+            history.prior("capacity-fixture-actor", "capacity-fixture-key"),
+            Ok(Prior::KnownUnsent)
+        );
+        assert!(matches!(
+            history.begin(current, true),
+            Err(BeginError::Capacity(Prior::KnownUnsent))
+        ));
+        assert!(
+            history == closed,
+            "even closed tracked keys are not fresh untracked keys"
+        );
+        assert!(
+            History::default()
+                .begin(scope("healthy-actor"), false)
+                .unwrap()
+                .is_some(),
+            "below-capacity fresh admission still appends a real Start"
+        );
+    }
+
     #[test]
     fn history_byte_capacity_reserves_terminal_without_inventing_eviction() {
         let actor = "x".repeat(1024 * 1024);

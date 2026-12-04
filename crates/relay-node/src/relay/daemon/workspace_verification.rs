@@ -327,6 +327,11 @@ mod recovery_ownership_tests {
     #[tokio::test(start_paused = true)]
     async fn a_pending_recovery_releases_its_real_owned_writer_on_deadline_or_stop() {
         use crate::relay::daemon::lifecycle_probe::{core, joined_within, within};
+        assert_eq!(
+            WORKSPACE_RECOVERY_BUDGET,
+            std::time::Duration::from_secs(30),
+            "independent recovery deadline contract, before any scheduling observation"
+        );
         for stop in [false, true] {
             let home = tempfile::tempdir().unwrap();
             let (core, _signals) = core(home.path(), Plugins::default());
@@ -397,8 +402,8 @@ mod recovery_ownership_tests {
             if !stop {
                 assert_eq!(
                     observed_at_boundary,
-                    recovery_started_at + WORKSPACE_RECOVERY_BUDGET,
-                    "completion was observed without advancing beyond the controlled deadline"
+                    recovery_started_at + std::time::Duration::from_secs(30),
+                    "completion was observed at the independent 30-second deadline"
                 );
             }
             assert!(
@@ -492,6 +497,7 @@ mod recovery_retry_tests {
         entered: tokio::sync::Notify,
         cancelled: Arc<AtomicBool>,
         refuse: bool,
+        replace_unverified: AtomicBool,
         // Actual callbacks/writers retain their fixture storage and server.
         _home: Arc<tempfile::TempDir>,
         _server: OwnedEngineSeen,
@@ -560,6 +566,19 @@ mod recovery_retry_tests {
                 assert_eq!(refused.key, Secret::new(OLD));
                 assert_eq!(workspace_id, ID);
                 self.entered.notify_one();
+                if self.replace_unverified.swap(false, Ordering::AcqRel) {
+                    // Actual account installation changes the current key
+                    // without verifying it. The old GET then loses its CAS.
+                    let core = self.core.lock().unwrap().upgrade();
+                    let mut replacement = refused.clone();
+                    replacement.key = Secret::new(NEW);
+                    if self.install(refused, &replacement).await {
+                        if let Some(core) = core {
+                            core.publish_rediscovered_workspace(Some(&replacement));
+                        }
+                    }
+                    return None;
+                }
                 if self.refuse {
                     return None;
                 }
@@ -650,6 +669,7 @@ mod recovery_retry_tests {
             entered: tokio::sync::Notify::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             refuse,
+            replace_unverified: AtomicBool::new(false),
             _home: home.clone(),
             _server: seen.clone(),
         });
@@ -855,6 +875,66 @@ mod recovery_retry_tests {
         );
         finish(&f).await;
     }
+    #[tokio::test]
+    async fn n38_unverified_replacement_cannot_settle_an_owed_workspace_key_migration() {
+        let f = fixture(false, false, false);
+        let owed = crate::relay::store::PendingKeyMigration {
+            base_url: f.workspace.base_url.clone(),
+            old_key: Secret::new("rk_displaced_migration_fixture"),
+            workspace_id: ID.into(),
+        };
+        f.core
+            .store
+            .update_current(|store| {
+                store.record_pending_key_migration(owed.clone());
+            })
+            .unwrap();
+        f.core.hub.update(|status| {
+            status.workspace.verification = Verification::Verified;
+            status.workspace.checked_at_ms = Some(0); // actual stale refresh
+        });
+        f.account.replace_unverified.store(true, Ordering::Release);
+        let first = within(Duration::from_secs(3), f.core.refresh_workspace()).await;
+        let pending =
+            crate::relay::store::StoreHandle::open(f.core.store.path(), &f.core.machine_prefix)
+                .snapshot()
+                .pending_key_migrations;
+        let unverified_key = f.core.workspace().map(|workspace| workspace.key);
+        let new_gets_before_verification = gets(&f, NEW);
+        // The same actual refresh path may settle the owed entry only after
+        // the replacement's own real workspace GET succeeds.
+        let second = within(Duration::from_secs(3), f.core.refresh_workspace()).await;
+        let settled =
+            crate::relay::store::StoreHandle::open(f.core.store.path(), &f.core.machine_prefix)
+                .snapshot()
+                .pending_key_migrations;
+        let new_gets_after_verification = gets(&f, NEW);
+        finish(&f).await;
+        let first = first.expect("old verification/current replacement race completed");
+        assert_eq!(first.verification, Verification::Pending);
+        assert_eq!(
+            first.workspace_id.as_deref(),
+            Some(ID),
+            "a discovered ID exists but is not verification of the new key"
+        );
+        assert_eq!(unverified_key, Some(Secret::new(NEW)));
+        assert_eq!(new_gets_before_verification, 0);
+        assert_eq!(
+            pending,
+            Some(vec![owed]),
+            "unverified Ok must preserve exact owed migration"
+        );
+        assert_eq!(second.unwrap().verification, Verification::Verified);
+        assert_eq!(
+            new_gets_after_verification, 1,
+            "positive requires the new key's actual GET"
+        );
+        assert!(
+            settled.as_ref().is_none_or(Vec::is_empty),
+            "verified refresh settles the owed entry"
+        );
+    }
+
     #[tokio::test]
     async fn a_completed_account_refusal_stays_rejected_without_generic_refresh_retry() {
         let f = fixture(false, false, true);

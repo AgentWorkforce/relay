@@ -564,6 +564,24 @@ impl Store {
                             channel_id: channel.clone(),
                         });
                     }
+                    if route
+                        .channel_id
+                        .as_deref()
+                        .is_none_or(|id| id.starts_with("dmch_"))
+                        && matches!(
+                            route.kind.as_deref(),
+                            Some("channel" | "mention" | "message")
+                        )
+                    {
+                        // Empty channelID records only the known non-private
+                        // classification. It is never a route or channel ID
+                        // used for remote work or integration authorization.
+                        facts.insert(ReplyChannelEvidence {
+                            agent_id: route.agent_id.clone(),
+                            message_id: route.message_id.clone(),
+                            channel_id: String::new(),
+                        });
+                    }
                 }
             }
             for row in source.replies.iter().flatten() {

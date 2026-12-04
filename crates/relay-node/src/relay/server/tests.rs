@@ -1458,3 +1458,122 @@ async fn an_extension_panic_payload_cannot_stop_the_bridge_accept_loop() {
         "arbitrary Drop code never runs in accept supervisor"
     );
 }
+
+#[tokio::test]
+async fn n38_closed_response_receiver_never_polls_a_queued_native_workspace_reclaim() {
+    use crate::relay::daemon::lifecycle_probe::{core as fixture_core, within};
+    struct Reclaim(Arc<AtomicUsize>);
+    impl crate::relay::settings_watch::SettingsExtension for Reclaim {
+        fn get(&self) -> serde_json::Map<String, Value> {
+            serde_json::Map::new()
+        }
+        fn set(&self, _: &str, _: &Value) -> Option<Result<(), String>> {
+            None
+        }
+        fn reclaim(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for writer_gone in [false, true] {
+        let home = crate::relay::daemon::watcher_write_probe::RetainedHome::new();
+        let reclaimed = Arc::new(AtomicUsize::new(0));
+        let (core, _signals) = fixture_core(
+            home.path(),
+            Plugins {
+                settings: vec![Arc::new(Reclaim(reclaimed.clone()))],
+                ..Plugins::default()
+            },
+        );
+        let (lines, receiver) = mpsc::channel(1);
+        let receiver = if writer_gone {
+            drop(receiver);
+            None
+        } else {
+            Some(receiver)
+        };
+        let (_failed, mut child_failed) = watch::channel(false);
+        let writer_failed = AtomicBool::new(false);
+        let context = CallContext::default();
+        let mut closed = Closed::new(core.clone(), context);
+        let mut close_hook_failed = false;
+        let mut session = Session {
+            greeted: true,
+            topics: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            context,
+            closed: true,
+        };
+        let line = serde_json::to_vec(
+            &json!({"jsonrpc":"2.0","id":38,"method":method::WorkspaceVerify::NAME,"params":{}}),
+        )
+        .unwrap();
+        let result = within(
+            Duration::from_secs(5),
+            queued_response(
+                handle_line(&core, &mut session, &line),
+                &lines,
+                &mut child_failed,
+                &writer_failed,
+                &mut closed,
+                &mut close_hook_failed,
+            ),
+        )
+        .await;
+        let observed = reclaimed.load(Ordering::SeqCst);
+        core.request_shutdown();
+        core.stop().await;
+        drop(receiver);
+        assert!(result.is_ok() && !close_hook_failed);
+        assert_eq!(result.unwrap().is_some(), !writer_gone);
+        assert_eq!(
+            observed,
+            usize::from(!writer_gone),
+            "real native reclaim starts only while its actual response receiver remains open"
+        );
+        home.finish();
+    }
+}
+
+#[tokio::test]
+async fn n38_response_receiver_close_after_first_poll_keeps_the_admitted_handler_owned() {
+    use crate::relay::daemon::lifecycle_probe::{core as fixture_core, within};
+    let home = crate::relay::daemon::watcher_write_probe::RetainedHome::new();
+    let (core, _signals) = fixture_core(home.path(), Plugins::default());
+    let (lines, receiver) = mpsc::channel(1);
+    let (_failed, mut child_failed) = watch::channel(false);
+    let writer_failed = AtomicBool::new(false);
+    let mut closed = Closed::new(core.clone(), CallContext::default());
+    let mut close_hook_failed = false;
+    let entered = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let (release, released) = tokio::sync::oneshot::channel();
+    let outcome = {
+        let handling = async {
+            entered.store(true, Ordering::SeqCst);
+            let _ = released.await;
+            finished.store(true, Ordering::SeqCst);
+            None
+        };
+        let response = queued_response(
+            handling,
+            &lines,
+            &mut child_failed,
+            &writer_failed,
+            &mut closed,
+            &mut close_hook_failed,
+        );
+        tokio::pin!(response);
+        let admitted =
+            futures_util::poll!(&mut response).is_pending() && entered.load(Ordering::SeqCst);
+        drop(receiver);
+        let retained =
+            futures_util::poll!(&mut response).is_pending() && !finished.load(Ordering::SeqCst);
+        let _ = release.send(());
+        let result = within(Duration::from_secs(5), &mut response).await;
+        (admitted, retained, result)
+    };
+    core.request_shutdown();
+    core.stop().await;
+    assert!(outcome.0 && outcome.1 && matches!(outcome.2, Ok(None)));
+    assert!(finished.load(Ordering::SeqCst) && !close_hook_failed);
+    home.finish();
+}

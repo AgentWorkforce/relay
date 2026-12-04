@@ -3002,8 +3002,23 @@ async fn check_changed_destination(thread: bool) {
         Arc::new(AtomicBool::new(false)),
     );
     let (sh, oc) = (shared.clone(), outcome.clone());
-    let accepted: Arc<Mutex<Option<String>>> = Arc::default();
+    let accepted: Arc<Mutex<Option<tls::AcceptedOperation>>> = Arc::default();
     let ac = accepted.clone();
+    let runtime_public_key: Arc<Mutex<Option<String>>> = Arc::default();
+    let public = runtime_public_key.clone();
+    fn checked_outcome(
+        original: &tls::AcceptedOperation,
+        method: &str,
+        lookup: &Value,
+    ) -> Option<(u16, String)> {
+        if method != "POST" || !original.matches_lookup(lookup) {
+            return tls::fail(409, "sender_incarnation_conflict");
+        }
+        tls::ok(
+            json!({"status":"accepted", "message_id":original.message_id,
+            "outcome":{"id":original.message_id}}),
+        )
+    }
     let me_id: Arc<Mutex<String>> = Arc::default();
     let mi = me_id.clone();
     let (h, agent_id, _, seen, _fake) = opted_in_over_https(
@@ -3011,18 +3026,26 @@ async fn check_changed_destination(thread: bool) {
         Box::new(move |r| match r.path.as_str() {
             // Accepted, its answer lost.
             "/v1/messages/889/replies" => {
-                ac.lock()
+                let key = public
+                    .lock()
                     .unwrap()
-                    .get_or_insert_with(|| "500000000000000067".into());
+                    .clone()
+                    .expect("actual enrollment key");
+                let verified =
+                    tls::AcceptedOperation::from_verified_send(r, &key, "500000000000000067")
+                        .expect("accept only the exact signed original reply");
+                ac.lock().unwrap().get_or_insert(verified);
                 None
             }
             "/v1/agent/sender-incarnation/outcome" if !oc.load(SeqCst) => {
                 tls::fail(503, "sender_incarnation_unavailable")
             }
             "/v1/agent/sender-incarnation/outcome" => match ac.lock().unwrap().clone() {
-                Some(id) => {
-                    tls::ok(json!({"status": "accepted", "message_id": id, "outcome": {"id": id}}))
-                }
+                Some(original) => checked_outcome(
+                    &original,
+                    &r.method,
+                    &serde_json::from_slice::<Value>(&r.body).unwrap(),
+                ),
                 None => tls::ok(json!({"status": "missing"})),
             },
             "/v1/dm/conversations" if sh.load(SeqCst) => tls::ok(json!([{
@@ -3033,7 +3056,14 @@ async fn check_changed_destination(thread: bool) {
                     {"agent_id": "agent-carol", "agent_name": "carol"},
                 ],
             }])),
-            _ => tls::enrollment(r),
+            _ => {
+                if r.method == "POST" && r.path == ENROLL {
+                    let body: Value = serde_json::from_slice(&r.body).unwrap();
+                    *public.lock().unwrap() =
+                        body["runtime_public_key"].as_str().map(str::to_owned);
+                }
+                tls::enrollment(r)
+            }
         }),
     )
     .await;
@@ -3077,7 +3107,7 @@ async fn check_changed_destination(thread: bool) {
     assert_eq!(claim_of(&h, "889"), claimed);
     outcome.store(true, SeqCst);
     let recovered = socket_send(&h, body.clone(), "in-doubt").await.unwrap();
-    assert_eq!(recovered["message_id"], original.as_str());
+    assert_eq!(recovered["message_id"], original.message_id.as_str());
     assert!(
         recovered.get("reply").is_none(),
         "outcome-only recovery has no current send metadata"
@@ -3101,7 +3131,22 @@ async fn check_changed_destination(thread: bool) {
             .into()
         )
     );
+    let exact_lookup = json!({"request_key":original.request_key,
+        "incarnation_id":original.incarnation_id,"original_proof_sha256":original.original_proof_sha256});
+    let exact_fixture_answer = checked_outcome(&original, "POST", &exact_lookup);
+    let mismatch_answers =
+        ["request_key", "incarnation_id", "original_proof_sha256"].map(|field| {
+            let mut wrong = exact_lookup.clone();
+            wrong[field] = json!("different-original");
+            checked_outcome(&original, "POST", &wrong).map(|answer| answer.0)
+        });
     h.stop().await;
+    assert_eq!(exact_fixture_answer.map(|answer| answer.0), Some(200));
+    assert_eq!(
+        mismatch_answers,
+        [Some(409); 3],
+        "the actual responder predicate refuses each wrong original tuple component"
+    );
 }
 
 // A pruned-parent recovery whose outcome lookup is refused (401): the Gate
@@ -9438,3 +9483,6 @@ async fn fixture_successful_manual_runner_settlement_reenables_home_cleanup() {
         "successful manual settlement permits TempDir cleanup"
     );
 }
+
+#[path = "channel_retained_tests.rs"]
+mod channel_retained_control;

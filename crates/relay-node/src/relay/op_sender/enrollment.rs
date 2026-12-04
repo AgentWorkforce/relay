@@ -229,6 +229,30 @@ pub struct ActorLock {
     state_dir: PathBuf,
     namespace: std::sync::Arc<super::lock_namespace::Namespace>,
     dispatch: std::sync::Arc<DispatchGate>,
+    lifecycle: std::sync::atomic::AtomicBool,
+}
+
+// Lifecycle transport/sync callbacks may reenter under the same physical
+// guard. Unlike protected dispatch callbacks, lifecycle publication cannot
+// overlap another lifecycle mutation, even on the same thread.
+struct LifecycleLease<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for LifecycleLease<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl ActorLock {
+    fn try_lifecycle(&self) -> Option<LifecycleLease<'_>> {
+        self.lifecycle
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| LifecycleLease(&self.lifecycle))
+    }
 }
 
 // A proof does not retain the flock. Dispatch must acquire a live lease;
@@ -263,7 +287,11 @@ pub(super) struct ActorDispatchLease {
 impl ActorLockLease {
     pub(super) fn try_dispatch(&self) -> Option<ActorDispatchLease> {
         let thread = std::thread::current().id();
-        let mut held = self.dispatch.0.try_lock().ok()?;
+        let mut held = match self.dispatch.0.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
         match held.as_mut() {
             Some((owner, depth)) if *owner == thread => {
                 *depth = depth.checked_add(1)?;
@@ -424,6 +452,7 @@ impl SenderStates {
         Ok(ActorLock {
             namespace,
             dispatch: std::sync::Arc::new(DispatchGate::default()),
+            lifecycle: std::sync::atomic::AtomicBool::new(false),
             _file: std::sync::Arc::new(file),
             live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             actor: agent.to_string(),
@@ -631,6 +660,7 @@ impl SenderStates {
         if !owner.owns(self, agent) {
             return Err(EnrollError::Unconfigured);
         }
+        let _lifecycle = owner.try_lifecycle().ok_or(EnrollError::Busy)?;
         self.settle()?;
         let mut state = self.load(agent)?;
         match &state.pending {
@@ -700,6 +730,7 @@ pub fn run_locked(
     if !owner.owns(states, agent) {
         return Err(EnrollError::Unconfigured);
     }
+    let _lifecycle = owner.try_lifecycle().ok_or(EnrollError::Busy)?;
     // Settle prior visible writes before inspecting retry authority. Terminal
     // enroll/renew requires explicit abandonment before a fresh operation;
     // checking local key continuity cannot erase safe-abandonment evidence.
@@ -1257,6 +1288,170 @@ mod tests {
         );
         assert!(engine.challenges.borrow().is_empty());
         assert!(keys.load(AGENT).unwrap().is_none());
+    }
+
+    #[test]
+    fn n39_lifecycle_callbacks_cannot_overlap_or_abandon_the_same_owner_but_sequential_calls_work()
+    {
+        use std::rc::Rc;
+        use std::sync::Arc;
+        let (_folder, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let states = Arc::new(states);
+        let keys = Arc::new(keys);
+        let owner = Arc::new(states.lock(AGENT).unwrap());
+        let original = run_locked(
+            &states,
+            &keys,
+            AGENT,
+            Operation::Enroll,
+            &FakeEngine::default(),
+            &owner,
+        )
+        .unwrap()
+        .unwrap();
+        let original_key = keys.load(AGENT).unwrap().unwrap().public_key();
+        let nested_engine = Rc::new(FakeEngine::default());
+        let observations = Rc::new(RefCell::new(None));
+        let outer = FakeEngine::default();
+        *outer.during_enroll.borrow_mut() = Some(Box::new({
+            let states = states.clone();
+            let keys = keys.clone();
+            let owner = owner.clone();
+            let nested = nested_engine.clone();
+            let observations = observations.clone();
+            move || {
+                let before = states.load(AGENT).unwrap();
+                let renewal = run_locked(&states, &keys, AGENT, Operation::Renew, &*nested, &owner);
+                let retirement =
+                    run_locked(&states, &keys, AGENT, Operation::Retire, &*nested, &owner);
+                let abandon = states.abandon_pending_locked(AGENT, None, &owner);
+                let cross_thread_refused = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            matches!(
+                                run_locked(
+                                    &states,
+                                    &keys,
+                                    AGENT,
+                                    Operation::Renew,
+                                    &FakeEngine::default(),
+                                    &owner
+                                ),
+                                Err(EnrollError::Busy)
+                            )
+                        })
+                        .join()
+                });
+                let after = states.load(AGENT).unwrap();
+                *observations.borrow_mut() = Some((
+                    before,
+                    after,
+                    renewal,
+                    retirement,
+                    abandon,
+                    cross_thread_refused,
+                ));
+            }
+        }));
+        let renewed = run_locked(&states, &keys, AGENT, Operation::Renew, &outer, &owner);
+        let after_renew = states.load(AGENT).unwrap();
+        let after_key = keys.load(AGENT).unwrap().unwrap().public_key();
+        let retirement = run_locked(
+            &states,
+            &keys,
+            AGENT,
+            Operation::Retire,
+            &FakeEngine::default(),
+            &owner,
+        );
+        let retired = states.load(AGENT).unwrap();
+        let retired_key = keys.load(AGENT).unwrap();
+        let reenrolled = run_locked(
+            &states,
+            &keys,
+            AGENT,
+            Operation::Enroll,
+            &FakeEngine::default(),
+            &owner,
+        );
+        let (before, after, nested_renew, nested_retire, abandon, cross_thread) = observations
+            .borrow_mut()
+            .take()
+            .expect("actual signed renewal callback ran");
+        assert!(before
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.operation == Operation::Renew && p.signature.is_some()));
+        assert_eq!(
+            before, after,
+            "nested lifecycle calls cannot publish or abandon any pending field"
+        );
+        assert_eq!(nested_renew, Err(EnrollError::Busy));
+        assert_eq!(nested_retire, Err(EnrollError::Busy));
+        assert_eq!(abandon, Err(EnrollError::Busy));
+        assert!(cross_thread.unwrap());
+        assert!(
+            nested_engine.challenges.borrow().is_empty()
+                && nested_engine.enrolls.borrow().is_empty()
+        );
+        assert_eq!(renewed, Ok(Some(original.clone())));
+        assert_eq!(after_renew.incarnation, Some(original));
+        assert!(after_renew.pending.is_none());
+        assert_eq!(after_key, original_key);
+        assert_eq!(retirement, Ok(None));
+        assert!(
+            retired.incarnation.is_none() && retired.pending.is_none() && retired_key.is_none()
+        );
+        assert!(
+            matches!(reenrolled, Ok(Some(_))),
+            "same guard permits later sequential lifecycle work"
+        );
+    }
+
+    #[test]
+    fn n39_lifecycle_callback_unwind_releases_only_the_in_memory_owner_and_retries_the_exact_pending_request(
+    ) {
+        let (_folder, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let owner = states.lock(AGENT).unwrap();
+        run_locked(
+            &states,
+            &keys,
+            AGENT,
+            Operation::Enroll,
+            &FakeEngine::default(),
+            &owner,
+        )
+        .unwrap();
+        let key = keys.load(AGENT).unwrap().unwrap().public_key();
+        let engine = FakeEngine::default();
+        *engine.during_enroll.borrow_mut() =
+            Some(Box::new(|| panic!("controlled lifecycle callback unwind")));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_locked(&states, &keys, AGENT, Operation::Renew, &engine, &owner)
+        }))
+        .is_err();
+        let pending = states.load(AGENT).unwrap().pending.unwrap();
+        let retry = run_locked(&states, &keys, AGENT, Operation::Renew, &engine, &owner);
+        let saved = states.load(AGENT).unwrap();
+        let same_key = keys.load(AGENT).unwrap().unwrap().public_key() == key;
+        assert!(unwound && pending.signature.is_some() && !pending.terminal);
+        assert!(retry.is_ok() && saved.pending.is_none() && same_key);
+        let sent = engine.enrolls.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0], sent[1],
+            "unwind does not invent a fresh signed lifecycle request"
+        );
+        assert_eq!(
+            sent[0].request.enrollment_request_id,
+            pending.enrollment_request_id
+        );
     }
 
     #[test]
@@ -2545,5 +2740,101 @@ mod physical_namespace_tests {
             assert!(owner.owns(&states, "actor"));
             drop(owner);
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_gate_tests {
+    use super::*;
+
+    fn poison_valid_gate(gate: &DispatchGate) -> bool {
+        // Deliberately poison the short bookkeeping lock without changing its
+        // valid owner/depth. Real callbacks run after this mutex is released.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("synthetic dispatch bookkeeping poison");
+        }))
+        .is_err()
+    }
+
+    #[test]
+    fn n38_poison_recovery_preserves_dispatch_owner_depth_and_nonwaiting_exclusion() {
+        let home = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(home.path(), |_| Ok(()));
+        let owner = states.lock("actor").unwrap();
+        let proof = owner.proof();
+        let lease = proof.lease(&states, "actor").unwrap();
+        assert!(poison_valid_gate(&owner.dispatch));
+        assert!(owner.dispatch.0.is_poisoned());
+        let outer = lease.try_dispatch().expect("idle poisoned gate can admit");
+        assert!(poison_valid_gate(&owner.dispatch));
+        let nested = lease
+            .try_dispatch()
+            .expect("same-thread reentry survives poison");
+        let depth = owner
+            .dispatch
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, depth)| *depth);
+        drop(nested);
+        let other_thread_refused =
+            std::thread::scope(|scope| scope.spawn(|| lease.try_dispatch().is_none()).join());
+        let remaining_depth = owner
+            .dispatch
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, depth)| *depth);
+        drop(outer);
+        let next_thread_admitted =
+            std::thread::scope(|scope| scope.spawn(|| lease.try_dispatch().is_some()).join());
+        let held = owner
+            .dispatch
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let actual_mutex_contention_refused =
+            std::thread::scope(|scope| scope.spawn(|| lease.try_dispatch().is_none()).join());
+        drop(held);
+        let idle_after_contention = lease.try_dispatch().is_some();
+        drop(owner);
+        let revoked = proof.lease(&states, "actor").is_none();
+        let actual_flock_retained = matches!(states.lock("actor"), Err(EnrollError::Busy));
+        drop(lease);
+        let released = states.lock("actor").is_ok();
+        assert_eq!(depth, Some(2));
+        assert_eq!(remaining_depth, Some(1));
+        assert!(other_thread_refused.unwrap());
+        assert!(next_thread_admitted.unwrap());
+        assert!(actual_mutex_contention_refused.unwrap());
+        assert!(idle_after_contention && revoked && actual_flock_retained && released);
+    }
+
+    #[test]
+    fn n38_callback_unwind_releases_dispatch_without_poisoning_its_bookkeeping_mutex() {
+        let home = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(home.path(), |_| Ok(()));
+        let owner = states.lock("callback-actor").unwrap();
+        let proof = owner.proof();
+        let lease = proof.lease(&states, "callback-actor").unwrap();
+        let callback_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _dispatch = lease.try_dispatch().unwrap();
+            // Model a panic during the owned callback interval, with no
+            // bookkeeping MutexGuard held by the user callback.
+            panic!("synthetic callback unwind");
+        }))
+        .is_err();
+        let poisoned = owner.dispatch.0.is_poisoned();
+        let fresh_dispatch = lease.try_dispatch().is_some();
+        drop(lease);
+        drop(owner);
+        let released = states.lock("callback-actor").is_ok();
+        assert!(callback_panicked && !poisoned && fresh_dispatch && released);
     }
 }

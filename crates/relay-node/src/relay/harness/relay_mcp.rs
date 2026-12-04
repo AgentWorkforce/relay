@@ -139,12 +139,13 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         } else {
             UnknownDelivery {
                 keyed: arguments["idempotency_key"].as_str().is_some(),
+                generated_key: None,
             }
             .into()
         }
     })?;
     if !(200..300).contains(&status) {
-        let response: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let response = crate::relay::cli::decode_socket_error(&body).unwrap_or_default();
         let code = response["error"]["code"].as_str();
         // Core emits send_timed_out when THIS attempt did not begin writing;
         // it does not establish the key's earlier ordinary/protected history.
@@ -152,8 +153,18 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         // A missing or otherwise unclassified 504 cannot prove non-delivery.
         let known_unsent = crate::relay::cli::known_unsent_socket_timeout(status, &response);
         if code == Some("send_in_doubt") || (status == 504 && !known_unsent) {
+            if arguments["idempotency_key"].as_str().is_none() {
+                if let Some(key) = crate::relay::cli::generated_recovery_key(&response) {
+                    return Err(UnknownDelivery {
+                        keyed: false,
+                        generated_key: Some(key.to_owned()),
+                    }
+                    .into());
+                }
+            }
             return Err(UnknownDelivery {
                 keyed: arguments["idempotency_key"].as_str().is_some(),
+                generated_key: None,
             }
             .into());
         }
@@ -168,6 +179,7 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
     receipt(&body, recipient).map_err(|_| {
         UnknownDelivery {
             keyed: arguments["idempotency_key"].as_str().is_some(),
+            generated_key: None,
         }
         .into()
     })
@@ -198,9 +210,13 @@ impl std::error::Error for SocketUnavailable {}
 #[derive(Debug)]
 struct UnknownDelivery {
     keyed: bool,
+    generated_key: Option<String>,
 }
 impl std::fmt::Display for UnknownDelivery {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(key) = &self.generated_key {
+            return write!(formatter, "Agent Relay delivery is unknown. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send.");
+        }
         formatter.write_str(if self.keyed {
             "Agent Relay delivery is unknown because its send receipt was lost or invalid. Preserve the exact recipient, parent and text, and reuse the same idempotency_key for any retry."
         } else {

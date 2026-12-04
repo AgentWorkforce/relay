@@ -243,7 +243,9 @@ async fn connection(
     // A failed handler must not detach a writer that still holds its socket.
     let outcome = std::panic::AssertUnwindSafe(async {
         loop {
-            if *child_failed.borrow() { break; }
+            if *child_failed.borrow() {
+                break;
+            }
             let frame = tokio::select! {
                 frame = frames.next() => frame,
                 _ = wait_for_child_failure(&mut child_failed) => break,
@@ -259,7 +261,10 @@ async fn connection(
                     break;
                 }
             };
-            if *child_failed.borrow() { break; }
+            if *child_failed.borrow() || lines.is_closed() || writer_failed.load(Ordering::Acquire)
+            {
+                break;
+            }
             // Requests stay one at a time: lines that arrive meanwhile are only
             // read ahead, to see the connection end while the call is in flight.
             let (response, ending) = {
@@ -279,7 +284,9 @@ async fn connection(
                         // (a long poll waits up to its timeout), and may use
                         // that to wake it. The call is never cancelled, so an
                         // effect it admitted is still recorded.
-                        let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
+                        let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            closed.fire()
+                        }));
                         let response = handling.await;
                         if let Err(payload) = hook {
                             discard_panic_payload(payload);
@@ -297,11 +304,21 @@ async fn connection(
             }
             // With the writer gone the answer has nowhere to go. A read EOF is
             // not that: a client may close only its sending side and still read.
-            if matches!(ending, Some(Ending::Gone)) || lines.is_closed()
-                || writer_failed.load(Ordering::Acquire) {
+            if matches!(ending, Some(Ending::Gone))
+                || lines.is_closed()
+                || writer_failed.load(Ordering::Acquire)
+            {
                 break;
             }
-            if !answer_line(&lines, &mut stop, &mut child_failed, &writer_failed, response).await {
+            if !answer_line(
+                &lines,
+                &mut stop,
+                &mut child_failed,
+                &writer_failed,
+                response,
+            )
+            .await
+            {
                 break;
             }
             let Some(ending) = ending else {
@@ -311,35 +328,27 @@ async fn connection(
             // order, while the client can read; extension methods among it fail
             // without running, as their extension was told the connection closed.
             while let Some(line) = frames.take_queued() {
-                if *child_failed.borrow() { break; }
-                let response = {
-                    let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
-                    tokio::select! {
-                        biased;
-                        response = &mut handling => Some(response),
-                        () = lines.closed() => {
-                            let _ = handling.await;
-                            None
-                        }
-                        _ = wait_for_child_failure(&mut child_failed) => {
-                            // Already admitted work still owns its bookkeeping.
-                            // Only a failed writer makes its reply unusable.
-                            let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
-                            let response = handling.await;
-                            if let Err(payload) = hook {
-                                discard_panic_payload(payload);
-                                close_hook_failed = true;
-                            }
-                            if writer_failed.load(Ordering::Acquire) || lines.is_closed() {
-                                None
-                            } else { Some(response) }
-                        }
-                    }
-                };
+                let response = queued_response(
+                    handle_line(&core, &mut session, &line),
+                    &lines,
+                    &mut child_failed,
+                    &writer_failed,
+                    &mut closed,
+                    &mut close_hook_failed,
+                )
+                .await;
                 let Some(response) = response else {
                     break;
                 };
-                if !answer_line(&lines, &mut stop, &mut child_failed, &writer_failed, response).await {
+                if !answer_line(
+                    &lines,
+                    &mut stop,
+                    &mut child_failed,
+                    &writer_failed,
+                    response,
+                )
+                .await
+                {
                     break;
                 }
             }
@@ -355,7 +364,10 @@ async fn connection(
                     Value::Null,
                     RpcError::new(ErrorKind::InvalidRequest, TOO_LARGE),
                 )),
-                Ending::Read(HungUp::Eof) | Ending::Stopping | Ending::Gone | Ending::ChildFailed => None,
+                Ending::Read(HungUp::Eof)
+                | Ending::Stopping
+                | Ending::Gone
+                | Ending::ChildFailed => None,
             };
             let _ = answer_line(&lines, &mut stop, &mut child_failed, &writer_failed, error).await;
             break;
@@ -394,6 +406,41 @@ async fn connection(
     }
     if failure {
         panic!("bridge connection failed after admitted work and I/O settled");
+    }
+}
+
+// Constructing handle_line is lazy; check the real response receiver before
+// its first poll. Once a handler has begun, its effects still drain on closure.
+async fn queued_response(
+    handling: impl std::future::Future<Output = Option<Response>>,
+    lines: &mpsc::Sender<String>,
+    child_failed: &mut watch::Receiver<bool>,
+    writer_failed: &AtomicBool,
+    closed: &mut Closed,
+    close_hook_failed: &mut bool,
+) -> Option<Option<Response>> {
+    if *child_failed.borrow() || lines.is_closed() || writer_failed.load(Ordering::Acquire) {
+        return None;
+    }
+    tokio::pin!(handling);
+    tokio::select! {
+        biased;
+        response = &mut handling => Some(response),
+        () = lines.closed() => {
+            let _ = handling.await;
+            None
+        }
+        _ = wait_for_child_failure(child_failed) => {
+            let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
+            let response = handling.await;
+            if let Err(payload) = hook {
+                discard_panic_payload(payload);
+                *close_hook_failed = true;
+            }
+            if writer_failed.load(Ordering::Acquire) || lines.is_closed() {
+                None
+            } else { Some(response) }
+        }
     }
 }
 

@@ -433,7 +433,7 @@ async fn begin_ordinary_fallback_history(
     operation: &Value,
     only_if_tracked: bool,
 ) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
-    use crate::relay::store::ordinary_fallbacks::{History, Scope};
+    use crate::relay::store::ordinary_fallbacks::{BeginError, History, Prior, Scope};
     let scope = Scope::for_send(actor, origin, key, operation)
         .map_err(|_| ordinary_history_error(key, only_if_tracked, true))?;
     let writer = core.clone();
@@ -452,7 +452,11 @@ async fn begin_ordinary_fallback_history(
         .await;
     match joined {
         Ok(Ok(Ok(attempt))) => Ok(attempt),
-        Ok(Ok(Err(()))) => Err(ordinary_history_error(key, only_if_tracked, true)),
+        Ok(Ok(Err(BeginError::Capacity(Prior::Untracked)))) if !only_if_tracked => {
+            Err(OutboundError::new(503, "ordinary_history_full",
+                "The initial connection was refused and local ordinary history is full. The generated fallback did not start; nothing was sent by this attempt. No recovery operation was created for this new key."))
+        }
+        Ok(Ok(Err(_))) => Err(ordinary_history_error(key, only_if_tracked, true)),
         Ok(Err(_)) => Err(ordinary_history_error(key, only_if_tracked, false)),
         Err(error) => {
             if error.is_panic() {
@@ -962,7 +966,11 @@ impl Outbound {
             }
             if admission.mode == hook::Mode::Ordinary {
                 return match mode {
-                    Admit::Recover => Err(plain(not_delivered())),
+                    Admit::Recover => Err(plain(if key.is_some() {
+                        keyed_destination_refusal(not_delivered())
+                    } else {
+                        not_delivered()
+                    })),
                     // Nothing journaled to recover: the normal path decides.
                     Admit::Peek => Ok((None, None, false)),
                     Admit::New => Ok((None, Some(admission), false)),

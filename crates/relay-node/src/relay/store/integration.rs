@@ -107,6 +107,18 @@ impl Integration {
         });
     }
 
+    pub(crate) fn begin_unsubscribe(&mut self) {
+        self.ready = Some(false);
+        self.removal_cleanup = Some(false);
+        if self
+            .removal_cleanup_revision
+            .as_ref()
+            .is_some_and(|revision| !revision.rolled_back)
+        {
+            self.removal_cleanup_revision = None;
+        }
+    }
+
     /// Caller already proved exact owner, credentials and zero remote effect.
     pub(crate) fn rolled_back_to(&self, original: &Self) -> Self {
         let mut restored = original.clone();
@@ -507,6 +519,27 @@ pub(super) fn reconcile_removal_cleanup(
                         entry.ready = unsubscribed.ready;
                     }
                     entry.removal_cleanup_revision = source.removal_cleanup_revision.clone();
+                    // Pending readiness under the same observed receipt is a
+                    // new unsubscribe only when the common baseline was not
+                    // already pending. Never replay an old false over a later
+                    // completed setup. A pre-hold baseline is handled by the
+                    // changed positive receipt above.
+                    if original.is_some_and(|before| {
+                        before.ready != Some(false)
+                            && before.removal_cleanup_revision == source.removal_cleanup_revision
+                    }) && source
+                        .removal_cleanup_revision
+                        .as_ref()
+                        .is_some_and(|r| r.rolled_back)
+                        && side_entries.into_iter().flatten().any(|side| {
+                            side.removal_cleanup_revision == source.removal_cleanup_revision
+                                && side.removal_cleanup == Some(false)
+                                && side.ready == Some(false)
+                        })
+                    {
+                        entry.removal_cleanup = Some(false);
+                        entry.ready = Some(false);
+                    }
                 } else {
                     entry.removal_cleanup_revision = None;
                 }
@@ -1120,6 +1153,61 @@ mod n35_rollback_receipt_merge_tests {
                 &expected,
                 "actual independent stale save keeps retry admission and rollback history"
             );
+        }
+    }
+    #[test]
+    fn explicit_unsubscribe_keeps_rollback_lineage_against_a_pre_hold_stale_writer() {
+        for marker in [None, Some(false)] {
+            for before_hold in [false, true] {
+                let initial = original(marker);
+                let home = tempfile::tempdir().unwrap();
+                let path = home.path().join("store.json");
+                let current = StoreHandle::open(path.clone(), "fixture");
+                current.update_current(|s| *s = initial.clone()).unwrap();
+                let old = before_hold.then(|| StoreHandle::open(path.clone(), "fixture"));
+                let held = current
+                    .update_current(|s| {
+                        entry_mut(s).hold_for_removal();
+                        s.clone()
+                    })
+                    .unwrap();
+                current
+                    .update_current(|s| {
+                        *entry_mut(s) = entry(&held).rolled_back_to(entry(&initial));
+                    })
+                    .unwrap();
+                let stale = old.unwrap_or_else(|| StoreHandle::open(path.clone(), "fixture"));
+                current
+                    .update_current(|s| entry_mut(s).begin_unsubscribe())
+                    .unwrap();
+                let pending = current.read(Clone::clone);
+                assert!(
+                    entry(&pending)
+                        .removal_cleanup_revision
+                        .as_ref()
+                        .unwrap()
+                        .rolled_back
+                );
+                stale
+                    .update(|s| s.registrations[0].title = "pre-hold stale title".into())
+                    .unwrap();
+                let saved = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                assert_eq!(
+                    entry(&saved),
+                    entry(&pending),
+                    "stale whole-row metadata cannot reactivate explicit unsubscribe"
+                );
+                let mut next = saved.clone();
+                entry_mut(&mut next).hold_for_removal();
+                for reverse in [false, true] {
+                    let merged = if reverse {
+                        Store::merged(&saved, &next, &pending)
+                    } else {
+                        Store::merged(&saved, &pending, &next)
+                    };
+                    assert_eq!(entry(&merged), entry(&next), "genuinely newer hold wins");
+                }
+            }
         }
     }
 }

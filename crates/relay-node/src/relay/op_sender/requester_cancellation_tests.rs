@@ -41,6 +41,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         "raced-protected",
         "raced-dispatch-witness",
     ] {
+        let mut healthy_post_count = None;
         let home = tempfile::tempdir().unwrap();
         let mode = Arc::new(AtomicUsize::new(match phase {
             "missing" => 2,
@@ -272,6 +273,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
             );
             assert_eq!(requests(&seen, "/v1/dm", None).len(), 1);
             let healthy = seen.lock().unwrap()[healthy_start..].to_vec();
+            healthy_post_count = Some(healthy.iter().filter(|r| r.method == "POST").count());
             let requester_get = healthy
                 .iter()
                 .position(|r| {
@@ -389,6 +391,12 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         core.stop().await;
         drop(core);
         drop(fake); // Owned TLS fake joins; origin-specific test trust is removed.
+        if let Some(count) = healthy_post_count {
+            assert_eq!(
+                count, 1,
+                "healthy retry contains only its validated DM POST, across every route"
+            );
+        }
     }
 }
 

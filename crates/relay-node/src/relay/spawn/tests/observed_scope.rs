@@ -1351,20 +1351,51 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
     struct Restore {
         path: std::path::PathBuf,
         old: std::path::PathBuf,
+        moved: std::cell::Cell<bool>,
+        directory_created: std::cell::Cell<bool>,
     }
     impl Restore {
-        fn restore(&self) {
-            if self.old.exists() {
-                std::fs::remove_dir(&self.path).unwrap();
-                std::fs::rename(&self.old, &self.path).unwrap();
+        fn restore(&self) -> std::io::Result<()> {
+            if self.moved.get() {
+                if self.directory_created.get() {
+                    std::fs::remove_dir(&self.path)?;
+                    self.directory_created.set(false);
+                }
+                std::fs::rename(&self.old, &self.path)?;
+                self.moved.set(false);
             }
+            Ok(())
         }
     }
     impl Drop for Restore {
         fn drop(&mut self) {
-            self.restore();
+            // In particular, failed create_dir must not remove a directory
+            // this fixture never created or panic again during unwinding.
+            let _ = self.restore();
         }
     }
+    // Actual filesystem setup-failure control: move succeeded, directory
+    // creation failed. Restore directly once the injected blocker is removed.
+    let restore_home = tempfile::tempdir().unwrap();
+    let setup = Restore {
+        path: restore_home.path().join("store"),
+        old: restore_home.path().join("backup"),
+        moved: std::cell::Cell::new(false),
+        directory_created: std::cell::Cell::new(false),
+    };
+    std::fs::write(&setup.path, b"original fixture store").unwrap();
+    std::fs::rename(&setup.path, &setup.old).unwrap();
+    setup.moved.set(true);
+    std::fs::write(&setup.path, b"create-dir blocker").unwrap();
+    let directory_failed = std::fs::create_dir(&setup.path).is_err();
+    std::fs::remove_file(&setup.path).unwrap();
+    let original_path = setup.path.clone();
+    drop(setup);
+    assert!(directory_failed);
+    assert_eq!(
+        std::fs::read(original_path).unwrap(),
+        b"original fixture store"
+    );
     for phase in ["store-failed", "store-failed-unknown", "owed"] {
         let (base, seen) = fake_engine(Box::new(|r| {
             if r.path == "/v1/agent" {
@@ -1461,10 +1492,14 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
         let restore = Restore {
             path: core.store.path(),
             old: core.store.path().with_extension("ended-gate-original"),
+            moved: std::cell::Cell::new(false),
+            directory_created: std::cell::Cell::new(false),
         };
         if entered && phase.starts_with("store-failed") {
             std::fs::rename(&restore.path, &restore.old).unwrap();
+            restore.moved.set(true);
             std::fs::create_dir(&restore.path).unwrap();
+            restore.directory_created.set(true);
         }
         drop(held);
         let (on_time, joined) = joined_within(Duration::from_secs(5), &mut pending).await;
@@ -1496,7 +1531,7 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
                 n
             };
         let first_notices = notices(&mut events);
-        restore.restore();
+        restore.restore().unwrap();
         if phase == "store-failed-unknown" {
             observer.set("w1", ProcessLiveness::Unknown, WorkState::Unknown, false);
         }
@@ -1546,8 +1581,22 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             usize::from(phase != "owed"),
             "no Gate DELETE while reply is still owed"
         );
-        assert_eq!(first_notices, 1);
-        assert_eq!(repeat_notices, 0);
+        let store_was_unknown = phase.starts_with("store-failed");
+        assert_eq!(
+            first_notices,
+            usize::from(!store_was_unknown),
+            "an unreadable current Store cannot publish the old holder's end notice"
+        );
+        assert_eq!(
+            repeat_notices,
+            usize::from(store_was_unknown),
+            "the preserved exact end publishes once after current ownership can be verified again"
+        );
+        assert_eq!(
+            first_notices + repeat_notices,
+            1,
+            "owed and Store-unknown paths both converge to exactly one verified notice"
+        );
         assert_eq!(
             settled_notices, 0,
             "later cleanup never repeats the ended notice"
@@ -1900,5 +1949,727 @@ async fn n37_blocked_absent_teardown_does_not_block_healthy_queue_polling() {
     assert!(settled && core.ledger().lock().absent_cleanups.is_empty());
     drop(core);
     drop(home.0.take());
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test]
+async fn n38_reclaimed_only_predecessor_follows_same_invocation_publication_and_keeps_foreign_scope(
+) {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n38_reclaimed_only_predecessor_follows_same_invocation_publication_and_keeps_foreign_scope"
+        ),
+        Duration::from_secs(40),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    for phase in [
+        "same-scope",
+        "new-process",
+        "taken-over",
+        "foreign-invocation",
+        "unknown-same-scope",
+        "unknown-new-process",
+    ] {
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        let setup_drained = crate::relay::daemon::lifecycle_probe::within(
+            Duration::from_secs(5),
+            core.deliveries_stopped(),
+        )
+        .await;
+        if !matches!(setup_drained, Ok(true)) {
+            core.stop().await;
+            assert!(
+                matches!(setup_drained, Ok(true)),
+                "{phase}: setup pump must settle"
+            );
+            return;
+        }
+        let old = named(&core, "w1");
+        let old_scope = SpawnStopScope::of(&old).unwrap();
+        let token = core.store.read(|s| s.tokens["w1"].clone());
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Idle, false);
+        core.observe_spawned().await;
+        let reclaimed_before = core
+            .ledger()
+            .lock()
+            .reclaimed
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let bound_before = core
+            .ledger()
+            .lock()
+            .reclaimed_spawn_scopes
+            .get("w1")
+            .cloned();
+        // Real durable absence and the normal observer prune only the record.
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        other.update_current(|s| s.remove("w1")).unwrap();
+        core.store.update_current(|_| ()).unwrap();
+        core.observe_spawned().await;
+        let pruned_record = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            !state.agents.contains_key("w1")
+                && !state.record_spawn_scopes.contains_key("w1")
+                && state.reclaimed_spawn_scopes.get("w1") == Some(&old_scope)
+                && state.reclaimed.iter().cloned().collect::<Vec<_>>() == reclaimed_before
+        };
+        let mut current = old.clone();
+        match phase {
+            "new-process" | "unknown-new-process" => {
+                current.spawn.as_mut().unwrap().process = Some(SpawnedProcess {
+                    pid: 48201,
+                    start: 1,
+                })
+            }
+            "taken-over" => {
+                current.spawn.as_mut().unwrap().taken_over_at = Some("2026-12-01T00:00:00Z".into())
+            }
+            "foreign-invocation" => {
+                current.spawn.as_mut().unwrap().invocation_id = "inv_foreign_reattachment".into()
+            }
+            _ => {}
+        }
+        let current_scope = SpawnStopScope::of(&current).unwrap();
+        other
+            .update_current(|s| s.add(current.clone(), token.clone()))
+            .unwrap();
+        core.store.update_current(|_| ()).unwrap();
+        let saved_before = StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
+            (
+                s.registration_named("w1").cloned(),
+                s.tokens.get("w1").cloned(),
+            )
+        });
+        let unknown_preserved = if phase.starts_with("unknown-") {
+            observer.set("w1", ProcessLiveness::Unknown, WorkState::Unknown, false);
+            core.observe_spawned().await;
+            let retained = {
+                let ledger = core.ledger();
+                let state = ledger.lock();
+                !state.agents.contains_key("w1")
+                    && !state.record_spawn_scopes.contains_key("w1")
+                    && state.reclaimed_spawn_scopes.get("w1") == Some(&old_scope)
+                    && state.reclaimed.iter().cloned().collect::<Vec<_>>() == reclaimed_before
+            };
+            let advertised = core.spawn_advertisement(&[codex::ID], &[]).live.reclaimed;
+            Some(retained && advertised == reclaimed_before)
+        } else {
+            None
+        };
+        observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+        core.observe_spawned().await;
+        // A repeat observation must not leave the original exit advertised.
+        core.observe_spawned().await;
+        let (record, binding, reclaimed_binding, reclaimed_after) = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            (
+                state.record_for(&current).cloned(),
+                state.record_spawn_scopes.get("w1").cloned(),
+                state.reclaimed_spawn_scopes.get("w1").cloned(),
+                state.reclaimed.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let advertised = core.spawn_advertisement(&[codex::ID], &[]).live.reclaimed;
+        let held = core.spawn_slots().held;
+        let saved_after = StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
+            (
+                s.registration_named("w1").cloned(),
+                s.tokens.get("w1").cloned(),
+            )
+        });
+        let stopped = spawner.stopped.lock().unwrap().clone();
+        core.stop().await;
+        assert_eq!(
+            reclaimed_before.len(),
+            1,
+            "{phase}: real exit created nonvacuous reclaimed evidence"
+        );
+        assert_eq!(bound_before, Some(old_scope.clone()), "{phase}");
+        assert!(
+            pruned_record,
+            "{phase}: real absence pruning retained only reclaimed predecessor"
+        );
+        if phase.starts_with("unknown-") {
+            assert_eq!(unknown_preserved, Some(true), "{phase}: Unknown preserves sole exit, no synthetic record/binding, and exact advertised evidence until Running");
+        }
+        assert_eq!(
+            saved_after, saved_before,
+            "{phase}: observation preserves full saved owner and credential"
+        );
+        assert_eq!(
+            binding,
+            Some(current_scope.clone()),
+            "{phase}: only actual current observation publishes"
+        );
+        assert_eq!(
+            record.as_ref().and_then(|r| r.process.map(|p| p.state)),
+            Some(ProcessLiveness::Running),
+            "{phase}"
+        );
+        assert_eq!(
+            record.as_ref().and_then(|r| r.work.map(|p| p.state)),
+            Some(WorkState::Working),
+            "{phase}"
+        );
+        assert_eq!(
+            held, 1,
+            "{phase}: the observed running owner holds its slot"
+        );
+        assert!(
+            stopped.is_empty(),
+            "{phase}: no old or new process is stopped by publication"
+        );
+        if phase == "foreign-invocation" {
+            assert!(!old_scope.same_invocation(&current_scope));
+            assert_eq!(
+                reclaimed_binding,
+                Some(old_scope),
+                "foreign predecessor is never erased by name"
+            );
+            assert_eq!(reclaimed_after, reclaimed_before);
+            assert_eq!(advertised, reclaimed_before);
+        } else {
+            assert!(old_scope.same_invocation(&current_scope));
+            assert!(reclaimed_binding.is_none() && reclaimed_after.is_empty() && advertised.is_empty(),
+                "{phase}: matching reclaimed-only predecessor must not survive fresh running publication");
+        }
+        drop(core);
+        drop(home.0.take());
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+fn n39_ended_notices(
+    events: &mut tokio::sync::broadcast::Receiver<crate::relay::protocol::Event>,
+) -> Option<usize> {
+    let mut notices = 0;
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                if event.topic == crate::relay::protocol::Topic::Activity
+                    && event.data["message"]
+                        .as_str()
+                        .is_some_and(|line| line.contains("Spawned agent @w1 is no longer running"))
+                {
+                    notices += 1;
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return Some(notices),
+            Err(_) => return None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn n39_absence_pruning_retires_only_its_actual_ticket_and_keeps_cleanup_history_and_newer_publication(
+) {
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within};
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(module_path!(), "::", "n39_absence_pruning_retires_only_its_actual_ticket_and_keeps_cleanup_history_and_newer_publication"),
+        Duration::from_secs(70),
+    ) else { return; };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    for newer in [false, true] {
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        core.observe_spawned().await;
+        let old = named(&core, "w1");
+        let old_scope = SpawnStopScope::of(&old).unwrap();
+        let token = core.store.read(|s| s.tokens["w1"].clone());
+        let mut events = core.hub.subscribe();
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, true);
+        let (mut release, entered) =
+            super::super::reconcile::publication_probe::arm(&core.store.path());
+        let watching = core.clone();
+        let mut pending = tokio::spawn(async move {
+            watching.observe_spawned().await;
+        });
+        let reached = matches!(within(Duration::from_secs(5), entered).await, Ok(Ok(())));
+        // The publication probe is after the actual harness spawn_blocking join.
+        // Any timeout below can safely abort just this async publication waiter.
+        let old_ticket = core
+            .ledger()
+            .lock()
+            .current_observation_for_test(&old_scope);
+        let mut current = old.clone();
+        let mut newer_ticket = None;
+        let mut expected_record = None;
+        let mut history = None;
+        let mut pruning_witness = false;
+        let mut absent_before_release = false;
+        if reached {
+            let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            if newer {
+                current = replacement(&old, false);
+                other
+                    .update_current(|s| {
+                        s.remove("w1");
+                        s.add(current.clone(), token.clone());
+                    })
+                    .unwrap();
+                core.store.update_current(|_| ()).unwrap();
+                observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+                core.observe_spawned().await;
+                let ledger = core.ledger();
+                let state = ledger.lock();
+                newer_ticket =
+                    state.current_observation_for_test(&SpawnStopScope::of(&current).unwrap());
+                expected_record = state.record_for(&current).cloned();
+                history = state.observed_spawn_scopes.get("w1").cloned();
+            }
+            other.update_current(|s| s.remove("w1")).unwrap();
+            core.store.update_current(|_| ()).unwrap();
+            if !newer {
+                core.observe_spawned().await; // actual empty-registration prune
+                let ledger = core.ledger();
+                let state = ledger.lock();
+                pruning_witness = !state.agents.contains_key("w1")
+                    && !state.record_spawn_scopes.contains_key("w1")
+                    && old_ticket
+                        .as_ref()
+                        .is_some_and(|ticket| !state.observation_current(ticket));
+                history = state.observed_spawn_scopes.get("w1").cloned();
+            }
+            absent_before_release = other
+                .try_read_current(|s| s.registrations.iter().all(|r| r.name != "w1"))
+                .unwrap();
+            // The newer ticket/binding must fence pruning while B really is
+            // absent. The exact old scope is restored before its stale sample
+            // resumes, to discriminate retirement of that ticket instead.
+            if !newer {
+                other
+                    .update_current(|s| s.add(current.clone(), token.clone()))
+                    .unwrap();
+                core.store.update_current(|_| ()).unwrap();
+            }
+        }
+        release.release();
+        let (on_time, joined) = joined_within(Duration::from_secs(5), &mut pending).await;
+        let normal = on_time && matches!(joined, Ok(Ok(())));
+        if joined.is_err() {
+            pending.abort();
+            let _ = pending.await;
+        }
+        let (record_after_old, history_after_old, newer_still_current) = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            (
+                state.record_for(&current).cloned(),
+                state.observed_spawn_scopes.get("w1").cloned(),
+                newer_ticket
+                    .as_ref()
+                    .is_some_and(|ticket| state.observation_current(ticket)),
+            )
+        };
+        let old_notices = n39_ended_notices(&mut events);
+        if reached && normal {
+            if newer {
+                StoreHandle::open(core.store.path(), &core.machine_prefix)
+                    .update_current(|s| s.add(current.clone(), token.clone()))
+                    .unwrap();
+                core.store.update_current(|_| ()).unwrap();
+            }
+            observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+            core.observe_spawned().await;
+        }
+        let fresh = core.ledger().lock().record_for(&current).cloned();
+        let stopped = spawner.stopped.lock().unwrap().clone();
+        core.stop().await;
+        assert!(reached && normal && old_ticket.is_some() && absent_before_release);
+        assert_eq!(release.exited.load(Ordering::Acquire), 1);
+        assert!(
+            history
+                .as_ref()
+                .is_some_and(|scopes| scopes.contains(&old_scope)),
+            "ticket retirement never erases historical cleanup evidence"
+        );
+        assert_eq!(history_after_old, history);
+        assert_eq!(
+            old_notices,
+            Some(0),
+            "retired old sample cannot announce a restored or replaced owner"
+        );
+        if newer {
+            assert!(newer_ticket.is_some() && newer_still_current);
+            assert_eq!(
+                record_after_old, expected_record,
+                "newer ticket/binding block old pruning"
+            );
+        } else {
+            assert!(
+                pruning_witness && record_after_old.is_none(),
+                "exact-scope restoration cannot revive the pruned old publication ticket"
+            );
+        }
+        assert!(fresh.as_ref().is_some_and(|r| r
+            .process
+            .is_some_and(|p| p.state == ProcessLiveness::Running)));
+        assert!(stopped.is_empty());
+        drop(core);
+        drop(home.0.take());
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queue_result_or_notice()
+{
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within, SyncProbe};
+    use crate::relay::op_sender::http::tests::fake_engine;
+    use crate::relay::store::{GateEnrolment, LaunchGate};
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(module_path!(), "::", "n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queue_result_or_notice"),
+        Duration::from_secs(120),
+    ) else { return; };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    struct RestoreFile(std::path::PathBuf, Option<Vec<u8>>);
+    impl RestoreFile {
+        fn restore(&mut self) -> std::io::Result<()> {
+            if let Some(bytes) = &self.1 {
+                std::fs::write(&self.0, bytes)?;
+                self.1 = None;
+            }
+            Ok(())
+        }
+    }
+    impl Drop for RestoreFile {
+        fn drop(&mut self) {
+            let _ = self.restore();
+        }
+    }
+    for phase in ["same", "replacement", "archived", "absent", "unreadable"] {
+        let (base, seen) = fake_engine(Box::new(|request| {
+            assert_eq!(
+                request.header("Authorization"),
+                Some("Bearer rg_ended_fresh_fixture")
+            );
+            if request.method == "GET" {
+                assert!(
+                    request.path == "/v1/deliveries" || request.path.starts_with("/v1/deliveries?")
+                );
+                Some((200, "{\"ok\":true,\"data\":[]}".into()))
+            } else {
+                assert_eq!((&*request.method, &*request.path), ("DELETE", "/v1/agent"));
+                Some((204, String::new()))
+            }
+        }));
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        let setup = within(Duration::from_secs(5), core.deliveries_stopped()).await;
+        if !matches!(setup, Ok(true)) {
+            core.stop().await;
+            drop(seen);
+            assert!(matches!(setup, Ok(true)));
+            return;
+        }
+        core.store
+            .update_current(|s| {
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.name == "w1")
+                    .unwrap()
+                    .base_url = base.clone()
+            })
+            .unwrap();
+        observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+        core.observe_spawned().await;
+        let owner = named(&core, "w1");
+        let scope = SpawnStopScope::of(&owner).unwrap();
+        let invocation = owner.spawn.as_ref().unwrap().invocation_id.clone();
+        let now = chrono::Utc::now();
+        core.store.launch_gates(|gates| {
+            gates.0.insert(
+                "w1".into(),
+                LaunchGate {
+                    invocation_id: invocation,
+                    gate_url: base.clone(),
+                    agent_id: "gate-ended-fresh".into(),
+                    token: Secret::new("rg_ended_fresh_fixture"),
+                    gate: GateEnrolment::launched(now, now + chrono::Duration::hours(1)),
+                },
+            );
+        });
+        let probe = SyncProbe::new(&core.store.path());
+        let held = core.gate_locks.get("w1").lock_owned().await;
+        let mut events = core.hub.subscribe();
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, true);
+        let watching = core.clone();
+        let mut pending = tokio::spawn(async move {
+            watching.observe_spawned().await;
+        });
+        let entered = within(Duration::from_secs(5), async {
+            while probe.ended_gate_waits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let mut restore = RestoreFile(core.store.path(), None);
+        let original_rows = other
+            .try_read_current(|s| (s.registrations.clone(), s.tokens.clone()))
+            .unwrap();
+        if entered {
+            match phase {
+                "replacement" => {
+                    let next = replacement(&owner, false);
+                    other
+                        .update_current(|s| {
+                            s.remove("w1");
+                            s.add(next, Secret::new("at_new_ended_owner_fixture"));
+                        })
+                        .unwrap();
+                }
+                "archived" => {
+                    other
+                        .update_current(|s| {
+                            s.registrations
+                                .iter_mut()
+                                .find(|r| r.name == "w1")
+                                .unwrap()
+                                .archived_at = Some("2026-12-04T00:00:00Z".into())
+                        })
+                        .unwrap();
+                }
+                "absent" => {
+                    other.update_current(|s| s.remove("w1")).unwrap();
+                }
+                "unreadable" => {
+                    restore.1 = Some(std::fs::read(core.store.path()).unwrap());
+                    std::fs::write(core.store.path(), b"[").unwrap();
+                }
+                _ => {}
+            }
+        }
+        // Capture current disk truth without observing/publishing B: the old
+        // ticket and raw lifecycle record stay current in the ledger on purpose.
+        let expected = if phase == "unreadable" {
+            Some(original_rows)
+        } else {
+            Some(
+                other
+                    .try_read_current(|s| (s.registrations.clone(), s.tokens.clone()))
+                    .unwrap(),
+            )
+        };
+        drop(held);
+        let (on_time, joined) = joined_within(Duration::from_secs(5), &mut pending).await;
+        let normal = on_time && matches!(joined, Ok(Ok(())));
+        if joined.is_err() {
+            pending.abort();
+            let _ = pending.await;
+        }
+        let (first_record, first_pending, first_bound) = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            (
+                state.agents.get("w1").cloned(),
+                state
+                    .unfinished_ends
+                    .get("w1")
+                    .map(|(scope, _)| scope.clone()),
+                state.record_spawn_scopes.get("w1").cloned(),
+            )
+        };
+        let first_notices = n39_ended_notices(&mut events);
+        let restored = restore.restore().is_ok();
+        if normal && restored && matches!(phase, "same" | "unreadable") {
+            core.observe_spawned().await;
+            core.observe_spawned().await;
+        }
+        let later_notices = n39_ended_notices(&mut events);
+        let final_record = core.ledger().lock().agents.get("w1").cloned();
+        let saved = StoreHandle::open(core.store.path(), &core.machine_prefix)
+            .try_read_current(|s| (s.registrations.clone(), s.tokens.clone()));
+        let calls = seen.lock().unwrap().clone();
+        let stopped = spawner.stopped.lock().unwrap().clone();
+        core.stop().await;
+        drop(seen); // owned fake thread settles before changed hard assertions
+        assert!(
+            entered && normal && restored,
+            "actual Gate wait and owned observation must settle"
+        );
+        assert_eq!(first_bound, Some(scope.clone()));
+        assert!(first_record.as_ref().is_some_and(|record| record
+            .process
+            .is_some_and(|p| p.state == ProcessLiveness::Exited)));
+        if phase == "same" {
+            assert_eq!(first_notices, Some(1));
+            assert_eq!(later_notices, Some(0), "unchanged end reports only once");
+            assert!(first_record.as_ref().is_some_and(|r| r.ended_notice_sent
+                && r.unfinished
+                    .as_ref()
+                    .is_some_and(|u| u.pending_deliveries == Some(0))));
+            assert!(first_pending.is_none());
+        } else {
+            assert_eq!(
+                first_notices,
+                Some(0),
+                "changed/unknown Store scope cannot publish the old end"
+            );
+            assert!(first_record.as_ref().is_some_and(|r| !r.ended_notice_sent
+                && r.unfinished
+                    .as_ref()
+                    .is_some_and(|u| u.pending_deliveries.is_none())));
+            assert_eq!(first_pending, Some(scope));
+            if phase == "unreadable" {
+                assert_eq!(
+                    later_notices,
+                    Some(1),
+                    "restored exact scope retries the unfinished end once"
+                );
+                assert!(final_record.as_ref().is_some_and(|r| r.ended_notice_sent
+                    && r.unfinished
+                        .as_ref()
+                        .is_some_and(|u| u.pending_deliveries == Some(0))));
+            }
+        }
+        if let Some(expected) = expected {
+            assert_eq!(saved.unwrap(), expected);
+        }
+        assert!(calls.iter().any(|request| request.method == "GET"));
+        assert!(calls.iter().all(|request| request.method != "POST"));
+        assert!(stopped.is_empty());
+        drop(core);
+        drop(home.0.take());
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test]
+async fn n39_scope_reset_updates_status_slots_even_when_actual_apply_is_unchanged() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n39_scope_reset_updates_status_slots_even_when_actual_apply_is_unchanged"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    for phase in [
+        "replacement-running",
+        "process-running",
+        "replacement-unknown",
+        "same-running",
+        "same-unknown",
+    ] {
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, false);
+        core.observe_spawned().await;
+        let old = named(&core, "w1");
+        let old_scope = SpawnStopScope::of(&old).unwrap();
+        // Use the actual node-host status publication, not a fabricated status
+        // or direct show_spawn_places call that could mask a missing signal.
+        CoreHost(Arc::downgrade(&core)).state(SpawnStatus {
+            state: SpawnState::Live,
+            ..SpawnStatus::default()
+        });
+        let settled = within(Duration::from_secs(5), core.deliveries_stopped()).await;
+        let initial_live = core.spawn_slots();
+        let initial_shown = core.status().spawn.and_then(|s| s.slots);
+        let token = core.store.read(|s| s.tokens["w1"].clone());
+        let mut current = old.clone();
+        if phase.starts_with("replacement") {
+            current = replacement(&old, false);
+        }
+        if phase == "process-running" {
+            current.spawn.as_mut().unwrap().process = Some(super::super::launch::SpawnedProcess {
+                pid: 9909,
+                start: 772,
+            });
+        }
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        other
+            .update_current(|s| {
+                s.remove("w1");
+                s.add(current.clone(), token.clone());
+            })
+            .unwrap();
+        core.store.update_current(|_| ()).unwrap();
+        let expected = other
+            .try_read_current(|s| (s.registrations.clone(), s.tokens.clone()))
+            .unwrap();
+        let prior_record = core.ledger().lock().agents.get("w1").cloned();
+        let prior_binding = core.ledger().lock().record_spawn_scopes.get("w1").cloned();
+        let actual_sample = if phase.ends_with("unknown") {
+            ProcessLiveness::Unknown
+        } else {
+            ProcessLiveness::Running
+        };
+        observer.set("w1", actual_sample, WorkState::Working, false);
+        core.observe_spawned().await;
+        let live = core.spawn_slots();
+        let shown = core.status().spawn.and_then(|s| s.slots);
+        let (record, binding, reclaimed) = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            (
+                state.record_for(&current).cloned(),
+                state.record_spawn_scopes.get("w1").cloned(),
+                state.reclaimed_spawn_scopes.get("w1").cloned(),
+            )
+        };
+        let saved = StoreHandle::open(core.store.path(), &core.machine_prefix)
+            .try_read_current(|s| (s.registrations.clone(), s.tokens.clone()));
+        let stopped = spawner.stopped.lock().unwrap().clone();
+        core.stop().await;
+        assert!(matches!(settled, Ok(true)));
+        assert_eq!(initial_live.held, 0);
+        assert_eq!(initial_shown, Some(initial_live));
+        assert!(prior_record
+            .as_ref()
+            .is_some_and(|record| !record.holds_slot()));
+        assert_eq!(prior_binding, Some(old_scope.clone()));
+        assert_eq!(live.held, if phase == "same-unknown" { 0 } else { 1 });
+        assert_eq!(
+            shown,
+            Some(live),
+            "actual status must follow scope-reset occupancy even without Revived"
+        );
+        assert_eq!(binding, SpawnStopScope::of(&current));
+        assert!(record
+            .as_ref()
+            .is_some_and(|record| record.holds_slot() == (phase != "same-unknown")));
+        if phase == "same-unknown" {
+            assert_eq!(
+                reclaimed,
+                Some(old_scope),
+                "unknown never undoes the unchanged scope's known exit"
+            );
+            assert!(record.as_ref().is_some_and(|record| record
+                .process
+                .is_some_and(|p| p.state == ProcessLiveness::Exited)));
+        }
+        assert_eq!(saved.unwrap(), expected);
+        assert!(stopped.is_empty());
+        drop(core);
+        drop(home.0.take());
+    }
     crate::relay::op_sender::fifo_test_child::complete(&child_home);
 }

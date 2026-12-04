@@ -177,15 +177,15 @@ async fn actual_native_input_panic_clears_only_dead_pump_and_waits_for_healthy_a
         "no fabricated injection/ack verdict after callback panic"
     );
     let bound = BoundSocket::bind(&core.config.paths).unwrap();
+    let runner = within(
+        Duration::from_secs(5),
+        crate::relay::daemon::run_with_manual_replies(core, bound, signals),
+    )
+    .await;
     assert!(
-        within(
-            Duration::from_secs(5),
-            crate::relay::daemon::run_with_manual_replies(core, bound, signals)
-        )
-        .await
-        .unwrap()
-        .is_err(),
-        "retained failed-pump state cannot become healthy early return"
+        matches!(runner, Ok(Err(ref error))
+        if error.to_string() == "background work did not settle; daemon state cannot be reused safely"),
+        "retained failed pump must reach the runner's exact settlement refusal: {runner:?}"
     );
     home.finish();
 }

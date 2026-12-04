@@ -899,46 +899,61 @@ impl Outbox {
         // overwrite a dispatch recorded after this snapshot was prepared.
         let prepared_revision = entry.dispatch_revision;
         self.settle().map_err(|_| SendError::Storage)?;
-        let current = self.load(&file)?.ok_or(SendError::Storage)?;
-        if !current.matches_frozen(&entry) {
-            return Err(SendError::Storage);
-        }
-        entry = current;
-        let mut revision_advanced = entry.dispatch_revision != prepared_revision;
-        let frozen = entry.frozen()?;
-        // Recheck the transport at dispatch too: split callers cannot move
-        // a prepared request to another origin between preparation and HTTP.
+        // The frozen origin cannot change on a matching journal reload.
         if entry.origin != client.origin() {
             return Err(SendError::Unconfigured);
         }
-        // The caller may reuse its guard for lifecycle work between prepare
-        // and dispatch. A prior denial stays denied; fresh authority may only
-        // narrow the captured permission, never upgrade it.
         states.settle().map_err(|_| SendError::Storage)?;
-        let current_state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
-        if current_state.incarnation.as_ref().is_some_and(|i| {
-            i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
-        }) {
-            return Err(
-                if revision_advanced && matches!(entry.status, Status::Pending) {
-                    SendError::InDoubt
-                } else {
-                    SendError::Unconfigured
-                },
-            );
-        }
-        if !physical_outbox.matches(&self.dir) {
-            return Err(SendError::InDoubt);
-        }
-        if !physical_owner.owns(&states, &entry.agent) {
-            return Err(SendError::Unconfigured);
-        }
-        // A cached terminal result is still scoped to the current known
-        // workspace/actor, but does not require a runtime key or callback.
-        if let Some(result) = entry.terminal_result() {
-            return result;
-        }
-        let mut still_bound = still_bound && resend_authorized(&entry, &current_state, &keys);
+        let mut revision_advanced = false;
+        let mut key_settled = None;
+        // At most two passes: key settlement may reenter once before final
+        // reads; the second pass performs no user SyncDir callback. Cached
+        // terminals still return without needing runtime-key settlement.
+        let current_state = loop {
+            let current = self.load(&file)?.ok_or(SendError::Storage)?;
+            if !current.matches_frozen(&entry) {
+                return Err(SendError::Storage);
+            }
+            entry = current;
+            revision_advanced |= entry.dispatch_revision != prepared_revision;
+            let current_state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
+            if current_state.incarnation.as_ref().is_some_and(|i| {
+                i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
+            }) {
+                return Err(
+                    if revision_advanced && matches!(entry.status, Status::Pending) {
+                        SendError::InDoubt
+                    } else {
+                        SendError::Unconfigured
+                    },
+                );
+            }
+            if !physical_outbox.matches(&self.dir) {
+                return Err(SendError::InDoubt);
+            }
+            if !physical_owner.owns(&states, &entry.agent) {
+                return Err(SendError::Unconfigured);
+            }
+            // Every callback-capable settlement above may have published a
+            // nested terminal. Never claim from the earlier Pending snapshot.
+            if let Some(result) = entry.terminal_result() {
+                return result;
+            }
+            if key_settled.is_none()
+                && still_bound
+                && resend_binding_matches(&entry, &current_state)
+            {
+                key_settled = Some(keys.settle().is_ok());
+                continue;
+            }
+            break current_state;
+        };
+        let frozen = entry.frozen()?;
+        // Fresh evidence may narrow the captured resend permission, never
+        // upgrade it. The key read here cannot invoke another SyncDir callback.
+        let mut still_bound = still_bound
+            && key_settled.unwrap_or(false)
+            && resend_authorized_settled(&entry, &current_state, &keys);
         if !still_bound {
             if let Some(result) = self.observe_and_reload(
                 &mut on_outcome_only,
@@ -5011,6 +5026,149 @@ mod tests {
         }
         super::super::fifo_test_child::complete(&child_home);
     }
+    #[test]
+    fn n39_preclaim_settlement_returns_nested_terminals_before_claiming_and_unchanged_pending_still_claims(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        type Action = (PathBuf, Box<dyn FnOnce()>);
+        thread_local! { static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) }; }
+        fn reentrant_sync(path: &Path) -> std::io::Result<()> {
+            sync_dir(path)?;
+            let action = ACTION.with(|slot| {
+                let mut held = slot.borrow_mut();
+                if held.as_ref().is_some_and(|(expected, _)| expected == path) {
+                    held.take().map(|(_, action)| action)
+                } else {
+                    None
+                }
+            });
+            if let Some(action) = action {
+                action();
+            }
+            Ok(())
+        }
+        struct ClearAction;
+        impl Drop for ClearAction {
+            fn drop(&mut self) {
+                ACTION.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        for phase in ["state-sync", "key-sync", "unchanged"] {
+            let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+                "/v1/dm" => Some((
+                    201,
+                    r#"{"ok":true,"data":{"id":"93","message":{"id":"93"}}}"#.into(),
+                )),
+                _ => enrollment_answer(r),
+            }));
+            let (folder, _, _, client) = enrolled(&url);
+            let states = SenderStates::with_sync(folder.path(), reentrant_sync);
+            let keys = KeyStore::with_sync(folder.path(), reentrant_sync);
+            let outbox = Outbox::new(folder.path());
+            let owner = states.lock("local-1").unwrap();
+            let key = format!("preclaim-terminal-{phase}");
+            let prepare = || {
+                outbox
+                    .prepare_locked_with(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        &key,
+                        &client,
+                        &owner,
+                        Some(AnswerPlan {
+                            target: Some("42".into()),
+                            pre_queue: false,
+                        }),
+                    )
+                    .unwrap()
+            };
+            let outer = prepare();
+            let inner = prepare();
+            let file = outbox.path("local-1", &key).unwrap();
+            let frozen = outbox.load(&file).unwrap().unwrap();
+            let nested_result = Arc::new(Mutex::new(None));
+            let nested_claims = Arc::new(AtomicUsize::new(0));
+            let outer_claims = AtomicUsize::new(0);
+            let _clear = ClearAction;
+            if phase != "unchanged" {
+                let directory = folder.path().join(if phase == "state-sync" {
+                    "op-sender-state"
+                } else {
+                    "op-sender-keys"
+                });
+                let outbox = outbox.clone();
+                let client = Client::loopback_for_tests(&url, "at_test");
+                let result = nested_result.clone();
+                let claims = nested_claims.clone();
+                ACTION.with(|slot| {
+                    *slot.borrow_mut() = Some((
+                        directory,
+                        Box::new(move || {
+                            let answer = outbox.dispatch_with(inner, &client, &mut || {
+                                claims.fetch_add(1, SeqCst);
+                                Ok(())
+                            });
+                            *result.lock().unwrap() = Some(answer);
+                        }),
+                    ));
+                });
+            } else {
+                drop(inner);
+            }
+            let before = seen.lock().unwrap().len();
+            let result = outbox.dispatch_with(outer, &client, &mut || {
+                outer_claims.fetch_add(1, SeqCst);
+                Ok(())
+            });
+            let nested = nested_result.lock().unwrap().take();
+            let durable = outbox.load(&file).unwrap().unwrap();
+            let calls = seen.lock().unwrap()[before..].to_vec();
+            let cached = outbox.dispatch(prepare(), &client);
+            let cached_made_no_http = seen.lock().unwrap().len() == before + calls.len();
+            drop(_clear);
+            drop(seen); // join the owned HTTP worker before hard assertions
+            assert_eq!(result.as_ref().unwrap().message_id, "93", "{phase}");
+            assert_eq!(cached, result);
+            assert!(cached_made_no_http);
+            assert_eq!(
+                outer_claims.load(SeqCst),
+                usize::from(phase == "unchanged"),
+                "nested Accepted must win before any outer claim callback"
+            );
+            assert_eq!(
+                nested_claims.load(SeqCst),
+                usize::from(phase != "unchanged")
+            );
+            if phase != "unchanged" {
+                assert_eq!(nested, Some(result));
+            } else {
+                assert!(nested.is_none());
+            }
+            assert_eq!(
+                calls.len(),
+                1,
+                "{phase}: exactly one signed DM, no lookup or second POST"
+            );
+            assert_eq!(calls[0].path, "/v1/dm");
+            assert_eq!(calls[0].header("Idempotency-Key"), Some(key.as_str()));
+            assert_eq!(
+                calls[0].header("Relay-Sender-Proof"),
+                Some(frozen.proof_header.as_str())
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&calls[0].body).unwrap(),
+                dm()
+            );
+            assert_eq!(durable.dispatch_revision, Some(1));
+            assert!(matches!(durable.status, Status::Accepted { .. }));
+        }
+    }
+
     #[test]
     fn n37_concurrent_snapshots_share_one_nonblocking_dispatch_owner() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};

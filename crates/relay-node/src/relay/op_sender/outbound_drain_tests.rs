@@ -104,6 +104,26 @@ async fn settle_actual_drain_owner<T>(
     .await
 }
 
+fn queued_drain_warnings(
+    events: &mut tokio::sync::broadcast::Receiver<crate::relay::protocol::Event>,
+) -> Option<usize> {
+    let mut warnings = 0;
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                warnings += usize::from(
+                    event.topic == Topic::Activity
+                        && event.data["message"]
+                            == "Waiting for admitted session requests to finish before stopping.",
+                );
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return Some(warnings),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => return None,
+        }
+    }
+}
+
 #[tokio::test]
 async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_success() {
     let Some(owned_child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
@@ -242,12 +262,25 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             }
             let pending_at_warning = !daemon.is_finished();
             let unaccepted_before_release = !model.state.lock().unwrap().accepted.contains_key(key);
+            let quick_warning_before_release = if !delayed {
+                queued_drain_warnings(&mut events)
+            } else {
+                Some(0)
+            };
             drop(release); // BEFORE assertions; actual fake server must drain.
             let exit = settle_actual_drain_owner(&mut daemon, early_exit).await;
+            let quick_warning_after_settlement = if !delayed {
+                queued_drain_warnings(&mut events)
+            } else {
+                Some(0)
+            };
+            let quick_warning_free = quick_warning_before_release == Some(0)
+                && quick_warning_after_settlement == Some(0);
             let accepted_at_exit = at_real_exit.load(std::sync::atomic::Ordering::SeqCst);
             (
                 entered,
                 quick_drain_entered_while_held,
+                quick_warning_free,
                 pending_journal_while_held && held_witness,
                 warned,
                 pending_at_warning,
@@ -264,6 +297,7 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             (
                 entered,
                 quick_drain_entered_while_held,
+                quick_warning_free,
                 pending_journal,
                 warned,
                 pending_at_warning,
@@ -293,8 +327,8 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
         }
         if !delayed {
             assert!(
-                quick_drain_entered_while_held,
-                "quick control must reach actual outbound settlement with the POST still held"
+                quick_drain_entered_while_held && quick_warning_free,
+                "quick control reaches actual drain while held and publishes no grace warning; lagged observation is not proof of absence"
             );
         }
         let sent =
@@ -861,15 +895,24 @@ async fn n35_drain_watchdog_retains_actual_join_and_never_qualifies_late_cleanup
         assert!(ready_seen, "owned async unit became ready");
         return;
     }
+    let ready_cleanup_entered = Arc::new(AtomicUsize::new(0));
+    let ready_cleanup_hit = ready_cleanup_entered.clone();
     let late = settle_actual_drain_owner_with_budget(
         &mut ready,
         None,
         Duration::ZERO,
         Duration::from_secs(2),
-        None,
+        Some(Box::new(move || {
+            ready_cleanup_hit.fetch_add(1, Ordering::SeqCst);
+        })),
     )
     .await;
     assert!(late.is_none());
+    assert_eq!(
+        ready_cleanup_entered.load(Ordering::SeqCst),
+        0,
+        "already-ready late result is consumed by first observation, never cleanup"
+    );
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         1,
@@ -979,15 +1022,12 @@ async fn n36_drain_watchdog_safely_consumes_late_and_cleanup_panic_payloads() {
         }
         let cleanup_entered = Arc::new(AtomicUsize::new(0));
         let hit = cleanup_entered.clone();
-        let on_cleanup: Option<Box<dyn FnOnce()>> = if cleanup_phase {
-            Some(Box::new(move || {
-                hit.fetch_add(1, Ordering::SeqCst);
-                let _ = release.send(());
-            }))
-        } else {
-            drop(release);
-            None
-        };
+        // Even the already-ready case carries a witness: if first
+        // observation skipped it, cleanup must not be mistaken for success.
+        let on_cleanup: Option<Box<dyn FnOnce()>> = Some(Box::new(move || {
+            hit.fetch_add(1, Ordering::SeqCst);
+            let _ = release.send(());
+        }));
         let result = settle_actual_drain_owner_with_budget(
             &mut owner,
             None,

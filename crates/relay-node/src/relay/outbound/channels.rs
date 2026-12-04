@@ -315,9 +315,25 @@ impl Outbound {
                 "No post in this thread of this channel was delivered to the calling session.",
             ));
         }
-        super::send_trace::mark(super::send_trace::Stage::Writing);
         let keyed = key.is_some();
-        let sent = client::reply(&registration.base_url, &token, &thread, &text, key).await;
+        let trace = super::send_trace::Trace::capture();
+        if let Some(trace) = &trace {
+            trace.admit_retained();
+        }
+        let base = registration.base_url.clone();
+        let sent_thread = thread.clone();
+        // No await separates live admission from transferring its guards to
+        // the writer owner. Request cancellation cannot release an in-flight
+        // channel write or its renewal lock; daemon shutdown drains it too.
+        let sent = self.core.spawn_owned_write(async move {
+            let _renewal = _renewal;
+            let _admission = _admission;
+            if let Some(trace) = &trace {
+                trace.writing();
+            }
+            client::reply(&base, &token, &sent_thread, &text, key).await
+        }).await.map_err(|_| OutboundError::new(504, "send_in_doubt",
+            "The channel reply owner ended without a receipt. Delivery is unknown; preserve the same key, destination and text for any retry."))?;
         super::send_trace::mark(super::send_trace::Stage::Receipt);
         if sent
             .as_ref()

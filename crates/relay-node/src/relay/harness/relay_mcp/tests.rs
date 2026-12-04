@@ -421,6 +421,9 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                 true,
             ),
             (504, "gateway timed out", true),
+            (504, r#"{"ok":false,"error":{"code":"unknown","code":"send_timed_out","message":"nothing was sent"}}"#, true),
+            (504, r#"{"ok":true,"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_in_doubt","message":"The generated retry may have delivered. Idempotency-Key: generated-fixture-key\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode."}}"#, true),
             (
                 504,
                 r#"{"ok":false,"error":{"code":"other_gateway_timeout","message":"private backend detail"}}"#,
@@ -520,8 +523,14 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                         && !reason.contains("private backend detail")
                         && !reason.contains("contradictory-receipt-id")
                 );
-                assert_eq!(reason.contains("same idempotency_key"), keyed);
-                assert_eq!(reason.contains("inspect the conversation"), !keyed);
+                if !keyed && response.contains("generated-fixture-key") {
+                    assert!(reason.contains("Idempotency-Key: generated-fixture-key"));
+                    assert!(reason.contains("same ordinary route/mode") && reason.contains("recipient, parent and text"));
+                    assert!(!reason.contains("No idempotency key was supplied"));
+                } else {
+                    assert_eq!(reason.contains("same idempotency_key"), keyed);
+                    assert_eq!(reason.contains("inspect the conversation"), !keyed);
+                }
             } else if response.contains("send_timed_out") {
                 if keyed {
                     assert!(reason.contains("This send attempt timed out before it started."));

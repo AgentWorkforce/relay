@@ -2474,6 +2474,9 @@ impl Store {
         let Some(channel) = owner.integration_channel_id.as_deref() else {
             return false;
         };
+        if channel.is_empty() {
+            return false;
+        }
         self.replies.iter().flatten().any(|r| {
             r.agent_id == owner.agent_id
                 && r.message_id == parent
@@ -3660,12 +3663,13 @@ impl StoreHandle {
         owner: &str,
         actor: &str,
     ) -> Result<bool, StoreError> {
-        self.settle_protected_reply_claim_on_route(agent_id, parent, owner, actor, None)
+        self.settle_protected_reply_claim_on_route(agent_id, parent, owner, actor, None, false)
     }
 
-    /// The initial-send route and ownership are checked in the SAME current
-    /// locked file that is synced. Outcome-only recovery passes no route:
-    /// it cannot authorize another POST or fabricate a replacement claim.
+    /// Initial sends recheck the explicit route or implicit private-parent
+    /// classification in the SAME locked file that is synced. Outcome-only
+    /// recovery passes no route and `private_parent = false`: it cannot
+    /// authorize another POST or fabricate a replacement claim.
     pub(crate) fn settle_protected_reply_claim_on_route(
         &self,
         agent_id: &str,
@@ -3673,6 +3677,7 @@ impl StoreHandle {
         owner: &str,
         actor: &str,
         verified_route: Option<&ReplyRoute>,
+        private_parent: bool,
     ) -> Result<bool, StoreError> {
         blocking(|| {
             let mut state = self.inner.lock().unwrap();
@@ -3707,7 +3712,9 @@ impl StoreHandle {
                     expected.agent_id != agent_id
                         || expected.message_id != parent
                         || current.reply_route(agent_id, parent).as_ref() != Some(expected)
-                }) || owners.peek().is_none()
+                }) || (private_parent
+                    && current.reply_has_nonprivate_channel_evidence(agent_id, parent))
+                    || owners.peek().is_none()
                     || !owners.all(|claim| {
                         claim.owner == owner && claim.journal_actor_id.as_deref() == Some(actor)
                     })

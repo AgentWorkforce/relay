@@ -282,20 +282,25 @@ impl Trace {
                 "Agent Relay did not finish within {seconds} seconds. The generated ordinary retry may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
             ));
         }
-        let refused = {
+        let (refused, earlier_refusal) = {
             let marks = self.marks();
             // This refusal describes only the current write, not an earlier
             // possible acceptance under this caller's original key.
             if marks.earlier_attempt {
-                None
+                (None, marks.refused.is_some())
             } else {
-                marks.refused.clone()
+                (marks.refused.clone(), false)
             }
         };
         if let Some(refused) = refused {
             return refused;
         }
         let seconds = deadline.as_secs();
+        if earlier_refusal {
+            return OutboundError::new(504, "send_in_doubt", format!(
+                "Agent Relay could not finish within {seconds} seconds. This attempt's write was refused, but an earlier attempt with this Idempotency-Key may have delivered. Preserve the same key, recipient, parent and text on the same route/mode for any retry; earlier delivery remains uncertain."
+            ));
+        }
         if self.marks().retained_dispatch {
             let retry = if self.key.is_some() {
                 "Preserve the same key and inspect the conversation before any retry."
@@ -732,6 +737,11 @@ mod keyed_refusal_deadline_tests {
                 if earlier {
                     assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
                     assert!(!error.message.contains("nothing was sent"));
+                    assert!(error.message.contains("This attempt's write was refused"));
+                    assert!(
+                        error.message.contains("earlier attempt")
+                            && !error.message.contains("result is still settling")
+                    );
                     assert!(
                         error.message.contains("same key")
                             || error.message.contains("same Idempotency-Key")

@@ -7,12 +7,24 @@ use std::time::{Duration, Instant};
 const CHILD: &str = "RELAY_OWNED_FIFO_TEST_CHILD";
 const HOME: &str = "RELAY_OWNED_FIFO_TEST_HOME";
 
-struct OwnedChild(Option<std::process::Child>);
+struct OwnedChild(Option<std::process::Child>, Option<tempfile::TempDir>);
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // None is set only after try_wait(Some)/wait confirmed actual exit.
+        let reaped = match self.0.as_mut() {
+            Some(child) => {
+                let _ = child.kill();
+                child.wait().is_ok()
+            }
+            None => true,
+        };
+        if let Some(home) = self.1.take() {
+            if reaped {
+                drop(home);
+            } else {
+                // An unknown writer must retain its backing home.
+                let _ = home.keep();
+            }
         }
     }
 }
@@ -90,9 +102,9 @@ fn home_owned(full_name: &str, scenario_budget: Duration, clean_tls: bool) -> Op
             .env_remove("SSL_CERT_DIR");
     }
     let child = command.spawn().unwrap();
-    let mut owned = OwnedChild(Some(child));
-    // From this point unknown process state must preserve backing storage.
-    let home = owned_home.keep();
+    // The guard owns both child and backing home, including panic paths
+    // while writing ACK. Only a confirmed reap permits directory cleanup.
+    let mut owned = OwnedChild(Some(child), Some(owned_home));
     let mut budget = PhaseBudget {
         startup_deadline: Instant::now() + Duration::from_secs(10),
         scenario_budget,
@@ -115,7 +127,7 @@ fn home_owned(full_name: &str, scenario_budget: Duration, clean_tls: bool) -> Op
             }
             Ok(None) => {}
             Err(error) => panic!(
-                "owned FIFO child state unknown; home retained at {}: {error}",
+                "owned FIFO child state unknown; backing home at {} is retained unless cleanup confirms reap: {error}",
                 home.display()
             ),
         }
@@ -332,6 +344,48 @@ mod phase_budget_tests {
         assert!(!budget.completed_on_time(epoch + Duration::from_secs(7)));
     }
     #[test]
+    fn n39_owned_fifo_home_is_removed_after_actual_child_reap_on_ack_failure_or_unwind() {
+        const CONTROL: &str = "RELAY_FIFO_REAP_CLEANUP_CONTROL_CHILD";
+        let full_name = concat!(
+            module_path!(),
+            "::",
+            "n39_owned_fifo_home_is_removed_after_actual_child_reap_on_ack_failure_or_unwind"
+        );
+        let name = full_name.split_once("::").unwrap().1;
+        if std::env::var(CONTROL).as_deref() == Ok(name) {
+            return; // This exact owned child never starts another process.
+        }
+        for ack_failure in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().to_path_buf();
+            if ack_failure {
+                std::fs::create_dir(path.join("fifo-start-ack")).unwrap();
+            }
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1"])
+                .env(CONTROL, name)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _owned = OwnedChild(Some(child), Some(home));
+                if ack_failure {
+                    std::fs::write(path.join("fifo-start-ack"), b"start\n")
+                        .expect("controlled ACK write refuses an existing directory");
+                } else {
+                    panic!("controlled owned-child supervisor unwind");
+                }
+            }))
+            .is_err();
+            assert!(
+                unwound && !path.exists(),
+                "confirmed actual child reap owns home cleanup on both exceptional paths"
+            );
+        }
+    }
+
+    #[test]
     fn actual_loading_waits_for_parent_ack_before_scenario_completion() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path();
@@ -344,7 +398,9 @@ mod phase_budget_tests {
                 complete(path); // actual completion requires loading saw ACK
                 let _ = done_tx.send(());
             });
-            let observed_missing = waiting_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            // Leave scheduling headroom inside loading's unchanged ten-second
+            // ACK budget; success still requires the actual missing-ACK loop.
+            let observed_missing = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
             let announced = std::fs::read(path.join("fifo-loading")).ok();
             let before = done_rx.try_recv();
             // Always ACK and join the real worker before any assertion/home

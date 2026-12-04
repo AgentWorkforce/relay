@@ -713,6 +713,16 @@ impl Core {
             .await
     }
 
+    pub(crate) async fn unsubscribe_terminal_integration(
+        &self,
+        name: &str,
+        provider: &str,
+        resource: &str,
+    ) -> Result<IntegrationChange, RpcError> {
+        self.unsubscribe_integration_kind(name, provider, resource, true)
+            .await
+    }
+
     async fn unsubscribe_integration_kind(
         &self,
         name: &str,
@@ -856,9 +866,9 @@ impl Core {
             if removal_origin {
                 current_entry.hold_for_removal();
             } else {
-                current_entry.ready = Some(false);
-                current_entry.removal_cleanup = Some(false);
-                current_entry.removal_cleanup_revision = None;
+                // Keep rollback lineage independently of later explicit
+                // unsubscribe readiness, including stale pre-hold handles.
+                current_entry.begin_unsubscribe();
             }
             Some((latest.clone(), token))
         }).map_err(|e| RpcError::store(&e))?.ok_or_else(|| RpcError::new(

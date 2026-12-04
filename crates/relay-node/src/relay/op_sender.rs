@@ -357,9 +357,7 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
             .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK);
         let file = options.open(dir)?;
         if !file.metadata()?.is_dir() {
-            return Err(std::io::Error::other(
-                "directory sync requires a directory",
-            ));
+            return Err(std::io::Error::other("directory sync requires a directory"));
         }
         file.sync_all()
     }
@@ -433,6 +431,33 @@ pub struct KeyStore {
     sync: SyncDir,
 }
 
+// The descriptor check belongs to the open, even after an earlier lstat.
+// A swapped writerless FIFO must fail without ever blocking for a writer.
+fn open_runtime_key_after_stat(path: &Path) -> Result<Option<std::fs::File>, ProofError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Reject a symlink replacement, and never block opening a FIFO
+        // swapped in after lstat. The opened descriptor is checked again.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ProofError::Key("runtime key could not be read")),
+    };
+    if !file
+        .metadata()
+        .map_err(|_| ProofError::Key("runtime key could not be read"))?
+        .is_file()
+    {
+        return Err(ProofError::Key("runtime key is not a regular file"));
+    }
+    Ok(Some(file))
+}
+
 impl KeyStore {
     pub fn new(private_dir: &Path) -> KeyStore {
         KeyStore::with_sync(private_dir, sync_dir)
@@ -484,27 +509,9 @@ impl KeyStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(ProofError::Key("runtime key could not be read")),
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            // Reject a symlink replacement, and never block opening a FIFO
-            // swapped in after lstat. The opened descriptor is checked again.
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = match options.open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(ProofError::Key("runtime key could not be read")),
+        let Some(file) = open_runtime_key_after_stat(&path)? else {
+            return Ok(None);
         };
-        if !file
-            .metadata()
-            .map_err(|_| ProofError::Key("runtime key could not be read"))?
-            .is_file()
-        {
-            return Err(ProofError::Key("runtime key is not a regular file"));
-        }
         // Ed25519 PKCS#8 is small; malformed regular files cannot force an
         // unbounded allocation while receipt recovery owns the actor lock.
         let mut bytes = Vec::new();
@@ -1030,6 +1037,46 @@ mod tests {
             "nonregular key refused and not replaced"
         );
         assert_eq!(restored, public);
+        fifo_test_child::complete(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n39_runtime_key_open_boundary_refuses_writerless_fifo_and_restores_regular_key() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "n39_runtime_key_open_boundary_refuses_writerless_fifo_and_restores_regular_key"
+        )) else {
+            return;
+        };
+        let keys = KeyStore::new(&home);
+        let public = keys.create("open-boundary-actor").unwrap().public_key();
+        let path = keys.path("open-boundary-actor").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fifo_test_child::loading(&home);
+        // Invoke the SAME production open step after a real post-stat swap.
+        // Without O_NONBLOCK, this no-writer open hangs and the parent fails.
+        let refused = open_runtime_key_after_stat(&path).is_err();
+        let still_fifo = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let restored_open = open_runtime_key_after_stat(&path).unwrap().is_some();
+        let restored_public = keys
+            .load("open-boundary-actor")
+            .unwrap()
+            .unwrap()
+            .public_key();
+        assert!(refused && still_fifo && restored_open);
+        assert_eq!(restored_public, public);
         fifo_test_child::complete(&home);
     }
 

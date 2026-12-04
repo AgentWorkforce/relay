@@ -23,6 +23,7 @@ struct State {
     outbound: Mutex<Option<bool>>,
     notice_at_stop: Mutex<Option<bool>>,
     retained: AtomicUsize,
+    producer_fence_pending: Mutex<Option<bool>>,
 }
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
     static VALUES: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
@@ -89,6 +90,9 @@ impl SyncProbe {
     pub(crate) fn retained_drains(&self) -> usize {
         self.1.retained.load(Ordering::Acquire)
     }
+    pub(crate) fn producer_fence_pending(&self) -> Option<bool> {
+        *self.1.producer_fence_pending.lock().unwrap()
+    }
 }
 impl Drop for SyncProbe {
     fn drop(&mut self) {
@@ -100,6 +104,15 @@ pub(crate) fn shutdown_stop_boundary(path: &Path, notice_published: bool) {
         let mut first = state.notice_at_stop.lock().unwrap();
         if first.is_none() {
             *first = Some(notice_published);
+        }
+    }
+}
+pub(crate) fn producer_fence(path: &Path, pending: bool) {
+    let state = registry().lock().unwrap().get(path).cloned();
+    if let Some(state) = state {
+        let mut first = state.producer_fence_pending.lock().unwrap();
+        if first.is_none() {
+            *first = Some(pending);
         }
     }
 }

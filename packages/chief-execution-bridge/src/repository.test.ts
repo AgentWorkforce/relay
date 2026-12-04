@@ -264,6 +264,7 @@ describe('the bridge with refreshRepositories', () => {
     const firstSettled = Promise.allSettled([first]);
     let secondSettled: Promise<PromiseSettledResult<void>[]> | undefined;
     let overlapTimer: ReturnType<typeof setTimeout> | undefined;
+    const failures: unknown[] = [];
     try {
       // Observe the actual held fetch; a timer can expire while the first
       // pass still awaits filesystem work and let the second pass own it.
@@ -283,6 +284,8 @@ describe('the bridge with refreshRepositories', () => {
         }),
       ]);
       expect(h.relay.spawns).toHaveLength(0);
+    } catch (error) {
+      failures.push(error);
     } finally {
       if (overlapTimer !== undefined) clearTimeout(overlapTimer);
       // Also prevent a late fetch from acquiring a hold after failed setup.
@@ -292,9 +295,11 @@ describe('the bridge with refreshRepositories', () => {
       h.git.release();
       const settled = await Promise.all([firstSettled, secondSettled ?? Promise.resolve([])]);
       for (const result of settled.flat()) {
-        if (result.status === 'rejected') throw result.reason;
+        if (result.status === 'rejected') failures.push(result.reason);
       }
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, 'overlap and settlement failed');
     expect(h.git.commands().filter((c) => c.startsWith('fetch'))).toHaveLength(1);
     expect(h.relay.spawns).toHaveLength(1);
   });

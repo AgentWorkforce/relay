@@ -285,11 +285,17 @@ impl Core {
                     let Some(ticket) = ticket else {
                         continue;
                     };
+                    // Binding a new scope can replace an Exited record with
+                    // one that holds a slot without producing Revived below.
+                    let held_before = state
+                        .agents
+                        .get(&registration.name)
+                        .map(|record| record.holds_slot());
                     if !current.iter().any(|r| {
                         r.name == registration.name
                             && r.archived_at.is_none()
                             && super::same_observed_spawn_scope(r, registration)
-                    }) || !state.bind_observation(ticket)
+                    }) || !state.bind_observation(ticket, observation.process)
                     {
                         continue;
                     }
@@ -302,6 +308,7 @@ impl Core {
                             record.work.map(|w| w.state),
                         );
                         let transition = record.apply(observation, now);
+                        places |= held_before != Some(record.holds_slot());
                         shown |= before != (Some(observation.process), Some(observation.work));
                         // A spawned Grok leader is its own process and does not
                         // exit when its client does. One quietly idle for
@@ -412,6 +419,7 @@ impl Core {
                 {
                     state.agents.remove(&ticket.scope.name);
                     state.record_spawn_scopes.remove(&ticket.scope.name);
+                    state.retire_observation_ticket(&ticket);
                 }
             }
             true
@@ -456,12 +464,25 @@ impl Core {
             } else {
                 false
             };
-            let report = {
-                let mut state = ledger.lock();
+            // The Gate wait is an authority boundary too. Couple this finite
+            // bookkeeping decision to the actual current Store file; an old
+            // local ticket alone cannot prove that the name still belongs here.
+            // Do not wait for the ledger while retaining Store's file lock.
+            let report = self.store.try_read_current(|store| {
+                if !store.registrations.iter().any(|current| {
+                    current.name == registration.name
+                        && current.archived_at.is_none()
+                        && super::same_observed_spawn_scope(current, &registration)
+                }) {
+                    return None;
+                }
+                let Some(mut state) = ledger.try_lock() else {
+                    return None;
+                };
                 if !state.observation_current(&ticket)
                     || state.record_spawn_scopes.get(&registration.name) != Some(&ticket.scope)
                 {
-                    continue;
+                    return None;
                 }
                 if let Some(unfinished) = state
                     .agents
@@ -485,14 +506,21 @@ impl Core {
                 // Keep cleanup retry progress separately from the actual end
                 // notice. An owed answer or Store outage keeps cleanup
                 // pending without repeating the ended notice.
-                state
-                    .agents
-                    .get_mut(&registration.name)
-                    .is_some_and(|record| {
-                        let report = !record.ended_notice_sent;
-                        record.ended_notice_sent = true;
-                        report
-                    })
+                Some(
+                    state
+                        .agents
+                        .get_mut(&registration.name)
+                        .is_some_and(|record| {
+                            let report = !record.ended_notice_sent;
+                            record.ended_notice_sent = true;
+                            report
+                        }),
+                )
+            });
+            let Ok(Some(report)) = report else {
+                // Failed/contended reads leave the unfinished end and notice
+                // untouched; a later actual pass can retry the exact scope.
+                continue;
             };
             if report {
                 self.hub.activity(

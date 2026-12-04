@@ -564,7 +564,9 @@ fn bind_failure(
         (
             Some(None),
             EnrollError::State("runtime key is missing")
-            | EnrollError::Proof(super::ProofError::Key("unreadable runtime key")),
+            | EnrollError::Proof(super::ProofError::Key(
+                "unreadable runtime key" | "runtime key is too large",
+            )),
         ) => SendError::Unconfigured,
         _ => SendError::Storage,
     }
@@ -1153,6 +1155,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn n39_oversized_regular_runtime_key_is_unusable_without_transport_or_replacement() {
+        let (url, seen) = fake_engine(dm_answer());
+        let (folder, states, _keys, _client) = enrolled(&url);
+        let dir = folder.path();
+        let files = std::fs::read_dir(dir.join("op-sender-keys"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        let oversized = vec![b'x'; 65537];
+        std::fs::write(&files[0], &oversized).unwrap();
+        let before = seen.lock().unwrap().len();
+        let result = prepare_with(
+            admit(dir, "local-1", Some("oversized-runtime-key")).unwrap(),
+            Client::loopback_for_tests(&url, "at_changed"),
+            &Target::Name("w"),
+            "hi",
+            "oversized-runtime-key",
+            true,
+        );
+        let pending = states.load("local-1").unwrap().pending;
+        let calls = seen.lock().unwrap().len() - before;
+        let key_bytes = std::fs::read(&files[0]).unwrap();
+        let journaled = Outbox::new(dir).has_entry("local-1", "oversized-runtime-key");
+        drop(seen);
+        assert!(matches!(result, Err(SendError::Unconfigured)));
+        assert!(pending.is_none());
+        assert_eq!(calls, 0, "no challenge, enrollment or send");
+        assert!(key_bytes == oversized, "malformed key is not replaced");
+        assert_eq!(journaled, Ok(false));
+    }
+
     // CORED3-4: only missing or corrupt key material is an unusable
     // enrollment; a key or state that could not be read or made durable is
     // storage; lifecycle work only when a pending operation is durable.
@@ -1163,10 +1198,16 @@ mod tests {
         let unread = EnrollError::Proof(ProofError::Key("runtime key could not be read"));
         let corrupt = EnrollError::Proof(ProofError::Key("unreadable runtime key"));
         let missing = EnrollError::State("runtime key is missing");
+        let oversized = EnrollError::Proof(ProofError::Key("runtime key is too large"));
         assert_eq!(bind_failure(&durable, Some(None)), SendError::Storage);
         assert_eq!(bind_failure(&unread, Some(None)), SendError::Storage);
         assert_eq!(bind_failure(&corrupt, Some(None)), SendError::Unconfigured);
         assert_eq!(bind_failure(&missing, Some(None)), SendError::Unconfigured);
+        assert_eq!(
+            bind_failure(&oversized, Some(None)),
+            SendError::Unconfigured
+        );
+        assert_eq!(bind_failure(&oversized, None), SendError::Storage);
         // Pending state that could not be settled is no lifecycle work.
         assert_eq!(bind_failure(&missing, None), SendError::Storage);
         let mut pending = super::super::enrollment::Pending {
@@ -1187,6 +1228,10 @@ mod tests {
         pending.signature = Some("saved-signature".into());
         assert_eq!(
             bind_failure(&durable, Some(Some(&pending))),
+            SendError::LifecyclePending
+        );
+        assert_eq!(
+            bind_failure(&oversized, Some(Some(&pending))),
             SendError::LifecyclePending
         );
         pending.terminal = true;

@@ -438,7 +438,10 @@ impl Core {
                 not_before: Instant::now(),
             })
             .await;
-        if !self.gate_name_held(base_url, &alias.name, &alias.agent_id) {
+        if matches!(
+            self.gate_name_held(base_url, &alias.name, &alias.agent_id),
+            Ok(false)
+        ) {
             self.forget_gate_renewal(&alias.name);
         }
         result
@@ -545,7 +548,7 @@ impl Core {
             // This is AFTER the actual Gate lock wait, and runs again after
             // renewal before DELETE. Refusal leaves both queue/memo intact.
             self.check_absent_gate_cleanup_owner(cleanup.absent_owner.as_ref())?;
-            if self.gate_name_held(&cleanup.base_url, &name, &cleanup.agent_id) {
+            if self.gate_name_held(&cleanup.base_url, &name, &cleanup.agent_id)? {
                 return Ok(None);
             }
             if cleanup.refused {
@@ -577,6 +580,9 @@ impl Core {
             // Recovery HTTP awaited too: do not let a reattached canonical
             // owner pass between that response and this alias DELETE.
             self.check_absent_gate_cleanup_owner(cleanup.absent_owner.as_ref())?;
+            if self.gate_name_held(&cleanup.base_url, &name, &cleanup.agent_id)? {
+                return Ok(None);
+            }
             match gate_delete_self(&cleanup.base_url, &cleanup.token).await {
                 Ok(()) => return Ok(None),
                 Err(GateError::Unauthenticated) if !renewed && cleanup.recovery.is_some() => {
@@ -617,12 +623,15 @@ impl Core {
 
     /// Whether a registration here holds gate agent `agent_id` or the name
     /// `name` at `base_url`, as any of its names.
-    fn gate_name_held(&self, base_url: &str, name: &str, agent_id: &str) -> bool {
-        self.store.read(|s| {
+    fn gate_name_held(&self, base_url: &str, name: &str, agent_id: &str) -> Result<bool, RpcError> {
+        // Another handle can save a holder while the Gate/device/renewal wait
+        // is in flight. A cached absence never authorizes this DELETE.
+        self.store.try_read_current(|s| {
             s.registrations
                 .iter()
                 .any(|r| r.agent_id == agent_id || (r.base_url == base_url && r.answers_to(name)))
-        })
+        }).map_err(|_| RpcError::new(ErrorKind::StoreFailed,
+            "Current Gate holders could not be checked; exact cleanup remains retained without transport."))
     }
 
     #[cfg(test)]

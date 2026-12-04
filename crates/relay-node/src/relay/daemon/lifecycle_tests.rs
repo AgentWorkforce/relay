@@ -263,3 +263,110 @@ fn startup_os_signal_is_observed_while_real_sync_is_held() {
         "owned signal child must execute its assertions and finish safely: {status:?}"
     );
 }
+
+#[tokio::test]
+async fn n38_actual_trusted_members_callback_panic_is_sanitized_and_retains_failed_settlement() {
+    struct DestructivePayload(Arc<AtomicBool>);
+    impl Drop for DestructivePayload {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            panic!("test-only trusted callback payload destructor");
+        }
+    }
+    let home = watcher_write_probe::RetainedHome::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let call_entered = entered.clone();
+    let payload = dropped.clone();
+    let trusted = crate::relay::trusted::TrustedSettings::new(
+        crate::relay::trusted::TrustedSenders::new(home.path()),
+        move || {
+            call_entered.store(true, Ordering::Release);
+            std::panic::panic_any(DestructivePayload(payload.clone()));
+        },
+    );
+    let (core, _signals) = fixture_core(
+        home.path(),
+        Plugins {
+            trusted: Some(Arc::new(trusted)),
+            ..Plugins::default()
+        },
+    );
+    let running = core.clone();
+    let members = tokio::spawn(crate::relay::trusted::keep_members_current(running));
+    let completed = within(Duration::from_secs(5), async {
+        while !members.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let healthy = stop_cancellable_background_task(members).await;
+    core.request_shutdown();
+    core.stop().await;
+    assert!(completed && entered.load(Ordering::Acquire));
+    assert!(
+        !healthy && !dropped.load(Ordering::Acquire),
+        "actual TrustedSettings failure is reported without destructing an arbitrary payload"
+    );
+    home.finish();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n38_startup_defaults_refuse_retained_stop_but_drain_prior_admission() {
+    struct Direct(std::path::PathBuf);
+    impl crate::relay::setup::DirectDelivery for Direct {
+        fn delivers_directly(&self) -> bool {
+            self.0.exists()
+        }
+        fn managed_value(&self) -> Option<String> {
+            None
+        }
+        fn user_choice(&self) -> Option<String> {
+            None
+        }
+        fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+            std::fs::write(&self.0, b"actual startup default").map_err(|error| error.to_string())
+        }
+    }
+    for stopped in [false, true] {
+        let home = watcher_write_probe::RetainedHome::new();
+        let marker = home.path().join("actual-default");
+        let relay_send = crate::relay::outbound::RelaySend {
+            socket: home.path().join("session.sock"),
+            pointer: home.path().join("session.path"),
+            direct_delivery: Arc::new(Direct(marker.clone())),
+            serving: Default::default(),
+            agent_led_defaults_at_start: true,
+        };
+        let (core, _signals) = fixture_core(
+            home.path(),
+            Plugins {
+                relay_send: Some(relay_send),
+                ..Plugins::default()
+            },
+        );
+        if stopped {
+            core.request_shutdown();
+        }
+        let socket = serve_relay_send(&core);
+        let serving = socket.is_some();
+        let writers = within(Duration::from_secs(5), core.blocking_writes_stopped()).await;
+        let activated = core.store.read(|s| s.auto_activates());
+        let changed = marker.exists();
+        core.request_shutdown();
+        let socket_stopped = match socket {
+            Some(socket) => socket.stop().await,
+            None => false,
+        };
+        core.stop().await;
+        assert!(
+            serving && socket_stopped && matches!(writers, Ok(true)),
+            "actual startup service and writers settle"
+        );
+        assert_eq!((activated, changed), (!stopped, !stopped),
+            "stop-before-admission never starts defaults; previously admitted healthy defaults finish");
+        home.finish();
+    }
+}

@@ -166,6 +166,14 @@ impl LedgerState {
             .any(|held| held.scope == ticket.scope && Arc::ptr_eq(&held.marker, &ticket.marker))
     }
 
+    // Pruning retires publication authority only. Historical observed scopes
+    // and reclaimed cleanup evidence deliberately remain separate.
+    pub(super) fn retire_observation_ticket(&mut self, ticket: &ObservationTicket) {
+        self.observation_tickets.retain(|held| {
+            held.scope != ticket.scope || !Arc::ptr_eq(&held.marker, &ticket.marker)
+        });
+    }
+
     /// A process found by this exact observation is its own verified progress.
     /// Never relabel another observation or a competing lifecycle record.
     pub(super) fn advance_observation(
@@ -217,15 +225,31 @@ impl LedgerState {
             .collect()
     }
 
-    pub(super) fn bind_observation(&mut self, ticket: &ObservationTicket) -> bool {
+    pub(super) fn bind_observation(
+        &mut self,
+        ticket: &ObservationTicket,
+        process: crate::relay::state::ProcessLiveness,
+    ) -> bool {
         if !self.observation_current(ticket) {
             return false;
         }
         if self.record_spawn_scopes.get(&ticket.scope.name) != Some(&ticket.scope) {
-            if let Some(old) = self.record_spawn_scopes.get(&ticket.scope.name) {
+            // Absence pruning can remove the record while retaining its
+            // reclaimed entry. Publication still needs that exact predecessor.
+            let record = self.record_spawn_scopes.get(&ticket.scope.name).cloned();
+            let reclaimed_only = record.is_none();
+            let old =
+                record.or_else(|| self.reclaimed_spawn_scopes.get(&ticket.scope.name).cloned());
+            if let Some(old) = old {
                 if old.same_invocation(&ticket.scope)
-                    && self.reclaimed_spawn_scopes.get(&ticket.scope.name) == Some(old)
+                    && self.reclaimed_spawn_scopes.get(&ticket.scope.name) == Some(&old)
                 {
+                    // No record remains to preserve its known exit. Unknown
+                    // cannot replace that sole evidence with a fresh record;
+                    // a later Running or Exited sample may publish normally.
+                    if reclaimed_only && process == crate::relay::state::ProcessLiveness::Unknown {
+                        return false;
+                    }
                     self.reclaimed.retain(|r| r.name != ticket.scope.name);
                     self.reclaimed_spawn_scopes.remove(&ticket.scope.name);
                 }

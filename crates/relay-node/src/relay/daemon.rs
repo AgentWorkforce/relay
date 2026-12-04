@@ -667,7 +667,17 @@ impl Core {
     /// Called only after top maintenance supervisors are stopped/joined.
     /// Then no nested producer can enqueue a writer after the writer fence.
     pub(crate) async fn blocking_write_producers_stopped(&self) -> bool {
-        self.blocking_write_producers.stopped().await
+        let stopped = self.blocking_write_producers.stopped();
+        tokio::pin!(stopped);
+        #[cfg(test)]
+        {
+            let first = futures_util::poll!(&mut stopped);
+            lifecycle_probe::producer_fence(&self.store.path(), first.is_pending());
+            if let std::task::Poll::Ready(healthy) = first {
+                return healthy;
+            }
+        }
+        stopped.await
     }
 
     pub(crate) async fn blocking_writes_stopped(&self) -> bool {
@@ -1016,9 +1026,10 @@ async fn run_owned_with_replies(
         // the actual delivery and writer owners have settled.
         core.push.lock().await.stop().await;
         let pumps_settled = core.deliveries_stopped().await;
+        let producers_settled = core.blocking_write_producers_stopped().await;
         let writers_settled = core.blocking_writes_stopped().await;
         core.stop().await;
-        if !pumps_settled || !writers_settled {
+        if !pumps_settled || !producers_settled || !writers_settled {
             anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
         }
         return Ok(());
@@ -1094,9 +1105,10 @@ async fn run_owned_with_replies(
             )
             .await;
         }
+        let producers_settled = core.blocking_write_producers_stopped().await;
         let writers_settled = core.blocking_writes_stopped().await;
         core.stop().await;
-        if !settled || !writers_settled || !push_settled {
+        if !settled || !producers_settled || !writers_settled || !push_settled {
             anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
         }
         return Ok(());
@@ -1204,8 +1216,7 @@ async fn run_owned_with_replies(
     // still writing. No admitted producer remains after both server drains.
     let writers_settled = core.blocking_writes_stopped().await;
     core.stop_runtime().await;
-    members.abort();
-    let _ = members.await;
+    let members_settled = stop_cancellable_background_task(members).await;
     drop(socket);
     if !fully_settled
         || !outbound_settled
@@ -1214,6 +1225,7 @@ async fn run_owned_with_replies(
         || !producers_settled
         || !writers_settled
         || !push_settled
+        || !members_settled
     {
         anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
     }
@@ -1223,6 +1235,12 @@ async fn run_owned_with_replies(
 /// Stops only the push-signal consumer; an abort we request is expected,
 /// whereas a panic remains failed settlement even if it preceded shutdown.
 async fn stop_push_pump(pump: tokio::task::JoinHandle<()>) -> bool {
+    stop_cancellable_background_task(pump).await
+}
+
+// Read-only background services may be cancelled, but an already-failed
+// task retains failure and its arbitrary panic payload must be consumed safely.
+async fn stop_cancellable_background_task(pump: tokio::task::JoinHandle<()>) -> bool {
     let requested_abort = !pump.is_finished();
     if requested_abort {
         pump.abort();
@@ -1324,8 +1342,14 @@ fn serve_relay_send(core: &Arc<Core>) -> Option<RelaySocket> {
         relay_send.direct_delivery.clone(),
     ));
     if relay_send.agent_led_defaults_at_start {
-        let setup = outbound.clone();
-        core.spawn_owned_write(async move { setup.setup().apply_defaults().await });
+        // Hold the same watch read lock that request_shutdown must acquire
+        // for its write: stop and pre-spawn permit admission have one order.
+        // A task admitted first keeps its ordinary owned-writer drain.
+        let stopping = core.shutdown.borrow();
+        if !*stopping {
+            let setup = outbound.clone();
+            core.spawn_owned_write(async move { setup.setup().apply_defaults().await });
+        }
     }
     match RelaySocket::start(
         outbound,
