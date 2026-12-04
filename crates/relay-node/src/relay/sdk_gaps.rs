@@ -125,7 +125,9 @@ pub async fn supports_delivery_settlement(http: &HttpClient) -> relaycast::Resul
         .await
     {
         Ok(data) => Ok(data.capabilities.iter().any(|name| name == SETTLEMENT_V1)),
-        Err(RelayError::Api { status: 404 | 501, .. }) => Ok(false),
+        Err(RelayError::Api {
+            status: 404 | 501, ..
+        }) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -151,7 +153,9 @@ pub async fn settle_native_delivery(
     acceptance: &NativeDeliveryAcceptance,
 ) -> relaycast::Result<Value> {
     if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
-        return Err(RelayError::InvalidResponse("invalid delivery identifier".into()));
+        return Err(RelayError::InvalidResponse(
+            "invalid delivery identifier".into(),
+        ));
     }
     #[derive(serde::Serialize)]
     struct Settlement<'a> {
@@ -536,6 +540,20 @@ pub async fn complete_upload(agent: &HttpClient, file_id: &str) -> relaycast::Re
 pub async fn dm_conversations(agent: &HttpClient) -> relaycast::Result<Vec<Value>> {
     let data: Value = agent.get("/v1/dm/conversations", None, None).await?;
     array(data, "conversation list")
+}
+
+/// The authenticated caller's id in the conversation service's domain.
+/// A relaygate registration has its own local id; its ordinary `/v1/agent`
+/// read authenticates upstream as the caller and returns the upstream id.
+/// Keep this separate from the registration/runtime authority. This uses
+/// only the SDK client's bearer, never sender-incarnation proof headers.
+pub async fn conversation_self_id(agent: &HttpClient) -> relaycast::Result<String> {
+    let data: Value = agent.get("/v1/agent", None, None).await?;
+    data["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| RelayError::InvalidResponse("authenticated agent without a valid id".into()))
 }
 
 /// `GET /v1/dm/{id}/messages?limit=&before=` with an agent token, newest
@@ -1158,3 +1176,5 @@ mod tests {
         );
     }
 }
+
+pub(crate) use gate::{gate_refresh_counted, gate_register_counted};

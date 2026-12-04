@@ -55,7 +55,9 @@ pub enum SessionCommand {
     /// webhook. Not in [`ALLOWED_SUBCOMMANDS`]: its secret lets anyone who
     /// holds it inject into the session, so a relayed message must not be
     /// able to have a sandboxed session mint one without a person approving.
-    Webhook { revoke: bool },
+    Webhook {
+        revoke: bool,
+    },
     /// `register`: `POST /register`, identifying only the calling process.
     Register {
         name: Option<String>,
@@ -63,16 +65,27 @@ pub enum SessionCommand {
         mcp: Option<String>,
     },
     /// `read <ref>`: `GET /messages?ref=<ref>`.
-    Read { message_ref: String },
-    SentDeliveries { message_id: String },
+    Read {
+        message_ref: String,
+    },
+    SentDeliveries {
+        message_id: String,
+    },
     /// `fetch-attachment <file-id>`: `POST /attachments/fetch`.
-    FetchAttachment { file_id: String },
+    FetchAttachment {
+        file_id: String,
+    },
     /// `connect-send [--to <name>]`: `POST /connect/send`.
-    ConnectSend { to: Option<String> },
+    ConnectSend {
+        to: Option<String>,
+    },
     /// `subscribe-channel <channel> [--remove]`: `POST` (or, with
     /// `remove`, `DELETE`) `/channels/subscribe`, joining or leaving one
     /// channel as the calling session.
-    SubscribeChannel { channel: String, remove: bool },
+    SubscribeChannel {
+        channel: String,
+        remove: bool,
+    },
     /// `subscribe-channel <channel> --create [--topic <text>]`: `POST
     /// /channels`, creating the channel and joining it (an existing one is
     /// joined) as the calling session.
@@ -112,6 +125,14 @@ pub const ALLOWED_SUBCOMMANDS: [&str; 8] = [
 
 /// The longest name, address, channel or id accepted.
 const MAX_FIELD: usize = 200;
+
+/// A caller-chosen operation key, unchanged on the fixed HTTP header.
+/// Shared with the tool and socket sender: never trim, normalize or mint one.
+pub(crate) fn parse_idempotency_key(value: &str) -> std::result::Result<String, String> {
+    crate::relay::op_sender::bounded(value, "idempotency key")
+        .map(|()| value.to_string())
+        .map_err(|_| "--idempotency-key takes 1 to 255 visible ASCII bytes.".to_string())
+}
 
 /// The longest `--owner-approval` accepted once percent-encoded, well
 /// inside the session socket's 64 KiB header limit.
@@ -523,6 +544,42 @@ fn send_request(
 /// a command that sends one, standard input) as the request body, printing
 /// the socket's answer.
 pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Result<()> {
+    run_with_idempotency_key(socket, command, body, None)
+}
+
+/// The explicit caller key belongs only to `Send`. Generated commands remain
+/// keyless for ordinary sends; their conditional protected-mode guidance tells
+/// the caller to choose one stable key and reuse it. No key is minted here.
+pub(crate) fn run_with_idempotency_key(
+    socket: &Path,
+    command: &SessionCommand,
+    body: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> Result<()> {
+    // Constructing the standard-input handle does not read or lock it. The
+    // shared implementation validates the command/key before invoking Read.
+    run_with_idempotency_key_and_reader(
+        socket,
+        command,
+        body,
+        idempotency_key,
+        &mut std::io::stdin(),
+    )
+}
+
+fn run_with_idempotency_key_and_reader(
+    socket: &Path,
+    command: &SessionCommand,
+    body: Option<&str>,
+    idempotency_key: Option<&str>,
+    reader: &mut dyn std::io::Read,
+) -> Result<()> {
+    if let Some(key) = idempotency_key {
+        if !matches!(command, SessionCommand::Send { .. }) {
+            return Err(refuse("--idempotency-key belongs only to send."));
+        }
+        parse_idempotency_key(key).map_err(|message| refuse(&message))?;
+    }
     let request = command.request()?;
     let body = match body {
         Some(_) if !command.sends_body() => {
@@ -530,9 +587,8 @@ pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Resul
         }
         Some(body) => body.as_bytes().to_vec(),
         None if command.sends_body() => {
-            use std::io::Read;
             let mut body = Vec::new();
-            std::io::stdin().read_to_end(&mut body)?;
+            reader.read_to_end(&mut body)?;
             body
         }
         None => command.typed_body()?.unwrap_or_default(),
@@ -543,7 +599,17 @@ pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Resul
         }
         _ => crate::relay::cli::SOCKET_TIMEOUT,
     };
-    crate::relay::cli::socket_exchange(socket, request.method, &request.path, &body, timeout)
+    if matches!(command, SessionCommand::Send { .. }) {
+        crate::relay::cli::socket_send_exchange(
+            socket,
+            &request.path,
+            &body,
+            timeout,
+            idempotency_key,
+        )
+    } else {
+        crate::relay::cli::socket_exchange(socket, request.method, &request.path, &body, timeout)
+    }
 }
 
 #[cfg(test)]
@@ -1000,5 +1066,79 @@ mod owner_approval_tests {
             session_token: None,
         };
         assert!(thread.request().is_err());
+    }
+
+    #[test]
+    fn an_explicit_send_key_is_bounded_before_stdin_or_socket_access() {
+        struct ObservedInput(usize);
+        impl std::io::Read for ObservedInput {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::Error::other("observed input read"))
+            }
+        }
+        let mut input = ObservedInput(0);
+        let command = SessionCommand::Send {
+            recipient: Recipient::To("alice".into()),
+            reply_to: None,
+            thread: None,
+            owner_approval: None,
+            session_token: None,
+        };
+        for key in [
+            "",
+            "bad\r\nX-Actor:other",
+            "bad\n",
+            "bad key",
+            "\t",
+            "\u{7f}",
+            "é",
+            &"x".repeat(256),
+        ] {
+            let error = run_with_idempotency_key_and_reader(
+                Path::new("/does-not-exist"),
+                &command,
+                None,
+                Some(key),
+                &mut input,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("--idempotency-key"), "{key:?}");
+            assert_eq!(
+                input.0, 0,
+                "invalid key must refuse before any actual Read call"
+            );
+        }
+        for command in [
+            SessionCommand::Agents,
+            SessionCommand::ConnectSend { to: None },
+        ] {
+            assert!(run_with_idempotency_key_and_reader(
+                Path::new("/does-not-exist"),
+                &command,
+                None,
+                Some("retry-1"),
+                &mut input,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("only to send"));
+            assert_eq!(input.0, 0, "non-Send key refuses before input");
+        }
+        let valid = run_with_idempotency_key_and_reader(
+            Path::new("/does-not-exist"),
+            &command,
+            None,
+            Some("retry-1"),
+            &mut input,
+        )
+        .unwrap_err();
+        assert_eq!(
+            input.0, 1,
+            "the valid Send path must actually invoke the injected reader"
+        );
+        assert!(valid.to_string().contains("observed input read"));
+        assert_eq!(parse_idempotency_key("!"), Ok("!".into()));
+        assert_eq!(parse_idempotency_key(&"~".repeat(255)), Ok("~".repeat(255)));
     }
 }

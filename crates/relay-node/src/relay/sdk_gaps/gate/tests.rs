@@ -433,3 +433,177 @@ async fn a_refresh_sends_the_agent_token_and_reads_the_new_one() {
     ));
     server.join().unwrap();
 }
+
+#[tokio::test]
+async fn renewal_budget_counts_failed_transport_attempts_but_not_local_rejections() {
+    const CHILD: &str = "RELAY_GATE_COUNTED_TRANSPORT_CHILD";
+    const WITNESS: &str = "RELAY_GATE_COUNTED_TRANSPORT_WITNESS";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let home = tempfile::tempdir().unwrap();
+        let witness = home.path().join("completed");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["relay::sdk_gaps::gate::tests::renewal_budget_counts_failed_transport_attempts_but_not_local_rejections", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").env(WITNESS, &witness)
+            .env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR")
+            .env_remove("HTTP_PROXY").env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY").env_remove("https_proxy")
+            .env_remove("ALL_PROXY").env_remove("all_proxy")
+            .kill_on_drop(true).spawn().unwrap();
+        let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+            Ok(status) => status.unwrap(),
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                panic!("counted transport child exceeded30s");
+            }
+        };
+        assert!(status.success());
+        assert_eq!(std::fs::read(&witness).unwrap(), b"completed:1");
+        return;
+    }
+    assert!(std::env::var_os("SSL_CERT_FILE").is_none());
+    assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        assert!(
+            std::env::var_os(name).is_none(),
+            "owned child excludes {name}"
+        );
+    }
+    let device = Secret::new(DEVICE_TOKEN);
+    let mut attempted = false;
+    assert!(gate_register_counted(
+        "http://127.0.0.1:1",
+        &device,
+        "builder",
+        "short",
+        &mut attempted
+    )
+    .await
+    .is_err());
+    assert!(!attempted, "bad recovery is rejected before HTTP");
+    assert!(gate_register_counted(
+        "https://example.invalid/with-path",
+        &device,
+        "builder",
+        RECOVERY,
+        &mut attempted
+    )
+    .await
+    .is_err());
+    assert!(!attempted, "bad origin is rejected before HTTP");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bad_header_origin = format!("http://{}", listener.local_addr().unwrap());
+    let invalid_bearer = Secret::new(format!(
+        "{DEVICE_TOKEN}{}{}Injected: value",
+        char::from(13),
+        char::from(10)
+    ));
+    assert!(gate_register_counted(
+        &bad_header_origin,
+        &invalid_bearer,
+        "builder",
+        RECOVERY,
+        &mut attempted
+    )
+    .await
+    .is_err());
+    assert!(
+        !attempted,
+        "a retained invalid Authorization header is rejected before transport"
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    let rejecting = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "valid register never connected"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("fixture accept failed: {e}"),
+            }
+        }
+    });
+    let mut connection_attempted = false;
+    assert!(gate_register_counted(
+        &bad_header_origin,
+        &device,
+        "builder",
+        RECOVERY,
+        &mut connection_attempted
+    )
+    .await
+    .is_err());
+    rejecting.join().unwrap();
+    assert!(
+        connection_attempted,
+        "an accepted-then-closed connection is still a transport attempt"
+    );
+    let (url, server) = gate(
+        "503 Service Unavailable",
+        &[("Retry-After", "1".into())],
+        &error_body(GATE_UNAVAILABLE),
+    );
+    assert!(
+        gate_register_counted(&url, &device, "builder", RECOVERY, &mut attempted)
+            .await
+            .is_err()
+    );
+    assert!(server.join().unwrap().starts_with("POST /v1/register "));
+    assert!(attempted, "a failed actual register spends the budget");
+    // This SDK test covers transport attempts, not identity orchestration.
+    // The two-name /send path is exercised by socket_tests::
+    // a_failed_sender_register_spends_the_budget_even_when_another_identity_restores_privacy.
+    // A successful request also crosses the transport boundary.
+    let mut successful_attempted = false;
+    let (url, server) = gate("201 Created", &[], &registration_body());
+    assert!(gate_register_counted(
+        &url,
+        &device,
+        "builder",
+        RECOVERY,
+        &mut successful_attempted
+    )
+    .await
+    .is_ok());
+    assert!(server.join().unwrap().starts_with("POST /v1/register "));
+    assert!(successful_attempted);
+    let mut refresh_attempted = false;
+    let (url, server) = gate(
+        "503 Service Unavailable",
+        &[],
+        &error_body(GATE_UNAVAILABLE),
+    );
+    assert!(
+        gate_refresh_counted(&url, &Secret::new(AGENT_TOKEN), &mut refresh_attempted)
+            .await
+            .is_err()
+    );
+    assert!(server
+        .join()
+        .unwrap()
+        .starts_with("POST /v1/token/refresh "));
+    assert!(refresh_attempted);
+    std::fs::write(
+        std::env::var_os(WITNESS).expect("child witness path"),
+        b"completed:1",
+    )
+    .unwrap();
+}

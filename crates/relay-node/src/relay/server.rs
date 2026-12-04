@@ -20,8 +20,10 @@ use crate::relay::protocol::{
 };
 use crate::relay::transport::{CoreListener, CoreStream};
 use crate::relay::{local_methods, methods};
+use futures_util::FutureExt;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -29,6 +31,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 mod closed;
 mod frames;
+#[cfg(test)]
+mod task_probe;
 
 use closed::Closed;
 use frames::{Frame, Frames, HungUp};
@@ -39,14 +43,18 @@ pub async fn accept_loop(
     mut listener: CoreListener,
     core: Arc<Core>,
     mut stop: watch::Receiver<bool>,
-) {
+) -> bool {
+    let mut healthy = true;
     let mut connections = tokio::task::JoinSet::new();
     let mut next_connection_id = 1u64;
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             // Ended connections are reaped as they end, not at shutdown.
-            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                healthy &= connection_finished(result);
+                continue;
+            },
             _ = stop.wait_for(|stop| *stop) => break,
         };
         let Ok(stream) = accepted else {
@@ -73,7 +81,36 @@ pub async fn accept_loop(
         }
     }
     drop(listener);
-    while connections.join_next().await.is_some() {}
+    while let Some(result) = connections.join_next().await {
+        healthy &= connection_finished(result);
+    }
+    #[cfg(test)]
+    task_probe::returned(&core.store.path());
+    healthy
+}
+
+/// Dispose only panic payload types whose destructors are known not to run
+/// extension code. Dropping arbitrary payloads under catch_unwind is unsafe:
+/// their own nested destructor panics can abort before that catch returns.
+pub(super) fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) -> bool {
+    if payload.is::<String>() || payload.is::<&'static str>() {
+        drop(payload);
+        true
+    } else {
+        std::mem::forget(payload);
+        false
+    }
+}
+fn connection_finished(result: Result<(), tokio::task::JoinError>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            if error.is_panic() {
+                discard_panic_payload(error.into_panic());
+            }
+            false
+        }
+    }
 }
 
 /// The pause after a failed `accept`.
@@ -106,14 +143,55 @@ async fn connection(
 ) {
     let (read, mut write) = stream.into_split();
     let (lines, mut outgoing) = mpsc::channel::<String>(OUTGOING_LINES);
+    #[cfg(test)]
+    let writer_probe = task_probe::running(&core.store.path(), "writer");
+    let (io_failure, mut child_failed) = watch::channel(false);
+    // Notification service may fail while the independent reply writer is
+    // still healthy. Stop admission for either failure, but retain that distinction.
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let report_writer_failed = writer_failed.clone();
+    let report_writer_failure = io_failure.clone();
     let writer = tokio::spawn(async move {
-        while let Some(mut line) = outgoing.recv().await {
-            line.push('\n');
-            if write.write_all(line.as_bytes()).await.is_err() {
-                break;
+        let result = std::panic::AssertUnwindSafe(async move {
+            #[cfg(test)]
+            let writer_probe = writer_probe;
+            while let Some(mut line) = outgoing.recv().await {
+                #[cfg(test)]
+                task_probe::writer_line(&writer_probe);
+                line.push('\n');
+                let written = {
+                    let writing = write.write_all(line.as_bytes());
+                    tokio::pin!(writing);
+                    #[cfg(test)]
+                    {
+                        match futures_util::poll!(&mut writing) {
+                            std::task::Poll::Ready(result) => result,
+                            std::task::Poll::Pending => {
+                                writer_probe.blocked();
+                                writing.await
+                            }
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        writing.await
+                    }
+                };
+                #[cfg(test)]
+                writer_probe.ready();
+                if written.is_err() {
+                    break;
+                }
             }
+            let _ = write.shutdown().await;
+        })
+        .catch_unwind()
+        .await;
+        if let Err(payload) = result {
+            report_writer_failed.store(true, Ordering::Release);
+            report_writer_failure.send_replace(true);
+            std::panic::resume_unwind(payload);
         }
-        let _ = write.shutdown().await;
     });
 
     let session = Session {
@@ -126,125 +204,251 @@ async fn connection(
     // reply can be missed; the topic set filters what is forwarded.
     let events = core.hub().subscribe();
     let (greeted_tx, greeted_rx) = watch::channel(false);
-    let forwarder = tokio::spawn(forward_events(
-        core.clone(),
-        events,
-        session.topics.clone(),
-        greeted_rx,
-        lines.clone(),
-    ));
+    #[cfg(test)]
+    let forwarder_probe = task_probe::running(&core.store.path(), "forwarder");
+    let forwarded_core = core.clone();
+    let forwarded_topics = session.topics.clone();
+    let forwarded_lines = lines.clone();
+    // Keep the sender alive in this supervisor too: normal child completion
+    // must not turn a closed watch channel into a false failure wake.
+    let report_failure = io_failure.clone();
+    let forwarder = tokio::spawn(async move {
+        #[cfg(test)]
+        let _forwarder_probe = forwarder_probe;
+        let outcome = std::panic::AssertUnwindSafe(forward_events(
+            forwarded_core,
+            events,
+            forwarded_topics,
+            greeted_rx,
+            forwarded_lines,
+        ))
+        .catch_unwind()
+        .await;
+        if let Err(payload) = outcome {
+            // Wake the reader/active-call owner without converting a panic
+            // into successful notification service. Cleanup later joins it.
+            report_failure.send_replace(true);
+            std::panic::resume_unwind(payload);
+        }
+    });
 
     let mut frames = Frames::new(read, MAX_FRAME_BYTES);
+    #[cfg(test)]
+    {
+        let path = core.store.path();
+        frames.observe_queued(move |line| task_probe::queued(&path, line));
+    }
     let mut closed = Closed::new(core.clone(), context);
     let mut session = session;
-    loop {
-        let frame = tokio::select! {
-            frame = frames.next() => frame,
-            _ = stop.wait_for(|stop| *stop) => break,
-            // The writer ends only when a write failed: the client is gone.
-            () = lines.closed() => break,
-        };
-        let line = match frame {
-            Frame::Line(line) => line,
-            Frame::End => break,
-            Frame::TooLarge => {
-                let _ = lines.try_send(too_large());
+    let mut close_hook_failed = false;
+    // Keep both I/O task owners outside the admitted-handler unwind scope.
+    // A failed handler must not detach a writer that still holds its socket.
+    let outcome = std::panic::AssertUnwindSafe(async {
+        loop {
+            if *child_failed.borrow() {
                 break;
             }
-        };
-        // Requests stay one at a time: lines that arrive meanwhile are only
-        // read ahead, to see the connection end while the call is in flight.
-        let (response, ending) = {
-            let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
-            let ending = tokio::select! {
-                biased;
-                response = &mut handling => Ok(response),
-                reason = frames.hung_up() => Err(Ending::Read(reason)),
-                () = lines.closed() => Err(Ending::Gone),
-                _ = stop.wait_for(|stop| *stop) => Err(Ending::Stopping),
+            let frame = tokio::select! {
+                frame = frames.next() => frame,
+                _ = wait_for_child_failure(&mut child_failed) => break,
+                _ = stop.wait_for(|stop| *stop) => break,
+                // The writer ends only when a write failed: the client is gone.
+                () = lines.closed() => break,
             };
-            match ending {
-                Ok(response) => (response, None),
-                Err(ending) => {
-                    // Extensions hear now rather than when the call returns
-                    // (a long poll waits up to its timeout), and may use
-                    // that to wake it. The call is never cancelled, so an
-                    // effect it admitted is still recorded.
-                    closed.fire();
-                    (handling.await, Some(ending))
+            let line = match frame {
+                Frame::Line(line) => line,
+                Frame::End => break,
+                Frame::TooLarge => {
+                    let _ = lines.try_send(too_large());
+                    break;
                 }
+            };
+            if *child_failed.borrow() || lines.is_closed() || writer_failed.load(Ordering::Acquire)
+            {
+                break;
             }
-        };
-        if session.greeted {
-            let _ = greeted_tx.send(true);
-        }
-        if ending.is_some() {
-            session.closed = true;
-        }
-        // With the writer gone the answer has nowhere to go. A read EOF is
-        // not that: a client may close only its sending side and still read.
-        if matches!(ending, Some(Ending::Gone)) || lines.is_closed() {
-            break;
-        }
-        if !answer_line(&lines, &mut stop, response).await {
-            break;
-        }
-        let Some(ending) = ending else {
-            continue;
-        };
-        // The connection ends: what was read ahead is still answered, in
-        // order, while the client can read; extension methods among it fail
-        // without running, as their extension was told the connection closed.
-        while let Some(line) = frames.take_queued() {
-            let response = {
+            // Requests stay one at a time: lines that arrive meanwhile are only
+            // read ahead, to see the connection end while the call is in flight.
+            let (response, ending) = {
                 let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
-                tokio::select! {
+                let ending = tokio::select! {
                     biased;
-                    response = &mut handling => Some(response),
-                    () = lines.closed() => {
-                        let _ = handling.await;
-                        None
+                    response = &mut handling => Ok(response),
+                    reason = frames.hung_up() => Err(Ending::Read(reason)),
+                    () = lines.closed() => Err(Ending::Gone),
+                    _ = stop.wait_for(|stop| *stop) => Err(Ending::Stopping),
+                    _ = wait_for_child_failure(&mut child_failed) => Err(Ending::ChildFailed),
+                };
+                match ending {
+                    Ok(response) => (response, None),
+                    Err(ending) => {
+                        // Extensions hear now rather than when the call returns
+                        // (a long poll waits up to its timeout), and may use
+                        // that to wake it. The call is never cancelled, so an
+                        // effect it admitted is still recorded.
+                        let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            closed.fire()
+                        }));
+                        let response = handling.await;
+                        if let Err(payload) = hook {
+                            discard_panic_payload(payload);
+                            close_hook_failed = true;
+                        }
+                        (response, Some(ending))
                     }
                 }
             };
-            let Some(response) = response else {
-                break;
-            };
-            if !answer_line(&lines, &mut stop, response).await {
+            if ending.is_some() {
+                session.closed = true;
+            }
+            // With the writer gone the answer has nowhere to go. A read EOF is
+            // not that: a client may close only its sending side and still read.
+            if matches!(ending, Some(Ending::Gone))
+                || lines.is_closed()
+                || writer_failed.load(Ordering::Acquire)
+            {
                 break;
             }
-        }
-        let error = match ending {
-            Ending::Read(HungUp::Overflow) => Some(Response::err(
-                Value::Null,
-                RpcError::new(
-                    ErrorKind::InvalidRequest,
-                    "Too many requests were sent before the previous one was answered.",
-                ),
-            )),
-            Ending::Read(HungUp::TooLarge) => Some(Response::err(
-                Value::Null,
-                RpcError::new(ErrorKind::InvalidRequest, TOO_LARGE),
-            )),
-            Ending::Read(HungUp::Eof) | Ending::Stopping | Ending::Gone => None,
-        };
-        let _ = answer_line(&lines, &mut stop, error).await;
-        break;
-    }
-    let stopping = *stop.borrow();
-    // After shutdown, the forwarder delivers the shutdown event and ends; a
-    // client that is not reading gets no longer than the flush allows.
-    let mut forwarder = forwarder;
-    if !stopping
-        || tokio::time::timeout(CLOSE_FLUSH, &mut forwarder)
+            if !answer_line(
+                &lines,
+                &mut stop,
+                &mut child_failed,
+                &writer_failed,
+                response,
+            )
             .await
-            .is_err()
-    {
-        forwarder.abort();
-    }
+            {
+                break;
+            }
+            if session.greeted {
+                // A retained shutdown notice must follow the hello response
+                // in this same FIFO, including a hello racing with shutdown.
+                let _ = greeted_tx.send(true);
+            }
+            let Some(ending) = ending else {
+                continue;
+            };
+            // The connection ends: what was read ahead is still answered, in
+            // order, while the client can read; extension methods among it fail
+            // without running, as their extension was told the connection closed.
+            while let Some(line) = frames.take_queued() {
+                let response = queued_response(
+                    handle_line(&core, &mut session, &line),
+                    &lines,
+                    &mut child_failed,
+                    &writer_failed,
+                    &mut closed,
+                    &mut close_hook_failed,
+                )
+                .await;
+                let Some(response) = response else {
+                    break;
+                };
+                if !answer_line(
+                    &lines,
+                    &mut stop,
+                    &mut child_failed,
+                    &writer_failed,
+                    response,
+                )
+                .await
+                {
+                    break;
+                }
+                if session.greeted {
+                    let _ = greeted_tx.send(true);
+                }
+            }
+            let error = match ending {
+                Ending::Read(HungUp::Overflow) => Some(Response::err(
+                    Value::Null,
+                    RpcError::new(
+                        ErrorKind::InvalidRequest,
+                        "Too many requests were sent before the previous one was answered.",
+                    ),
+                )),
+                Ending::Read(HungUp::TooLarge) => Some(Response::err(
+                    Value::Null,
+                    RpcError::new(ErrorKind::InvalidRequest, TOO_LARGE),
+                )),
+                Ending::Read(HungUp::Eof)
+                | Ending::Stopping
+                | Ending::Gone
+                | Ending::ChildFailed => None,
+            };
+            let _ = answer_line(&lines, &mut stop, &mut child_failed, &writer_failed, error).await;
+            break;
+        }
+    })
+    .catch_unwind()
+    .await;
+    // Hooks may also panic. Their once-only guard is retained, and neither
+    // panic may bypass actual I/O task settlement.
+    let closing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
+    let stopping = *stop.borrow();
+    // Only our deliberate abort during closing is expected cancellation.
+    // Retain every other child failure until after the writer is settled.
+    // A hook/handler failure does not make healthy I/O unable to deliver the
+    // shutdown notice. Keep its bounded flush and report failed health later.
+    let flush_notice =
+        stopping && !*child_failed.borrow() && !writer_failed.load(Ordering::Acquire);
+    let forwarder_result = finish_forwarder(forwarder, flush_notice).await;
+    drop(io_failure);
     drop(lines);
-    finish_writer(writer, CLOSE_FLUSH).await;
-    closed.fire();
+    let writer_result = finish_writer(writer, CLOSE_FLUSH).await;
+    // Consume EVERY failure payload before propagating a safe marker. A
+    // second arbitrary payload must not be dropped during another unwind.
+    let mut failure = close_hook_failed;
+    for payload in [outcome.err(), closing.err()].into_iter().flatten() {
+        discard_panic_payload(payload);
+        failure = true;
+    }
+    for result in [forwarder_result, writer_result] {
+        if let Err(error) = result {
+            failure = true;
+            if error.is_panic() {
+                discard_panic_payload(error.into_panic());
+            }
+        }
+    }
+    if failure {
+        panic!("bridge connection failed after admitted work and I/O settled");
+    }
+}
+
+// Constructing handle_line is lazy; check the real response receiver before
+// its first poll. Once a handler has begun, its effects still drain on closure.
+async fn queued_response(
+    handling: impl std::future::Future<Output = Option<Response>>,
+    lines: &mpsc::Sender<String>,
+    child_failed: &mut watch::Receiver<bool>,
+    writer_failed: &AtomicBool,
+    closed: &mut Closed,
+    close_hook_failed: &mut bool,
+) -> Option<Option<Response>> {
+    if *child_failed.borrow() || lines.is_closed() || writer_failed.load(Ordering::Acquire) {
+        return None;
+    }
+    tokio::pin!(handling);
+    tokio::select! {
+        biased;
+        response = &mut handling => Some(response),
+        () = lines.closed() => {
+            let _ = handling.await;
+            None
+        }
+        _ = wait_for_child_failure(child_failed) => {
+            let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closed.fire()));
+            let response = handling.await;
+            if let Err(payload) = hook {
+                discard_panic_payload(payload);
+                *close_hook_failed = true;
+            }
+            if writer_failed.load(Ordering::Acquire) || lines.is_closed() {
+                None
+            } else { Some(response) }
+        }
+    }
 }
 
 /// What ended a connection while one of its calls was in flight.
@@ -256,6 +460,8 @@ enum Ending {
     Stopping,
     /// A write failed: the client is gone and nothing more can reach it.
     Gone,
+    /// A child failed; finish only the call already admitted.
+    ChildFailed,
 }
 
 /// The error for a request over [`MAX_FRAME_BYTES`].
@@ -267,30 +473,89 @@ fn too_large() -> String {
 }
 
 /// Queues `response` for the client, if there is one. A client that does not
-/// read its responses stops being read, unless the core is stopping; then
-/// what does not fit is dropped. False when the connection should end.
+/// read its responses stops being read. During shutdown a healthy writer
+/// gets one bounded chance to flush the already admitted response. False
+/// when the connection should end.
 async fn answer_line(
     lines: &mpsc::Sender<String>,
     stop: &mut watch::Receiver<bool>,
+    child_failed: &mut watch::Receiver<bool>,
+    writer_failed: &AtomicBool,
     response: Option<Response>,
 ) -> bool {
     let Some(response) = response else {
         return true;
     };
+    let sending = lines.send(to_line(&response));
+    tokio::pin!(sending);
     tokio::select! {
         // The reply to `daemon.shutdown` itself still goes out.
         biased;
-        sent = lines.send(to_line(&response)) => sent.is_ok(),
-        _ = stop.wait_for(|stop| *stop) => false,
+        sent = &mut sending => sent.is_ok(),
+        _ = async { drop(stop.wait_for(|stop| *stop).await); } => {
+            let writer_gone=writer_failed.load(Ordering::Acquire);
+            if !writer_gone {
+                matches!(tokio::time::timeout(CLOSE_FLUSH,&mut sending).await,Ok(Ok(())))
+            } else {false}
+        },
+        _ = wait_for_child_failure(child_failed) => {
+            if writer_failed.load(Ordering::Acquire) { false }
+            else {
+                // A failed forwarder must not discard an admitted RPC reply.
+                // Keep the healthy writer's queue bounded for a nonreader.
+                matches!(tokio::time::timeout(CLOSE_FLUSH, &mut sending).await, Ok(Ok(())))
+            }
+        },
+    }
+}
+
+/// Return unit, not watch::Ref: select may retain every branch output while
+/// an admitted handler is awaited inside another arm. Drop the read guard
+/// here before returning so that task ownership stays Send and never keeps
+/// a watch read lock across the retained handler's await.
+async fn wait_for_child_failure(receiver: &mut watch::Receiver<bool>) {
+    drop(receiver.wait_for(|failed| *failed).await);
+}
+
+/// Joins the notification child. A panic or an already-failed task is never
+/// healthy; an abort we initiate only for bounded teardown is expected.
+async fn finish_forwarder(
+    mut forwarder: tokio::task::JoinHandle<()>,
+    flush: bool,
+) -> Result<(), tokio::task::JoinError> {
+    if flush {
+        if let Ok(result) = tokio::time::timeout(CLOSE_FLUSH, &mut forwarder).await {
+            return result;
+        }
+    }
+    let expected_abort = !forwarder.is_finished();
+    if expected_abort {
+        forwarder.abort();
+    }
+    match forwarder.await {
+        Err(error) if expected_abort && error.is_cancelled() => Ok(()),
+        result => result,
     }
 }
 
 /// Flushes replies already queued for a closing connection without letting a
 /// client that stopped reading postpone extension cleanup indefinitely.
-async fn finish_writer(mut writer: tokio::task::JoinHandle<()>, limit: Duration) {
-    if tokio::time::timeout(limit, &mut writer).await.is_err() {
-        writer.abort();
-        let _ = writer.await;
+async fn finish_writer(
+    mut writer: tokio::task::JoinHandle<()>,
+    limit: Duration,
+) -> Result<(), tokio::task::JoinError> {
+    match tokio::time::timeout(limit, &mut writer).await {
+        Ok(result) => result,
+        Err(_) => {
+            let expected_abort = !writer.is_finished();
+            if expected_abort {
+                writer.abort();
+            }
+            match writer.await {
+                Err(error) if expected_abort && error.is_cancelled() => Ok(()),
+                result => result,
+            }
+        }
     }
 }
 
@@ -301,24 +566,55 @@ async fn forward_events(
     core: Arc<Core>,
     mut events: broadcast::Receiver<Event>,
     topics: Arc<Mutex<HashSet<Topic>>>,
-    greeted: watch::Receiver<bool>,
+    mut greeted: watch::Receiver<bool>,
     lines: mpsc::Sender<String>,
 ) {
     loop {
-        let event = match events.recv().await {
+        // A subscriber may arrive after the original terminal event, or the
+        // event may have arrived before this connection completed hello.
+        let retained = if *greeted.borrow() {
+            core.hub().shutdown_event()
+        } else {
+            None
+        };
+        let received = if let Some(event) = retained {
+            Ok(event)
+        } else {
+            tokio::select! {
+                changed = greeted.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                received = events.recv() => received,
+            }
+        };
+        let event = match received {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Skip the stale backlog: the snapshot replaces all of it,
                 // and the new receiver resumes right after it.
                 let (resumed, snapshot) = core.hub().resync();
                 events = resumed;
-                if !topics.lock().unwrap().contains(&Topic::Status) {
-                    continue;
+                // The snapshot replaces Status history, not a terminal
+                // Shutdown event lost before this receiver's new tail.
+                let shutdown = if *greeted.borrow() {
+                    core.hub().shutdown_event()
+                } else {
+                    None
+                };
+                if let Some(shutdown) = shutdown {
+                    shutdown
+                } else {
+                    if !topics.lock().unwrap().contains(&Topic::Status) {
+                        continue;
+                    }
+                    snapshot
                 }
-                snapshot
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
+        #[cfg(test)]
+        task_probe::forwarder_event(&core.store.path());
         let shutdown = event.topic == Topic::Shutdown;
         let wanted = if shutdown {
             *greeted.borrow()
@@ -328,9 +624,11 @@ async fn forward_events(
         if wanted && lines.send(event.notification().to_string()).await.is_err() {
             return;
         }
-        if shutdown {
+        if shutdown && wanted {
             return;
         }
+        // A pre-hello terminal event remains in Hub. Wait for actual greeting
+        // rather than ending the only forwarder before it can replay it.
     }
 }
 
@@ -486,52 +784,61 @@ pub async fn call_from(
     name: &str,
     raw: Value,
 ) -> Result<Value, RpcError> {
-    if *core.shutdown_requested().borrow() {
-        return Err(RpcError::new(
-            ErrorKind::ShuttingDown,
-            "Agent Relay core is stopping.",
-        ));
-    }
-    if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
-        crate::relay::person_guard::admit_person_control(core, context).await?;
-    }
-    if core.plugins.account.is_none() && needs_account(core, name) {
-        return Err(no_such_method());
-    }
-    match name {
-        method::DiagnosticsRequests::NAME => {
-            answer::<method::DiagnosticsRequests, _>(raw, |_| async {
-                Ok(crate::relay::request_log::snapshot())
-            })
-            .await
+    // Keep the dispatch state machine indirect: setup calls RPC methods
+    // within another async route, and inline branch futures otherwise grow
+    // every caller's debug poll frame. This is still the same owned call.
+    Box::pin(async {
+        if *core.shutdown_requested().borrow() {
+            return Err(RpcError::new(
+                ErrorKind::ShuttingDown,
+                "Agent Relay core is stopping.",
+            ));
         }
-        method::StatusGet::NAME => {
-            answer::<method::StatusGet, _>(raw, |_| async { Ok(core.status()) }).await
+        if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
+            crate::relay::person_guard::admit_person_control(core, context).await?;
         }
-        method::WorkspaceRefresh::NAME => {
-            answer::<method::WorkspaceRefresh, _>(raw, |_| async {
-                Ok(core.refresh_workspace().await)
-            })
-            .await
+        if core.plugins.account.is_none() && needs_account(core, name) {
+            return Err(no_such_method());
         }
-        method::WorkspaceVerify::NAME => {
-            // Setup verifies the workspace; it is also when this build
-            // takes back a pointer or hook another build displaced.
-            let reclaim = core.clone();
-            let _ = tokio::task::spawn_blocking(move || reclaim.reclaim_own_integrations()).await;
-            answer::<method::WorkspaceVerify, _>(raw, |_| core.verify_workspace()).await
-        }
-        _ => {
-            let answer = match methods::call(core, context, name, raw.clone()).await {
-                Some(answer) => Some(answer),
-                None => match local_methods::call_from(core, context, name, raw.clone()).await {
+        match name {
+            method::DiagnosticsRequests::NAME => {
+                answer::<method::DiagnosticsRequests, _>(raw, |_| async {
+                    Ok(crate::relay::request_log::snapshot())
+                })
+                .await
+            }
+            method::StatusGet::NAME => {
+                answer::<method::StatusGet, _>(raw, |_| async { Ok(core.status()) }).await
+            }
+            method::WorkspaceRefresh::NAME => {
+                answer::<method::WorkspaceRefresh, _>(raw, |_| async {
+                    Ok(core.refresh_workspace().await)
+                })
+                .await
+            }
+            method::WorkspaceVerify::NAME => {
+                // Setup verifies the workspace; it is also when this build
+                // takes back a pointer or hook another build displaced.
+                let reclaim = core.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || reclaim.reclaim_own_integrations()).await;
+                answer::<method::WorkspaceVerify, _>(raw, |_| core.verify_workspace()).await
+            }
+            _ => {
+                let answer = match methods::call(core, context, name, raw.clone()).await {
                     Some(answer) => Some(answer),
-                    None => extension_call(core, context, name, raw).await,
-                },
-            };
-            answer.unwrap_or_else(|| Err(no_such_method()))
+                    None => {
+                        match local_methods::call_from(core, context, name, raw.clone()).await {
+                            Some(answer) => Some(answer),
+                            None => extension_call(core, context, name, raw).await,
+                        }
+                    }
+                };
+                answer.unwrap_or_else(|| Err(no_such_method()))
+            }
         }
-    }
+    })
+    .await
 }
 
 /// The core's methods and this build's extensions, as `hello` lists them.

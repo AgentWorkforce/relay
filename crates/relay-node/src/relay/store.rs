@@ -626,6 +626,110 @@ impl Destination {
     }
 }
 
+/// The protected operation that claimed an automatic answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyClaim {
+    #[serde(rename = "agentID")]
+    pub agent_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    /// The operation's idempotency key, scoped to its actual OP journal actor.
+    pub owner: String,
+    /// Core actor/lock/outbox namespace, distinct from this reply's owner
+    /// when a session sends through an alias. Missing legacy scope is unknown.
+    #[serde(
+        rename = "journalActorID",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub journal_actor_id: Option<String>,
+}
+
+/// A frozen automatic answer, reserved before HTTP. No bearer is persisted.
+/// `may_have_sent` is settled before POST; uncertain attempts never replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomaticReplyAttempt {
+    pub agent_id: String,
+    pub message_id: String,
+    pub nonce: String,
+    pub sender_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    pub base_url: String,
+    pub target: Target,
+    pub destination: Destination,
+    pub text: String,
+    pub request_key: String,
+    pub may_have_sent: bool,
+}
+
+/// Fresh authority comparison for a frozen automatic answer. Missing volatile
+/// credentials are unknown, not proof that another invocation replaced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutomaticAttemptScope {
+    Current,
+    AliasChanged,
+    Replaced,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AutomaticReplyRecovery {
+    /// This execution never reached HTTP. Retain the exact frozen attempt.
+    RestoreUnsent,
+    /// The actual Gate401 proved refusal. Requeue for fresh extraction.
+    RequeueRefused,
+    /// This local producer finished. Forget its reservation only; never
+    /// reopen the claimed answer, extract again or replay its HTTP.
+    FinishTerminal,
+    /// A permanent requester rejection, scoped to the original row and
+    /// effective registration. Never inherited from disk or another handle.
+    CancelRequester(Box<AutomaticReplyCancellation>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AutomaticReplyCancellation {
+    pub reply: Reply,
+    pub registration: Registration,
+    /// Captured actual sender/invocation before requester HTTP; volatile only.
+    pub sender_identity: (String, Option<String>),
+}
+
+/// A local observation, never serialized or inherited by another StoreHandle.
+/// After a crash, possible HTTP stays unknown.
+#[derive(Clone, Debug)]
+pub(crate) struct AutomaticReplyRelease {
+    pub attempt: AutomaticReplyAttempt,
+    pub visible: bool,
+    pub recovery: AutomaticReplyRecovery,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutomaticReplyReleases(pub Vec<AutomaticReplyRelease>);
+impl PartialEq for AutomaticReplyReleases {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for AutomaticReplyReleases {}
+
+/// What a protected operation's claim of its fixed answer found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetClaim {
+    /// No answer was fixed for this operation.
+    Nothing,
+    /// Claimed now, for this operation.
+    Claimed,
+    /// Already claimed by this same operation (a retry).
+    Owned,
+    /// Already claimed by another producer: that answer was given.
+    Taken,
+    /// The fixed answer or its claim ownership is no longer known (pruned,
+    /// omitted by a legacy writer, or no longer writable): the operation
+    /// may only learn its original outcome.
+    Gone,
+}
+
 /// Automatic-answer work, created only for a message that reached (or may
 /// have reached) a session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,8 +792,11 @@ impl Reply {
         if from_self {
             return None;
         }
-        if registration.integration_channel_id.is_some()
-            && delivery.channel_id == registration.integration_channel_id
+        if registration
+            .integration_channel_id
+            .as_deref()
+            .filter(|channel| !channel.is_empty())
+            .is_some_and(|channel| delivery.channel_id.as_deref() == Some(channel))
         {
             return None;
         }
@@ -736,7 +843,7 @@ impl Reply {
         registration
             .integration_channel_id
             .as_ref()
-            .is_some_and(|channel| self.channel_id.as_ref() == Some(channel))
+            .is_some_and(|channel| !channel.is_empty() && self.channel_id.as_ref() == Some(channel))
     }
 
     /// A thread reply queued by 2026.09.8 or earlier: its channel is
@@ -747,6 +854,19 @@ impl Reply {
             && self.claimed != Some(true)
             && matches!(self.destination, Destination::Thread(_))
     }
+}
+
+/// Non-routable channel facts for an exact live owner/parent. A channel is
+/// classified against current settings on use; recording it grants no send,
+/// delivery/read, claim or lifetime permission.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReplyChannelEvidence {
+    #[serde(rename = "agentID")]
+    pub agent_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "channelID")]
+    pub channel_id: String,
 }
 
 /// A parent exposed in an injected reply command, which the session may
@@ -1147,12 +1267,42 @@ pub struct Store {
     pub test_senders: Option<BTreeMap<String, TestSender>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies: Option<Vec<Reply>>,
+    /// Additive, non-routing facts. Legacy omission is not deletion authority;
+    /// only retirement of the exact parent ends its retained channel history.
+    #[serde(
+        rename = "replyChannelEvidence",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_channel_evidence: Option<Vec<ReplyChannelEvidence>>,
     #[serde(
         rename = "replyRoutes",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub reply_routes: Option<Vec<ReplyRoute>>,
+    /// Which protected operation (its idempotency key) claimed an automatic
+    /// answer: its own retry may claim it again, while a claim by another
+    /// producer (the automatic reply itself) means it was already answered.
+    #[serde(
+        rename = "replyClaims",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_claims: Option<Vec<ReplyClaim>>,
+    /// Fresh explicit replies observed before an automatic answer was queued.
+    #[serde(
+        rename = "preQueueIntents",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pre_queue_intents: Option<Vec<ReplyClaim>>,
+    #[serde(
+        rename = "automaticReplyAttempts",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub automatic_reply_attempts: Option<Vec<AutomaticReplyAttempt>>,
     /// Put into a session: never injected again; a redelivery is acked.
     #[serde(rename = "injectedDeliveryIDs", default)]
     pub injected_delivery_ids: Vec<String>,
@@ -1180,13 +1330,25 @@ pub struct Store {
     )]
     pub pending_refusal_settlements: Option<Vec<PendingRefusal>>,
     /// None means an older store writer omitted the journal.
-    #[serde(rename = "pendingNativeSettlements", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "pendingNativeSettlements",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
     /// Append-only host observations. Merge preserves history present in any snapshot.
     /// An offline rewrite that removes this field can erase history; an absent
     /// journal cannot authorize acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_records: Option<ingress_records::IngressRecords>,
+    /// Passive generated ordinary-send provenance, never dispatch authority.
+    /// New-Core merges retain immutable events when a snapshot omits them.
+    #[serde(
+        rename = "ordinaryFallbackHistory",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ordinary_fallback_history: Option<ordinary_fallbacks::History>,
     /// The organization's workspace policy for this computer's settings,
     /// as the account last gave it, and the defaults it already applied
     /// (`relay::settings_policy`). Kept so a locked setting stays locked
@@ -1219,6 +1381,8 @@ pub struct Store {
     /// never saved.
     #[serde(skip)]
     pub launch_gates: LaunchGates,
+    #[serde(skip)]
+    pub(crate) automatic_reply_releases: AutomaticReplyReleases,
 }
 
 /// A launched agent's relaygate registration ([`Store::launch_gates`]):
@@ -1255,8 +1419,9 @@ impl Eq for LaunchGates {}
 pub use activation_failures::{ActivationFailure, PublishedJournal, AUTO_ACTIVATION_FAILURES_KEPT};
 mod activation_failures;
 mod archives;
-mod merge_helpers;
 pub mod ingress_records;
+mod merge_helpers;
+pub mod ordinary_fallbacks;
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
 /// superseded key, the origin it was found at, and the workspace id the
@@ -1493,7 +1658,9 @@ impl Store {
                 && existing.recipient_id == attempt.recipient_id
                 && existing.base_url == attempt.base_url
         }) {
-            if existing.session_id != attempt.session_id || existing.message_id != attempt.message_id {
+            if existing.session_id != attempt.session_id
+                || existing.message_id != attempt.message_id
+            {
                 return false;
             }
             if existing.ready_to_submit && attempt.acceptance.is_none() {
@@ -1949,31 +2116,269 @@ impl Store {
         true
     }
 
-    /// Marks an automatic answer that is already queued. False when there
-    /// is nothing queued for this send.
+    /// Parent selected for answer arbitration: an explicit reply selects
+    /// itself, even after its answer was claimed; a plain DM selects the
+    /// latest matching answer opportunity. Known channel work does not
+    /// reserve an unrelated private DM to the same sender. Unknown routes
+    /// remain conservative; a dmch prefix is only a candidate, never proof
+    /// of a private conversation (the network check still decides).
+    pub(crate) fn socket_reply_parent(
+        &self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+    ) -> Option<String> {
+        if let Some(parent) = reply_to {
+            return Some(parent.into());
+        }
+        let nonprivate = self.nonprivate_reply_parents(agent_id);
+        self.replies
+            .iter()
+            .flatten()
+            .rfind(|r| {
+                if r.agent_id != agent_id {
+                    return false;
+                }
+                let matched = match endpoint {
+                    Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
+                    Endpoint::Address(address) => {
+                        r.sender_address.as_deref() == Some(address.as_str())
+                    }
+                };
+                if !matched {
+                    return false;
+                }
+                !nonprivate.contains(r.message_id.as_str())
+            })
+            .map(|r| r.message_id.clone())
+    }
+
+    /// Positive channel evidence must be checked in the deciding Store,
+    /// including when a plain-DM operation froze its parent earlier.
+    fn nonprivate_reply_parents<'a>(&'a self, agent_id: &str) -> HashSet<&'a str> {
+        let rows = self
+            .replies
+            .iter()
+            .flatten()
+            .filter(|row| {
+                row.agent_id == agent_id
+                    && row
+                        .channel_id
+                        .as_deref()
+                        .is_some_and(|channel| !channel.starts_with("dmch_"))
+            })
+            .map(|row| row.message_id.as_str());
+        let facts = self
+            .reply_channel_evidence
+            .iter()
+            .flatten()
+            .filter(|fact| fact.agent_id == agent_id && !fact.channel_id.starts_with("dmch_"))
+            .map(|fact| fact.message_id.as_str());
+        let routes = self
+            .reply_routes
+            .iter()
+            .flatten()
+            .filter(|route| {
+                route.agent_id == agent_id
+                    && (route
+                        .channel_id
+                        .as_deref()
+                        .is_some_and(|channel| !channel.starts_with("dmch_"))
+                        || matches!(
+                            route.kind.as_deref(),
+                            Some("channel" | "mention" | "message")
+                        ))
+            })
+            .map(|route| route.message_id.as_str());
+        rows.chain(facts).chain(routes).collect()
+    }
+
+    fn reply_has_nonprivate_channel_evidence(&self, agent_id: &str, message_id: &str) -> bool {
+        self.nonprivate_reply_parents(agent_id).contains(message_id)
+    }
+
+    /// A retained attempt still owns its answer, including an uncertain
+    /// attempt or one awaiting this process's definite-refusal cleanup.
+    pub(crate) fn socket_reply_reserved(
+        &self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+    ) -> bool {
+        let parent = self.socket_reply_parent(agent_id, endpoint, reply_to);
+        self.automatic_reply_reserved_for_parent(agent_id, parent.as_deref())
+    }
+
+    pub(crate) fn automatic_reply_reserved_for_parent(
+        &self,
+        agent_id: &str,
+        parent: Option<&str>,
+    ) -> bool {
+        self.automatic_reply_attempts
+            .iter()
+            .flatten()
+            .any(|attempt| {
+                attempt.agent_id == agent_id && Some(attempt.message_id.as_str()) == parent
+            })
+            || self.automatic_reply_releases.0.iter().any(|release| {
+                // Every unresolved local release retains its exact answer.
+                // Clearing an attempt row is not evidence that its release
+                // completed, including terminal/refusal/cancellation cleanup.
+                release.attempt.agent_id == agent_id
+                    && Some(release.attempt.message_id.as_str()) == parent
+            })
+    }
+
+    /// The automatic answer this socket send would claim now: for a reply,
+    /// its parent while unclaimed or still to be queued under an automatic
+    /// policy; for a plain DM, the latest matching answer if still unclaimed.
+    /// A protected operation freezes this target (or None) at its first
+    /// attempt, so a retry never claims a newer opportunity.
+    pub fn socket_reply_target(
+        &self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+    ) -> Option<String> {
+        if let Some(parent) = reply_to {
+            let eligible = match self
+                .replies
+                .iter()
+                .flatten()
+                .rfind(|r| r.agent_id == agent_id && r.message_id == parent)
+            {
+                Some(reply) => reply.claimed != Some(true),
+                None => self.registrations.iter().any(|registration| {
+                    registration.agent_id == agent_id && registration.answers_requester_finally()
+                }),
+            };
+            return eligible.then(|| parent.to_string());
+        }
+        let parent = self.socket_reply_parent(agent_id, endpoint, None)?;
+        self.replies
+            .iter()
+            .flatten()
+            .find(|r| r.agent_id == agent_id && r.message_id == parent)
+            .filter(|r| r.claimed != Some(true))
+            .map(|r| r.message_id.clone())
+    }
+
+    /// Claims exactly `target` (`socket_reply_target` at the operation's
+    /// first attempt; None: no answer was eligible then, and none is
+    /// claimed) for the protected operation `owner` (its idempotency key).
+    /// A reply claims its parent as `claim_socket_reply` does. The same
+    /// operation's retry finds its own claim (`Owned`); an answer another
+    /// producer claimed (the automatic reply) is `Taken`; a fixed answer no
+    /// longer remembered is `Gone` (never permission to send).
+    pub fn claim_socket_reply_target(
+        &mut self,
+        agent_id: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        target: Option<&str>,
+        owner: &str,
+        pre_queue: bool,
+        journal_actor: &str,
+    ) -> TargetClaim {
+        let Some(target) = target else {
+            return TargetClaim::Nothing;
+        };
+        if reply_to.is_some_and(|parent| parent != target) {
+            return TargetClaim::Gone;
+        }
+        // One owner per answer: this operation's own claim lets its retry
+        // send; any other owner (or more than one) means it was given.
+        let owners: Vec<&ReplyClaim> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .filter(|c| c.agent_id == agent_id && c.message_id == target)
+            .collect();
+        if owners.iter().any(|claim| {
+            claim.owner != owner
+                || claim
+                    .journal_actor_id
+                    .as_deref()
+                    .is_some_and(|actor| actor != journal_actor)
+        }) {
+            return TargetClaim::Taken;
+        }
+        if owners.iter().any(|claim| claim.journal_actor_id.is_none()) {
+            return TargetClaim::Gone;
+        }
+        let row = self
+            .replies
+            .iter()
+            .flatten()
+            .find(|r| r.agent_id == agent_id && r.message_id == target)
+            .map(|r| r.claimed == Some(true));
+        // A saved ownership claim is not permission for another private
+        // POST after channel evidence changes. Journal callback refusal
+        // keeps original-outcome recovery; cached receipts bypass this gate.
+        if reply_to.is_none() && self.reply_has_nonprivate_channel_evidence(agent_id, target) {
+            return TargetClaim::Gone;
+        }
+        if !owners.is_empty() {
+            return if row.is_some() {
+                TargetClaim::Owned
+            } else {
+                TargetClaim::Gone
+            };
+        }
+        let claimed = match (row, reply_to) {
+            // A legacy writer may retain the claimed bit while omitting its
+            // owner. That bit cannot prove this operation never sent: only
+            // its original outcome can settle the uncertainty.
+            (Some(true), _) => return TargetClaim::Gone,
+            (Some(false), None) => {
+                for reply in self.replies.iter_mut().flatten() {
+                    if reply.agent_id == agent_id && reply.message_id == target {
+                        reply.claimed = Some(true);
+                    }
+                }
+                true
+            }
+            // A reply's answer, queued or still to be written.
+            (None, Some(_))
+                if !pre_queue
+                    || !self.has_pre_queue_intent(agent_id, target, owner, journal_actor) =>
+            {
+                return TargetClaim::Gone;
+            }
+            (_, Some(_)) => self.claim_socket_reply(agent_id, endpoint, reply_to),
+            (None, None) => false,
+        };
+        if !claimed {
+            return TargetClaim::Gone;
+        }
+        self.reply_claims
+            .get_or_insert_with(Vec::new)
+            .push(ReplyClaim {
+                agent_id: agent_id.into(),
+                message_id: target.into(),
+                owner: owner.into(),
+                journal_actor_id: Some(journal_actor.into()),
+            });
+        TargetClaim::Claimed
+    }
+
+    /// Marks an eligible automatic answer that is already queued.
+    /// False when there is no queued answer to claim for this send.
     fn claim_queued_socket_reply(
         &mut self,
         agent_id: &str,
         endpoint: &Endpoint,
         reply_to: Option<&str>,
     ) -> bool {
+        let Some(parent) = self.socket_reply_parent(agent_id, endpoint, reply_to) else {
+            return false;
+        };
         let Some(replies) = self.replies.as_mut() else {
             return false;
         };
-        let index = match reply_to {
-            Some(parent) => replies
-                .iter()
-                .rposition(|r| r.agent_id == agent_id && r.message_id == parent),
-            None => replies.iter().rposition(|r| {
-                r.agent_id == agent_id
-                    && match endpoint {
-                        Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
-                        Endpoint::Address(address) => {
-                            r.sender_address.as_deref() == Some(address.as_str())
-                        }
-                    }
-            }),
-        };
+        let index = replies
+            .iter()
+            .rposition(|r| r.agent_id == agent_id && r.message_id == parent);
         match index {
             Some(index) if replies[index].claimed != Some(true) => {
                 replies[index].claimed = Some(true);
@@ -1983,12 +2388,30 @@ impl Store {
         }
     }
 
-    /// Moves answers owed and reply routes from one agent to another, as
-    /// after a rename.
+    /// Legacy explicit owner-identifier migration. Current alias-based
+    /// renames keep the canonical reply owner and do not call this helper.
+    /// Frozen automatic attempts are not migrated by this legacy helper.
+    /// Drain or explicitly settle them under their producer guards BEFORE
+    /// changing any affected owner ID; `update_current` alone is insufficient.
+    /// Rewriting a frozen sender/key/body is not a supported migration.
+    /// Run inside `StoreHandle::update_current`, which merges the latest
+    /// claims BEFORE moving rows/owners. Applying it to a stale snapshot
+    /// and saving later is not a supported migration: a generic keyed
+    /// merge cannot infer the semantics of an owner-identifier change.
     pub fn rekey_replies(&mut self, from: &str, to: &str) {
+        for fact in self.reply_channel_evidence.iter_mut().flatten() {
+            if fact.agent_id == from {
+                fact.agent_id = to.into();
+            }
+        }
         for reply in self.replies.iter_mut().flatten() {
             if reply.agent_id == from {
                 reply.agent_id = to.into();
+            }
+        }
+        for claim in self.reply_claims.iter_mut().flatten() {
+            if claim.agent_id == from {
+                claim.agent_id = to.into();
             }
         }
         for route in self.reply_routes.iter_mut().flatten() {
@@ -1996,11 +2419,305 @@ impl Store {
                 route.agent_id = to.into();
             }
         }
+        for intent in self.pre_queue_intents.iter_mut().flatten() {
+            if intent.agent_id == from {
+                intent.agent_id = to.into();
+            }
+        }
     }
 
-    /// Drops work that can no longer be sent (its agent is gone or has
-    /// answers off) and all but the most recent sent records.
+    // Missing or conflicting evidence cannot distinguish an unwritten
+    // answer from a forgotten winner. This also covers older journals.
+    fn has_pre_queue_intent(
+        &self,
+        agent: &str,
+        parent: &str,
+        owner: &str,
+        journal_actor: &str,
+    ) -> bool {
+        if !self
+            .reply_routes
+            .iter()
+            .flatten()
+            .any(|route| route.agent_id == agent && route.message_id == parent)
+        {
+            return false;
+        }
+        let mut intents = self
+            .pre_queue_intents
+            .iter()
+            .flatten()
+            .filter(|intent| intent.agent_id == agent && intent.message_id == parent);
+        intents.next().is_some_and(|intent| {
+            intent.owner == owner && intent.journal_actor_id.as_deref() == Some(journal_actor)
+        }) && intents.next().is_none()
+    }
+
+    fn retire_pre_queue_intents(&mut self) {
+        // Retire eligibility while winner evidence still exists, before pruning it.
+        if let Some(mut intents) = self.pre_queue_intents.take() {
+            intents.retain(|intent| {
+                self.reply_routes.iter().flatten().any(|route| {
+                    route.agent_id == intent.agent_id && route.message_id == intent.message_id
+                }) && !self.replies.iter().flatten().any(|row| {
+                    row.agent_id == intent.agent_id && row.message_id == intent.message_id
+                })
+            });
+            self.pre_queue_intents = (!intents.is_empty()).then_some(intents);
+        }
+    }
+
+    /// Historical channel facts only classify an exact live parent's current
+    /// integration veto. They never select a route or create work.
+    pub(crate) fn reply_parent_targets_integration(
+        &self,
+        owner: &Registration,
+        parent: &str,
+    ) -> bool {
+        let Some(channel) = owner.integration_channel_id.as_deref() else {
+            return false;
+        };
+        if channel.is_empty() {
+            return false;
+        }
+        self.replies.iter().flatten().any(|r| {
+            r.agent_id == owner.agent_id
+                && r.message_id == parent
+                && r.channel_id.as_deref() == Some(channel)
+        }) || self.reply_channel_evidence.iter().flatten().any(|e| {
+            e.agent_id == owner.agent_id && e.message_id == parent && e.channel_id == channel
+        })
+    }
+
+    pub(crate) fn automatic_attempt_scope(
+        &self,
+        attempt: &AutomaticReplyAttempt,
+    ) -> AutomaticAttemptScope {
+        let Some(owner) = self
+            .registrations
+            .iter()
+            .find(|r| r.agent_id == attempt.agent_id)
+        else {
+            return AutomaticAttemptScope::Replaced;
+        };
+        if owner.target != attempt.target
+            || owner.spawn.as_ref().map(|s| &s.invocation_id) != attempt.invocation_id.as_ref()
+        {
+            return AutomaticAttemptScope::Replaced;
+        }
+        let targets_integration = self.reply_parent_targets_integration(owner, &attempt.message_id);
+        self.automatic_attempt_scope_with_integration(attempt, targets_integration)
+    }
+
+    fn automatic_attempt_scope_with_integration(
+        &self,
+        attempt: &AutomaticReplyAttempt,
+        targets_integration: bool,
+    ) -> AutomaticAttemptScope {
+        use AutomaticAttemptScope::*;
+        let Some(owner) = self
+            .registrations
+            .iter()
+            .find(|r| r.agent_id == attempt.agent_id)
+        else {
+            return Replaced;
+        };
+        if owner.target != attempt.target
+            || owner.spawn.as_ref().map(|s| &s.invocation_id) != attempt.invocation_id.as_ref()
+        {
+            return Replaced;
+        }
+        if targets_integration {
+            return Replaced;
+        }
+        let Some((effective, _)) = self.credential_named(&owner.name) else {
+            return Unknown;
+        };
+        if effective.base_url != attempt.base_url {
+            return Replaced;
+        }
+        let sender = effective
+            .alias
+            .as_ref()
+            .map(|a| a.agent_id.as_str())
+            .or_else(|| self.launch_gate_of(owner).map(|g| g.agent_id.as_str()))
+            .unwrap_or(&effective.agent_id);
+        if sender == attempt.sender_agent_id {
+            return Current;
+        }
+        // A rename explicitly stays within this canonical session. A changed
+        // launched actor without alias evidence is replacement, not requeue.
+        if owner.alias.is_some()
+            || owner
+                .retired()
+                .any(|a| a.agent_id == attempt.sender_agent_id)
+        {
+            AliasChanged
+        } else {
+            Replaced
+        }
+    }
+
+    pub fn owes_automatic_reply(&self, agent_id: &str) -> bool {
+        let Some(owner) = self
+            .registrations
+            .iter()
+            .find(|r| r.agent_id == agent_id && r.final_answers_on())
+        else {
+            return false;
+        };
+        // Any integration row for a parent excludes its automatic attempt,
+        // including duplicate parent rows; another owner's rows do not.
+        let integration_parents: HashSet<&str> = self
+            .replies
+            .iter()
+            .flatten()
+            .filter(|row| row.agent_id == agent_id && row.targets_integration(owner))
+            .map(|row| row.message_id.as_str())
+            .chain(
+                self.reply_channel_evidence
+                    .iter()
+                    .flatten()
+                    .filter(|e| {
+                        e.agent_id == agent_id
+                            && owner
+                                .integration_channel_id
+                                .as_deref()
+                                .filter(|channel| !channel.is_empty())
+                                == Some(e.channel_id.as_str())
+                    })
+                    .map(|e| e.message_id.as_str()),
+            )
+            .collect();
+        // Retained claims include legacy owners as well as protected owners.
+        // Index this owner's parents once instead of rescanning for every row.
+        let claimed_parents: HashSet<&str> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .filter(|claim| claim.agent_id == agent_id)
+            .map(|claim| claim.message_id.as_str())
+            .collect();
+        // One scan per owed decision, then exact owner/parent candidates only.
+        let mut attempts: std::collections::HashMap<&str, Vec<&AutomaticReplyAttempt>> =
+            std::collections::HashMap::new();
+        for attempt in self.automatic_reply_attempts.iter().flatten() {
+            if attempt.agent_id == agent_id {
+                attempts
+                    .entry(attempt.message_id.as_str())
+                    .or_default()
+                    .push(attempt);
+            }
+        }
+        self.replies.iter().flatten().any(|reply| {
+            if reply.agent_id != agent_id {
+                return false;
+            }
+            // Retained ownership vetoes the automatic producer even when a
+            // mixed writer omitted the redundant claimed bit on its row.
+            if claimed_parents.contains(reply.message_id.as_str()) {
+                return false;
+            }
+            if integration_parents.contains(reply.message_id.as_str()) {
+                return false;
+            }
+            let Some(candidates) = attempts.get(reply.message_id.as_str()) else {
+                return reply.claimed != Some(true);
+            };
+            // Ambiguity is retained for arbitration, never resumable owed work.
+            if candidates.len() != 1 {
+                return false;
+            }
+            candidates.iter().any(|&attempt| {
+                attempt.destination == reply.destination
+                    && !self.automatic_reply_releases.0.iter().any(|r| {
+                        r.attempt == *attempt
+                            && match &r.recovery {
+                                AutomaticReplyRecovery::FinishTerminal => true,
+                                AutomaticReplyRecovery::CancelRequester(expected) => {
+                                    if reply != &expected.reply {
+                                        false
+                                    } else if let Some((mut effective, _)) =
+                                        self.credential_named(&owner.name)
+                                    {
+                                        let sender = effective
+                                            .alias
+                                            .as_ref()
+                                            .map(|alias| alias.agent_id.clone())
+                                            .or_else(|| {
+                                                self.launch_gate_of(owner)
+                                                    .map(|gate| gate.agent_id.clone())
+                                            })
+                                            .unwrap_or_else(|| effective.agent_id.clone());
+                                        let invocation = owner
+                                            .spawn
+                                            .as_ref()
+                                            .map(|spawn| spawn.invocation_id.clone());
+                                        // Match cancellation's existing settlement CAS: only
+                                        // reply policy is irrelevant to known-unsent cleanup.
+                                        effective.reply_with_final_answer =
+                                            expected.registration.reply_with_final_answer;
+                                        effective == expected.registration
+                                            && (sender, invocation) == expected.sender_identity
+                                    } else {
+                                        // Missing volatile credentials do not prove the
+                                        // requester rejection belongs to a new sender.
+                                        true
+                                    }
+                                }
+                                _ => false,
+                            }
+                    })
+                    && (!attempt.may_have_sent
+                        || self.automatic_reply_releases.0.iter().any(|r| {
+                            r.attempt == *attempt
+                                && matches!(
+                                    r.recovery,
+                                    AutomaticReplyRecovery::RestoreUnsent
+                                        | AutomaticReplyRecovery::RequeueRefused
+                                )
+                        }))
+                    && !matches!(
+                        self.automatic_attempt_scope_with_integration(
+                            attempt,
+                            integration_parents.contains(attempt.message_id.as_str()),
+                        ),
+                        AutomaticAttemptScope::Replaced
+                    )
+            })
+        })
+    }
+
+    /// Drops unclaimed work whose agent is gone or has answers off, and
+    /// bounds ownerless completed history. Durable unfinished attempts and
+    /// protected answer owners remain retained; retention alone never grants
+    /// replay, terminal authority or an extended launch lifetime.
     pub fn prune_replies(&mut self) {
+        self.retire_pre_queue_intents();
+        // A retained attempt is unfinished, including possible HTTP. Another
+        // handle cannot know this process's definite401 cleanup fact, and the
+        // true marker is also the durable witness before the first POST.
+        // Only actual finish/safe retirement removes this exemption.
+        let protected: HashSet<_> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .map(|claim| (claim.agent_id.clone(), claim.message_id.clone()))
+            .collect();
+        let unfinished: HashSet<_> = self
+            .automatic_reply_attempts
+            .iter()
+            .flatten()
+            .map(|attempt| (attempt.agent_id.clone(), attempt.message_id.clone()))
+            // A protected owner has no Store terminal attestation. Retain it
+            // until explicit answer-row retirement, never infer completion from
+            // an absent journal, another handle or a volatile observation.
+            .chain(protected.iter().cloned())
+            .collect();
+        self.remember_reply_channel_evidence(&[]);
+        // Preserve channel facts first, then classify lifecycle/cap only from
+        // the primary row. A secondary claimed bit is not completion evidence.
+        self.collapse_duplicate_reply_rows();
         if let Some(mut list) = self.replies.take() {
             let replying: HashSet<&str> = self
                 .registrations
@@ -2008,31 +2725,57 @@ impl Store {
                 .filter(|r| r.final_answers_on())
                 .map(|r| r.agent_id.as_str())
                 .collect();
-            list.retain(|r| r.claimed == Some(true) || replying.contains(r.agent_id.as_str()));
-            let sent: Vec<usize> = list
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.claimed == Some(true))
-                .map(|(index, _)| index)
-                .collect();
-            if sent.len() > REMEMBERED_REPLIES {
-                let drop: HashSet<usize> = sent[..sent.len() - REMEMBERED_REPLIES]
-                    .iter()
-                    .copied()
-                    .collect();
-                list = list
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(index, _)| !drop.contains(index))
-                    .map(|(_, r)| r)
-                    .collect();
+            let mut keep = HashSet::new();
+            let mut sent = Vec::new();
+            let mut ordered = HashSet::new();
+            let mut completed = HashSet::new();
+            for row in &list {
+                let key = (row.agent_id.clone(), row.message_id.clone());
+                if row.claimed == Some(true)
+                    || replying.contains(row.agent_id.as_str())
+                    || unfinished.contains(&key)
+                {
+                    keep.insert(key.clone());
+                }
+                if row.claimed == Some(true) && !unfinished.contains(&key) {
+                    completed.insert(key);
+                }
             }
+            for row in &list {
+                let key = (row.agent_id.clone(), row.message_id.clone());
+                if completed.contains(&key) && ordered.insert(key.clone()) {
+                    sent.push(key);
+                }
+            }
+            if sent.len() > REMEMBERED_REPLIES {
+                for key in &sent[..sent.len() - REMEMBERED_REPLIES] {
+                    keep.remove(key);
+                }
+            }
+            list.retain(|row| keep.contains(&(row.agent_id.clone(), row.message_id.clone())));
             self.replies = (!list.is_empty()).then_some(list);
         }
+        let retained: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+            .collect();
+        if let Some(mut claims) = self.reply_claims.take() {
+            claims.retain(|c| retained.contains(&(c.agent_id.as_str(), c.message_id.as_str())));
+            self.reply_claims = (!claims.is_empty()).then_some(claims);
+        }
+        if let Some(mut attempts) = self.automatic_reply_attempts.take() {
+            attempts.retain(|a| retained.contains(&(a.agent_id.as_str(), a.message_id.as_str())));
+            self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
+        }
+        self.remember_reply_channel_evidence(&[]);
+        self.collapse_duplicate_reply_rows();
         self.prune_reply_routes();
     }
 
     fn prune_reply_routes(&mut self) {
+        self.remember_reply_channel_evidence(&[]);
         if let Some(mut routes) = self.reply_routes.take() {
             let current: HashSet<&str> = self
                 .registrations
@@ -2051,8 +2794,40 @@ impl Store {
     /// not record their channel, so any could be an automatic answer to a
     /// provider event. Skipping a pending answer is the safe side.
     pub fn drop_legacy_thread_replies(&mut self) {
+        // These are preservation witnesses, never new routing/admission
+        // authority. Keep only rows already present on disk; an orphaned
+        // claim cannot recreate a reply another writer retired.
+        let protected: HashSet<(String, String)> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .filter(|claim| {
+                !claim.owner.is_empty()
+                    && claim
+                        .journal_actor_id
+                        .as_deref()
+                        .is_some_and(|actor| !actor.is_empty())
+                    && self.reply_routes.iter().flatten().any(|route| {
+                        route.agent_id == claim.agent_id
+                            && route.message_id == claim.message_id
+                            && route
+                                .peer_id
+                                .as_deref()
+                                .is_some_and(|peer| !peer.is_empty())
+                            && route
+                                .channel_id
+                                .as_deref()
+                                .is_some_and(|channel| channel.starts_with("dmch_"))
+                            && matches!(route.kind.as_deref(), Some("dm" | "thread-reply"))
+                    })
+            })
+            .map(|claim| (claim.agent_id.clone(), claim.message_id.clone()))
+            .collect();
         if let Some(mut list) = self.replies.take() {
-            list.retain(|r| !r.is_unattributed_legacy_thread_reply());
+            list.retain(|r| {
+                !r.is_unattributed_legacy_thread_reply()
+                    || protected.contains(&(r.agent_id.clone(), r.message_id.clone()))
+            });
             self.replies = (!list.is_empty()).then_some(list);
         }
     }
@@ -2108,7 +2883,11 @@ impl Store {
                 registration.machine_prefix = Some(machine_prefix.into());
             }
         }
+        integration::normalize_removal_ready(&mut store);
+        store.remember_reply_channel_evidence(&[]);
         store.drop_legacy_thread_replies();
+        store.collapse_duplicate_reply_rows();
+        store.remember_reply_channel_evidence(&[]);
         store.ensure_desktop_sync_source_id();
         crate::relay::settings_policy::keep_question_escalation_off(&mut store);
         if let Some(clears) = store.desktop_identity_clears_pending.as_mut() {
@@ -2427,7 +3206,42 @@ pub struct StoreFile {
     /// The file as this process last read or wrote it: the common ancestor
     /// of this process's changes and anyone else's.
     baseline: Store,
+    /// A known file cannot be rebuilt from a stale snapshot after disappearance.
+    /// Only this handle's successful quarantine, returning an empty replacement,
+    /// resets the guard; other handles retain their own presence observations.
+    observed_present: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_writes: bool,
     blocked: Option<StoreError>,
+}
+
+// Test-only observation of synchronous whole-file reads made by a scoped
+// future. Independent tasks are excluded; spawned child work must explicitly
+// propagate this scope if it begins doing Store I/O in a measured journey.
+#[cfg(test)]
+tokio::task_local! {
+    static STORE_READ_PROBE: (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+}
+
+#[cfg(test)]
+pub(crate) struct StoreReadProbe(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl StoreReadProbe {
+    pub(crate) fn new(path: &Path) -> Self {
+        Self(
+            path.to_path_buf(),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
+    }
+    // Tokio restores the outer task-local scope after a nested observation.
+    pub(crate) async fn observe<F: std::future::Future>(&self, future: F) -> F::Output {
+        STORE_READ_PROBE
+            .scope((self.0.clone(), self.1.clone()), future)
+            .await
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl StoreFile {
@@ -2436,6 +3250,9 @@ impl StoreFile {
             path,
             machine_prefix: machine_prefix.into(),
             baseline: Store::default(),
+            observed_present: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_writes: false,
             blocked: None,
         }
     }
@@ -2453,6 +3270,9 @@ impl StoreFile {
                 Ok((Store::default(), None))
             }
             Contents::Store(decoded) => {
+                // A validated current file replaces an earlier missing/unreadable
+                // load result; absent or undecodable bytes never grant this.
+                file.blocked = None;
                 // A migration that cannot be written back yet still loads:
                 // the next save writes the migrated store.
                 let error = match decoded.migrated {
@@ -2464,7 +3284,14 @@ impl StoreFile {
             }
             Contents::Undecodable => {
                 let aside = file.set_aside()?;
+                // Only this successful quarantine grants fresh empty authority;
+                // an earlier missing-file block must not survive that grant.
+                file.blocked = None;
                 file.baseline = Store::default();
+                // This handle deliberately returns fresh empty authority. It
+                // may publish that replacement; other stale handles may not.
+                file.observed_present
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok((Store::default(), Some(StoreError::SetAside { aside })))
             }
             Contents::Unreadable(reason) => {
@@ -2492,7 +3319,7 @@ impl StoreFile {
             return Err(blocked.clone());
         }
         self.with_lock(|file| {
-            let merged = match file.read() {
+            let mut merged = match file.read() {
                 Contents::Missing => store.clone(),
                 Contents::Store(theirs) => Store::merged(&file.baseline, store, &theirs.store),
                 Contents::Undecodable => {
@@ -2507,20 +3334,144 @@ impl StoreFile {
                     })
                 }
             };
+            merged.retire_pre_queue_intents();
             file.write(&merged)?;
             file.baseline = merged.clone();
             Ok(merged)
         })
     }
 
+    /// Calls a finite read-only decision against the actual decoded file
+    /// while retaining its physical writer lock. Never quarantines, merges
+    /// cached edits, writes the Store, or adopts volatile handle authority.
+    fn read_current<T>(&mut self, read: impl FnOnce(&Store) -> T) -> Result<T, StoreError> {
+        if let Some(blocked) = &self.blocked {
+            return Err(blocked.clone());
+        }
+        self.with_lock(|file| file.read_current_locked(read))
+    }
+
+    fn read_current_locked<T>(&mut self, read: impl FnOnce(&Store) -> T) -> Result<T, StoreError> {
+        match self.read() {
+            Contents::Missing => Ok(read(&Store::default())),
+            Contents::Store(decoded) => Ok(read(&decoded.store)),
+            Contents::Undecodable => Err(StoreError::ChangedUnreadable {
+                path: self.path.clone(),
+            }),
+            Contents::Unreadable(reason) => Err(StoreError::Unreadable {
+                path: self.path.clone(),
+                reason,
+            }),
+        }
+    }
+
+    fn read_current_while<T>(
+        &mut self,
+        waiting: &impl Fn() -> bool,
+        read: impl FnOnce(&Store) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        if let Some(blocked) = &self.blocked {
+            return Err(blocked.clone());
+        }
+        self.with_lock_while(waiting, |file| file.read_current_locked(read))
+    }
+
+    /// [`StoreFile::save`], but `change` decides against the current file
+    /// contents (what any other handle or process wrote, merged in) under
+    /// the file lock, and its result is saved before the lock is released:
+    /// for a decision another writer may contend.
+    pub fn save_deciding<T>(
+        &mut self,
+        ours: &Store,
+        change: impl FnOnce(&mut Store) -> T,
+    ) -> Result<(Store, T), StoreError> {
+        if let Some(blocked) = &self.blocked {
+            return Err(blocked.clone());
+        }
+        self.with_lock(|file| file.decide_locked(ours, change))
+    }
+
+    fn save_deciding_while<T>(
+        &mut self,
+        ours: &Store,
+        waiting: &impl Fn() -> bool,
+        change: impl FnOnce(&mut Store) -> T,
+    ) -> Result<Option<(Store, T)>, StoreError> {
+        if let Some(blocked) = &self.blocked {
+            return Err(blocked.clone());
+        }
+        self.with_lock_while(waiting, |file| file.decide_locked(ours, change))
+    }
+
+    // Shared fresh-read/merge/save body. Cancellation only changes lock
+    // acquisition; once the decision admits a write, normal ownership holds.
+    fn decide_locked<T>(
+        &mut self,
+        ours: &Store,
+        change: impl FnOnce(&mut Store) -> T,
+    ) -> Result<(Store, T), StoreError> {
+        let (mut merged, disk, migrated) = match self.read() {
+            Contents::Missing => (ours.clone(), None, false),
+            Contents::Store(theirs) => {
+                let merged = Store::merged(&self.baseline, ours, &theirs.store);
+                (merged, Some(theirs.store), theirs.migrated)
+            }
+            Contents::Undecodable => {
+                return Err(StoreError::ChangedUnreadable {
+                    path: self.path.clone(),
+                })
+            }
+            Contents::Unreadable(reason) => {
+                return Err(StoreError::Unreadable {
+                    path: self.path.clone(),
+                    reason,
+                })
+            }
+        };
+        // Disk merges intentionally omit process-local launch authority.
+        // The decision still runs under this handle's lock and must see
+        // its current volatile bindings, never another handle's or disk's.
+        merged.launch_gates = ours.launch_gates.clone();
+        merged.automatic_reply_releases = ours.automatic_reply_releases.clone();
+        let result = change(&mut merged);
+        merged.retire_pre_queue_intents();
+        // Store equality excludes its memory-only launch gates. Real
+        // remembered changes and migrations still require persistence;
+        // a read-only decision must not rewrite/sync the whole store.
+        if migrated || disk.as_ref() != Some(&merged) {
+            self.write(&merged)?;
+        }
+        self.baseline = merged.clone();
+        Ok((merged, result))
+    }
+
     fn read(&self) -> Contents {
+        #[cfg(test)]
+        let _ = STORE_READ_PROBE.try_with(|(path, count)| {
+            if path == &self.path {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Contents::Missing,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return if self
+                    .observed_present
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    Contents::Unreadable("previously observed store is missing".into())
+                } else {
+                    Contents::Missing
+                };
+            }
             Err(error) => return Contents::Unreadable(error.kind().to_string()),
         };
         match Store::decode(&bytes, &self.machine_prefix) {
-            Ok(decoded) => Contents::Store(Box::new(decoded)),
+            Ok(decoded) => {
+                self.observed_present
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Contents::Store(Box::new(decoded))
+            }
             Err(_) => Contents::Undecodable,
         }
     }
@@ -2554,6 +3505,10 @@ impl StoreFile {
             path: self.path.clone(),
             reason: error.kind().to_string(),
         };
+        #[cfg(test)]
+        if self.fail_writes {
+            return Err(failed(std::io::ErrorKind::PermissionDenied.into()));
+        }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         let temporary = directory.join(format!(".injectable-agents-{}.json", random_uuid()));
         let result = (|| {
@@ -2571,7 +3526,46 @@ impl StoreFile {
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
+        if result.is_ok() {
+            self.observed_present
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         result.map_err(failed)
+    }
+
+    fn with_lock_while<T>(
+        &mut self,
+        waiting: &impl Fn() -> bool,
+        body: impl FnOnce(&mut StoreFile) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        if !waiting() {
+            return Ok(None);
+        }
+        let unreadable = |path: &Path, error: std::io::Error| StoreError::Unreadable {
+            path: path.to_path_buf(),
+            reason: error.kind().to_string(),
+        };
+        let directory = self.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        if !directory.exists() {
+            fs::create_dir_all(&directory).map_err(|e| unreadable(&directory, e))?;
+            let _ = crate::platform::fs::set_mode(&directory, 0o700);
+        } else {
+            keep_private(&directory);
+        }
+        let mut lock_path = self.path.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+        let Some(lock) = session_refresh::lock_file_while(&lock_path, waiting)
+            .map_err(|e| unreadable(&lock_path, e))?
+        else {
+            return Ok(None);
+        };
+        if !waiting() {
+            return Ok(None);
+        }
+        let result = body(self);
+        let _ = FileExt::unlock(&lock);
+        result.map(Some)
     }
 
     /// Runs `body` holding an exclusive `flock` on the sibling lock file, so
@@ -2637,6 +3631,13 @@ fn keep_private(directory: &Path) {
 /// through, and the file it is saved to.
 pub struct StoreHandle {
     inner: std::sync::Mutex<HandleState>,
+    #[cfg(test)]
+    automatic_lock_waits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    ordinary_history_settle_fault: std::sync::atomic::AtomicBool,
+    /// The store file's path, fixed at open: read without `inner`, so an
+    /// async caller never waits behind a save.
+    path: PathBuf,
     /// Told whenever the store's error changes, for the status snapshot.
     on_error: std::sync::OnceLock<Box<dyn Fn(Option<String>) + Send + Sync>>,
 }
@@ -2662,8 +3663,10 @@ impl HandleState {
         crate::relay::session_tokens::set_enabled(saved.session_send_tokens_on());
         // The launch registrations are never saved: they stay as they are.
         let launch_gates = std::mem::take(&mut self.store.launch_gates);
+        let automatic_releases = std::mem::take(&mut self.store.automatic_reply_releases);
         self.store = saved;
         self.store.launch_gates = launch_gates;
+        self.store.automatic_reply_releases = automatic_releases;
         self.save_error = None;
         // A migration that could not be written back is written now.
         if matches!(self.load_error, Some(StoreError::Write { .. })) {
@@ -2673,11 +3676,313 @@ impl HandleState {
 }
 
 impl StoreHandle {
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&self, fail: bool) {
+        self.inner.lock().unwrap().file.fail_writes = fail;
+    }
+
+    /// Where the store file lives; its directory is this core's private
+    /// state directory.
+    pub fn path(&self) -> PathBuf {
+        self.path.clone()
+    }
+
+    /// Makes what is visible in the store file durable: the file, and the
+    /// directory entry its last rename published. Unlike an ordinary save,
+    /// which tolerates an unsynced directory, a failure is reported (a
+    /// protected send's answer claim must be durable before it sends).
+    pub fn settle_durable(&self) -> std::io::Result<()> {
+        blocking(|| {
+            #[cfg(not(test))]
+            let _guard = self.inner.lock().unwrap();
+            #[cfg(test)]
+            let _guard = self.observed_automatic_lock();
+            let mut file = fs::OpenOptions::new();
+            file.read(true);
+            #[cfg(windows)]
+            file.write(true); // FlushFileBuffers requires write access; never truncate.
+            file.open(&self.path)?.sync_all()?;
+            crate::platform::fs::sync_dir(self.path.parent().unwrap_or(Path::new(".")))
+        })
+    }
+
+    // Exact-handle fault only after the real visible file has been synced.
+    // This injects a directory-settlement error, not a power-loss simulation.
+    #[cfg(test)]
+    pub(crate) fn fail_ordinary_history_settlement(&self, fail: bool) {
+        self.ordinary_history_settle_fault
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Strictly settle only the exact still-open Start in the current file.
+    /// The sibling writer lock spans validation, file fsync and directory
+    /// fsync. A false/error result never rolls back a visible Start or turns
+    /// it into KnownUnsent. No file lock is retained across later HTTP.
+    pub(crate) fn settle_ordinary_history_start(
+        &self,
+        expected: &ordinary_fallbacks::Attempt,
+    ) -> Result<bool, StoreError> {
+        self.settle_ordinary_history_start_while(expected, || true)
+            .map(|value| value == Some(true))
+    }
+
+    /// None means cancellation won acquisition of the handle/physical lock.
+    /// Once validation begins, finite sync work remains owned to completion.
+    pub(crate) fn settle_ordinary_history_start_while(
+        &self,
+        expected: &ordinary_fallbacks::Attempt,
+        waiting: impl Fn() -> bool,
+    ) -> Result<Option<bool>, StoreError> {
+        blocking(|| {
+            let mut state = loop {
+                if !waiting() {
+                    return Ok(None);
+                }
+                match self.inner.try_lock() {
+                    Ok(state) => break state,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::Unreadable {
+                            path: self.path.clone(),
+                            reason: "store mutex poisoned".into(),
+                        })
+                    }
+                }
+            };
+            if let Some(blocked) = &state.file.blocked {
+                return Err(blocked.clone());
+            }
+            state.file.with_lock_while(&waiting, |file| {
+                let pending = file.read_current_locked(|current| {
+                    current
+                        .ordinary_fallback_history
+                        .as_ref()
+                        .is_some_and(|history| history.pending_start(expected))
+                })?;
+                if !pending {
+                    return Ok(false);
+                }
+                let failed = |error: std::io::Error| StoreError::Write {
+                    path: file.path.clone(),
+                    reason: error.kind().to_string(),
+                };
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true); // FlushFileBuffers needs write access, never truncate.
+                options
+                    .open(&file.path)
+                    .map_err(&failed)?
+                    .sync_all()
+                    .map_err(&failed)?;
+                #[cfg(test)]
+                if self
+                    .ordinary_history_settle_fault
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(failed(std::io::Error::other(
+                        "injected ordinary history directory settlement failure",
+                    )));
+                }
+                crate::platform::fs::sync_dir(file.path.parent().unwrap_or(Path::new(".")))
+                    .map_err(failed)?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Settles one protected answer only while the current durable file
+    /// still carries its exact known owner and actor. The sibling file lock
+    /// spans fresh validation and file/directory sync; no stale merge can
+    /// fabricate missing ownership. This is not a remote/after-return fence.
+    pub(crate) fn settle_protected_reply_claim(
+        &self,
+        agent_id: &str,
+        parent: &str,
+        owner: &str,
+        actor: &str,
+    ) -> Result<bool, StoreError> {
+        self.settle_protected_reply_claim_on_route(agent_id, parent, owner, actor, None, false)
+    }
+
+    /// Initial sends recheck the explicit route or implicit private-parent
+    /// classification in the SAME locked file that is synced. Outcome-only
+    /// recovery passes no route and `private_parent = false`: it cannot
+    /// authorize another POST or fabricate a replacement claim.
+    pub(crate) fn settle_protected_reply_claim_on_route(
+        &self,
+        agent_id: &str,
+        parent: &str,
+        owner: &str,
+        actor: &str,
+        verified_route: Option<&ReplyRoute>,
+        private_parent: bool,
+    ) -> Result<bool, StoreError> {
+        blocking(|| {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(blocked) = &state.file.blocked {
+                return Err(blocked.clone());
+            }
+            state.file.with_lock(|file| {
+                let current = match file.read() {
+                    Contents::Store(decoded) => decoded.store,
+                    Contents::Missing => return Ok(false),
+                    Contents::Undecodable => {
+                        return Err(StoreError::ChangedUnreadable {
+                            path: file.path.clone(),
+                        })
+                    }
+                    Contents::Unreadable(reason) => {
+                        return Err(StoreError::Unreadable {
+                            path: file.path.clone(),
+                            reason,
+                        })
+                    }
+                };
+                let mut owners = current
+                    .reply_claims
+                    .iter()
+                    .flatten()
+                    .filter(|claim| claim.agent_id == agent_id && claim.message_id == parent)
+                    .peekable();
+                // The known owner is authoritative even if a legacy writer
+                // omitted/reset the projection bit; mirror TargetClaim::Owned.
+                if verified_route.is_some_and(|expected| {
+                    expected.agent_id != agent_id
+                        || expected.message_id != parent
+                        || current.reply_route(agent_id, parent).as_ref() != Some(expected)
+                }) || (private_parent
+                    && current.reply_has_nonprivate_channel_evidence(agent_id, parent))
+                    || owners.peek().is_none()
+                    || !owners.all(|claim| {
+                        claim.owner == owner && claim.journal_actor_id.as_deref() == Some(actor)
+                    })
+                    || !current
+                        .replies
+                        .iter()
+                        .flatten()
+                        .any(|row| row.agent_id == agent_id && row.message_id == parent)
+                {
+                    return Ok(false);
+                }
+                let failed = |error: std::io::Error| StoreError::Write {
+                    path: file.path.clone(),
+                    reason: error.kind().to_string(),
+                };
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true); // FlushFileBuffers needs write access, never truncate.
+                options
+                    .open(&file.path)
+                    .map_err(|e| failed(e))?
+                    .sync_all()
+                    .map_err(|e| failed(e))?;
+                crate::platform::fs::sync_dir(file.path.parent().unwrap_or(Path::new(".")))
+                    .map_err(|e| failed(e))?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Before automatic HTTP, settle only the exact possible-send witness
+    /// still present in the current file. Another whole-file writer may omit
+    /// it between CAS and this decision. Never restore it from this handle.
+    /// The sibling file lock spans validation and sync, not the later HTTP.
+    pub(crate) fn settle_automatic_reply_attempt(
+        &self,
+        expected: &AutomaticReplyAttempt,
+    ) -> Result<bool, StoreError> {
+        if !expected.may_have_sent {
+            return Ok(false);
+        }
+        blocking(|| {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(blocked) = &state.file.blocked {
+                return Err(blocked.clone());
+            }
+            let launch_gates = state.store.launch_gates.clone();
+            state.file.with_lock(|file| {
+                let mut current = match file.read() {
+                    Contents::Store(decoded) => decoded.store,
+                    Contents::Missing => return Ok(false),
+                    Contents::Undecodable => {
+                        return Err(StoreError::ChangedUnreadable {
+                            path: file.path.clone(),
+                        })
+                    }
+                    Contents::Unreadable(reason) => {
+                        return Err(StoreError::Unreadable {
+                            path: file.path.clone(),
+                            reason,
+                        })
+                    }
+                };
+                // Same-handle volatile authority only, held under this handle's
+                // mutex through current-file validation and sync. Never restore
+                // a launch token/binding from disk or from another StoreHandle.
+                current.launch_gates = launch_gates;
+                if !current
+                    .registrations
+                    .iter()
+                    .any(|owner| owner.agent_id == expected.agent_id && owner.final_answers_on())
+                    || current.automatic_attempt_scope(expected) != AutomaticAttemptScope::Current
+                {
+                    return Ok(false);
+                }
+                let mut attempts = current
+                    .automatic_reply_attempts
+                    .iter()
+                    .flatten()
+                    .filter(|a| {
+                        a.agent_id == expected.agent_id && a.message_id == expected.message_id
+                    });
+                if attempts.next() != Some(expected)
+                    || attempts.next().is_some()
+                    || current.reply_claims.iter().flatten().any(|c| {
+                        c.agent_id == expected.agent_id && c.message_id == expected.message_id
+                    })
+                    || !current.replies.iter().flatten().any(|row| {
+                        row.agent_id == expected.agent_id
+                            && row.message_id == expected.message_id
+                            && row.claimed == Some(true)
+                            && row.destination == expected.destination
+                    })
+                {
+                    return Ok(false);
+                }
+                let failed = |error: std::io::Error| StoreError::Write {
+                    path: file.path.clone(),
+                    reason: error.kind().to_string(),
+                };
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true);
+                options
+                    .open(&file.path)
+                    .map_err(|e| failed(e))?
+                    .sync_all()
+                    .map_err(|e| failed(e))?;
+                crate::platform::fs::sync_dir(file.path.parent().unwrap_or(Path::new(".")))
+                    .map_err(|e| failed(e))?;
+                Ok(true)
+            })
+        })
+    }
+
     /// Loads (and if need be migrates) the store at `path`.
     pub fn open(path: PathBuf, machine_prefix: &str) -> StoreHandle {
-        let mut file = StoreFile::new(path, machine_prefix);
+        let mut file = StoreFile::new(path.clone(), machine_prefix);
         let (store, load_error) = file.load();
         StoreHandle {
+            path,
+            #[cfg(test)]
+            automatic_lock_waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            ordinary_history_settle_fault: std::sync::atomic::AtomicBool::new(false),
             inner: std::sync::Mutex::new(HandleState {
                 store,
                 file,
@@ -2702,11 +4007,54 @@ impl StoreHandle {
     }
 
     pub fn read<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
-        read(&self.inner.lock().unwrap().store)
+        // A writer can hold this mutex while waiting for the Store flock.
+        // Yield a multi-threaded runtime worker before that same wait here.
+        blocking(|| read(&self.inner.lock().unwrap().store))
     }
 
     pub fn snapshot(&self) -> Store {
         self.read(Store::clone)
+    }
+
+    /// A fallible current-file read whose finite callback runs under the
+    /// same physical lock as Store writers. The cached Store is unchanged.
+    /// The callback must not reenter Store or wait for another mutex: callers
+    /// coupling a second state use a nonwaiting lock and defer on contention.
+    pub(crate) fn try_read_current<T>(
+        &self,
+        read: impl FnOnce(&Store) -> T,
+    ) -> Result<T, StoreError> {
+        blocking(|| self.inner.lock().unwrap().file.read_current(read))
+    }
+
+    /// A pre-admission read may stop waiting for this handle or the physical
+    /// writer lock. No cached merge, save, quarantine or authority adoption.
+    /// None means its finite read callback never began.
+    pub(crate) fn read_current_while<T>(
+        &self,
+        waiting: impl Fn() -> bool,
+        read: impl FnOnce(&Store) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        blocking(|| {
+            let mut state = loop {
+                if !waiting() {
+                    return Ok(None);
+                }
+                match self.inner.try_lock() {
+                    Ok(state) => break state,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::Unreadable {
+                            path: self.path.clone(),
+                            reason: "store mutex poisoned".into(),
+                        })
+                    }
+                }
+            };
+            state.file.read_current_while(&waiting, read)
+        })
     }
 
     /// Applies `change` and saves, adopting what another process wrote
@@ -2740,6 +4088,91 @@ impl StoreHandle {
         drop(state);
         self.report(error_before, error_after);
         outcome
+    }
+
+    /// Applies `change` to the store as it is on disk now (what other
+    /// handles and processes wrote, merged in), deciding and saving under
+    /// the file lock: a claim two producers may contend is decided once,
+    /// against the latest state, never against a stale copy. When the save
+    /// fails, nothing changes in memory.
+    pub fn update_current<T>(&self, change: impl FnOnce(&mut Store) -> T) -> Result<T, StoreError> {
+        blocking(|| {
+            let mut state = self.inner.lock().unwrap();
+            let error_before = state.error();
+            let ours = state.store.clone();
+            let outcome = match state.file.save_deciding(&ours, change) {
+                Ok((mut saved, result)) => {
+                    // The deciding callback ran against this handle's own
+                    // volatile authority. Adopt its changes only on success;
+                    // ordinary merged saves still preserve their local copy.
+                    state.store.launch_gates = std::mem::take(&mut saved.launch_gates);
+                    state.store.automatic_reply_releases =
+                        std::mem::take(&mut saved.automatic_reply_releases);
+                    state.saved(saved);
+                    Ok(result)
+                }
+                Err(error) => {
+                    state.save_error = Some(error.clone());
+                    Err(error)
+                }
+            };
+            let error_after = state.error();
+            drop(state);
+            self.report(error_before, error_after);
+            outcome
+        })
+    }
+
+    /// A pre-admission decision may stop waiting for either this handle's
+    /// mutex or the process-shared file lock. `None` never ran the callback.
+    /// The callback itself remains the single admission-versus-cancel order.
+    pub(crate) fn update_current_while<T>(
+        &self,
+        waiting: impl Fn() -> bool,
+        change: impl FnOnce(&mut Store) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        blocking(|| {
+            let mut state = loop {
+                if !waiting() {
+                    return Ok(None);
+                }
+                match self.inner.try_lock() {
+                    Ok(state) => break state,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::Unreadable {
+                            path: self.path.clone(),
+                            reason: "store mutex poisoned".into(),
+                        })
+                    }
+                }
+            };
+            if !waiting() {
+                return Ok(None);
+            }
+            let error_before = state.error();
+            let ours = state.store.clone();
+            let outcome = match state.file.save_deciding_while(&ours, &waiting, change) {
+                Ok(Some((mut saved, result))) => {
+                    state.store.launch_gates = std::mem::take(&mut saved.launch_gates);
+                    state.store.automatic_reply_releases =
+                        std::mem::take(&mut saved.automatic_reply_releases);
+                    state.saved(saved);
+                    Ok(Some(result))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => {
+                    state.save_error = Some(error.clone());
+                    Err(error)
+                }
+            };
+            let error_after = state.error();
+            drop(state);
+            self.report(error_before, error_after);
+            outcome
+        })
     }
 
     /// Applies `change` and saves, keeping the change in memory even when
@@ -2781,6 +4214,34 @@ impl StoreHandle {
     /// memory alone: nothing is saved.
     pub fn launch_gates<T>(&self, change: impl FnOnce(&mut LaunchGates) -> T) -> T {
         change(&mut self.inner.lock().unwrap().store.launch_gates)
+    }
+
+    pub(crate) fn automatic_reply_releases<T>(
+        &self,
+        change: impl FnOnce(&mut AutomaticReplyReleases) -> T,
+    ) -> T {
+        blocking(|| {
+            #[cfg(not(test))]
+            let mut state = self.inner.lock().unwrap();
+            #[cfg(test)]
+            let mut state = self.observed_automatic_lock();
+            change(&mut state.store.automatic_reply_releases)
+        })
+    }
+
+    #[cfg(test)]
+    fn observed_automatic_lock(&self) -> std::sync::MutexGuard<'_, HandleState> {
+        match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // This is an actual attempt on THIS handle's mutex, inside
+                // the accessor's normal blocking boundary, not task entry.
+                self.automatic_lock_waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.lock().unwrap()
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("poisoned Store mutex"),
+        }
     }
 
     /// Why the store could not be saved last time, or could not be read.

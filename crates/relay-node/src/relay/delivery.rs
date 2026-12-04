@@ -37,20 +37,32 @@
 //! lost response can never produce a second answer.
 
 mod activation;
+mod automatic;
+#[cfg(all(test, unix))]
+mod automatic_transport_tests;
 mod cadence;
 mod channel;
 pub mod channel_text;
 pub mod final_answer;
 mod inbox_watch;
 mod integration_routing;
+#[cfg(test)]
+mod lifecycle_tests;
 mod native_settlement;
 mod person_alert;
 pub mod policy;
+#[cfg(test)]
+mod protected_actor_tests;
 mod recheck;
 pub(crate) mod session_text;
 mod stuck;
 mod timing;
 pub use timing::DeliveryTiming;
+
+#[cfg(test)]
+pub(crate) mod drain_probe;
+#[cfg(test)]
+pub(crate) mod requester_wait_probe;
 
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::claude_delivery_policy::{Decision as ClaudeConsent, PriorOutcome};
@@ -336,14 +348,14 @@ fn clean_terminal(
     terminal: Option<TerminalIntegration>,
 ) {
     if let Some((_, provider, resource)) = terminal {
-        let core = core.clone();
+        let writer = core.clone();
         let name = registration.name.clone();
-        tokio::spawn(async move {
-            if let Err(error) = core
-                .unsubscribe_integration(&name, &provider, &resource)
+        core.spawn_owned_write(async move {
+            if let Err(error) = writer
+                .unsubscribe_terminal_integration(&name, &provider, &resource)
                 .await
             {
-                core.hub.activity(
+                writer.hub.activity(
                     Level::Warning,
                     format!(
                         "Will retry cleanup of @{name}'s closed {provider} subscription: {}",
@@ -357,6 +369,8 @@ fn clean_terminal(
 
 #[derive(Default)]
 struct Line {
+    /// Exact in-memory pump owner; never an authority or persistent identity.
+    owner: Option<Arc<()>>,
     /// Pushed deliveries, each with how many queue reads had started when
     /// it was pushed.
     pushed: VecDeque<(Delivery, u64)>,
@@ -395,6 +409,8 @@ pub struct DeliveryState {
     pub(crate) codex_mobile: crate::relay::codex_mobile::Manager,
     pub(crate) native_continuation_capabilities: crate::relay::native_continuation::Capabilities,
     lines: HashMap<String, Line>,
+    /// Sticky unexpected pump termination; healthy lines must still drain.
+    pump_failed: bool,
     /// Deliveries tried and not yet settled, by delivery id. Dropped once
     /// a delivery settles, leaves its queue, or its agent is removed.
     retries: HashMap<String, Retry>,
@@ -651,7 +667,8 @@ impl Core {
         }
         let mut saved = delivery.clone();
         let source = files::RelaycastFiles::new(base_url, token);
-        files::save_delivery_attachments(
+        files::save_delivery_attachments_owned(
+            self,
             &source,
             &self.config.app_data_dir.join(files::ATTACHMENTS_DIR),
             &mut saved,
@@ -1107,6 +1124,35 @@ fn record_reply(
     store.record_reply_opportunity(delivery, &owner, manual, prefix);
 }
 
+/// Cleanup belongs to the actual task, not the line-map presence alone.
+/// A newer same-name pump can already exist when an older normal pump exits.
+struct PumpOwner {
+    core: Arc<Core>,
+    name: String,
+    identity: Arc<()>,
+    completed: bool,
+}
+impl Drop for PumpOwner {
+    fn drop(&mut self) {
+        let mut state = self
+            .core
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ours = state
+            .lines
+            .get(&self.name)
+            .and_then(|line| line.owner.as_ref())
+            .is_some_and(|own| Arc::ptr_eq(own, &self.identity));
+        if !self.completed || ours {
+            state.pump_failed = true;
+        }
+        if ours {
+            state.lines.remove(&self.name);
+        }
+    }
+}
+
 impl Core {
     /// A push channel's wake: `frame` is a pushed delivery, `None` asks for
     /// a queue read.
@@ -1143,12 +1189,44 @@ impl Core {
                 }
                 None => line.drain = true,
             }
-            !std::mem::replace(&mut line.running, true)
+            if std::mem::replace(&mut line.running, true) {
+                None
+            } else {
+                let owner = Arc::new(());
+                line.owner = Some(owner.clone());
+                Some(owner)
+            }
         };
-        if start {
+        if let Some(identity) = start {
             if let Some(core) = self.arc() {
                 let name = name.to_string();
-                tokio::spawn(async move { core.pump(name).await });
+                // Acquire the owner BEFORE spawning, and move it inside the
+                // actual pump so panic/cancellation cannot orphan its line.
+                let owner = PumpOwner {
+                    core: core.clone(),
+                    name: name.clone(),
+                    identity,
+                    completed: false,
+                };
+                tokio::spawn(async move {
+                    let mut owner = owner;
+                    core.pump(name).await;
+                    owner.completed = true;
+                });
+            } else {
+                let mut state = self
+                    .delivery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.pump_failed = true;
+                if state
+                    .lines
+                    .get(name)
+                    .and_then(|line| line.owner.as_ref())
+                    .is_some_and(|own| Arc::ptr_eq(own, &identity))
+                {
+                    state.lines.remove(name);
+                }
             }
         }
     }
@@ -1273,23 +1351,507 @@ impl Core {
         endpoint: &Endpoint,
         reply_to: Option<&str>,
     ) -> Result<(), RpcError> {
+        self.claim_socket_reply_if(agent, endpoint, reply_to, || true)
+            .map(drop)
+    }
+
+    /// The ordinary socket send owns its initial send only if `admit` wins
+    /// while its request is live, under the fresh Store lock. A cancellation
+    /// that won while queued/blocked leaves automatic-answer state unchanged.
+    pub(crate) fn claim_socket_reply_if(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, RpcError> {
+        self.claim_socket_reply_if_with_admission(agent, endpoint, reply_to, None, admit)
+    }
+
+    pub(crate) fn claim_socket_reply_if_with_admission(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, RpcError> {
         let Some((registration, _)) = self.agent_credential(agent) else {
-            return Ok(());
+            return Ok(admit());
         };
+        self.claim_socket_reply_for_waiting_request(
+            &registration,
+            endpoint,
+            reply_to,
+            admission,
+            || true,
+            admit,
+        )
+    }
+
+    pub(crate) fn claim_socket_reply_for_waiting_request(
+        &self,
+        registration: &Registration,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        waiting: impl Fn() -> bool,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, RpcError> {
+        self.claim_socket_reply_with_history_for_waiting_request(
+            registration,
+            endpoint,
+            reply_to,
+            admission,
+            waiting,
+            admit,
+            None,
+        )
+        .map(|(claimed, _)| claimed)
+    }
+
+    /// Couple passive ordinary provenance and the answer claim in one fresh
+    /// decision/save. No staged history is assigned on refusal/cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_socket_reply_with_history_for_waiting_request(
+        &self,
+        registration: &Registration,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        waiting: impl Fn() -> bool,
+        admit: impl FnOnce() -> bool,
+        history_scope: Option<crate::relay::store::ordinary_fallbacks::Scope>,
+    ) -> Result<
+        (
+            bool,
+            Option<crate::relay::store::ordinary_fallbacks::Attempt>,
+        ),
+        RpcError,
+    > {
+        self.claim_socket_reply_for_dispatch_with_history(
+            registration,
+            endpoint,
+            reply_to,
+            admission,
+            waiting,
+            admit,
+            history_scope,
+            None,
+            false,
+        )
+    }
+
+    /// Verify the credential actually retained by the ordinary dispatcher.
+    /// Generic claim callers still validate saved owner/alias lineage without
+    /// introducing a cached credential read before the cancellable Store wait.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_socket_reply_for_dispatch_with_history(
+        &self,
+        registration: &Registration,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        waiting: impl Fn() -> bool,
+        admit: impl FnOnce() -> bool,
+        history_scope: Option<crate::relay::store::ordinary_fallbacks::Scope>,
+        dispatch_token: Option<&Secret>,
+        require_tracked_history: bool,
+    ) -> Result<
+        (
+            bool,
+            Option<crate::relay::store::ordinary_fallbacks::Attempt>,
+        ),
+        RpcError,
+    > {
+        // Tests only: this core's claim saves fail, as a full disk would.
+        #[cfg(test)]
+        if claim_save_failures::armed(&self.store.path()) {
+            return Err(RpcError::new(
+                crate::relay::protocol::ErrorKind::StoreFailed,
+                "Could not save reply state (injected). This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry.",
+            ));
+        }
+        // Retain every foreign actor guard through the fresh Store CAS/save.
+        // Acquisitions are nonblocking, matching protected prequeue arbitration.
+        let private = self.store.path().parent().map(std::path::Path::to_path_buf)
+            .ok_or_else(|| RpcError::new(crate::relay::protocol::ErrorKind::StoreFailed,
+                "Reply reservation storage is unavailable. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry."))?;
+        if admission
+            .is_some_and(|held| !held.owns_ordinary_namespace(&private, &registration.agent_id))
+        {
+            return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                "The ordinary sender admission does not own this identity and storage. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry."));
+        }
+        let states = crate::relay::op_sender::SenderStates::new(&private);
+        let outbox = crate::relay::op_sender::journal::Outbox::new(&private);
+        let mut retained_guards = Vec::new();
         // Read in the same change as the claim: during a rename the old
         // name still sends, but its answers are already the new agent's.
         self.store
-            .update(|store| {
-                let owner = store.reply_owner(&registration).agent_id.clone();
-                store.claim_socket_reply(&owner, endpoint, reply_to)
+            .update_current_while(waiting, |store| {
+                // A target alone cannot authorize a replacement identity. A
+                // genuine rename retains the captured name/id/time as an actual
+                // saved forwarding credential, even when its answer owner id
+                // changes. Titles, missing markers and workspace-key renewal
+                // are not sender identity; a different dispatch bearer is.
+                let mut holders = store.registrations.iter()
+                    .filter(|row| row.answers_to(&registration.name));
+                let current = holders.next();
+                let unique_holder = holders.next().is_none();
+                let credential = store.credential_named(&registration.name);
+                let valid_sender = current.zip(credential.as_ref()).is_some_and(|(owner, (fresh, token))| {
+                    let same_spawn = match (&registration.spawn, &fresh.spawn) {
+                        (None, None) => true,
+                        (Some(old), Some(now)) => old.invocation_id == now.invocation_id
+                            && old.harness == now.harness && old.gate_launch == now.gate_launch
+                            && old.process == now.process && old.taken_over_at == now.taken_over_at,
+                        _ => false,
+                    };
+                    unique_holder && owner.target == registration.target
+                        && fresh.name == registration.name && fresh.agent_id == registration.agent_id
+                        && fresh.registered_at == registration.registered_at
+                        && fresh.target == registration.target && fresh.base_url == registration.base_url
+                        && fresh.control_url == registration.control_url && fresh.route_binding == registration.route_binding
+                        && fresh.gate.is_some() == registration.gate.is_some() && same_spawn
+                        && dispatch_token.is_none_or(|captured| captured == token)
+                });
+                if !valid_sender {
+                    return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                        "The captured sender or its dispatch credential no longer owns this session. This attempt did not start a send."));
+                }
+                let owner = current.expect("validated unique current owner").agent_id.clone();
+                // A deciding callback's Err/false does not roll back Store
+                // mutations. Stage provenance on a private clone first.
+                // This passive history exists only for generated fallback keys;
+                // untracked caller keys must remain unknown, never KnownUnsent.
+                let (staged_history, history_attempt) = if let Some(scope) = history_scope {
+                    let mut staged = store.ordinary_fallback_history.clone();
+                    let attempt = match staged.as_mut() {
+                        Some(history) => history.begin(scope, true).map_err(|_|
+                            RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                                "The ordinary key's recorded scope is unavailable or different. This attempt did not start a send; preserve the exact original key, route/mode, recipient, parent and text."))?,
+                        None => None,
+                    };
+                    (staged, attempt)
+                } else { (None, None) };
+                if require_tracked_history && history_attempt.is_none() {
+                    return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                        "The captured ordinary retry history is no longer available. This attempt did not start a send; preserve the exact original key, route/mode, recipient, parent and text."));
+                }
+                if history_attempt.is_some() {
+                    // Every recorded ordinary key reaching this path is a
+                    // retry: its initial unkeyed claim preceded generated-key
+                    // fallback, or it originally had no answer to claim. Never
+                    // consume a newer opportunity, including after NoWrite.
+                    // This does not assert that any prior POST was accepted.
+                    if !admit() { return Ok((false, None)); }
+                    store.ordinary_fallback_history = staged_history;
+                    return Ok((true, history_attempt));
+                }
+                if store.socket_reply_reserved(&owner, endpoint, reply_to) {
+                    return Err(RpcError::new(
+                        crate::relay::protocol::ErrorKind::Conflict,
+                        "An unfinished automatic attempt owns this answer. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry.",
+                    ));
+                }
+                let reserved_parent = reply_to.map(str::to_owned)
+                    .or_else(|| store.socket_reply_target(&owner, endpoint, None));
+                if let Some(parent) = reserved_parent {
+                    for reservation in store.pre_queue_intents.iter().flatten().filter(|intent| {
+                        intent.agent_id == owner && intent.message_id == parent
+                    }) {
+                        let needed = match reservation.journal_actor_id.as_deref() {
+                            None => true, // legacy/unknown never authorizes a competitor
+                            Some(actor) if admission.is_some_and(|held| held.owns_ordinary_namespace(&private, actor)) =>
+                                outbox.reservation_needed_ordinary(actor, &reservation.owner, &parent,
+                                    admission.expect("validated held admission")).unwrap_or(true),
+                            Some(actor) => match states.lock(actor) {
+                                Err(_) => true,
+                                Ok(guard) => {
+                                    let needed = outbox.reservation_needed(actor, &reservation.owner, &parent, &guard)
+                                        .unwrap_or(true);
+                                    retained_guards.push(guard);
+                                    needed
+                                }
+                            },
+                        };
+                        if needed {
+                            return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                                "An unfinished protected operation reserves this answer. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry."));
+                        }
+                    }
+                }
+                if !admit() {
+                    return Ok((false, None));
+                }
+                store.claim_socket_reply(&owner, endpoint, reply_to);
+                Ok((true, None))
             })
-            .map(drop)
             .map_err(|error| {
                 RpcError::new(
                     crate::relay::protocol::ErrorKind::StoreFailed,
-                    format!("Could not save reply state, so nothing was sent. {error}"),
+                    format!("Could not save reply state. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry. {error}"),
                 )
+            })?.unwrap_or(Ok((false, None)))
+    }
+
+    /// [`crate::relay::store::Store::socket_reply_target`] for `agent`,
+    /// selected from the store as it is on disk now (what any other handle
+    /// or process wrote, merged in), under its file lock: a stale copy never
+    /// freezes "no answer" over one another writer recorded. An error means
+    /// the store could not be read; nothing may be fixed from a guess.
+    pub fn socket_reply_target(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        key: &str,
+        held_actor: &crate::relay::op_sender::ActorLock,
+    ) -> Result<
+        crate::relay::op_sender::journal::AnswerPlan,
+        crate::relay::op_sender::http::SendError,
+    > {
+        use crate::relay::op_sender::{
+            http::SendError,
+            journal::{AnswerPlan, Outbox},
+            SenderStates,
+        };
+        let private = self
+            .store
+            .path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or(SendError::Storage)?;
+        let states = SenderStates::new(&private);
+        // A same actor label does not prove that this store still shares the
+        // directory and actual lock file acquired by the protected admission.
+        if !held_actor.owns(&states, held_actor.actor()) {
+            return Err(SendError::Unconfigured);
+        }
+        let Some((registration, _)) = self.agent_credential(agent) else {
+            return Ok(AnswerPlan {
+                target: None,
+                pre_queue: false,
+            });
+        };
+        if registration.agent_id != held_actor.actor() {
+            return Err(SendError::Unconfigured);
+        }
+        let outbox = Outbox::new(&private);
+        // Cross-alias actor guards are NONBLOCKING and retained through the
+        // Core-file save/CAS. Never wait for another actor while holding the
+        // shared Core-store lock; an in-flight pre-journal owner is retained.
+        let mut retained_guards = Vec::new();
+        self.store
+            .update_current(|store| {
+                if !held_actor.owns(&states, &registration.agent_id) {
+                    return Err(SendError::Unconfigured);
+                }
+                let owner = store.reply_owner(&registration).agent_id.clone();
+                if store.socket_reply_reserved(&owner, endpoint, reply_to) {
+                    return Err(SendError::AnswerReserved);
+                }
+                let target = store.socket_reply_target(&owner, endpoint, reply_to);
+                let pre_queue = reply_to.is_some_and(|parent| {
+                    target.as_deref() == Some(parent)
+                        && !store
+                            .replies
+                            .iter()
+                            .flatten()
+                            .any(|row| row.agent_id == owner && row.message_id == parent)
+                });
+                if let Some(parent) = reply_to.filter(|_| pre_queue) {
+                    let existing: Vec<_> = store
+                        .pre_queue_intents
+                        .iter()
+                        .flatten()
+                        .filter(|intent| intent.agent_id == owner && intent.message_id == parent)
+                        .cloned()
+                        .collect();
+                    for reservation in &existing {
+                        if reservation.journal_actor_id.as_deref() == Some(held_actor.actor())
+                            && reservation.owner == key
+                        {
+                            continue;
+                        }
+                        let needed = match reservation.journal_actor_id.as_deref() {
+                            None => true,
+                            Some(actor) if actor == held_actor.actor() => outbox
+                                .reservation_needed(actor, &reservation.owner, parent, held_actor)
+                                .unwrap_or(true),
+                            Some(actor) => match states.lock(actor) {
+                                Err(_) => true,
+                                Ok(guard) => {
+                                    let needed = outbox
+                                        .reservation_needed(
+                                            actor,
+                                            &reservation.owner,
+                                            parent,
+                                            &guard,
+                                        )
+                                        .unwrap_or(true);
+                                    retained_guards.push(guard);
+                                    needed
+                                }
+                            },
+                        };
+                        if needed {
+                            // Still unanswered: a claim-free send could race
+                            // the automatic producer when it queues this row.
+                            // Manual follow-ups require an already claimed
+                            // answer, not another key's pending reservation.
+                            return Err(SendError::AnswerReserved);
+                        }
+                    }
+                    // Reservation settlement can invoke a sync callback; do
+                    // not mutate the claim if that displaced the held owner.
+                    if !held_actor.owns(&states, &registration.agent_id) {
+                        return Err(SendError::Unconfigured);
+                    }
+                    let intents = store.pre_queue_intents.get_or_insert_with(Vec::new);
+                    intents.retain(|c| c.agent_id != owner || c.message_id != parent);
+                    intents.push(crate::relay::store::ReplyClaim {
+                        agent_id: owner,
+                        message_id: parent.into(),
+                        owner: key.into(),
+                        journal_actor_id: Some(held_actor.actor().into()),
+                    });
+                }
+                Ok(AnswerPlan { target, pre_queue })
             })
+            .map_err(|_| SendError::Storage)?
+    }
+
+    /// Claims exactly `target` for `agent`, for the protected operation
+    /// `owner` ([`crate::relay::store::Store::claim_socket_reply_target`]),
+    /// durably: the claim (a new one, or this operation's own from an
+    /// earlier attempt) is settled to disk before this returns, so nothing
+    /// is sent on a claim a crash could undo. An answer another producer
+    /// claimed is [`TargetClaimError::Taken`]: nothing may be sent.
+    pub fn claim_socket_reply_target(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        target: Option<&str>,
+        owner: &str,
+        pre_queue: bool,
+        journal_actor: &str,
+    ) -> Result<(), TargetClaimError> {
+        self.claim_socket_reply_target_on_route(
+            agent,
+            endpoint,
+            reply_to,
+            target,
+            owner,
+            pre_queue,
+            journal_actor,
+            None,
+        )
+    }
+
+    /// The socket's before-POST boundary. Revalidate its authenticated route
+    /// in the same fresh store decision as the claim, including frozen None
+    /// plans. Outcome-only recovery never calls this boundary.
+    pub(crate) fn claim_socket_reply_target_on_route(
+        &self,
+        agent: &str,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        target: Option<&str>,
+        owner: &str,
+        pre_queue: bool,
+        journal_actor: &str,
+        verified_route: Option<&crate::relay::store::ReplyRoute>,
+    ) -> Result<(), TargetClaimError> {
+        use crate::relay::store::TargetClaim;
+        let Some((registration, _)) = self.agent_credential(agent) else {
+            return Err(TargetClaimError::Gone);
+        };
+        if registration.agent_id != journal_actor {
+            return Err(TargetClaimError::Gone);
+        }
+        #[cfg(test)]
+        if target.is_some() && claim_save_failures::armed(&self.store.path()) {
+            claim_save_failures::protected_hit(&self.store.path());
+            return Err(TargetClaimError::NotSaved);
+        }
+        #[cfg(test)]
+        protected_actor_tests::before_claim(&self.store.path());
+        // Decided against the store as it is on disk now, under its lock.
+        let (claim, claim_agent) = self
+            .store
+            .update_current(|store| {
+                // The captured credential was only an early refusal check.
+                // Re-select inside the SAME physical deciding transaction,
+                // before all outcomes including frozen None/Nothing. Outcome-
+                // only recovery never calls this before-POST boundary.
+                let Some((current, _)) = store.credential_named(agent) else {
+                    return Err(TargetClaimError::Gone);
+                };
+                if current.agent_id != journal_actor {
+                    return Err(TargetClaimError::Gone);
+                }
+                let agent = store.reply_owner(&current).agent_id.clone();
+                if let Some(expected) = verified_route {
+                    if reply_to != Some(expected.message_id.as_str())
+                        || store.reply_route(&agent, &expected.message_id).as_ref()
+                            != Some(expected)
+                    {
+                        return Err(TargetClaimError::Gone);
+                    }
+                }
+                // A retry owns its frozen answer, not a newer plain-DM
+                // opportunity. Explicit replies still arbitrate their parent,
+                // including follow-ups whose frozen target is None.
+                // A frozen None is not permission to bypass an automatic
+                // reservation that appeared since preparation. Select current
+                // work only to CHECK reservation, never to claim a new answer.
+                let current_parent = if target.is_none() && reply_to.is_none() {
+                    store.socket_reply_parent(&agent, endpoint, None)
+                } else {
+                    None
+                };
+                let reserved_parent = target.or(reply_to).or(current_parent.as_deref());
+                if store.automatic_reply_reserved_for_parent(&agent, reserved_parent) {
+                    return Err(TargetClaimError::Reserved);
+                }
+                let claim = store.claim_socket_reply_target(
+                    &agent,
+                    endpoint,
+                    reply_to,
+                    target,
+                    owner,
+                    pre_queue,
+                    journal_actor,
+                );
+                Ok((claim, agent))
+            })
+            .map_err(|_| TargetClaimError::NotSaved)??;
+        match claim {
+            TargetClaim::Nothing => Ok(()),
+            TargetClaim::Taken => Err(TargetClaimError::Taken),
+            TargetClaim::Gone => Err(TargetClaimError::Gone),
+            TargetClaim::Claimed | TargetClaim::Owned => {
+                #[cfg(test)]
+                if claim_save_failures::settle_armed(&self.store.path()) {
+                    return Err(TargetClaimError::NotSaved);
+                }
+                match self.store.settle_protected_reply_claim_on_route(
+                    &claim_agent,
+                    target.ok_or(TargetClaimError::Gone)?,
+                    owner,
+                    journal_actor,
+                    verified_route,
+                    reply_to.is_none(),
+                ) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(TargetClaimError::Gone),
+                    Err(_) => Err(TargetClaimError::NotSaved),
+                }
+            }
+        }
     }
 
     /// The messages a session was shown a reply command for: the parents
@@ -1312,6 +1874,19 @@ impl Core {
         let (registration, _) = self.agent_credential(agent)?;
         self.store
             .read(|s| s.reply_route(&s.reply_owner(&registration).agent_id, parent))
+    }
+
+    /// The latest merged parent route, decided under the Core file lock.
+    /// The caller already holds this operation's actor admission; taking it
+    /// does not itself refresh this handle's independently saved Core store.
+    pub(crate) fn reply_route_current(
+        &self,
+        registration: &Registration,
+        parent: &str,
+    ) -> Result<Option<crate::relay::store::ReplyRoute>, crate::relay::store::StoreError> {
+        self.store.update_current(|store| {
+            store.reply_route(&store.reply_owner(registration).agent_id, parent)
+        })
     }
 
     /// Whether the session sent `delivery` itself, as its name or its alias.
@@ -1473,7 +2048,8 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
-        if self.native_settlement_reservation(registration, &delivery.id)
+        if self
+            .native_settlement_reservation(registration, &delivery.id)
             .is_some_and(|attempt| !attempt.ready_to_submit)
         {
             // The independent settlement lane owns this attempt even if
@@ -1627,7 +2203,12 @@ impl Core {
         let from =
             |channel: Option<&str>| channel.is_some() && delivery.channel_id.as_deref() == channel;
         let via_webhook = from(registration.webhook.as_ref().map(|w| w.channel_id.as_str()));
-        let via_integration = from(registration.integration_channel_id.as_deref());
+        let via_integration = from(
+            registration
+                .integration_channel_id
+                .as_deref()
+                .filter(|channel| !channel.is_empty()),
+        );
         let mut saved = self.with_saved_attachments(delivery, base, token).await;
         if let Some(saved) = saved.as_mut() {
             self.add_fetch_hints(&registration.target, &mut saved.attachments)
@@ -2012,8 +2593,19 @@ impl Core {
     }
 
     /// Waits until every agent's line of work has stopped.
-    pub(crate) async fn deliveries_stopped(&self) {
-        while !self.delivery.lock().unwrap().lines.is_empty() {
+    pub(crate) async fn deliveries_stopped(&self) -> bool {
+        loop {
+            {
+                let state = self
+                    .delivery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.lines.is_empty() {
+                    return !state.pump_failed;
+                }
+            }
+            #[cfg(test)]
+            drain_probe::observed_pending(&self.store.path());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -2138,6 +2730,13 @@ impl Core {
                     .await;
             }
         }
+    }
+
+    /// Fixture setup only: make the existing periodic scheduler eligible
+    /// after setup reads. Does not request a drain or change production time.
+    #[cfg(test)]
+    pub(crate) fn make_queue_due_for_lifecycle_fixture(&self, name: &str) {
+        self.delivery.lock().unwrap().last_queue_poll.remove(name);
     }
 
     /// One pass: auto-activation when its inputs changed, failed removals,
@@ -2367,7 +2966,8 @@ impl Core {
     }
 
     /// Sends automatic final answers until shutdown. A pass in progress
-    /// finishes first: an answer claimed on disk is always sent.
+    /// finishes first. Owned pre-HTTP work can resume after settlement;
+    /// a possibly dispatched automatic answer is never blindly replayed.
     pub async fn reply_loop(self: Arc<Core>) {
         let mut stopping = self.shutdown_requested();
         while !*stopping.borrow() {
@@ -2382,21 +2982,134 @@ impl Core {
 
     /// One pass over unsent automatic answers.
     pub async fn check_replies(self: &Arc<Core>) {
-        let pending: Vec<Reply> = self.store.read(|s| {
+        // Adopt independent writers once before selecting phases. Preserve
+        // local unsaved/volatile facts through the normal merged-store path.
+        if self.store.update_current(|_| ()).is_err() {
+            return;
+        }
+        // Cleanup is driven by process-local memos, independently of retained
+        // reply history. An orphan memo can settle/remove only its exact work;
+        // it never authorizes extraction or another POST.
+        let releases = self.store.read(|s| s.automatic_reply_releases.0.clone());
+        let releasing: std::collections::HashSet<_> = releases
+            .iter()
+            .map(|m| (m.attempt.agent_id.as_str(), m.attempt.message_id.as_str()))
+            .collect();
+        for memo in &releases {
+            let reply = Reply {
+                agent_id: memo.attempt.agent_id.clone(),
+                message_id: memo.attempt.message_id.clone(),
+                destination: memo.attempt.destination.clone(),
+                claimed: Some(true),
+                sender_name: None,
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            };
+            if let Some(_guard) = self.automatic_reply_lock(&reply) {
+                self.cleanup_automatic_release(&reply);
+            }
+        }
+        let pending: Vec<(Reply, bool, bool)> = self.store.read(|s| {
+            let channels: std::collections::HashSet<_> = s
+                .registrations
+                .iter()
+                .filter_map(|r| {
+                    r.integration_channel_id
+                        .as_deref()
+                        .filter(|channel| !channel.is_empty())
+                        .map(|c| (r.agent_id.as_str(), c))
+                })
+                .collect();
+            let integration_parents: std::collections::HashSet<_> = s
+                .replies
+                .iter()
+                .flatten()
+                .filter(|r| {
+                    r.channel_id
+                        .as_deref()
+                        .is_some_and(|c| channels.contains(&(r.agent_id.as_str(), c)))
+                })
+                .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+                .chain(
+                    s.reply_channel_evidence
+                        .iter()
+                        .flatten()
+                        .filter(|e| {
+                            channels.contains(&(e.agent_id.as_str(), e.channel_id.as_str()))
+                        })
+                        .map(|e| (e.agent_id.as_str(), e.message_id.as_str())),
+                )
+                .collect();
+            // Index once: possibly-sent retained attempts never grant an
+            // automatic send right, even when many claimed rows are owed.
+            let attempts: std::collections::HashSet<_> = s
+                .automatic_reply_attempts
+                .iter()
+                .flatten()
+                .map(|a| (a.agent_id.as_str(), a.message_id.as_str()))
+                .collect();
+            let known_unsent: std::collections::HashSet<_> = s
+                .automatic_reply_attempts
+                .iter()
+                .flatten()
+                .filter(|attempt| !attempt.may_have_sent)
+                .map(|attempt| (attempt.agent_id.as_str(), attempt.message_id.as_str()))
+                .collect();
             s.replies
                 .iter()
                 .flatten()
-                .filter(|r| r.claimed != Some(true))
-                .cloned()
+                .filter(|r| {
+                    !releasing.contains(&(r.agent_id.as_str(), r.message_id.as_str()))
+                        && (r.claimed != Some(true)
+                            || known_unsent.contains(&(r.agent_id.as_str(), r.message_id.as_str())))
+                })
+                .map(|reply| {
+                    (
+                        reply.clone(),
+                        attempts.contains(&(reply.agent_id.as_str(), reply.message_id.as_str())),
+                        integration_parents
+                            .contains(&(reply.agent_id.as_str(), reply.message_id.as_str())),
+                    )
+                })
                 .collect()
         });
-        for reply in pending {
-            self.check_reply(&reply).await;
+        for (reply, had_attempt, integration_parent) in pending {
+            self.check_reply(&reply, had_attempt, integration_parent)
+                .await;
         }
         let _ = self.store.update(|store| store.prune_replies());
     }
 
-    async fn check_reply(self: &Arc<Core>, reply: &Reply) {
+    // Tests inject only a previously captured scheduling hint. All actual
+    // current Store/registration/route/claim checks remain in check_reply.
+    #[cfg(test)]
+    pub(crate) async fn check_reply_with_captured_hint_for_test(
+        self: &Arc<Core>,
+        reply: &Reply,
+        had_attempt: bool,
+        integration_parent: bool,
+    ) {
+        self.check_reply(reply, had_attempt, integration_parent)
+            .await;
+    }
+
+    async fn check_reply(
+        self: &Arc<Core>,
+        reply: &Reply,
+        had_attempt: bool,
+        integration_parent: bool,
+    ) {
+        let Some(_automatic_guard) = self.automatic_reply_lock(reply) else {
+            return;
+        };
+
+        if self.cleanup_automatic_release(reply)
+            || (had_attempt && self.retire_obsolete_automatic(reply))
+        {
+            return;
+        }
+
         let owner = self.store.read(|s| {
             let name = &s
                 .registrations
@@ -2404,24 +3117,33 @@ impl Core {
                 .find(|r| r.agent_id == reply.agent_id)?
                 .name;
             // A launched agent's view carries its relaygate registration.
-            let (registration, token) = s.credential_named(name)?;
-            // One name per session: the answer goes out under its current name.
+            let raw = s
+                .registrations
+                .iter()
+                .find(|r| r.agent_id == reply.agent_id)?;
+            let (registration, captured_sender) =
+                automatic::sender_scope(s, &reply.agent_id, &raw.target)?;
+            let (_, token) = s.credential_named(name)?;
+            // Capture actual sender/invocation with the credentials, never
+            // relabel a stale token using a newer registration at reservation.
             let token = registration.sender_token(token);
-            Some((registration, token))
+            Some((registration, token, captured_sender))
         });
-        let Some((registration, token)) = owner else {
+        let Some((registration, token, captured_sender)) = owner else {
             return;
         };
-        if reply.targets_integration(&registration) {
-            // Would be written back to the provider as a comment nobody
-            // asked for.
-            let _ = self.store.update(|store| {
-                if let Some(list) = store.replies.as_mut() {
-                    list.retain(|r| {
-                        !(r.agent_id == reply.agent_id && r.message_id == reply.message_id)
-                    });
-                }
-            });
+        if integration_parent {
+            // Non-routable facts may veto the primary row. They never become
+            // cleanup/dispatch work. Only an actual integration routing row
+            // may use the existing exact-row retirement boundary.
+            if reply.targets_integration(&registration) {
+                let _ = automatic::discard_integration_reply(
+                    &self.store,
+                    reply,
+                    &registration,
+                    &captured_sender,
+                );
+            }
             return;
         }
         let changing = || {
@@ -2433,19 +3155,28 @@ impl Core {
         if !registration.final_answers_on() || changing() {
             return;
         }
-        let injector = self.plugins.injector.clone();
-        let registered = registration.clone();
-        let reference = reply.message_ref();
-        let answer = tokio::task::spawn_blocking(move || {
-            injector.final_answer_registered(&registered, &reference)
-        })
-        .await
-        .ok()
-        .flatten();
+        let answer = match self.pending_automatic_text(reply) {
+            Some(text) => Some(text),
+            None => {
+                let injector = self.plugins.injector.clone();
+                let registered = registration.clone();
+                let reference = reply.message_ref();
+                tokio::task::spawn_blocking(move || {
+                    injector.final_answer_registered(&registered, &reference)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        };
         let Some(answer) = answer else {
             return;
         };
-        if changing() || !self.requester_still_named(reply, &registration).await {
+        if changing()
+            || !self
+                .requester_still_named(reply, &registration, &captured_sender.identity())
+                .await
+        {
             return;
         }
         // A gate agent's token is read again under its renewal lock, held
@@ -2455,7 +3186,11 @@ impl Core {
         // A renamed one sends as its alias, which renews under its own name.
         let sender = registration.display_name();
         let _renewals = match &registration.gate {
-            Some(_) => Some(self.gate_locks.get(sender).lock_owned().await),
+            Some(_) => {
+                #[cfg(test)]
+                requester_wait_probe::observe(&self.store.path());
+                Some(self.gate_locks.get(sender).lock_owned().await)
+            }
             None => None,
         };
         let token = match &registration.gate {
@@ -2482,87 +3217,74 @@ impl Core {
             }
             None => token,
         };
-        // Claimed on disk before anything is sent: a socket send racing this
-        // read, or an uncertain network result, must never produce a second
-        // answer.
-        let claimed = self.store.update(|store| {
-            let replying = store
-                .registrations
-                .iter()
-                .any(|r| r.agent_id == reply.agent_id && r.final_answers_on());
-            let entry = store
-                .replies
-                .iter_mut()
-                .flatten()
-                .find(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id);
-            match entry {
-                Some(entry) if replying && entry.claimed != Some(true) => {
-                    entry.claimed = Some(true);
-                    true
-                }
-                _ => false,
-            }
-        });
-        match claimed {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(_) => {
-                self.hub.activity(
-                    Level::Error,
-                    format!(
-                        "Could not save a reply claim for @{}; no reply sent.",
-                        registration.name
-                    ),
-                );
-                return;
-            }
+        // A name can change owners while this request waits for renewal.
+        // Recheck under the acquired lock before reserving the frozen answer.
+        // This lookup does not renew or take the sender's Gate lock itself.
+        if registration.gate.is_some()
+            && !self
+                .requester_still_named(reply, &registration, &captured_sender.identity())
+                .await
+        {
+            return;
         }
-        let key = format!("desktop-reply-{}-{}", reply.agent_id, reply.message_id);
-        let base = &registration.base_url;
-        let sent = match &reply.destination {
+        let attempt =
+            match self.reserve_automatic_reply(reply, &registration, &answer, &captured_sender) {
+                Ok(Some(attempt)) => attempt,
+                Ok(None) => return,
+                Err(_) => {
+                    self.hub.activity(
+                        Level::Error,
+                        format!(
+                            "Could not save a reply claim for @{}; no reply sent.",
+                            registration.name
+                        ),
+                    );
+                    return;
+                }
+            };
+        if !self.admit_automatic_reply(&attempt, &registration) {
+            self.retire_obsolete_automatic(reply);
+            return;
+        }
+        let key = attempt.request_key.clone();
+        let base = &attempt.base_url;
+        let answer = &attempt.text;
+        let (endpoint, parent) = match &attempt.destination {
+            // Endpoint is ignored for an explicit thread parent.
             Destination::Thread(parent) => {
-                client::reply(base, &token, &parent.value, &answer, Some(key)).await
+                (Endpoint::Name(String::new()), Some(parent.value.as_str()))
             }
-            Destination::Dm(name) => {
-                client::send_dm(
-                    base,
-                    &token,
-                    &Endpoint::Name(name.value.clone()),
-                    &answer,
-                    Some(key),
-                )
-                .await
-            }
-            Destination::Address(address) => {
-                client::send_dm(
-                    base,
-                    &token,
-                    &Endpoint::Address(address.value.clone()),
-                    &answer,
-                    Some(key),
-                )
-                .await
-            }
+            Destination::Dm(name) => (Endpoint::Name(name.value.clone()), None),
+            Destination::Address(address) => (Endpoint::Address(address.value.clone()), None),
         };
-        // The gate refused a gate agent's token (it expired, and its renewal
-        // has not landed): the answer was not accepted, so its claim is
-        // released and a later pass sends it with the renewed token.
+        // ONE HTTP attempt for the already frozen automatic answer. A keyed
+        // SDK retry could hide an accepted503 behind a final401 and wrongly
+        // requeue this answer for extraction. Uncertain first results retain
+        // the existing terminal/no-replay contract; only a first exact401 may
+        // use the existing current-process refused-bearer cleanup.
+        let sent = client::send_ordinary_once(
+            base,
+            &token,
+            &endpoint,
+            parent,
+            &answer,
+            &[],
+            None,
+            Some(key),
+            false,
+        )
+        .await;
+        // This exact FIRST HTTP attempt refused the Gate bearer. No hidden
+        // earlier retry can have accepted it, so existing requeue is safe.
         if registration.gate.is_some() {
             if let Err(error) = &sent {
                 if crate::relay::sdk_gaps::is_gate_unauthenticated(error) {
-                    // Kept in memory if the save fails, so a later pass
-                    // still sends it; a later save makes it durable.
-                    let _ = self.store.remember(|store| {
-                        if let Some(entry) = store.replies.iter_mut().flatten().find(|r| {
-                            r.agent_id == reply.agent_id && r.message_id == reply.message_id
-                        }) {
-                            entry.claimed = None;
-                        }
-                    });
+                    self.finish_automatic_reply(&attempt, true);
                     return;
                 }
             }
         }
+        self.finish_automatic_reply(&attempt, false);
         let (outcome, detail, preview) = match sent {
             Ok(_) => (
                 DeliveryOutcome::Answered,
@@ -2584,5 +3306,84 @@ impl Core {
             detail,
             settlement: None,
         });
+    }
+}
+
+/// Why a protected operation's answer claim stops its send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetClaimError {
+    /// An unfinished automatic attempt still owns the answer.
+    Reserved,
+    /// The claim could not be saved (or settled durably).
+    NotSaved,
+    /// Another producer already claimed (gave) that answer.
+    Taken,
+    /// The fixed answer is no longer remembered: outcome only.
+    Gone,
+}
+
+/// Tests only: make one core's (by store path) reply-claim saves fail.
+#[cfg(test)]
+pub(crate) mod claim_save_failures {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ARMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(store: &Path, on: bool) {
+        let mut armed = ARMED.lock().unwrap();
+        armed.retain(|p| p != store);
+        if on {
+            armed.push(store.to_path_buf());
+        }
+    }
+
+    pub(super) fn armed(store: &Path) -> bool {
+        ARMED.lock().unwrap().iter().any(|p| p == store)
+    }
+
+    static PROTECTED_HITS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    pub(super) fn protected_hit(store: &Path) {
+        let mut hits = PROTECTED_HITS.lock().unwrap();
+        if let Some((_, count)) = hits.iter_mut().find(|(path, _)| path == store) {
+            *count += 1;
+        } else {
+            hits.push((store.to_path_buf(), 1));
+        }
+    }
+    pub(crate) fn protected_hits(store: &Path) -> usize {
+        PROTECTED_HITS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(path, _)| path == store)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    /// The claim is saved, but settling it durably fails.
+    static SETTLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm_settle(store: &Path, on: bool) {
+        let mut armed = SETTLE.lock().unwrap();
+        armed.retain(|p| p != store);
+        if on {
+            armed.push(store.to_path_buf());
+        }
+    }
+
+    pub(super) fn settle_armed(store: &Path) -> bool {
+        SETTLE.lock().unwrap().iter().any(|p| p == store)
+    }
+
+    static ROLLBACK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    pub(crate) fn arm_rollback(store: &Path, on: bool) {
+        let mut armed = ROLLBACK.lock().unwrap();
+        armed.retain(|p| p != store);
+        if on {
+            armed.push(store.to_path_buf());
+        }
+    }
+    pub(super) fn rollback_armed(store: &Path) -> bool {
+        ROLLBACK.lock().unwrap().iter().any(|p| p == store)
     }
 }

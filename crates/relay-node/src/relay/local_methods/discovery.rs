@@ -56,7 +56,14 @@ pub(super) async fn watch(core: Arc<Core>) {
     let mut jobs = JoinSet::new();
     let mut authority_ready = false;
     let mut housekeeping = JoinSet::new();
-    housekeeping.spawn(maintain(core.clone()));
+    // Acquire before spawning and move inside the actual producer future.
+    // The top watcher can be joined before nested cancellation has run.
+    let producer = core.blocking_write_producer();
+    let maintaining = core.clone();
+    housekeeping.spawn(async move {
+        let _producer = producer;
+        maintain(maintaining).await;
+    });
     loop {
         if core.stopping() {
             break;
@@ -82,9 +89,10 @@ pub(super) async fn watch(core: Arc<Core>) {
             },
         }
     }
-    // Dropping JoinSets cancels async supervisors. A running blocking call
-    // cannot be forcibly stopped; at most one per fixed domain remains, and
-    // no replacement is started after shutdown.
+    // Dropping JoinSets requests nested cancellation. The maintenance future
+    // retains its producer lease until it is actually dropped; any blocking
+    // cleanup it already queued retains its separate Core-owned writer lease.
+    // Read-only provider discovery remains independent of this write fence.
 }
 
 fn start_due(
@@ -208,17 +216,37 @@ async fn maintain(core: Arc<Core>) {
     let mut sessions = None;
     let mut fleet = None;
     loop {
+        if core.stopping() {
+            break;
+        }
         // Keep the old registration/project/fleet shape comparison cadence;
         // it reads the snapshot and never starts a provider pass.
         compare(&core, &mut sessions, &mut fleet).await;
+        if core.stopping() {
+            break;
+        }
+        #[cfg(test)]
+        let _producer_poll =
+            crate::relay::daemon::watcher_write_probe::before(&core.store.path(), "codex-producer");
         let config = core.config();
         let env = |key: &str| config.env.get(key).cloned();
         let codex = crate::relay::codex::CodexConfig::from_env(&env, &config.home);
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::relay::codex::cleanup_expired_queue(&codex, crate::relay::state::now_ms())
-        })
-        .await;
-        tokio::time::sleep(WATCH_EVERY).await;
+        #[cfg(test)]
+        let cleanup_path = codex.sqlite_home.clone();
+        let _ = core
+            .spawn_blocking_write(move || {
+                #[cfg(test)]
+                let _write = crate::relay::daemon::watcher_write_probe::before(
+                    &codex.sqlite_home,
+                    "codex-cleanup",
+                );
+                crate::relay::codex::cleanup_expired_queue(&codex, crate::relay::state::now_ms())
+            })
+            .await;
+        let next = tokio::time::Instant::now() + WATCH_EVERY;
+        #[cfg(test)]
+        crate::relay::daemon::watcher_write_probe::armed(&cleanup_path, "codex-cleanup", next);
+        tokio::time::sleep_until(next).await;
     }
 }
 async fn compare(core: &Arc<Core>, sessions: &mut Option<Value>, fleet: &mut Option<Value>) {

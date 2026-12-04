@@ -252,6 +252,26 @@ pub async fn fetch_by_id(
     file_id: &str,
     timeout: Duration,
 ) -> Result<Attachment, String> {
+    fetch_by_id_impl(source, root, file_id, timeout, None).await
+}
+
+pub(crate) async fn fetch_by_id_owned(
+    owner: &crate::relay::daemon::Core,
+    source: &dyn FileSource,
+    root: &Path,
+    file_id: &str,
+    timeout: Duration,
+) -> Result<Attachment, String> {
+    fetch_by_id_impl(source, root, file_id, timeout, Some(owner)).await
+}
+
+async fn fetch_by_id_impl(
+    source: &dyn FileSource,
+    root: &Path,
+    file_id: &str,
+    timeout: Duration,
+    owner: Option<&crate::relay::daemon::Core>,
+) -> Result<Attachment, String> {
     // The session asking may not be who sent it: only the total quota holds.
     let sender: Option<&Sender> = None;
     let deadline = tokio::time::Instant::now() + timeout;
@@ -272,7 +292,7 @@ pub async fn fetch_by_id(
     } else {
         tokio::time::timeout_at(
             deadline,
-            save_remote(source, root, &attachment, sender, remote, deadline),
+            save_remote_owned(source, root, &attachment, sender, remote, deadline, owner),
         )
         .await
         .unwrap_or_else(|_| Err("timed out".into()))
@@ -294,6 +314,17 @@ pub async fn save_attachments(
     attachments: &mut [Attachment],
     timeout: Duration,
 ) {
+    save_attachments_owned(source, root, sender, attachments, timeout, None).await;
+}
+
+async fn save_attachments_owned(
+    source: &dyn FileSource,
+    root: &Path,
+    sender: Option<&Sender>,
+    attachments: &mut [Attachment],
+    timeout: Duration,
+    owner: Option<&crate::relay::daemon::Core>,
+) {
     let deadline = tokio::time::Instant::now() + timeout;
     for attachment in attachments.iter_mut() {
         if attachment.local.is_some() {
@@ -301,7 +332,7 @@ pub async fn save_attachments(
         }
         let saved = tokio::time::timeout_at(
             deadline,
-            save_one(source, root, sender, attachment, deadline),
+            save_one(source, root, sender, attachment, deadline, owner),
         )
         .await;
         attachment.local = Some(saved.unwrap_or_else(|_| Err("timed out".into())));
@@ -326,12 +357,34 @@ pub async fn save_delivery_attachments(
     .await;
 }
 
+/// Core delivery keeps filesystem writers alive even after the attachment
+/// deadline drops their await. Public independent fetch/save APIs are unchanged.
+pub(crate) async fn save_delivery_attachments_owned(
+    owner: &crate::relay::daemon::Core,
+    source: &dyn FileSource,
+    root: &Path,
+    delivery: &mut Delivery,
+    timeout: Duration,
+) {
+    let sender = Sender::of(delivery);
+    save_attachments_owned(
+        source,
+        root,
+        sender.as_ref(),
+        &mut delivery.attachments,
+        timeout,
+        Some(owner),
+    )
+    .await;
+}
+
 async fn save_one(
     source: &dyn FileSource,
     root: &Path,
     sender: Option<&Sender>,
     attachment: &Attachment,
     deadline: tokio::time::Instant,
+    owner: Option<&crate::relay::daemon::Core>,
 ) -> Result<PathBuf, String> {
     if attachment
         .size_bytes
@@ -344,16 +397,17 @@ async fn save_one(
         return Ok(path);
     }
     let remote = source.file(&attachment.file_id).await?;
-    save_remote(source, root, attachment, sender, remote, deadline).await
+    save_remote_owned(source, root, attachment, sender, remote, deadline, owner).await
 }
 
-async fn save_remote(
+async fn save_remote_owned(
     source: &dyn FileSource,
     root: &Path,
     attachment: &Attachment,
     sender: Option<&Sender>,
     remote: RemoteFile,
     deadline: tokio::time::Instant,
+    owner: Option<&crate::relay::daemon::Core>,
 ) -> Result<PathBuf, String> {
     let path = attachment_path(root, attachment);
     if remote.is_pending() {
@@ -364,9 +418,11 @@ async fn save_remote(
     }
     if let Some(size) = remote.size_bytes {
         let (root, at, sender) = (root.to_path_buf(), path.clone(), sender.cloned());
-        tokio::task::spawn_blocking(move || store::would_take(&root, &at, sender.as_ref(), size))
-            .await
-            .unwrap_or(Ok(()))?;
+        spawn_file_write(owner, move || {
+            store::would_take(&root, &at, sender.as_ref(), size)
+        })
+        .await
+        .unwrap_or(Ok(()))?;
     }
     let bytes = source
         .download(
@@ -381,11 +437,28 @@ async fn save_remote(
     let root = root.to_path_buf();
     let target = path.clone();
     let sender = sender.cloned();
-    tokio::task::spawn_blocking(move || store::save(&root, &target, sender.as_ref(), &bytes))
-        .await
-        .unwrap_or_else(|_| Err("could not save it".into()))?;
+    spawn_file_write(owner, move || {
+        #[cfg(test)]
+        let _observed_save = owned_save_tests::before_save(&target);
+        store::save(&root, &target, sender.as_ref(), &bytes)
+    })
+    .await
+    .unwrap_or_else(|_| Err("could not save it".into()))?;
     Ok(path)
 }
+
+fn spawn_file_write<T: Send + 'static>(
+    owner: Option<&crate::relay::daemon::Core>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match owner {
+        Some(core) => core.spawn_blocking_write(work),
+        None => tokio::task::spawn_blocking(work),
+    }
+}
+
+#[cfg(test)]
+mod owned_save_tests;
 
 /// A local file a session asked to send, read and checked.
 #[derive(Clone, Debug)]

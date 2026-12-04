@@ -35,6 +35,46 @@ use create::SubscriptionIntent;
 pub(crate) use event_filters::normalize_event_types;
 pub(crate) use relayfile_error::retry_after_seconds;
 
+// Removal supplies its captured owner, not permission to adopt a fresh row.
+// Progress is ONLY a snapshot produced by this helper's successful exact CAS;
+// it is reported before remote awaits too, so a rejected-key retry can carry
+// the pending marker forward without reading/relabeling an arbitrary current row.
+// Store::decode fills ONLY a missing machine prefix from this StoreHandle's
+// fixed local prefix. Compare the same known projection on captured and sampled
+// snapshots; never adopt a fresh row or rewrite an already-known prefix.
+fn decoded_integration_owner(mut registration: Registration, machine_prefix: &str) -> Registration {
+    if registration.machine_prefix.is_none() {
+        registration.machine_prefix = Some(machine_prefix.into());
+    }
+    registration
+}
+
+pub(crate) struct IntegrationRemovalCheck<'a> {
+    pub(crate) expected: &'a Registration,
+    pub(crate) progress: &'a mut Option<Registration>,
+    // Populated ONLY when an actual Relaycast request reports Unauthorized.
+    // It never describes relayfile failures or a post-await current key.
+    pub(crate) rejected_request_key: &'a mut Option<Secret>,
+    // Captured request key accompanies the row at every remote boundary,
+    // including legacy workspace fallback keys not stored on that row.
+    pub(crate) before_delete: &'a (dyn Fn(&Registration, &Secret) -> Result<(), RpcError> + Sync),
+}
+
+fn removal_relaycast_error(
+    check: &mut Option<IntegrationRemovalCheck<'_>>,
+    key: &Secret,
+    error: &relaycast::RelayError,
+    context: &str,
+) -> RpcError {
+    let mapped = relaycast(error, context);
+    if mapped.data.kind == ErrorKind::Unauthorized {
+        if let Some(check) = check.as_mut() {
+            *check.rejected_request_key = Some(key.clone());
+        }
+    }
+    mapped
+}
+
 pub const PROVIDERS: [&str; 4] = ["github", "linear", "slack", "jira"];
 
 /// How long a subscription waits for a person to connect the provider in
@@ -203,12 +243,20 @@ fn row_id(row: &Value) -> Option<String> {
 /// Refuses a subscription the agent cannot take now.
 fn can_subscribe(registration: &Registration, provider: &str, glob: &str) -> Result<(), RpcError> {
     let existing = registration.integrations.as_deref().unwrap_or_default();
-    if existing.iter().any(|i| {
-        i.provider == provider && i.path_glob.as_deref() == Some(glob) && i.ready != Some(true)
-    }) {
+    let mut pending = existing
+        .iter()
+        .filter(|i| {
+            i.provider == provider && i.path_glob.as_deref() == Some(glob) && i.ready != Some(true)
+        })
+        .peekable();
+    if pending.peek().is_some() {
         return Err(RpcError::new(
             ErrorKind::Refused,
-            "That subscription is still being cleaned up. Try again shortly.",
+            if pending.all(background_cleanup_allowed) {
+                "That subscription is still being cleaned up. Try again shortly."
+            } else {
+                "That unfinished subscription cannot be cleaned up in the background. Explicitly unsubscribe it before subscribing again."
+            },
         ));
     }
     if existing
@@ -290,6 +338,56 @@ fn needs_cleanup(entry: &Integration) -> bool {
     entry.ready != Some(true) || entry.terminal == Some(true)
 }
 
+// Unknown legacy pending entries are not evidence of an ordinary unsubscribe.
+// Explicit calls still work. A terminal provider event retains its existing
+// cleanup path unless it was already captured as removal-origin work.
+fn background_cleanup_allowed(entry: &Integration) -> bool {
+    needs_cleanup(entry)
+        && entry.removal_cleanup != Some(true)
+        && (entry.removal_cleanup == Some(false) || entry.terminal == Some(true))
+}
+
+// A no-effect rollback restores ONLY this cleanup's exact entry. Lifecycle or
+// title/policy changes may be concurrent; every identity/credential/route,
+// invocation, alias, other integration and token still belongs to the caller.
+fn rollback_unstarted_removal(
+    store: &mut crate::relay::store::Store,
+    expected: &Registration,
+    token: Option<&Secret>,
+    original: &Integration,
+) -> Option<Registration> {
+    let latest = store.registration_named(&expected.name)?.clone();
+    let mut compared = latest.clone();
+    compared.title = expected.title.clone();
+    compared.archived_at = expected.archived_at.clone();
+    compared.missing_since = expected.missing_since.clone();
+    compared.reply_with_final_answer = expected.reply_with_final_answer;
+    if compared != *expected || store.tokens.get(&expected.name) != token {
+        return None;
+    }
+    // Restore exact prior provenance. Unknown legacy cleanup is not ordinary
+    // background authority; a verified no-effect rollback must not grant it.
+    let pending_entry = latest
+        .integrations
+        .iter()
+        .flatten()
+        .find(|i| i.id == original.id)?;
+    let restored = pending_entry.rolled_back_to(original);
+    let mut current = latest;
+    let entry = current
+        .integrations
+        .as_mut()?
+        .iter_mut()
+        .find(|i| i.id == original.id)?;
+    *entry = restored;
+    // This snapshot passed the same fresh rollback comparison above. Carry
+    // its permitted lifecycle/title/policy fields too, not a stale expected
+    // row. Later mode/due/refusal checks still decide every removal effect.
+    let progress = current.clone();
+    store.update(current);
+    Some(progress)
+}
+
 impl Core {
     /// Retries recovery records left by interrupted or failed setup/cleanup.
     /// This makes cleanup self-healing; a different unfinished resource never
@@ -305,7 +403,7 @@ impl Core {
                         .iter()
                         .flatten()
                         .filter_map(|entry| {
-                            needs_cleanup(entry).then(|| {
+                            background_cleanup_allowed(entry).then(|| {
                                 (
                                     registration.name.clone(),
                                     entry.provider.clone(),
@@ -318,7 +416,7 @@ impl Core {
         });
         for (name, provider, resource) in pending {
             if let Err(error) = self
-                .unsubscribe_integration(&name, &provider, &resource)
+                .unsubscribe_integration_kind(&name, &provider, &resource, true)
                 .await
             {
                 if error.data.kind != ErrorKind::Busy {
@@ -611,6 +709,27 @@ impl Core {
         provider: &str,
         resource: &str,
     ) -> Result<IntegrationChange, RpcError> {
+        self.unsubscribe_integration_kind(name, provider, resource, false)
+            .await
+    }
+
+    pub(crate) async fn unsubscribe_terminal_integration(
+        &self,
+        name: &str,
+        provider: &str,
+        resource: &str,
+    ) -> Result<IntegrationChange, RpcError> {
+        self.unsubscribe_integration_kind(name, provider, resource, true)
+            .await
+    }
+
+    async fn unsubscribe_integration_kind(
+        &self,
+        name: &str,
+        provider: &str,
+        resource: &str,
+        background: bool,
+    ) -> Result<IntegrationChange, RpcError> {
         let resource = resource.trim();
         let (registration, _) = self.integration_target(name)?;
         let lock = self.target_locks.get(&registration.target.key());
@@ -633,7 +752,12 @@ impl Core {
         }
         // Boxed: the cleanup's state lives on the heap, so every caller up to
         // the outbound router (one future per request) stays small.
-        Box::pin(self.unsubscribe_integration_held(name, provider, resource, false)).await
+        Box::pin(
+            self.unsubscribe_integration_held_origin(
+                name, provider, resource, false, None, background,
+            ),
+        )
+        .await
     }
 
     /// [`Core::unsubscribe_integration`] for a caller that already holds the
@@ -651,8 +775,54 @@ impl Core {
         resource: &str,
         agent_leaving: bool,
     ) -> Result<IntegrationChange, RpcError> {
+        self.unsubscribe_integration_held_checked(name, provider, resource, agent_leaving, None)
+            .await
+    }
+
+    // A removal caller carries its mode-specific eligibility decision through
+    // discovery. The synchronous preflight is re-run immediately before EVERY
+    // destructive request; it is not held across the remote await.
+    pub(crate) async fn unsubscribe_integration_held_checked(
+        &self,
+        name: &str,
+        provider: &str,
+        resource: &str,
+        agent_leaving: bool,
+        removal_check: Option<IntegrationRemovalCheck<'_>>,
+    ) -> Result<IntegrationChange, RpcError> {
+        self.unsubscribe_integration_held_origin(
+            name,
+            provider,
+            resource,
+            agent_leaving,
+            removal_check,
+            false,
+        )
+        .await
+    }
+
+    async fn unsubscribe_integration_held_origin(
+        &self,
+        name: &str,
+        provider: &str,
+        resource: &str,
+        agent_leaving: bool,
+        mut removal_check: Option<IntegrationRemovalCheck<'_>>,
+        background: bool,
+    ) -> Result<IntegrationChange, RpcError> {
         let resource = resource.trim();
         let (registration, key) = self.integration_target(name)?;
+        let registration = decoded_integration_owner(registration, &self.machine_prefix);
+        if let Some(check) = removal_check.as_ref() {
+            let expected = decoded_integration_owner(check.expected.clone(), &self.machine_prefix);
+            if registration != expected {
+                return Err(RpcError::new(ErrorKind::Busy,
+                    "The captured integration removal owner changed before cleanup; its current metadata was kept."));
+            }
+            // Revalidate mode/due/refusal after waiting for integration_lock,
+            // before any pending-entry metadata save or delegated credential.
+            (check.before_delete)(&registration, &key)?;
+        }
         // The same subscription may be named another way than it was made:
         // `owner/repo#123` and that pull request's address are one resource.
         let glob = relayfile_glob(provider, resource);
@@ -677,26 +847,63 @@ impl Core {
                 already_unsubscribed: true,
             });
         };
+        // Capture the owner BEFORE any remote await. Mark only the exact
+        // sampled entry pending in the same fresh decision, so a cached save
+        // cannot overwrite a concurrently replaced/edited registration.
+        let removal_origin = removal_check.is_some();
+        let (expected_current, leave_token) = self.store.update_current(|store| {
+            let token = store.tokens.get(name).cloned();
+            let mut rows = store.registrations.iter_mut().filter(|r| r.name == registration.name);
+            let latest = rows.next()?;
+            if rows.next().is_some() || *latest != registration {
+                return None;
+            }
+            let list = latest.integrations.as_mut()?;
+            let current_entry = list.iter_mut().find(|i| i.id == entry.id)?;
+            if *current_entry != entry || (background && !background_cleanup_allowed(current_entry)) {
+                return None;
+            }
+            if removal_origin {
+                current_entry.hold_for_removal();
+            } else {
+                // Keep rollback lineage independently of later explicit
+                // unsubscribe readiness, including stale pre-hold handles.
+                current_entry.begin_unsubscribe();
+            }
+            Some((latest.clone(), token))
+        }).map_err(|e| RpcError::store(&e))?.ok_or_else(|| RpcError::new(
+            ErrorKind::Busy, "The integration's registration changed before cleanup. Inspect its current identity and retry."))?;
+        if let Some(check) = removal_check.as_mut() {
+            *check.progress = Some(expected_current.clone());
+        }
+        let mut may_have_effect = false;
+        let result = async {
         let files = self.relayfile(&entry.workspace_id).await?;
         let base = &registration.base_url;
         let agent_id = &registration.agent_id;
-        let mut pending = entry.clone();
-        pending.ready = Some(false);
-        self.save_integration(agent_id, &pending)?;
         let channel_name = registration
             .integration_channel_name
             .clone()
             .unwrap_or_else(|| format!("agent-events-{agent_id}"));
         // Lists recover creates whose answer or local save was lost.
+        if let Some(check) = removal_check.as_ref() {
+            (check.before_delete)(&expected_current, &key)?;
+        }
         let cloud_rows = files.subscriptions().await?;
+        if let Some(check) = removal_check.as_ref() {
+            (check.before_delete)(&expected_current, &key)?;
+        }
         let http = sdk_gaps::http(base, &key)
             .map_err(|e| relaycast(&e, "Cleanup could not reach Agent Relay."))?;
         let hooks = sdk_gaps::list_webhooks(&http)
             .await
-            .map_err(|e| relaycast(&e, "Cleanup could not read the workspace's webhooks."))?;
+            .map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Cleanup could not read the workspace's webhooks."))?;
+        if let Some(check) = removal_check.as_ref() {
+            (check.before_delete)(&expected_current, &key)?;
+        }
         let outbound = client::list_subscriptions(base, &key)
             .await
-            .map_err(|e| relaycast(&e, "Cleanup could not read the workspace's subscriptions."))?;
+            .map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Cleanup could not read the workspace's subscriptions."))?;
         let mut cloud_ids: HashSet<String> = cloud_rows
             .iter()
             .filter(|row| {
@@ -706,6 +913,10 @@ impl Core {
             .collect();
         cloud_ids.extend(entry.cloud_subscription_id.clone());
         for id in &cloud_ids {
+            if let Some(check) = removal_check.as_ref() {
+                (check.before_delete)(&expected_current, &key)?;
+            }
+            may_have_effect = true; // BEFORE transport, including lost/failed responses
             files.delete_subscription(id).await?;
         }
         let mut outbound_ids: HashSet<String> = outbound
@@ -718,9 +929,21 @@ impl Core {
             .collect();
         outbound_ids.extend(entry.subscription_id.clone());
         for id in &outbound_ids {
-            client::delete_subscription(base, &key, id)
+            if let Some(check) = removal_check.as_ref() {
+                (check.before_delete)(&expected_current, &key)?;
+            }
+            may_have_effect = true; // BEFORE transport, including lost/failed responses
+            let removed = if removal_check.is_some() {
+                client::delete_once(
+                    base,
+                    &key,
+                    &format!("/v1/subscriptions/{}", sdk_gaps::segment(id)),
+                )
                 .await
-                .map_err(|e| relaycast(&e, "Could not remove the reply subscription."))?;
+            } else {
+                client::delete_subscription(base, &key, id).await
+            };
+            removed.map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Could not remove the reply subscription."))?;
         }
         // Subscriptions made by earlier versions also created a Relaycast
         // webhook per subscription.
@@ -731,21 +954,32 @@ impl Core {
             .collect();
         hook_ids.extend(entry.webhook_id.clone());
         for id in &hook_ids {
-            client::delete_webhook(base, &key, id)
+            if let Some(check) = removal_check.as_ref() {
+                (check.before_delete)(&expected_current, &key)?;
+            }
+            may_have_effect = true; // BEFORE transport, including lost/failed responses
+            let removed = if removal_check.is_some() {
+                client::delete_once(
+                    base,
+                    &key,
+                    &format!("/v1/webhooks/{}", sdk_gaps::segment(id)),
+                )
                 .await
-                .map_err(|e| relaycast(&e, "Could not remove the integration webhook."))?;
+            } else {
+                client::delete_webhook(base, &key, id).await
+            };
+            removed.map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Could not remove the integration webhook."))?;
         }
-        let mut current = self
-            .store
-            .read(|s| {
-                s.registrations
-                    .iter()
-                    .find(|r| &r.agent_id == agent_id)
-                    .cloned()
-            })
-            .ok_or_else(|| RpcError::new(ErrorKind::NotFound, "The agent no longer exists."))?;
+        // Results are progress for the pre-effect owner, not permission to
+        // adopt whichever row a concurrent refresh happens to expose now.
+        let mut current = expected_current.clone();
         if let Some(list) = current.integrations.as_mut() {
             list.retain(|i| i.id != entry.id);
+        }
+        // Store merges canonicalize an empty integration list to None.
+        // Carry that same OWN cleanup progress into the next exact fence.
+        if !current.has_integrations() {
+            current.integrations = None;
         }
         // The shared channel stays while anything else still posts into it.
         let others_use_channel =
@@ -764,16 +998,33 @@ impl Core {
                     })
                 });
         if !current.has_integrations() && !others_use_channel && !agent_leaving {
-            let token = self
+            // Never borrow a replacement owner's freshly observed token.
+            // Revalidate the original row/token before this additional remote
+            // effect; this is a local preflight, not a server-side CAS.
+            let unchanged = self
                 .store
-                .read(|s| s.tokens.get(name).cloned())
-                .ok_or_else(|| {
-                    RpcError::new(
-                        ErrorKind::Refused,
-                        "The agent's token is missing; could not leave its integration channel.",
-                    )
-                })?;
-            client::leave_channel(base, &token, &channel_name)
+                .update_current(|store| {
+                    let mut rows = store
+                        .registrations
+                        .iter()
+                        .filter(|r| r.name == expected_current.name);
+                    rows.next() == Some(&expected_current)
+                        && rows.next().is_none()
+                        && store.tokens.get(name) == leave_token.as_ref()
+                })
+                .map_err(|e| RpcError::store(&e))?;
+            if !unchanged {
+                return Err(RpcError::new(ErrorKind::Busy,
+                    "Integration cleanup reached a changed registration; remote resources may already be removed. Inspect the current identity before retrying."));
+            }
+            let token = leave_token.as_ref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::Refused,
+                    "The agent's token is missing; could not leave its integration channel.",
+                )
+            })?;
+            may_have_effect = true; // BEFORE transport, including lost/failed responses
+            client::leave_channel(base, token, &channel_name)
                 .await
                 .map_err(|e| relaycast(&e, "Could not leave the integration channel."))?;
             // Keep the reserved channel identity as a routing tombstone: queue
@@ -784,9 +1035,45 @@ impl Core {
             current.integration_channel_name = Some(channel_name);
             current.integrations = None;
         }
-        self.store
-            .update(|store| store.update(current))
+        let saved = self
+            .store
+            .update_current(|store| {
+                // There is no metadata left to change for an already-absent agent.
+                // Only a leaving caller may complete this no-op; any related
+                // current identity remains a refusal, never a recreated old row.
+                // Later removal/teardown still performs its own fresh decision.
+                let confirmed_absence = agent_leaving
+                    && !store.registrations.iter().any(|r| {
+                        r.name == expected_current.name
+                            || r.agent_id == expected_current.agent_id
+                            || r.target == expected_current.target
+                    });
+                let mut rows = store
+                    .registrations
+                    .iter_mut()
+                    .filter(|r| r.name == expected_current.name);
+                let Some(latest) = rows.next() else {
+                    return confirmed_absence;
+                };
+                if rows.next().is_some()
+                    || *latest != expected_current
+                    || store.tokens.get(name) != leave_token.as_ref()
+                {
+                    return false;
+                }
+                // Only this cleanup's metadata progress, never a stale full row.
+                latest.integrations = current.integrations.clone();
+                latest.integration_channel_name = current.integration_channel_name.clone();
+                true
+            })
             .map_err(|e| RpcError::store(&e))?;
+        if !saved {
+            return Err(RpcError::new(ErrorKind::Busy,
+                "Integration cleanup reached a changed registration; its current state was kept. Remote resources may already be removed; inspect the current identity before retrying."));
+        }
+        if let Some(check) = removal_check.as_mut() {
+            *check.progress = Some(current.clone());
+        }
         self.hub.invalidated(Listing::Agents);
         Ok(IntegrationChange {
             subscribed: false,
@@ -796,6 +1083,29 @@ impl Core {
             path_glob: None,
             already_unsubscribed: false,
         })
+        }.await;
+        if removal_origin && result.is_err() && !may_have_effect {
+            // This is a local no-transport observation, not inferred from
+            // HTTP failure. A saved marker survives any ambiguous effect.
+            let restored = self
+                .store
+                .update_current(|store| {
+                    rollback_unstarted_removal(
+                        store,
+                        &expected_current,
+                        leave_token.as_ref(),
+                        &entry,
+                    )
+                })
+                .map_err(|error| RpcError::store(&error))?;
+            // A compare miss preserves the original cleanup error; a failed
+            // Store transaction above must stop teardown rather than masquerade
+            // as a refused subscription whose cleanup may be skipped.
+            if let (Some(progress), Some(check)) = (restored, removal_check.as_mut()) {
+                *check.progress = Some(progress);
+            }
+        }
+        result
     }
 }
 
@@ -897,5 +1207,352 @@ mod tests {
         assert!(needs_cleanup(
             &registration.integrations.as_ref().unwrap()[0]
         ));
+    }
+}
+
+#[cfg(test)]
+mod removal_marker_tests {
+    use super::*;
+    #[test]
+    fn n6_background_cleanup_never_adopts_removal_or_unknown_legacy_work() {
+        for marker in [None, Some(false), Some(true)] {
+            for terminal in [false, true] {
+                let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+                entry.ready = Some(false);
+                entry.removal_cleanup = marker;
+                entry.terminal = terminal.then_some(true);
+                assert_eq!(
+                    background_cleanup_allowed(&entry),
+                    marker != Some(true) && (marker == Some(false) || terminal)
+                );
+                entry.ready = Some(true);
+                entry.terminal = None;
+                assert!(!background_cleanup_allowed(&entry));
+            }
+        }
+    }
+    #[test]
+    fn n6_zero_effect_rollback_is_entry_exact_and_never_relabels_owner_or_credentials() {
+        use crate::relay::store::StoreHandle;
+        for changed in [
+            "archival",
+            "missing",
+            "policy",
+            "title",
+            "none",
+            "agent",
+            "key",
+            "control",
+            "target",
+            "entry",
+            "invocation",
+            "token",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("store.json");
+            let handle = StoreHandle::open(path.clone(), "fixture");
+            let mut original = Integration::new("github", "owner/repo", "rw_fixture");
+            original.ready = Some(true);
+            let mut owner:Registration=serde_json::from_value(json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","workspaceKey":"rk_fixture","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z","machinePrefix":"fixture","archivedAt":"2026-12-03T00:00:00Z"})).unwrap();
+            owner.integrations = Some(vec![original.clone()]);
+            let token = Secret::new("at_fixture");
+            handle
+                .update_current(|s| s.add(owner.clone(), token.clone()))
+                .unwrap();
+            let pending = handle
+                .update_current(|s| {
+                    let r = s
+                        .registrations
+                        .iter_mut()
+                        .find(|r| r.name == "worker")
+                        .unwrap();
+                    let e = &mut r.integrations.as_mut().unwrap()[0];
+                    e.ready = Some(false);
+                    e.removal_cleanup = Some(true);
+                    r.clone()
+                })
+                .unwrap();
+            let other = StoreHandle::open(path.clone(), "fixture");
+            other
+                .update_current(|s| {
+                    let r = &mut s.registrations[0];
+                    match changed {
+                        "archival" => r.archived_at = None,
+                        "missing" => r.missing_since = Some("2026-12-03T00:00:00Z".into()),
+                        "invocation" => r.spawn = Some(serde_json::from_value(json!({"nodeID":"n","nodeName":"fixture","invocationID":"new-invocation","harness":"codex"})).unwrap()),
+                        "policy" => r.reply_with_final_answer = Some(false),
+                        "title" => r.title = "new title".into(),
+                        "agent" => r.agent_id = "replacement".into(),
+                        "key" => r.workspace_key = Some(Secret::new("rk_other")),
+                        "control" => r.control_url = Some("https://other.test".into()),
+                        "target" => r.target.id = "other-session".into(),
+                        "entry" => {
+                            r.integrations.as_mut().unwrap()[0].subscription_id =
+                                Some("other-resource".into())
+                        }
+                        "token" => {
+                            s.tokens.insert("worker".into(), Secret::new("at_other"));
+                        }
+                        _ => {}
+                    }
+                })
+                .unwrap();
+            let before = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+            let restored = handle
+                .update_current(|s| {
+                    rollback_unstarted_removal(s, &pending, Some(&token), &original)
+                })
+                .unwrap();
+            let allowed = matches!(
+                changed,
+                "archival" | "missing" | "policy" | "title" | "none"
+            );
+            assert_eq!(restored.is_some(), allowed, "{changed}");
+            let after = StoreHandle::open(path, "fixture").read(Clone::clone);
+            if allowed {
+                let mut expected = before;
+                let restored_entry = &after.registrations[0].integrations.as_ref().unwrap()[0];
+                assert!(
+                    restored_entry.removal_cleanup_revision.is_some(),
+                    "successful rollback keeps merge lineage"
+                );
+                let mut expected_entry = original.clone();
+                expected_entry.removal_cleanup_revision =
+                    restored_entry.removal_cleanup_revision.clone();
+                expected.registrations[0].integrations = Some(vec![expected_entry]);
+                assert_eq!(after.registrations, expected.registrations);
+                assert_eq!(after.tokens, expected.tokens);
+                assert_eq!(
+                    restored.as_ref(),
+                    after.registrations.first(),
+                    "{changed}: returned rollback progress is the actual restored current row"
+                );
+            } else {
+                assert_eq!(after.registrations, before.registrations);
+                assert_eq!(after.tokens, before.tokens);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod n10_rollback_unknown_tests {
+    use super::*;
+    #[test]
+    fn n10_zero_effect_rollback_never_grants_background_authority_to_unknown_provenance() {
+        use crate::relay::store::{Store, StoreHandle};
+        for marker in [None, Some(false)] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("store.json");
+            let h = StoreHandle::open(path.clone(), "fixture");
+            let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+            entry.ready = Some(false);
+            entry.removal_cleanup = marker;
+            let mut owner:Registration=serde_json::from_value(json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z","machinePrefix":"fixture"})).unwrap();
+            owner.integrations = Some(vec![entry.clone()]);
+            let token = Secret::new("at_fixture");
+            h.update_current(|s| s.add(owner.clone(), token.clone()))
+                .unwrap();
+            let pending = h
+                .update_current(|s| {
+                    let r = &mut s.registrations[0];
+                    r.integrations.as_mut().unwrap()[0].removal_cleanup = Some(true);
+                    r.clone()
+                })
+                .unwrap();
+            let during = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+            let progress = h
+                .update_current(|s| rollback_unstarted_removal(s, &pending, Some(&token), &entry))
+                .unwrap()
+                .unwrap();
+            let after = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+            assert_eq!(after.registrations[0], progress);
+            let mut restored_entry =
+                after.registrations[0].integrations.as_ref().unwrap()[0].clone();
+            assert!(restored_entry.removal_cleanup_revision.take().is_some());
+            assert_eq!(restored_entry, entry);
+            assert_eq!(background_cleanup_allowed(&entry), marker == Some(false));
+            // A stale row cannot resurrect the successfully rolled-back
+            // hold, or turn unknown provenance into ordinary background work.
+            let mut stale = during.clone();
+            stale.registrations[0].title = "late edit".into();
+            for reverse in [false, true] {
+                let merged = if reverse {
+                    Store::merged(&during, &after, &stale)
+                } else {
+                    Store::merged(&during, &stale, &after)
+                };
+                let actual = &merged.registrations[0].integrations.as_ref().unwrap()[0];
+                assert_eq!(actual.removal_cleanup, marker);
+                assert_eq!(actual.ready, entry.ready);
+                if marker.is_none() {
+                    assert!(!background_cleanup_allowed(actual));
+                } else {
+                    assert!(background_cleanup_allowed(actual));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod n10_pending_cleanup_guidance_tests {
+    use super::*;
+    #[test]
+    fn n10_subscribe_guidance_distinguishes_deferred_cleanup_from_real_background_retry() {
+        for marker in [None, Some(false), Some(true)] {
+            for terminal in [false, true] {
+                let mut row:Registration=serde_json::from_value(json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-03T00:00:00Z"})).unwrap();
+                let mut e = Integration::new("github", "owner/repo", "rw_fixture");
+                e.path_glob = Some("/github/repos/owner/repo/**".into());
+                e.ready = Some(false);
+                e.removal_cleanup = marker;
+                e.terminal = terminal.then_some(true);
+                row.integrations = Some(vec![e]);
+                let error =
+                    can_subscribe(&row, "github", "/github/repos/owner/repo/**").unwrap_err();
+                assert_eq!(error.data.kind, ErrorKind::Refused);
+                if marker == Some(false) || (terminal && marker != Some(true)) {
+                    assert!(error.message.contains("Try again shortly"));
+                } else {
+                    assert!(error.message.contains("Explicitly unsubscribe"));
+                    assert!(!error.message.contains("Try again shortly"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod n7_rollback_lineage_tests {
+    use super::*;
+    use crate::relay::store::{Store, StoreHandle};
+
+    #[test]
+    fn n7_legacy_rollback_survives_stale_save_but_never_clears_a_later_removal() {
+        for ready in [false, true] {
+            for marker in [None, Some(false)] {
+                let home = tempfile::tempdir().unwrap();
+                let path = home.path().join("store.json");
+                let first = StoreHandle::open(path.clone(), "fixture");
+                let mut original = Integration::new("github", "owner/repo", "rw_fixture");
+                original.ready = Some(ready);
+                original.removal_cleanup = marker;
+                let mut row: Registration = serde_json::from_value(json!({"name":"worker","agentID":"owner","baseURL":"https://relay.test","target":{"kind":"codex","id":"session"},"registeredAt":"2026-12-04T00:00:00Z","machinePrefix":"fixture"})).unwrap();
+                row.integrations = Some(vec![original.clone()]);
+                let token = Secret::new("at_fixture");
+                first.update_current(|s| s.add(row, token.clone())).unwrap();
+                let pending = first
+                    .update_current(|s| {
+                        s.registrations[0].integrations.as_mut().unwrap()[0].hold_for_removal();
+                        s.registrations[0].clone()
+                    })
+                    .unwrap();
+                let stale = StoreHandle::open(path.clone(), "fixture");
+                let during = stale.read(Clone::clone);
+                first
+                    .update_current(|s| {
+                        rollback_unstarted_removal(s, &pending, Some(&token), &original)
+                    })
+                    .unwrap()
+                    .unwrap();
+                let rolled_back = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                stale
+                    .update(|s| s.registrations[0].title = "stale held metadata".into())
+                    .unwrap();
+                let restored = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                let e = &restored.registrations[0].integrations.as_ref().unwrap()[0];
+                assert_eq!((e.removal_cleanup, e.ready), (marker, Some(ready)));
+                assert_eq!(
+                    background_cleanup_allowed(e),
+                    !ready && marker == Some(false)
+                );
+                assert_ne!(e.removal_cleanup, Some(true), "same hold cannot resurrect");
+                // A genuinely later hold gets a new lineage. Even a writer
+                // replaying the prior successful rollback cannot erase it.
+                first
+                    .update_current(|s| {
+                        s.registrations[0].integrations.as_mut().unwrap()[0].hold_for_removal()
+                    })
+                    .unwrap();
+                let held_again = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                assert_ne!(
+                    held_again.registrations[0].integrations.as_ref().unwrap()[0]
+                        .removal_cleanup_revision,
+                    rolled_back.registrations[0].integrations.as_ref().unwrap()[0]
+                        .removal_cleanup_revision
+                );
+                stale
+                    .update(|s| {
+                        s.registrations[0].integrations =
+                            rolled_back.registrations[0].integrations.clone();
+                        s.registrations[0].title = "stale rollback metadata".into();
+                    })
+                    .unwrap();
+                let reopened = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+                assert_eq!(
+                    reopened.registrations[0].integrations,
+                    held_again.registrations[0].integrations
+                );
+                for reverse in [false, true] {
+                    let merged = if reverse {
+                        Store::merged(&during, &held_again, &rolled_back)
+                    } else {
+                        Store::merged(&during, &rolled_back, &held_again)
+                    };
+                    assert_eq!(
+                        merged.registrations[0].integrations,
+                        held_again.registrations[0].integrations
+                    );
+                    let mut retired = rolled_back.clone();
+                    retired.registrations[0].integrations = None;
+                    let retired_merge = if reverse {
+                        Store::merged(&during, &held_again, &retired)
+                    } else {
+                        Store::merged(&during, &retired, &held_again)
+                    };
+                    assert!(retired_merge.registrations[0].integrations.is_none());
+                }
+                // Coexisting foreign owner carries a real rollback of the
+                // same entry ID, but cannot donate it to the positively kept
+                // owner's current hold. Both sides edit metadata (full merge).
+                let mut with_foreign = held_again.clone();
+                let mut foreign = rolled_back.registrations[0].clone();
+                foreign.name = "foreign-worker".into();
+                foreign.agent_id = "foreign-actor".into();
+                foreign.target.id = "foreign-session".into();
+                foreign.integrations = during.registrations[0].integrations.clone();
+                with_foreign.registrations.push(foreign);
+                let mut donor = with_foreign.clone();
+                donor.registrations[1].integrations =
+                    rolled_back.registrations[0].integrations.clone();
+                donor.registrations[0].title = "donor-side metadata".into();
+                let mut omitted = with_foreign.clone();
+                let omission = &mut omitted.registrations[0].integrations.as_mut().unwrap()[0];
+                omission.removal_cleanup = None;
+                omission.removal_cleanup_revision = None;
+                omitted.registrations[1].title = "omission-side metadata".into();
+                for reverse in [false, true] {
+                    let merged = if reverse {
+                        Store::merged(&with_foreign, &omitted, &donor)
+                    } else {
+                        Store::merged(&with_foreign, &donor, &omitted)
+                    };
+                    let owner = merged
+                        .registration_named("worker")
+                        .expect("live original owner retained");
+                    assert_eq!(owner.agent_id, "owner");
+                    assert_eq!(owner.integrations, held_again.registrations[0].integrations);
+                    let donor = merged
+                        .registration_named("foreign-worker")
+                        .expect("coexisting donor retained");
+                    assert_eq!(donor.agent_id, "foreign-actor");
+                    assert_eq!(
+                        donor.integrations,
+                        rolled_back.registrations[0].integrations
+                    );
+                }
+            }
+        }
     }
 }

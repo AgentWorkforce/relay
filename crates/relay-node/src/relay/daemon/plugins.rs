@@ -36,8 +36,16 @@ pub trait AccountPlugin: Send + Sync + 'static {
     /// `account.status`'s answer.
     fn report(&self) -> Value;
     /// The periodic pass after the workspace refresh.
+    /// Core bounds this await to 30 seconds and cancels it when stopping.
+    /// Construct/poll the returned future without blocking; dropping it must
+    /// safely cancel its pending await. Independently started plugin work
+    /// remains owned and settled by the plugin's shutdown implementation.
     fn maintain(&self) -> BoxFuture<'_, ()>;
     /// A replacement for a workspace key Relaycast refused.
+    /// Core bounds this await to 30 seconds and cancels it when stopping.
+    /// Construct/poll the returned future without blocking; dropping it must
+    /// safely cancel its pending await. Independently started plugin work is
+    /// still the plugin's own responsibility, not an untracked Core writer.
     fn recover_workspace_key<'a>(
         &'a self,
         refused: &'a Workspace,

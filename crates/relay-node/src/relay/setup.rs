@@ -403,7 +403,7 @@ impl Setup {
             return;
         }
         let setup = self.clone();
-        tokio::spawn(async move {
+        self.core.spawn_owned_write(async move {
             let _running = Running(&setup.bootstrapping);
             setup.finish_bootstrap(local_applied).await;
         });
@@ -464,7 +464,7 @@ impl Setup {
         // asked about it in the background; status reports its answer.
         if self.core.workspace().is_none() && self.core.rediscover_workspace() {
             let core = self.core.clone();
-            tokio::spawn(async move {
+            self.core.spawn_owned_write(async move {
                 let _ = core.verify_workspace().await;
             });
         }
@@ -1049,3 +1049,7 @@ mod forced_activation_gate_tests {
         assert!(!may_be_outstanding(true, true, false));
     }
 }
+
+#[cfg(test)]
+#[path = "setup/ownership_tests.rs"]
+mod ownership_tests;

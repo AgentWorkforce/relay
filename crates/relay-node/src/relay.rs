@@ -163,6 +163,8 @@ pub mod store_settings;
 mod t3_code;
 #[doc(hidden)]
 pub mod test_account;
+#[cfg(test)]
+pub mod test_tls;
 pub mod transport;
 pub mod trusted;
 pub mod turn_end_advisories;

@@ -131,7 +131,28 @@ pub struct FakeSessions(
     pub Mutex<HashMap<i32, Vec<DiscoveredSession>>>,
     /// The live route binding a registration of each target is pinned to.
     pub Mutex<HashMap<Target, String>>,
+    /// How long identifying a caller takes (a slow kernel or blocking-pool
+    /// wait).
+    pub Mutex<Duration>,
+    /// Holds the next caller identification once it has begun (one-shot).
+    pub Mutex<Option<CallerGate>>,
 );
+
+/// A caller identification held: `entered` when it begins, waiting (at
+/// most 30 s) for `resume`.
+pub struct CallerGate {
+    pub entered: std::sync::mpsc::Sender<()>,
+    pub resume: std::sync::mpsc::Receiver<()>,
+    pub outcome: std::sync::mpsc::Sender<Result<(), std::sync::mpsc::RecvTimeoutError>>,
+}
+impl CallerGate {
+    pub fn wait(self, timeout: Duration) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
+        let _ = self.entered.send(());
+        let result = self.resume.recv_timeout(timeout);
+        let _ = self.outcome.send(result.clone());
+        result
+    }
+}
 
 pub struct CopilotReceiptGate {
     pub entered: std::sync::mpsc::Sender<()>,
@@ -150,6 +171,8 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -264,6 +287,14 @@ impl SessionDirectory for FakeSessions {
     }
 
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        let gate = self.16.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.wait(Duration::from_secs(30));
+        }
+        let delay = *self.15.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         if let Some(file) = self.3.lock().unwrap().get(&pid) {
             return Err(CallerMiss::Unreadable(file.clone()));
         }
@@ -361,6 +392,7 @@ pub struct FakeInjector {
     pub hint: Mutex<Option<String>>,
     pub note: Mutex<Option<String>>,
     pub answers: Mutex<HashMap<String, String>>,
+    pub answer_reads: Mutex<Vec<String>>,
     pub hold: AtomicBool,
     pub holding: AtomicBool,
     pub cancelled: Mutex<Vec<(Target, String)>>,
@@ -453,6 +485,7 @@ impl Injector for FakeInjector {
     }
 
     fn final_answer(&self, _: &Target, message_ref: &str) -> Option<String> {
+        self.answer_reads.lock().unwrap().push(message_ref.into());
         self.answers.lock().unwrap().get(message_ref).cloned()
     }
 
@@ -599,5 +632,40 @@ pub async fn eventually_for(what: &str, wait: Duration, condition: impl Fn() -> 
             "timed out waiting for {what}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn caller_gate_reports_resume_disconnect_and_timeout_explicitly() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    for mode in ["resume", "disconnect", "timeout"] {
+        let (entered, entered_rx) = channel();
+        let (resume_tx, resume) = channel();
+        let (outcome, outcome_rx) = channel();
+        let expected = match mode {
+            "resume" => {
+                resume_tx.send(()).unwrap();
+                Ok(())
+            }
+            "disconnect" => {
+                drop(resume_tx);
+                Err(RecvTimeoutError::Disconnected)
+            }
+            _ => Err(RecvTimeoutError::Timeout),
+        };
+        assert_eq!(
+            CallerGate {
+                entered,
+                resume,
+                outcome
+            }
+            .wait(Duration::ZERO),
+            expected
+        );
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(1)), Ok(()));
+        assert_eq!(
+            outcome_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(expected)
+        );
     }
 }

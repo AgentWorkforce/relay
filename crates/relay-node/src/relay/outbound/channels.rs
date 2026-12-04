@@ -28,6 +28,130 @@ use crate::relay::workspace::Secret;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Map, Value};
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+struct ChannelPrewrite(Arc<AtomicBool>);
+impl Drop for ChannelPrewrite {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+fn channel_admission_stopped(keyed: bool) -> OutboundError {
+    if keyed {
+        super::ordinary_uncertain_error(true)
+    } else {
+        OutboundError::new(
+            500,
+            "send_failed",
+            "The channel reply stopped before dispatch.",
+        )
+    }
+}
+fn channel_admit(waiting: &AtomicBool, deadline: &super::send_trace::AdmissionDeadline) -> bool {
+    // The CAS first wins cancellation ownership; the final clock read is the
+    // admission decision. Expired work cannot be admitted by an unpolled caller.
+    waiting
+        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+        && deadline.live()
+}
+fn channel_cancelled() -> OutboundError {
+    OutboundError::new(
+        409,
+        "send_cancelled",
+        "Request ended before channel send admission.",
+    )
+}
+fn channel_route_refused(keyed: bool) -> OutboundError {
+    let error = OutboundError::new(
+        403,
+        "reply_target_not_allowed",
+        "No post in this thread of this channel was delivered to the calling session.",
+    );
+    if keyed {
+        super::keyed_destination_refusal(error)
+    } else {
+        error
+    }
+}
+
+// A physical read may stop waiting for either Store lock. It grants no remote
+// authority and does not hold a Store lock across HTTP. Saved forwarding names
+// remain usable; a replaced actor, bearer or route never supplies admission.
+async fn channel_route_current(
+    core: &Arc<crate::relay::daemon::Core>,
+    registration: &Registration,
+    token: &Secret,
+    route: &str,
+    waiting: &Arc<AtomicBool>,
+    keyed: bool,
+    deadline: &super::send_trace::AdmissionDeadline,
+) -> Result<bool, OutboundError> {
+    let reader = core.clone();
+    let registration = registration.clone();
+    let token = token.clone();
+    let route = route.to_owned();
+    let waiting = waiting.clone();
+    let deadline = deadline.clone();
+    let read_deadline = deadline.clone();
+    let read = core
+        .spawn_blocking_write(move || {
+            reader.store.read_current_while(
+                || waiting.load(Ordering::Acquire) && read_deadline.live(),
+                |store| {
+                    let Some((current, credential)) = store.credential_named(&registration.name)
+                    else {
+                        return false;
+                    };
+                    current.agent_id == registration.agent_id
+                        && current.registered_at == registration.registered_at
+                        && current.target == registration.target
+                        && current.base_url == registration.base_url
+                        && current.control_url == registration.control_url
+                        && current.route_binding == registration.route_binding
+                        && credential == token
+                        && store
+                            .reply_routes_for(&store.reply_owner(&current).agent_id)
+                            .contains(&route)
+                },
+            )
+        })
+        .await;
+    match read {
+        Ok(Ok(Some(allowed))) => Ok(allowed),
+        Ok(Ok(None)) => Err(if !deadline.live() {
+            deadline.expired_error(keyed)
+        } else {
+            channel_cancelled()
+        }),
+        Err(error) => {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            Err(if keyed {
+                super::ordinary_uncertain_error(true)
+            } else {
+                OutboundError::new(
+                    500,
+                    "save_failed",
+                    "Channel reply state could not be read. This attempt did not start a send.",
+                )
+            })
+        }
+        Ok(Err(_)) => Err(if keyed {
+            super::ordinary_uncertain_error(true)
+        } else {
+            OutboundError::new(
+                500,
+                "save_failed",
+                "Channel reply state could not be read. This attempt did not start a send.",
+            )
+        }),
+    }
+}
 
 /// The longest channel name accepted.
 const MAX_FIELD: usize = 200;
@@ -181,7 +305,7 @@ impl Outbound {
         let key = request.header("idempotency-key");
         super::send_trace::Trace::start(key)
             .run(
-                super::send_trace::DEADLINE,
+                super::send_trace::deadline_for(key),
                 self.traced_send(pid, uid, request),
             )
             .await
@@ -230,18 +354,189 @@ impl Outbound {
         let (channel, thread, text) = thread_reply_fields(fields)?;
         super::send_trace::recipient(&format!("#{channel}"));
         let (session, registration, token) = self.authorize_sender(pid, uid).await?;
-        let route = thread_route(&channel, &thread);
-        if !self.core.reply_parents(&registration.name).contains(&route) {
-            return Err(OutboundError::new(
-                403,
-                "reply_target_not_allowed",
-                "No post in this thread of this channel was delivered to the calling session.",
-            ));
-        }
+        // The session's send budget first, before any blocking OP admission
+        // or disk work, as on the main /send path.
         self.admit(&session.target.key())?;
-        super::send_trace::mark(super::send_trace::Stage::Writing);
-        let sent = client::reply(&registration.base_url, &token, &thread, &text, key).await;
+        // A Gate agent's token may be renewed (and the old one revoked)
+        // while admission runs: as on the main /send path, the renewal lock
+        // is held through admission and the reply, and the token is read
+        // again under it, only while the name is still this agent's.
+        let _renewal = match &registration.gate {
+            Some(_) => {
+                #[cfg(test)]
+                RENEWAL_WAITS.lock().unwrap().push(self.core.store.path());
+                Some(
+                    self.core
+                        .gate_locks
+                        .get(&registration.name)
+                        .lock_owned()
+                        .await,
+                )
+            }
+            None => None,
+        };
+        let token = match &registration.gate {
+            Some(_) => self
+                .core
+                .store
+                .read(|s| s.credential_named(&registration.name))
+                .filter(|(current, _)| {
+                    current.agent_id == registration.agent_id
+                        && current.target == registration.target
+                })
+                .map(|(_, token)| token)
+                .ok_or_else(OutboundError::not_registered)?,
+            None => token,
+        };
+        // OP#106: a channel-thread reply is never a protected operation, so
+        // an actor in protected mode is refused here; an ordinary one holds
+        // its shared admission until the reply is written.
+        // Admission settles and reads files: off the async runtime, as on
+        // the main /send path. A keyed request may be a retry, so a failure
+        // promises nothing about an earlier attempt.
+        let _admission = match self.core.store.path().parent().map(Path::to_path_buf) {
+            Some(dir) => {
+                use crate::relay::op_sender::hook;
+                let (agent, request_key) = (registration.agent_id.clone(), key.clone());
+                let admission = self
+                    .core
+                    .spawn_blocking_write(move || {
+                        #[cfg(test)]
+                        let _completed =
+                            crate::relay::daemon::lifecycle_probe::channel_admission(&dir);
+                        hook::admit(&dir, &agent, request_key.as_deref())
+                    })
+                    .await
+                    .map_err(|error| {
+                        if error.is_panic() {
+                            crate::relay::server::discard_panic_payload(error.into_panic());
+                        }
+                        channel_admission_stopped(key.is_some())
+                    })?
+                    .map_err(|error| {
+                        super::op_admission_error(error, key.as_deref(), key.is_some())
+                    })?;
+                if admission.mode == hook::Mode::Protected {
+                    return Err(OutboundError::new(
+                        409,
+                        "sender_proof_unsupported",
+                        "This agent sends only protected direct messages and replies: no channel posts or channel-thread replies.",
+                    ));
+                }
+                // Ordinary admission says nothing about earlier ordinary
+                // delivery under this key. Keep the caller's trace uncertainty.
+                Some(admission)
+            }
+            None => None,
+        };
+        let keyed = key.is_some();
+        let trace = super::send_trace::Trace::capture();
+        let deadline = super::send_trace::admission_deadline();
+        let waiting = Arc::new(AtomicBool::new(true));
+        let _request = ChannelPrewrite(waiting.clone());
+        let core = self.core.clone();
+        let current = registration.clone();
+        let route = thread_route(&channel, &thread);
+        let sent_thread = thread.clone();
+        let operation =
+            json!({"channel_thread_reply":{"channel":channel,"thread":thread,"text":text}});
+        // Acquire the owned permit BEFORE the history await/result handoff.
+        // Cancellation stops prewrite Store acquisition; if a Start did save,
+        // the retained owner closes only that generation before releasing its
+        // admission/renewal guards. Admitted HTTP still owns both to settlement.
+        let sent = self
+            .core
+            .spawn_owned_write(async move {
+                let _renewal = _renewal;
+                let _admission = _admission;
+                if !waiting.load(Ordering::Acquire) || !deadline.live() {
+                    return Err(if !deadline.live() {
+                        deadline.expired_error(keyed)
+                    } else {
+                        channel_cancelled()
+                    });
+                }
+                if !channel_route_current(
+                    &core, &current, &token, &route, &waiting, keyed, &deadline,
+                )
+                .await?
+                {
+                    return Err(channel_route_refused(keyed));
+                }
+                let history = if let Some(key) = key.as_deref() {
+                    super::begin_ordinary_fallback_history_waiting(
+                        &core,
+                        &current.agent_id,
+                        &current.base_url,
+                        key,
+                        &operation,
+                        waiting.clone(),
+                        deadline.clone(),
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                #[cfg(test)]
+                prewrite_test_hold::wait(&core.store.path()).await;
+                let allowed = channel_route_current(
+                    &core, &current, &token, &route, &waiting, keyed, &deadline,
+                )
+                .await;
+                if !matches!(allowed, Ok(true)) {
+                    if let Some(attempt) = history {
+                        super::finish_unwritten_fallback_history(&core, attempt).await;
+                    }
+                    return Err(match allowed {
+                        Err(error) => error,
+                        _ => channel_route_refused(keyed),
+                    });
+                }
+                // No await separates this cancellation/admission order from the
+                // owned initial reply. Dropping the caller cannot restart it.
+                if !channel_admit(&waiting, &deadline) {
+                    if let Some(attempt) = history {
+                        super::finish_unwritten_fallback_history(&core, attempt).await;
+                    }
+                    return Err(if !deadline.live() {
+                        deadline.expired_error(keyed)
+                    } else {
+                        channel_cancelled()
+                    });
+                }
+                if let Some(trace) = &trace {
+                    trace.admit_retained();
+                    trace.writing();
+                }
+                let prior_possible = history
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.prior_possible());
+                let result =
+                    client::reply(&current.base_url, &token, &sent_thread, &text, key).await;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| !super::ordinary_send_uncertain(error, keyed, true))
+                {
+                    if let Some(attempt) = history {
+                        super::finish_unwritten_fallback_history(&core, attempt).await;
+                    }
+                }
+                Ok((result, prior_possible))
+            })
+            .await
+            .map_err(|error| {
+                if error.is_panic() {
+                    crate::relay::server::discard_panic_payload(error.into_panic());
+                }
+                super::ordinary_uncertain_error(keyed)
+            })??;
+        let (sent, prior_possible) = sent;
         super::send_trace::mark(super::send_trace::Stage::Receipt);
+        if sent.as_ref().is_err_and(|error| {
+            prior_possible || super::ordinary_send_uncertain(error, keyed, true)
+        }) {
+            return Err(super::ordinary_uncertain_error(keyed));
+        }
         let sent = sent.map_err(|error| OutboundError::relaycast(&error))?;
         Ok(json!({
             "from": registration.name,
@@ -574,6 +869,12 @@ pub fn channel_subscription_command(
     )
 }
 
+/// Tests only: the stores whose channel-thread reply has read its first
+/// credential and reached the renewal-lock wait.
+#[cfg(test)]
+pub(crate) static RENEWAL_WAITS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,5 +1053,32 @@ mod tests {
         let cli =
             channel_reply_command(&socket, "swarm", "123", SessionKind::CursorCli, false).unwrap();
         assert!(cli.starts_with("curl "), "{cli}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prewrite_test_hold;
+
+#[cfg(test)]
+mod admission_stop_tests {
+    use super::*;
+    #[test]
+    fn n45_channel_admission_stop_keeps_caller_key_uncertainty_and_unkeyed_refusal() {
+        let keyed = channel_admission_stopped(true);
+        let unkeyed = channel_admission_stopped(false);
+        assert_eq!((keyed.status, keyed.code.as_str()), (504, "send_in_doubt"));
+        assert!(
+            keyed.message.contains("same Idempotency-Key")
+                && keyed.message.contains("recipient, parent and text")
+        );
+        assert!(!keyed.message.contains("nothing was sent"));
+        assert_eq!(
+            (unkeyed.status, unkeyed.code.as_str()),
+            (500, "send_failed")
+        );
+        assert!(
+            unkeyed.message.contains("before dispatch")
+                && !unkeyed.message.contains("Idempotency-Key")
+        );
     }
 }

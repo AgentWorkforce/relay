@@ -19,9 +19,13 @@ use crate::relay::workspace::{Secret, Workspace};
 /// What the core's current key says of a rejected saved key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KeyProof {
-    /// The current key's workspace holds this agent: the saved key was
-    /// rotated, and the current key now stands in every saved copy.
-    Current(Secret),
+    /// The current key's workspace holds this exact agent and its key was
+    /// saved. A rejected key saved on that subject can migrate its copies;
+    /// a legacy subject with no saved key adopts only its own proved key.
+    Current {
+        key: Secret,
+        control_url: Option<String>,
+    },
     /// The current key's workspace holds no such agent: the saved key's
     /// workspace cannot be written to from here any more.
     Unreachable,
@@ -115,7 +119,7 @@ impl Core {
             return (result, false);
         };
         match self.prove_rejected_key(registration, key, error).await {
-            KeyProof::Current(current) => {
+            KeyProof::Current { key: current, .. } => {
                 let retried = write(current.clone()).await;
                 self.observe_relaycast_write_result(
                     &self.relaycast_scope(base, &current),
@@ -137,22 +141,96 @@ impl Core {
         let base = registration.base_url.clone();
         let control_url = current.control_url.clone();
         let current = current.key;
-        let saved = self.store.update(|store| {
-            store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref())
+        let saved = self.store.update_current(|store| {
+            let Some(held) = store.registration_named(&registration.name) else {
+                return None;
+            };
+            // Proof HTTP awaited. Never merge an old whole registration over
+            // a current replacement/target/launch/alias merely to rotate keys.
+            let same_subject = held.agent_id == registration.agent_id
+                && held.target == registration.target
+                && held.base_url == registration.base_url
+                && held.gate.is_some() == registration.gate.is_some()
+                && held
+                    .spawn
+                    .as_ref()
+                    .map(|s| (&s.invocation_id, s.gate_launch))
+                    == registration
+                        .spawn
+                        .as_ref()
+                        .map(|s| (&s.invocation_id, s.gate_launch))
+                && held.alias.as_ref().map(|a| (&a.name, &a.agent_id))
+                    == registration.alias.as_ref().map(|a| (&a.name, &a.agent_id))
+                && held
+                    .retired()
+                    .map(|a| (&a.name, &a.agent_id))
+                    .eq(registration.retired().map(|a| (&a.name, &a.agent_id)));
+            let known_old = held.workspace_key == registration.workspace_key
+                && held.control_url == registration.control_url;
+            let already_proved =
+                held.workspace_key.as_ref() == Some(&current) && held.control_url == control_url;
+            if !same_subject || !(known_old || already_proved) {
+                return None;
+            }
+            let changed = if registration.workspace_key.as_ref() == Some(rejected) {
+                // Only a saved rejected key binds the old workspace to this
+                // subject's proof. Other saved copies may then migrate too.
+                store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref())
+            } else if registration.workspace_key.is_none() {
+                // Legacy fallback authority was not saved on this subject.
+                // Its immutable-agent proof adopts only this exact row; the
+                // rejected fallback may belong to another workspace here.
+                if already_proved {
+                    0
+                } else {
+                    let mut adopted = held.clone();
+                    adopted.workspace_key = Some(current.clone());
+                    adopted.control_url = control_url.clone();
+                    store.update(adopted);
+                    1
+                }
+            } else {
+                // A request made with another key cannot establish that this
+                // subject's saved key was the rejected one.
+                return None;
+            };
+            // Current describes this exact saved subject, not merely a
+            // successful proof GET or another row's migration count.
+            store
+                .registration_named(&registration.name)
+                .filter(|saved| {
+                    saved.workspace_key.as_ref() == Some(&current)
+                        && saved.control_url == control_url
+                })
+                .map(|_| changed)
         });
         match saved {
             // An earlier proof already moved every saved copy: nothing new.
-            Ok(0) => KeyProof::Current(current),
-            Ok(_) => {
+            Ok(Some(0)) => KeyProof::Current {
+                key: current,
+                control_url,
+            },
+            Ok(Some(_)) => {
                 self.hub.activity(
                     Level::Info,
-                    format!(
-                        "@{}'s saved workspace key was replaced since it registered; this computer's agents in that workspace now use the current one.",
-                        registration.name
-                    ),
+                    if registration.workspace_key.is_none() {
+                        format!(
+                            "@{}'s legacy registration now uses the current workspace key that proved this exact agent.",
+                            registration.name
+                        )
+                    } else {
+                        format!(
+                            "@{}'s saved workspace key was replaced since it registered; this computer's agents in that workspace now use the current one.",
+                            registration.name
+                        )
+                    },
                 );
-                KeyProof::Current(current)
+                KeyProof::Current {
+                    key: current,
+                    control_url,
+                }
             }
+            Ok(None) => KeyProof::Unknown,
             Err(error) => {
                 self.hub.activity(
                     Level::Warning,

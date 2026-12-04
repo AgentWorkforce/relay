@@ -245,7 +245,7 @@ async fn an_ended_agent_waits_for_the_final_answer_it_owes_for_up_to_an_hour() {
             for agent in ["agent-owing", "agent-stale"] {
                 store.replies.get_or_insert_with(Vec::new).push(
                     serde_json::from_value(serde_json::json!({
-                        "agentID": agent, "messageID": "m1",
+                        "agentID": agent, "messageID": "m1", "routingVersion": 1,
                         "destination": {"thread": {"_0": "m1"}},
                     }))
                     .unwrap(),
@@ -258,4 +258,243 @@ async fn an_ended_agent_waits_for_the_final_answer_it_owes_for_up_to_an_hour() {
     // an hour leaves anyway.
     let due = core.settled_leavers(vec!["owing".into(), "stale".into()]);
     assert_eq!(due, ["stale"]);
+}
+#[test]
+fn a_frozen_unsent_answer_keeps_only_the_existing_one_hour_grace() {
+    use crate::relay::store::{AutomaticReplyAttempt, Destination, Reply};
+    let now = at("2026-12-02T12:00:00Z");
+    let mut owner = automatic("pending", 1);
+    owner.missing_since = Some("2026-12-02T11:50:00Z".into());
+    let mut store = Store {
+        replies: Some(vec![Reply {
+            agent_id: owner.agent_id.clone(),
+            message_id: "42".into(),
+            destination: Destination::thread("42"),
+            claimed: Some(true),
+            sender_name: None,
+            sender_address: None,
+            channel_id: None,
+            routing_version: Some(1),
+        }]),
+        automatic_reply_attempts: Some(vec![AutomaticReplyAttempt {
+            agent_id: owner.agent_id.clone(),
+            message_id: "42".into(),
+            nonce: "own".into(),
+            sender_agent_id: owner.agent_id.clone(),
+            invocation_id: None,
+            base_url: owner.base_url.clone(),
+            target: owner.target.clone(),
+            destination: Destination::thread("42"),
+            text: "frozen".into(),
+            request_key: "key".into(),
+            may_have_sent: false,
+        }]),
+        ..Store::default()
+    };
+    assert!(
+        !awaits_reply(&store, &owner, now),
+        "an absent current owner cannot hold a launch"
+    );
+    store.add(
+        owner.clone(),
+        crate::relay::workspace::Secret::new("at_grace_fixture"),
+    );
+    assert!(awaits_reply(&store, &owner, now));
+    owner.missing_since = Some("2026-12-02T11:00:00Z".into());
+    assert!(
+        !awaits_reply(&store, &owner, now),
+        "the existing one-hour bound is unchanged"
+    );
+    owner.missing_since = Some("2026-12-02T11:50:00Z".into());
+    store.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true;
+    assert!(
+        !awaits_reply(&store, &owner, now),
+        "a possibly sent answer does not defer cleanup"
+    );
+}
+
+#[tokio::test]
+async fn new18_roster_adopts_other_handle_unsent_state_and_keeps_unknown_work_closed() {
+    use crate::relay::store::{AutomaticReplyAttempt, Destination, Reply, StoreHandle};
+    use crate::relay::workspace::Secret;
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::relay::daemon::Config {
+        paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock")).unwrap(),
+        home: temp.path().into(),
+        app_data_dir: temp.path().join("app-data"),
+        env: std::collections::BTreeMap::new(),
+        version: "0.0.0-test".into(),
+        host_name: "Test Desk.local".into(),
+        rediscover_every: std::time::Duration::from_secs(3600),
+        push_timing: crate::relay::push::PushTiming::default(),
+        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+    };
+    let (core, _signals) = Core::new(config);
+    let mut owner = automatic("new18-owing", 1);
+    owner.reply_with_final_answer = Some(true);
+    owner.missing_since = Some((chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339());
+    let attempt = AutomaticReplyAttempt {
+        agent_id: owner.agent_id.clone(),
+        message_id: "new18-owed".into(),
+        nonce: "new18-nonce".into(),
+        sender_agent_id: owner.agent_id.clone(),
+        invocation_id: None,
+        base_url: owner.base_url.clone(),
+        target: owner.target.clone(),
+        destination: Destination::thread("new18-owed"),
+        text: "frozen answer".into(),
+        request_key: "new18-automatic-key".into(),
+        may_have_sent: true,
+    };
+    core.store
+        .update_current(|s| {
+            s.add(owner.clone(), Secret::new("at_grace_fixture"));
+            s.replies = Some(vec![Reply {
+                agent_id: owner.agent_id.clone(),
+                message_id: "new18-owed".into(),
+                destination: Destination::thread("new18-owed"),
+                claimed: Some(true),
+                sender_name: Some("alice".into()),
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            }]);
+            s.automatic_reply_attempts = Some(vec![attempt]);
+        })
+        .unwrap();
+    let other = StoreHandle::open(core.store.path(), "test");
+    other
+        .update_current(|s| s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = false)
+        .unwrap();
+    assert!(other.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+    core.store.update(|_| ()).unwrap();
+    assert!(
+        !core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+        "ordinary no-op leaves the original handle genuinely stale"
+    );
+    assert!(
+        core.settled_leavers(vec![owner.name.clone()]).is_empty(),
+        "fresh owed state keeps the ended agent inside its one-hour grace"
+    );
+    assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+
+    other
+        .update_current(|s| s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true)
+        .unwrap();
+    assert_eq!(
+        core.settled_leavers(vec![owner.name.clone()]),
+        [owner.name.clone()],
+        "possible HTTP with no local recovery memo does not gain an owed hold"
+    );
+    other
+        .update_current(|s| {
+            s.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = false;
+            s.registrations[0].missing_since =
+                Some((chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339());
+        })
+        .unwrap();
+    assert_eq!(
+        core.settled_leavers(vec![owner.name.clone()]),
+        [owner.name.clone()],
+        "an unsent body does not extend the existing one-hour maximum"
+    );
+    let good = std::fs::read(core.store.path()).unwrap();
+    std::fs::write(core.store.path(), b"not a readable current Store").unwrap();
+    assert!(
+        core.settled_leavers(vec![owner.name.clone()]).is_empty(),
+        "failed fresh adoption does not authorize cleanup even from a previously removable cache"
+    );
+    std::fs::write(core.store.path(), good).unwrap();
+    assert_eq!(core.settled_leavers(vec![owner.name.clone()]), [owner.name]);
+}
+
+#[tokio::test]
+async fn cr19_an_empty_due_pass_never_reads_or_rewrites_the_store() {
+    let home = tempfile::tempdir().unwrap();
+    let config = crate::relay::daemon::Config {
+        paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
+        home: home.path().into(),
+        app_data_dir: home.path().join("app-data"),
+        env: std::collections::BTreeMap::new(),
+        version: "0.0.0-test".into(),
+        host_name: "Test Desk.local".into(),
+        rediscover_every: std::time::Duration::from_secs(3600),
+        push_timing: crate::relay::push::PushTiming::default(),
+        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+    };
+    let path = config
+        .app_data_dir
+        .join(crate::relay::app_store::STORE_FILE);
+    let (core, _signals) = Core::new(config);
+    let before = std::fs::read(&path).unwrap();
+    let probe = crate::relay::store::StoreReadProbe::new(&path);
+    let due = probe
+        .observe(async { core.settled_leavers(Vec::new()) })
+        .await;
+    assert!(due.is_empty());
+    assert_eq!(probe.count(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Nonempty candidates must still read fresh state, not use the new early return.
+    std::fs::write(&path, b"not current Store authority").unwrap();
+    let fault_probe = crate::relay::store::StoreReadProbe::new(&path);
+    let due = fault_probe
+        .observe(async { core.settled_leavers(vec!["gone".into()]) })
+        .await;
+    assert!(
+        due.is_empty(),
+        "unknown current state cannot justify a leaver"
+    );
+    assert_eq!(fault_probe.count(), 1);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"not current Store authority"
+    );
+}
+
+#[test]
+fn cr19_current_due_keeps_live_manual_unseen_and_recent_owed_registrations() {
+    let now = at("2026-12-02T12:00:00Z");
+    let mut s = Store::default();
+    let mut r = automatic("due", 1);
+    let ended = std::collections::HashSet::new();
+    assert!(!current_removal_due(&s, &r, &ended, now));
+    r.missing_since = Some("2026-12-02T11:55:01Z".into());
+    assert!(!current_removal_due(&s, &r, &ended, now));
+    r.missing_since = Some("2026-12-02T11:55:00Z".into());
+    assert!(current_removal_due(&s, &r, &ended, now));
+    r.missing_since = Some("2026-12-02T11:50:00Z".into());
+    s.registrations.push(r.clone());
+    s.replies = Some(vec![serde_json::from_value(serde_json::json!({
+        "agentID":r.agent_id,"messageID":"42","routingVersion":1,
+        "destination":{"thread":{"_0":"42"}}
+    }))
+    .unwrap()]);
+    assert!(!current_removal_due(&s, &r, &ended, now));
+    r.missing_since = Some("2026-12-02T11:00:00Z".into());
+    assert!(
+        current_removal_due(&s, &r, &ended, now),
+        "existing one-hour bound unchanged"
+    );
+    r.missing_since = None;
+    assert!(
+        !current_removal_due(&s, &r, &ended, now),
+        "revived registration is not due"
+    );
+    let mut manual = hand_added("manual", 2, false);
+    manual.missing_since = Some("2026-01-01T00:00:00Z".into());
+    assert!(!current_removal_due(&s, &manual, &ended, now));
+    manual.archived_at = Some("2026-12-02T11:59:00Z".into());
+    assert!(
+        current_removal_due(&s, &manual, &ended, now),
+        "real archive cleanup stays eligible"
+    );
+    let mut spawn = spawned("spawned", 3);
+    spawn.missing_since = Some("2026-01-01T00:00:00Z".into());
+    assert!(!current_removal_due(&s, &spawn, &ended, now));
+    assert!(current_removal_due(
+        &s,
+        &spawn,
+        &std::collections::HashSet::from([spawn.name.clone()]),
+        now
+    ));
 }

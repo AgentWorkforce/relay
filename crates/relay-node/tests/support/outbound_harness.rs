@@ -223,6 +223,17 @@ impl ConnectJoinClient for FakeJoin {
     }
 }
 
+type FixtureRunner = Arc<
+    dyn Fn(
+            Arc<Core>,
+            BoundSocket,
+            tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct Harness {
     fake: FakeRelaycast,
     connect_fake: FakeRelaycast,
@@ -241,7 +252,13 @@ struct Harness {
     config: Config,
     serve: bool,
     agent_led_defaults_at_start: bool,
+    manual_replies: bool,
+    runner: FixtureRunner,
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    runner_failed: bool,
+    /// A gate-only install's Cloud: its device token can be changed.
+    #[allow(dead_code)]
+    gate_cloud: Option<Arc<support::bridge::FakeCloud>>,
 }
 
 impl Harness {
@@ -275,6 +292,36 @@ impl Harness {
         opt_out: bool,
         gate: bool,
     ) -> Harness {
+        Self::start_inner_using(
+            serve,
+            agent_led_defaults_at_start,
+            opt_out,
+            gate,
+            false,
+            daemon::run,
+        )
+        .await
+    }
+
+    async fn start_inner_using<F, Fut>(
+        serve: bool,
+        agent_led_defaults_at_start: bool,
+        opt_out: bool,
+        gate: bool,
+        manual_replies: bool,
+        run: F,
+    ) -> Harness
+    where
+        F: Fn(
+                Arc<Core>,
+                BoundSocket,
+                tokio::sync::mpsc::UnboundedReceiver<agent_relay_node::relay::push::PushSignal>,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let connect_fake = FakeRelaycast::start(Behaviour::default()).await;
         let connect_guest = connect_fake.seed_agent("connect-guest", "agent", json!({}));
@@ -305,7 +352,7 @@ impl Harness {
                 },
             ],
         }));
-        let temp = tempfile::tempdir().unwrap();
+        let mut temp = tempfile::tempdir().unwrap();
         // Short, so the socket path fits sun_path on macOS.
         let home = temp.path().to_path_buf();
         let relay = home.join(".agentworkforce/relay");
@@ -393,6 +440,11 @@ impl Harness {
         // Exercise shell quoting even when the host's temporary path has no spaces.
         let relay_socket = home.join("r s/relay.sock");
         let injector = Arc::new(FakeInjector::default());
+        let gate_cloud = gate.then(|| {
+            let cloud = support::bridge::FakeCloud::new("user-1");
+            *cloud.device_token.lock().unwrap() = Some(Secret::new("sh_at_test_device_session"));
+            Arc::new(cloud)
+        });
         let plugins = Plugins {
             injector: injector.clone(),
             sessions: sessions.clone(),
@@ -407,18 +459,19 @@ impl Harness {
                 serving: serving.clone(),
                 agent_led_defaults_at_start,
             }),
-            cloud: if gate {
-                let cloud = support::bridge::FakeCloud::new("user-1");
-                *cloud.device_token.lock().unwrap() =
-                    Some(Secret::new("sh_at_test_device_session"));
-                Arc::new(cloud)
-            } else {
-                Plugins::default().cloud
+            cloud: match &gate_cloud {
+                Some(cloud) => cloud.clone(),
+                None => Plugins::default().cloud,
             },
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(config.clone(), plugins);
-        let task = tokio::spawn(daemon::run(core.clone(), bound, signals));
+        let runner: FixtureRunner =
+            Arc::new(move |core, bound, signals| Box::pin(run(core, bound, signals)));
+        // Startup cancellation must not delete a still-running runner's home.
+        // Successful settle_runner/stop already re-enables owned cleanup.
+        temp.disable_cleanup(true);
+        let task = tokio::spawn(runner(core.clone(), bound, signals));
         let clock = Clock::new();
         let ticking = clock.clone();
         let outbound = Outbound::with_clock(
@@ -444,7 +497,11 @@ impl Harness {
             config,
             serve,
             agent_led_defaults_at_start,
+            manual_replies,
+            runner,
             task: Some(task),
+            runner_failed: false,
+            gate_cloud,
         };
         if serve {
             eventually("the relay-send socket", || socket_up(&h.relay_socket)).await;
@@ -470,24 +527,50 @@ impl Harness {
         path: &str,
         body: Value,
     ) -> Result<Value, OutboundError> {
-        let (path, query) = match path.split_once('?') {
-            Some((path, query)) => (path, query),
-            None => (path, ""),
-        };
-        let request = Request {
+        let request = Self::json_request(method, path, body, Default::default());
+        self.outbound.handle(pid, uid, &request).await
+    }
+
+    fn json_request(
+        method: &str,
+        path: &str,
+        body: Value,
+        headers: std::collections::HashMap<String, String>,
+    ) -> Request {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        Request {
             method: method.into(),
             path: path.into(),
+            headers,
             query: url::form_urlencoded::parse(query.as_bytes())
                 .into_owned()
                 .collect(),
-            headers: Default::default(),
             body: if body.is_null() {
                 Vec::new()
             } else {
                 body.to_string().into_bytes()
             },
-        };
-        self.outbound.handle(pid, uid, &request).await
+        }
+    }
+
+    /// `call` with an `Idempotency-Key` header.
+    async fn call_with_key(
+        &self,
+        pid: i32,
+        method: &str,
+        path: &str,
+        body: Value,
+        key: &str,
+    ) -> Result<Value, OutboundError> {
+        let request = Self::json_request(
+            method,
+            path,
+            body,
+            [("idempotency-key".to_string(), key.to_string())]
+                .into_iter()
+                .collect(),
+        );
+        self.outbound.handle(pid, self.me, &request).await
     }
 
     async fn register(&self, pid: i32, body: Value) -> Value {
@@ -534,11 +617,49 @@ impl Harness {
             .await
     }
 
+    /// A cancelled wait retains the owned handle in `self`; no later retry
+    /// can reinterpret an absent/failed handle as successful settlement.
+    async fn settle_runner(&mut self) {
+        assert!(
+            !self.runner_failed,
+            "a failed old runner cannot authorize state reuse"
+        );
+        // Even if an outer future cancels this wait and drops the harness,
+        // do not delete backing state around its still-owned running task.
+        self._temp.disable_cleanup(true);
+        let task = self
+            .task
+            .as_mut()
+            .expect("old runner requires an owned join handle");
+        let joined = tokio::time::timeout(Duration::from_secs(15), task).await;
+        match joined {
+            Err(_) => panic!("old daemon must finish before editing its state"),
+            Ok(result) => {
+                // A completed handle must never be polled twice. Retain a
+                // sticky failure separately, including after a caught panic.
+                self.task.take();
+                match result {
+                    Ok(Ok(())) => {
+                        // Actual settlement permits cleanup even if the following
+                        // edit callback panics before a replacement exists.
+                        self._temp.disable_cleanup(false);
+                    }
+                    Ok(Err(error)) => {
+                        self.runner_failed = true;
+                        panic!("old daemon must settle its work before restart: {error}");
+                    }
+                    Err(error) => {
+                        self.runner_failed = true;
+                        panic!("old daemon task must not panic: {error}");
+                    }
+                }
+            }
+        }
+    }
+
     async fn restart_after(&mut self, edit_stopped_state: impl FnOnce(&Path)) {
         self.core.request_shutdown();
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
-        }
+        self.settle_runner().await;
         edit_stopped_state(&self.config.app_data_dir);
         paths::socket_directory(self.config.paths.directory()).unwrap();
         let bound = BoundSocket::bind(&self.config.paths).unwrap();
@@ -556,10 +677,17 @@ impl Harness {
                 serving: self.serving.clone(),
                 agent_led_defaults_at_start: self.agent_led_defaults_at_start,
             }),
+            // A gate-only install keeps the same Cloud (and device token).
+            cloud: match &self.gate_cloud {
+                Some(cloud) => cloud.clone(),
+                None => Plugins::default().cloud,
+            },
             ..Plugins::default()
         };
         let (core, signals) = Core::with_plugins(self.config.clone(), plugins);
-        self.task = Some(tokio::spawn(daemon::run(core.clone(), bound, signals)));
+        // From launch onward cancellation must preserve the replacement home.
+        self._temp.disable_cleanup(true);
+        self.task = Some(tokio::spawn((self.runner)(core.clone(), bound, signals)));
         self.core = core.clone();
         let ticking = self.clock.clone();
         self.outbound = Outbound::with_clock(
@@ -577,8 +705,17 @@ impl Harness {
 
     async fn stop(mut self) {
         self.core.request_shutdown();
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        if self.task.is_some() {
+            self.settle_runner().await;
+            // Only actual successful settlement permits fixture-directory cleanup.
+            self._temp.disable_cleanup(false);
+        } else {
+            assert!(
+                !self.runner_failed,
+                "failed runner cannot authorize cleanup"
+            );
+            // Tests that explicitly moved/joined the handle own that proof;
+            // no absent handle is accepted by restart_after.
         }
     }
 }

@@ -158,6 +158,14 @@ pub struct QueuedDelivery {
 pub struct StoredMessage {
     pub id: String,
     pub conversation: String,
+    /// Canonical channel retained from the send/first queued delivery, so
+    /// replies do not infer a private DM from their new sender/recipient pair.
+    pub channel_id: Option<String>,
+    /// An explicit null-channel fixture override, distinct from an as-yet
+    /// unqueued message whose default conversation channel is not known.
+    pub null_channel: bool,
+    /// Recorded when the fixture creates a channel post; retained after channel deletion.
+    pub is_channel_message: bool,
     pub sender: String,
     pub recipient: String,
     pub text: String,
@@ -227,6 +235,8 @@ struct Gate {
     /// Registers are carried out, then answered 503 as if the answer was
     /// lost on the way back.
     lose_register_replies: bool,
+    /// Name-scoped Gate registration-row IDs; authenticated/conversation actors keep Agent.id.
+    registration_agent_ids: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -250,6 +260,8 @@ struct Shared {
     held: BTreeMap<String, u32>,
     /// Explicit API errors for pacing tests; healthy routes are unchanged.
     api_errors: BTreeMap<String, (u16, String)>,
+    /// Finite per-request error sequence, consumed only by actual HTTP routing.
+    api_error_sequences: BTreeMap<String, std::collections::VecDeque<(u16, String)>>,
     /// The `Retry-After` every error from `api_errors` carries, if any.
     api_retry_after: Option<String>,
     /// Test-only Cloud answer for the post-send Skip voice attestation route.
@@ -271,6 +283,39 @@ pub struct FakeRelaycast {
 impl Drop for FakeRelaycast {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+fn delivery_by_id(world: &World, id: &str) -> Option<QueuedDelivery> {
+    world
+        .deliveries
+        .values()
+        .flatten()
+        .find(|delivery| delivery.item["id"] == id)
+        .cloned()
+}
+
+// The public fixture override and handler regression use this same operation.
+// The exact canonical message must retain explicit null after delivery pruning.
+fn clear_message_delivery_channel(world: &mut World, id: &str) {
+    let message_id = {
+        let delivery = world
+            .deliveries
+            .values_mut()
+            .flatten()
+            .find(|d| d.item["id"] == id)
+            .expect("delivery exists");
+        let message_id = delivery.item["message_id"]
+            .as_str()
+            .expect("delivery message ID")
+            .to_string();
+        delivery.item["channel_id"] = Value::Null;
+        delivery.item["message"]["channel_id"] = Value::Null;
+        message_id
+    };
+    if let Some(message) = world.messages.iter_mut().find(|m| m.id == message_id) {
+        message.channel_id = None;
+        message.null_channel = true;
     }
 }
 
@@ -344,6 +389,24 @@ impl FakeRelaycast {
             .into_iter()
             .filter(|r| r.method == method && r.path == path)
             .collect()
+    }
+
+    /// Own a live recorded log, including after this fake is dropped. Drop
+    /// stops the accept task but does not join connection handlers: a held
+    /// request released later can still append. Callers must separately prove
+    /// relevant requests completed before treating a snapshot as final.
+    pub fn call_recorder(&self) -> impl Fn(&str, &str) -> Vec<Recorded> + Send + 'static {
+        let shared = self.shared.clone();
+        move |method, path| {
+            shared
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|call| call.method == method && call.path == path)
+                .cloned()
+                .collect()
+        }
     }
 
     pub fn minted(&self) -> u32 {
@@ -605,14 +668,17 @@ impl FakeRelaycast {
     }
 
     pub fn delivery_state(&self, id: &str) -> Option<QueuedDelivery> {
-        let shared = self.shared.lock().unwrap();
-        shared
-            .world
-            .deliveries
-            .values()
-            .flatten()
-            .find(|d| d.item["id"] == id)
-            .cloned()
+        delivery_by_id(&self.shared.lock().unwrap().world, id)
+    }
+
+    /// A passive snapshot reader owned by a restart edit callback.
+    pub fn delivery_state_observer(
+        &self,
+        id: &str,
+    ) -> impl Fn() -> Option<QueuedDelivery> + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        let id = id.to_string();
+        move || delivery_by_id(&shared.lock().unwrap().world, &id)
     }
 
     /// Removes a delivery as Relaycast does after its queue lifetime ends.
@@ -645,15 +711,7 @@ impl FakeRelaycast {
     /// Make a fixture a one-to-one DM, whose channel id is null in Relaycast.
     pub fn clear_delivery_channel(&self, id: &str) {
         let mut shared = self.shared.lock().unwrap();
-        let delivery = shared
-            .world
-            .deliveries
-            .values_mut()
-            .flatten()
-            .find(|d| d.item["id"] == id)
-            .expect("delivery exists");
-        delivery.item["channel_id"] = Value::Null;
-        delivery.item["message"]["channel_id"] = Value::Null;
+        clear_message_delivery_channel(&mut shared.world, id);
     }
 
     /// Removes Relaycast's authenticated sender attribution from a queued
@@ -777,6 +835,16 @@ impl FakeRelaycast {
             requests.iter().map(|n| n.to_string()).collect();
     }
 
+    pub fn set_api_error_sequence(&self, request: &str, errors: &[(u16, &str)]) {
+        self.shared.lock().unwrap().api_error_sequences.insert(
+            request.into(),
+            errors
+                .iter()
+                .map(|(status, code)| (*status, (*code).into()))
+                .collect(),
+        );
+    }
+
     pub fn set_api_error(&self, request: &str, error: Option<(u16, &str)>) {
         let mut shared = self.shared.lock().unwrap();
         if let Some((status, code)) = error {
@@ -797,6 +865,23 @@ impl FakeRelaycast {
     pub fn set_gate_ttl(&self, ttl: Duration) {
         self.shared.lock().unwrap().world.gate.ttl =
             Some(chrono::TimeDelta::from_std(ttl).unwrap());
+    }
+
+    /// Opt one named agent in to distinct Gate registration and conversation identities.
+    pub fn set_gate_registration_id(&self, name: &str, id: Option<&str>) {
+        let mut shared = self.shared.lock().unwrap();
+        match id {
+            Some(id) => {
+                shared
+                    .world
+                    .gate
+                    .registration_agent_ids
+                    .insert(name.into(), id.into());
+            }
+            None => {
+                shared.world.gate.registration_agent_ids.remove(name);
+            }
+        }
     }
 
     /// Carries out each `POST /v1/register` but answers it 503, as if the
@@ -939,7 +1024,7 @@ fn gate_register(world: &mut World, bearer: &str, body: &Value) -> (u16, Value) 
     (
         200,
         json!({
-            "agent_id": agent.id,
+            "agent_id": world.gate.registration_agent_ids.get(&name).unwrap_or(&agent.id),
             "gid": gid,
             "token": token,
             "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -971,7 +1056,21 @@ fn add_participant(shared: &Arc<Mutex<Shared>>, a: &str, b: &str, third: &str) {
 fn conversation_id(a: &str, b: &str) -> String {
     let mut pair = [a, b];
     pair.sort();
-    format!("dm_{}_{}", pair[0], pair[1])
+    if pair.iter().all(|name| !name.contains('_')) {
+        // Retain historical fixture IDs for ordinary names.
+        format!("dm_{}_{}", pair[0], pair[1])
+    } else {
+        // Three separators cannot arise from the old underscore-free pair
+        // form (even with empty names). Hex parts contain no separators.
+        // Keep dm_ so delivery/history classification remains unchanged.
+        let encoded = pair.map(|name| {
+            name.as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        });
+        format!("dm___{}_{}", encoded[0], encoded[1])
+    }
 }
 
 fn store_message(
@@ -985,6 +1084,9 @@ fn store_message(
     let message = StoredMessage {
         id: format!("m_{}", world.next),
         conversation: conversation_id(sender, recipient),
+        channel_id: None,
+        null_channel: false,
+        is_channel_message: false,
         sender: sender.into(),
         recipient: recipient.into(),
         text: text.into(),
@@ -1119,10 +1221,37 @@ fn queue(
         .get(recipient)
         .map(|a| a.id.clone())
         .unwrap_or_default();
+    // Default DMs and their replies carry the same real conversation channel.
+    // Explicit overrides still model unknown, group and channel routes.
+    let dm_channel = matches!(reason, "dm" | "thread-reply")
+        .then(|| message.conversation.strip_prefix("dm_"))
+        .flatten()
+        .map(|id| format!("dmch_{id}"));
+    let channel_id = if channel_id.is_none() && message.null_channel {
+        None
+    } else {
+        Some(channel_id.or(dm_channel.as_deref()).unwrap_or("dmch"))
+    };
+    // Preserve the original message route, including an explicit null override,
+    // after delivery retirement. Queue-local non-null overrides stay local.
+    let newest = world.messages.last().is_some_and(|m| m.id == message.id);
+    let stored = if newest {
+        world.messages.last_mut()
+    } else {
+        world.messages.iter_mut().find(|m| m.id == message.id)
+    };
+    if let Some(stored) = stored {
+        if matches!(reason, "message" | "channel-message") {
+            stored.is_channel_message = true;
+        }
+        if stored.channel_id.is_none() && !stored.null_channel {
+            stored.channel_id = channel_id.map(str::to_string);
+        }
+    }
     let mut payload = message_json(world, message, true);
-    payload["channel_id"] = json!(channel_id.unwrap_or("dmch"));
+    payload["channel_id"] = json!(channel_id);
     let item = json!({
-        "id": id, "message_id": message.id, "channel_id": channel_id.unwrap_or("dmch"),
+        "id": id, "message_id": message.id, "channel_id": channel_id,
         "agent_id": recipient_id, "status": "queued", "reason": reason, "mode": "wait",
         "priority": "normal", "created_at": CREATED_AT, "message": payload,
     });
@@ -1253,11 +1382,7 @@ async fn http(
     }
     let (status, payload, retry_after) = {
         let mut shared = shared.lock().unwrap();
-        let retry_after = shared
-            .api_errors
-            .contains_key(&request)
-            .then(|| shared.api_retry_after.clone())
-            .flatten();
+        let retry_after = configured_retry_after(&shared, &request, &body);
         shared.requests.push(Recorded {
             received_at: std::time::Instant::now(),
             method: method.clone(),
@@ -1310,6 +1435,25 @@ fn decode(segment: &str) -> String {
         .unwrap_or_default()
 }
 
+// Called under the same mutex immediately before route consumes its error.
+// A queued response has its own source and must not inherit a persistent hint.
+fn configured_retry_after(shared: &Shared, request: &str, body: &Value) -> Option<String> {
+    if shared
+        .api_error_sequences
+        .get(request)
+        .is_some_and(|responses| !responses.is_empty())
+    {
+        return None;
+    }
+    let persistent = shared.api_errors.contains_key(request)
+        || body["to"].as_str().is_some_and(|to| {
+            shared
+                .api_errors
+                .contains_key(&format!("{request} to={to}"))
+        });
+    persistent.then(|| shared.api_retry_after.clone()).flatten()
+}
+
 fn route(
     shared: &mut Shared,
     method: &str,
@@ -1325,6 +1469,13 @@ fn route(
         .collect();
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     let workspace_key = bearer == WORKSPACE_KEY;
+    if let Some((status, code)) = shared
+        .api_error_sequences
+        .get_mut(&format!("{method} {path}"))
+        .and_then(|responses| responses.pop_front())
+    {
+        return error(status, &code);
+    }
     if let Some((status, code)) = shared.api_errors.get(&format!("{method} {path}")) {
         return error(*status, code);
     }
@@ -1396,6 +1547,10 @@ fn route(
             }
             answer
         }
+        ("GET", ["v1", "agent"]) => match caller {
+            Some(agent) => ok(agent.record()),
+            None => error(401, "unauthorized"),
+        },
         ("PATCH", ["v1", "agent"]) if bearer.starts_with("rg_") => {
             let Some(agent) = caller.and_then(|c| world.agents.get_mut(&c.name)) else {
                 return error(401, "relaygate_unauthenticated");
@@ -1663,7 +1818,14 @@ fn route(
             let text = body["text"].as_str().unwrap_or_default().to_string();
             let mut message = store_message(world, &sender.name, name, &text, None);
             message.attachments = attachments;
-            world.messages.last_mut().unwrap().attachments = message.attachments.clone();
+            message.channel_id = Some(channel_id.clone());
+            message.conversation = channel_id.clone();
+            message.is_channel_message = true;
+            let stored = world.messages.last_mut().unwrap();
+            stored.attachments = message.attachments.clone();
+            stored.channel_id = message.channel_id.clone();
+            stored.conversation = message.conversation.clone();
+            stored.is_channel_message = true;
             for member in members.iter().filter(|member| **member != sender.name) {
                 queue(
                     world,
@@ -1800,8 +1962,19 @@ fn route(
                 Some(root.id.clone()),
             );
             message.attachments = attachments;
-            world.messages.last_mut().unwrap().attachments = message.attachments.clone();
-            queue(world, &recipient, &message, "thread-reply", None);
+            // A participant may reply to a seeded root that never had a
+            // delivery. Its route still belongs to the root conversation.
+            message.conversation = root.conversation.clone();
+            message.channel_id = root.channel_id.clone();
+            message.null_channel = root.null_channel;
+            message.is_channel_message = root.is_channel_message;
+            let stored = world.messages.last_mut().unwrap();
+            stored.attachments = message.attachments.clone();
+            stored.conversation = message.conversation.clone();
+            stored.channel_id = message.channel_id.clone();
+            stored.null_channel = message.null_channel;
+            stored.is_channel_message = message.is_channel_message;
+            queue(world, &recipient, &message, "thread-reply", root.channel_id.as_deref());
             ok(
                 json!({"id": message.id, "agent_name": sender.name, "agent_id": sender.id,
                 "text": text, "created_at": message.created_at, "metadata": {}}),
@@ -1811,56 +1984,33 @@ fn route(
             let Some(me) = caller else {
                 return error(401, "unauthorized");
             };
-            let mut peers: Vec<String> = world
-                .messages
-                .iter()
-                .filter(|m| m.sender == me.name || m.recipient == me.name)
-                .map(|m| {
-                    if m.sender == me.name {
-                        m.recipient.clone()
-                    } else {
-                        m.sender.clone()
-                    }
-                })
-                .collect();
-            peers.sort();
-            peers.dedup();
-            // A conversation `me` was added to is listed to it too.
-            let mut listed: Vec<Value> = Vec::new();
-            for (conversation, ((a, b), added)) in &world.added_participants {
-                // By immutable id, as Relaycast lists them: an agent that
-                // later takes the name does not inherit the conversation.
-                if added.iter().any(|(_, id)| *id == me.id) {
-                    {
-                        let mut participants: Vec<Value> = [a.as_str(), b.as_str()]
-                            .iter()
-                            .map(|name| json!({"agent_id": world.agents.get(*name).map(|x| x.id.clone()), "agent_name": name}))
-                            .collect();
-                        participants.extend(added.iter().map(|(name, id)| json!({"agent_id": id, "agent_name": name})));
-                        listed.push(json!({"id": conversation, "type": "1:1", "unread_count": 0, "participants": participants}));
-                    }
+            // A reply inherits its root's canonical conversation, even when
+            // a third participant authored it. Never invent a new 1:1 from
+            // that reply's sender/recipient pair.
+            let mut roots = std::collections::BTreeMap::new();
+            for message in &world.messages {
+                if !message.is_channel_message {
+                    roots.entry(message.conversation.clone())
+                        .or_insert((message.sender.clone(), message.recipient.clone()));
                 }
             }
-            let list: Vec<Value> = peers
-                .iter()
-                .map(|peer| {
-                    let peer_id = world.agents.get(peer).map(|a| a.id.clone());
-                    let conversation = conversation_id(&me.name, peer);
-                    let mut participants = vec![json!({"agent_id": me.id, "agent_name": me.name}),
-                                                json!({"agent_id": peer_id, "agent_name": peer})];
-                    for (name, id) in world
-                        .added_participants
-                        .get(&conversation)
-                        .into_iter()
-                        .flat_map(|(_, added)| added)
-                    {
-                        participants.push(json!({"agent_id": id, "agent_name": name}));
-                    }
-                    json!({"id": conversation, "type": "1:1", "unread_count": 0,
-                        "participants": participants})
-                })
-                .chain(listed)
-                .collect();
+            for (id, (pair, _)) in &world.added_participants {
+                roots.entry(id.clone()).or_insert(pair.clone());
+            }
+            let mut list = Vec::new();
+            for (id, (a, b)) in roots {
+                let added = world.added_participants.get(&id).map(|(_, added)| added);
+                if me.name != a && me.name != b
+                    && !added.into_iter().flatten().any(|(_, actor)| actor == &me.id) {
+                    continue;
+                }
+                let mut participants: Vec<Value> = [&a, &b].into_iter().map(|name|
+                    json!({"agent_id":world.agents.get(name).map(|agent|agent.id.clone()),"agent_name":name})
+                ).collect();
+                participants.extend(added.into_iter().flatten().map(|(name, actor)|
+                    json!({"agent_id":actor,"agent_name":name})));
+                list.push(json!({"id":id,"type":"1:1","unread_count":0,"participants":participants}));
+            }
             ok(json!(list))
         }
         ("GET", ["v1", "dm", conversation, "messages"]) => {
@@ -2122,5 +2272,740 @@ fn close_frame(code: u16) -> tokio_tungstenite::tungstenite::protocol::CloseFram
     tokio_tungstenite::tungstenite::protocol::CloseFrame {
         code: code.into(),
         reason: "".into(),
+    }
+}
+
+#[cfg(test)]
+mod fixture_identity_tests {
+    use super::*;
+
+    #[test]
+    fn n41_channel_roots_and_replies_do_not_create_dm_conversation_rows() {
+        let mut shared = Shared::default();
+        let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+        let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+        shared.world.channels.insert(
+            "swarm".into(),
+            (
+                "ch_swarm".into(),
+                vec![alice.name.clone(), bob.name.clone()],
+            ),
+        );
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            "/v1/channels/swarm/messages",
+            "",
+            &alice.token,
+            &json!({"text":"channel root"}),
+        );
+        assert_eq!(status, 200);
+        let parent = answer["data"]["id"].as_str().unwrap().to_string();
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            &format!("/v1/messages/{parent}/replies"),
+            "",
+            &bob.token,
+            &json!({"text":"channel reply"}),
+        );
+        assert_eq!(status, 200);
+        let reply_id = answer["data"]["id"].as_str().unwrap();
+        let root = shared
+            .world
+            .messages
+            .iter()
+            .find(|message| message.id == parent)
+            .unwrap();
+        let reply = shared
+            .world
+            .messages
+            .iter()
+            .find(|message| message.id == reply_id)
+            .unwrap();
+        assert_eq!(root.channel_id.as_deref(), Some("ch_swarm"));
+        assert_eq!(reply.channel_id, root.channel_id);
+        assert_eq!(reply.conversation, root.conversation);
+        assert_eq!(
+            reply.recipient, alice.name,
+            "reply recipient is an agent, not a channel name"
+        );
+        for participant in [&alice, &bob] {
+            let (status, listed) = route(
+                &mut shared,
+                "GET",
+                "/v1/dm/conversations",
+                "",
+                &participant.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            assert!(
+                listed["data"].as_array().unwrap().is_empty(),
+                "neither the channel root nor its inherited-channel reply is a DM conversation"
+            );
+        }
+    }
+
+    #[test]
+    fn n44_deleted_channel_retains_provenance_without_hiding_real_direct_messages() {
+        let mut shared = Shared::default();
+        let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+        let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+        let same_named_agent =
+            create_agent(&mut shared.world, "swarm", "fixture", json!({}), "agent");
+        shared.world.channels.insert(
+            "swarm".into(),
+            (
+                "ch_original".into(),
+                vec![alice.name.clone(), bob.name.clone()],
+            ),
+        );
+        let (status, posted) = route(
+            &mut shared,
+            "POST",
+            "/v1/channels/swarm/messages",
+            "",
+            &alice.token,
+            &json!({"text":"channel root"}),
+        );
+        assert_eq!(status, 200);
+        let parent = posted["data"]["id"].as_str().unwrap().to_owned();
+        for after_delete in [false, true] {
+            if after_delete {
+                let (status, _) = route(
+                    &mut shared,
+                    "DELETE",
+                    "/v1/channels/swarm",
+                    "",
+                    WORKSPACE_KEY,
+                    &Value::Null,
+                );
+                assert_eq!(status, 204);
+            }
+            let (status, _) = route(
+                &mut shared,
+                "POST",
+                &format!("/v1/messages/{parent}/replies"),
+                "",
+                &bob.token,
+                &json!({"text":"channel reply"}),
+            );
+            assert_eq!(status, 200);
+            for actor in [&alice, &bob] {
+                let (status, listed) = route(
+                    &mut shared,
+                    "GET",
+                    "/v1/dm/conversations",
+                    "",
+                    &actor.token,
+                    &Value::Null,
+                );
+                assert_eq!(status, 200);
+                assert!(
+                    listed["data"].as_array().unwrap().is_empty(),
+                    "channel history stays non-private before and after deletion"
+                );
+            }
+        }
+        assert!(shared
+            .world
+            .messages
+            .iter()
+            .all(|m| m.is_channel_message && m.conversation == "ch_original"));
+        // A new registry entry cannot rewrite retained provenance or turn an
+        // agent with the same name as a channel into a channel recipient.
+        shared.world.channels.insert(
+            "swarm".into(),
+            ("ch_replacement".into(), vec![alice.name.clone()]),
+        );
+        for recipient in [&bob, &same_named_agent] {
+            let (status, _) = route(
+                &mut shared,
+                "POST",
+                "/v1/dm",
+                "",
+                &alice.token,
+                &json!({"to":recipient.name,"text":"actual direct message"}),
+            );
+            assert_eq!(status, 200);
+        }
+        for (actor, expected) in [(&alice, 2), (&bob, 1), (&same_named_agent, 1)] {
+            let (status, listed) = route(
+                &mut shared,
+                "GET",
+                "/v1/dm/conversations",
+                "",
+                &actor.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            let rows = listed["data"].as_array().unwrap();
+            assert_eq!(rows.len(), expected);
+            assert!(rows.iter().all(|r| r["id"] != "ch_original"));
+        }
+        // The explicit channel-delivery helper records the same provenance,
+        // even when no channel registry row was ever seeded for that route.
+        let queued = store_message(&mut shared.world, "alice", "bob", "queued channel", None);
+        queue(
+            &mut shared.world,
+            "bob",
+            &queued,
+            "message",
+            Some("ch_unlisted"),
+        );
+        assert!(shared.world.messages.last().unwrap().is_channel_message);
+        let (_, listed) = route(
+            &mut shared,
+            "GET",
+            "/v1/dm/conversations",
+            "",
+            &bob.token,
+            &Value::Null,
+        );
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_seeded_dm_root_keeps_its_channel_when_a_third_participant_replies() {
+        for mode in ["default", "stored", "null"] {
+            let mut shared = Shared::default();
+            let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+            let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+            let carol = create_agent(&mut shared.world, "carol", "fixture", json!({}), "agent");
+            let root = store_message(&mut shared.world, "alice", "bob", "seeded", None);
+            shared.world.added_participants.insert(
+                root.conversation.clone(),
+                (
+                    (alice.name.clone(), bob.name.clone()),
+                    vec![(carol.name.clone(), carol.id.clone())],
+                ),
+            );
+            let root_record = shared.world.messages.last_mut().unwrap();
+            root_record.channel_id = (mode == "stored").then(|| "stored_channel".to_string());
+            root_record.null_channel = mode == "null";
+            let expected = match mode {
+                "default" => json!("dmch_alice_bob"),
+                "stored" => json!("stored_channel"),
+                _ => Value::Null,
+            };
+            let (status, answer) = route(
+                &mut shared,
+                "POST",
+                &format!("/v1/messages/{}/replies", root.id),
+                "",
+                &carol.token,
+                &json!({"text":"reply"}),
+            );
+            assert_eq!(status, 200, "{answer}");
+            let delivery = &shared.world.deliveries["alice"][0].item;
+            assert_eq!(delivery["channel_id"], expected);
+            assert_eq!(delivery["message"]["channel_id"], expected);
+            let reply = shared.world.messages.last().unwrap();
+            assert_eq!(reply.conversation, root.conversation);
+            assert_eq!(json!(reply.channel_id), expected);
+            assert_eq!(reply.null_channel, mode == "null");
+            let reply_id = reply.id.clone();
+            for participant in [&alice, &bob, &carol] {
+                let (status, listed) = route(
+                    &mut shared,
+                    "GET",
+                    "/v1/dm/conversations",
+                    "",
+                    &participant.token,
+                    &Value::Null,
+                );
+                assert_eq!(status, 200);
+                let conversations = listed["data"].as_array().unwrap();
+                assert_eq!(
+                    conversations.len(),
+                    1,
+                    "one canonical row for every participant"
+                );
+                assert_eq!(conversations[0]["id"], root.conversation);
+                assert_eq!(
+                    conversations[0]["participants"].as_array().unwrap().len(),
+                    3
+                );
+                assert!(!conversations
+                    .iter()
+                    .any(|row| row["id"] == "dm_alice_carol"));
+                let (status, history) = route(
+                    &mut shared,
+                    "GET",
+                    &format!("/v1/dm/{}/messages", root.conversation),
+                    "",
+                    &participant.token,
+                    &Value::Null,
+                );
+                assert_eq!(status, 200);
+                assert!(history["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message["id"] == reply_id));
+            }
+        }
+    }
+
+    #[test]
+    fn registration_override_is_name_scoped_and_recovery_stable() {
+        let mut shared = Shared::default();
+        shared
+            .world
+            .gate
+            .registration_agent_ids
+            .insert("alice".into(), "gate_alice_only".into());
+        let register = |shared: &mut Shared, name: &str| {
+            let (status, answer) = gate_register(
+                &mut shared.world,
+                "sh_at_fixture",
+                &json!({"name":name,"recovery":"fixture-recovery"}),
+            );
+            assert_eq!(status, 200);
+            answer
+        };
+        let alice = register(&mut shared, "alice");
+        let bob = register(&mut shared, "bob");
+        assert_eq!(alice["agent_id"], "gate_alice_only");
+        assert_ne!(alice["agent_id"], bob["agent_id"]);
+        assert_ne!(alice["gid"], bob["gid"]);
+        assert_eq!(bob["agent_id"], shared.world.agents["bob"].id);
+        assert_ne!(alice["agent_id"], shared.world.agents["alice"].id);
+        let renewed = register(&mut shared, "alice");
+        assert_eq!(renewed["agent_id"], alice["agent_id"]);
+        assert_eq!(renewed["gid"], alice["gid"]);
+        assert_ne!(renewed["token"], alice["token"]);
+        assert!(!gate_token_current(
+            &shared.world,
+            alice["token"].as_str().unwrap()
+        ));
+        assert!(gate_token_current(
+            &shared.world,
+            renewed["token"].as_str().unwrap()
+        ));
+    }
+
+    #[test]
+    fn default_dm_thread_reply_preserves_parent_channel_and_explicit_overrides() {
+        let mut shared = Shared::default();
+        let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+        let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            "/v1/dm",
+            "",
+            &alice.token,
+            &json!({"to":"bob","text":"parent"}),
+        );
+        assert_eq!(status, 200, "{answer}");
+        let parent = answer["data"]["message"]["id"].as_str().unwrap();
+        let parent_channel = shared.world.deliveries["bob"][0].item["channel_id"].clone();
+        assert!(parent_channel.as_str().unwrap().starts_with("dmch_"));
+        let (status, answer) = route(
+            &mut shared,
+            "POST",
+            &format!("/v1/messages/{parent}/replies"),
+            "",
+            &bob.token,
+            &json!({"text":"reply"}),
+        );
+        assert_eq!(status, 200, "{answer}");
+        let reply = &shared.world.deliveries["alice"][0].item;
+        assert_eq!(reply["reason"], "thread-reply");
+        assert_eq!(reply["channel_id"], parent_channel);
+        assert_eq!(reply["message"]["channel_id"], parent_channel);
+        assert_eq!(reply["message"]["thread_id"], parent);
+        let stored = shared.world.messages.last().unwrap().clone();
+        let override_id = queue(
+            &mut shared.world,
+            "alice",
+            &stored,
+            "thread-reply",
+            Some("channel_explicit"),
+        );
+        let overridden = shared.world.deliveries["alice"]
+            .iter()
+            .find(|d| d.item["id"] == override_id)
+            .unwrap();
+        assert_eq!(overridden.item["channel_id"], "channel_explicit");
+        let non_dm_id = queue(&mut shared.world, "alice", &stored, "channel", None);
+        let non_dm = shared.world.deliveries["alice"]
+            .iter()
+            .find(|d| d.item["id"] == non_dm_id)
+            .unwrap();
+        assert_eq!(non_dm.item["channel_id"], "dmch");
+    }
+
+    #[test]
+    fn thread_reply_route_preserves_channel_and_dm_roots_after_delivery_history_retirement() {
+        for channel_root in [false, true] {
+            for retire_parent_delivery in [false, true] {
+                let mut shared = Shared::default();
+                let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+                let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+                shared.world.channels.insert(
+                    "general".into(),
+                    ("ch_general".into(), vec!["alice".into(), "bob".into()]),
+                );
+                let root_path = if channel_root {
+                    "/v1/channels/general/messages"
+                } else {
+                    "/v1/dm"
+                };
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    root_path,
+                    "",
+                    &alice.token,
+                    &json!({"to":"bob", "text":"root"}),
+                );
+                assert_eq!(
+                    status, 200,
+                    "channel={channel_root}/retired={retire_parent_delivery}: {answer}"
+                );
+                let parent = if channel_root {
+                    &answer["data"]["id"]
+                } else {
+                    &answer["data"]["message"]["id"]
+                }
+                .as_str()
+                .unwrap()
+                .to_string();
+                let root_delivery = &shared.world.deliveries["bob"][0].item;
+                let root_channel = root_delivery["channel_id"].as_str().unwrap().to_string();
+                let expected: String = if channel_root {
+                    "ch_general".into()
+                } else {
+                    "dmch_alice_bob".into()
+                };
+                assert_eq!(root_channel, expected);
+                assert_eq!(root_delivery["message"]["channel_id"], root_channel);
+                assert_eq!(
+                    shared
+                        .world
+                        .messages
+                        .iter()
+                        .find(|m| m.id == parent)
+                        .unwrap()
+                        .channel_id
+                        .as_deref(),
+                    Some(root_channel.as_str())
+                );
+                if retire_parent_delivery {
+                    shared.world.deliveries.get_mut("bob").unwrap().clear();
+                }
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    &format!("/v1/messages/{parent}/replies"),
+                    "",
+                    &bob.token,
+                    &json!({"text":"reply"}),
+                );
+                assert_eq!(
+                    status, 200,
+                    "channel={channel_root}/retired={retire_parent_delivery}: {answer}"
+                );
+                let reply_id = answer["data"]["id"].as_str().unwrap();
+                let replies = &shared.world.deliveries["alice"];
+                assert_eq!(replies.len(), 1);
+                let reply = &replies[0].item;
+                assert_eq!(reply["reason"], "thread-reply");
+                assert_eq!(reply["message_id"], reply_id);
+                assert_eq!(
+                    reply["channel_id"], root_channel,
+                    "channel={channel_root}/retired={retire_parent_delivery}"
+                );
+                assert_eq!(reply["message"]["channel_id"], root_channel);
+                assert_eq!(reply["message"]["thread_id"], parent);
+                assert_eq!(
+                    shared.world.messages.last().unwrap().channel_id.as_deref(),
+                    Some(root_channel.as_str())
+                );
+            }
+        }
+    }
+    #[test]
+    fn explicit_null_dm_reply_route_survives_delivery_retirement_without_changing_default_or_channel_routes(
+    ) {
+        for kind in ["null-dm", "default-dm", "channel"] {
+            for retire in [false, true] {
+                let mut shared = Shared::default();
+                let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+                let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+                shared.world.channels.insert(
+                    "general".into(),
+                    ("ch_general".into(), vec!["alice".into(), "bob".into()]),
+                );
+                let path = if kind == "channel" {
+                    "/v1/channels/general/messages"
+                } else {
+                    "/v1/dm"
+                };
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    path,
+                    "",
+                    &alice.token,
+                    &json!({"to":"bob", "text":"root"}),
+                );
+                assert_eq!(status, 200, "kind={kind}/retire={retire}: {answer}");
+                let parent = if kind == "channel" {
+                    &answer["data"]["id"]
+                } else {
+                    &answer["data"]["message"]["id"]
+                }
+                .as_str()
+                .unwrap()
+                .to_string();
+                let delivery_id = shared.world.deliveries["bob"][0].item["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                if kind == "null-dm" {
+                    clear_message_delivery_channel(&mut shared.world, &delivery_id);
+                }
+                let expected = match kind {
+                    "null-dm" => Value::Null,
+                    "default-dm" => json!("dmch_alice_bob"),
+                    _ => json!("ch_general"),
+                };
+                let root = shared
+                    .world
+                    .messages
+                    .iter()
+                    .find(|m| m.id == parent)
+                    .unwrap();
+                assert_eq!(json!(root.channel_id), expected);
+                assert_eq!(root.null_channel, kind == "null-dm");
+                assert_eq!(
+                    shared.world.deliveries["bob"][0].item["channel_id"],
+                    expected
+                );
+                assert_eq!(
+                    shared.world.deliveries["bob"][0].item["message"]["channel_id"],
+                    expected
+                );
+                if retire {
+                    shared.world.deliveries.get_mut("bob").unwrap().clear();
+                }
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    &format!("/v1/messages/{parent}/replies"),
+                    "",
+                    &bob.token,
+                    &json!({"text":"reply"}),
+                );
+                assert_eq!(status, 200, "kind={kind}/retire={retire}: {answer}");
+                let replies = &shared.world.deliveries["alice"];
+                assert_eq!(replies.len(), 1);
+                assert_eq!(
+                    replies[0].item["channel_id"], expected,
+                    "kind={kind}/retire={retire}"
+                );
+                assert_eq!(replies[0].item["message"]["channel_id"], expected);
+                assert_eq!(replies[0].item["message"]["thread_id"], parent);
+                let reply = shared.world.messages.last().unwrap();
+                assert_eq!(json!(reply.channel_id), expected);
+                assert_eq!(reply.null_channel, kind == "null-dm");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_source_tests {
+    use super::*;
+    #[test]
+    fn queued_error_never_inherits_the_persistent_retry_after_hint() {
+        for recipient_specific in [false, true] {
+            for queued_status in [429, 503] {
+                let mut shared = Shared::default();
+                let request = "POST /v1/dm";
+                let persistent = if recipient_specific {
+                    "POST /v1/dm to=alice"
+                } else {
+                    request
+                };
+                shared
+                    .api_errors
+                    .insert(persistent.into(), (429, "persistent".into()));
+                shared.api_retry_after = Some("7".into());
+                shared
+                    .api_error_sequences
+                    .insert(request.into(), [(queued_status, "queued".into())].into());
+                let body = json!({"to":"alice","text":"fixture"});
+                let first_hint = configured_retry_after(&shared, request, &body);
+                let first = route(&mut shared, "POST", "/v1/dm", "", "", &body);
+                assert_eq!(first.0, queued_status);
+                assert_eq!(first.1["error"]["code"], "queued");
+                assert!(
+                    first_hint.is_none(),
+                    "a queued response did not configure persistent pacing"
+                );
+                let second_hint = configured_retry_after(&shared, request, &body);
+                let second = route(&mut shared, "POST", "/v1/dm", "", "", &body);
+                assert_eq!(second.0, 429);
+                assert_eq!(second.1["error"]["code"], "persistent");
+                assert_eq!(second_hint.as_deref(), Some("7"));
+                shared.api_errors.clear();
+                assert!(configured_retry_after(&shared, request, &body).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_underscore_dm_pairs_keep_listing_history_participants_and_reply_routes_separate() {
+        assert_eq!(conversation_id("alice", "bob"), "dm_alice_bob");
+        assert_eq!(conversation_id("bob", "alice"), "dm_alice_bob");
+        assert_eq!(conversation_id("", ""), "dm__");
+        assert_ne!(conversation_id("", "_"), conversation_id("_", "_"));
+        assert_ne!(conversation_id("a", "b_c"), conversation_id("a_b", "c"));
+        assert_eq!(conversation_id("a", "b_c"), conversation_id("b_c", "a"));
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (a, bc, ab, c, third) = {
+            let mut held = shared.lock().unwrap();
+            let mut agent =
+                |name: &str| create_agent(&mut held.world, name, "fixture", json!({}), "agent");
+            (
+                agent("a"),
+                agent("b_c"),
+                agent("a_b"),
+                agent("c"),
+                agent("third_pair"),
+            )
+        };
+        let (first_root, first_id) = {
+            let (status, answer) = route(
+                &mut shared.lock().unwrap(),
+                "POST",
+                "/v1/dm",
+                "",
+                &a.token,
+                &json!({"to":bc.name,"text":"first pair root"}),
+            );
+            assert_eq!(status, 200);
+            (
+                answer["data"]["message"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                answer["data"]["conversation_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+        let (second_root, second_id) = {
+            let (status, answer) = route(
+                &mut shared.lock().unwrap(),
+                "POST",
+                "/v1/dm",
+                "",
+                &ab.token,
+                &json!({"to":c.name,"text":"second pair root"}),
+            );
+            assert_eq!(status, 200);
+            (
+                answer["data"]["message"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                answer["data"]["conversation_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+        assert_ne!(first_id, second_id);
+        assert!(first_id.starts_with("dm___") && second_id.starts_with("dm___"));
+        add_participant(&shared, &a.name, &bc.name, &third.name);
+        let (status, replied) = route(
+            &mut shared.lock().unwrap(),
+            "POST",
+            &format!("/v1/messages/{first_root}/replies"),
+            "",
+            &third.token,
+            &json!({"text":"third participant reply"}),
+        );
+        assert_eq!(status, 200);
+        let reply_id = replied["data"]["id"].as_str().unwrap().to_string();
+        for (actor, expected_id, expected_count) in [
+            (&a, &first_id, 3),
+            (&bc, &first_id, 3),
+            (&third, &first_id, 3),
+            (&ab, &second_id, 2),
+            (&c, &second_id, 2),
+        ] {
+            let (status, listed) = route(
+                &mut shared.lock().unwrap(),
+                "GET",
+                "/v1/dm/conversations",
+                "",
+                &actor.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            let listed = listed["data"].as_array().unwrap();
+            assert_eq!(
+                listed.len(),
+                1,
+                "each participant discovers only its own canonical pair"
+            );
+            assert_eq!(listed[0]["id"], expected_id.as_str());
+            assert_eq!(
+                listed[0]["participants"].as_array().unwrap().len(),
+                expected_count
+            );
+            let (status, history) = route(
+                &mut shared.lock().unwrap(),
+                "GET",
+                &format!("/v1/dm/{expected_id}/messages"),
+                "",
+                &actor.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            let ids: Vec<&str> = history["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["id"].as_str().unwrap())
+                .collect();
+            if expected_id == &first_id {
+                assert_eq!(ids, vec![reply_id.as_str(), first_root.as_str()]);
+            } else {
+                assert_eq!(ids, vec![second_root.as_str()]);
+            }
+        }
+        let held = shared.lock().unwrap();
+        let root = held
+            .world
+            .messages
+            .iter()
+            .find(|m| m.id == first_root)
+            .unwrap();
+        let reply = held
+            .world
+            .messages
+            .iter()
+            .find(|m| m.id == reply_id)
+            .unwrap();
+        assert_eq!(reply.conversation, first_id);
+        assert_eq!(reply.channel_id, root.channel_id);
+        assert_ne!(reply.conversation, conversation_id(&third.name, &a.name));
+        assert_eq!(
+            held.world.deliveries[&a.name][0].item["channel_id"],
+            held.world.deliveries[&bc.name][0].item["channel_id"]
+        );
+        assert_ne!(
+            held.world.deliveries[&bc.name][0].item["channel_id"],
+            held.world.deliveries[&c.name][0].item["channel_id"]
+        );
     }
 }

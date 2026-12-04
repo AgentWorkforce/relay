@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import { execGit, GitError, gitEnvironment, refreshRepository } from './repository.js';
 import { reportReason } from './store.js';
@@ -259,11 +260,58 @@ describe('the bridge with refreshRepositories', () => {
     h.relay.deliverAssignment(made.assignment, made.digest);
     h.git.holdNextFetch = true;
     const first = h.bridge.tick();
-    // Let the first pass reach its fetch.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await h.bridge.tick();
-    h.git.release();
-    await first;
+    // Observe failures immediately, but retain settlement until finally has
+    // released the actual fetch. Neither pass may outlive this fixture.
+    const firstSettled = Promise.allSettled([first]);
+    let secondSettled: Promise<PromiseSettledResult<void>[]> | undefined;
+    let overlapTimer: ReturnType<typeof setTimeout> | undefined;
+    const failures: unknown[] = [];
+    try {
+      // Observe the actual held fetch; a timer can expire while the first
+      // pass still awaits filesystem work and let the second pass own it.
+      await expect
+        .poll(() => h.git.commands().filter((c) => c.startsWith('fetch')).length, { timeout: 3_000 })
+        .toBe(1);
+      expect(h.relay.spawns).toHaveLength(0);
+      const secondStarted = performance.now();
+      const second = h.bridge.tick();
+      secondSettled = Promise.allSettled([
+        second.then(() => {
+          // Timestamp at fulfillment; timer callback ordering cannot turn
+          // an actually late pass into a timely overlap witness.
+          expect(performance.now() - secondStarted).toBeLessThan(1_000);
+        }),
+      ]);
+      const observed = await Promise.race([
+        secondSettled,
+        new Promise<never>((_, reject) => {
+          overlapTimer = setTimeout(
+            () => reject(new Error('overlapping tick waited for the held fetch')),
+            1_000
+          );
+        }),
+      ]);
+      // A tick rejection is collected once in the owned drain below. The
+      // watchdog remains a separate failure if it won before late rejection.
+      if (observed[0]?.status === 'fulfilled') {
+        expect(h.relay.spawns).toHaveLength(0);
+      }
+    } catch (error) {
+      failures.push(error);
+    } finally {
+      if (overlapTimer !== undefined) clearTimeout(overlapTimer);
+      // Also prevent a late fetch from acquiring a hold after failed setup.
+      // Release before draining BOTH passes, including the regression where
+      // the second pass waits for the first instead of returning promptly.
+      h.git.holdNextFetch = false;
+      h.git.release();
+      const settled = await Promise.all([firstSettled, secondSettled ?? Promise.resolve([])]);
+      for (const result of settled.flat()) {
+        if (result.status === 'rejected') failures.push(result.reason);
+      }
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, 'overlap and settlement failed');
     expect(h.git.commands().filter((c) => c.startsWith('fetch'))).toHaveLength(1);
     expect(h.relay.spawns).toHaveLength(1);
   });

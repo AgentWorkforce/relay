@@ -69,7 +69,7 @@ pub fn reply_hint_with_token(
             };
             let send = probe_session_command(socket, &reply, Some("your reply"))?;
             let agents = probe_session_command(socket, &SessionCommand::Agents, None)?;
-            Some(format!("[reply: {send}]\n[agents: {agents}]"))
+            Some(format!("[reply: {send}]\n[agents: {agents}]\n[protected sending: add --idempotency-key <stable-key> to send; for this shell example use only ASCII letters, digits, '.', '_' and '-' in the key; other valid keys need shell quoting instead of textual substitution; choose the key once and reuse it with the exact recipient, parent and text on every retry.]"))
         })();
         // Only where curl cannot reach the socket is there no fallback.
         if probe.is_some() || probe_client(needs_probe) {
@@ -83,14 +83,28 @@ pub fn reply_hint_with_token(
         "--unix-socket",
         path,
         &url,
-        "--data-binary",
+        "--data-raw",
         "your reply",
     ];
     let agents = ["curl", "-s", "--unix-socket", path, "http://relay/agents"];
+    // Put the caller-owned placeholder inside the command before the
+    // Codex eval wrapper quotes it. Appending a header to eval reparses it.
+    let keyed_send = [
+        "curl",
+        "-s",
+        "--unix-socket",
+        path,
+        &url,
+        "--header",
+        "Idempotency-Key: <stable-key>",
+        "--data-raw",
+        "your reply",
+    ];
     Some(format!(
-        "[reply: {}]\n[agents: {}]",
+        "[reply: {}]\n[agents: {}]\n[protected sending: choose the key once and reuse it with the exact recipient, parent and text on every retry. For this shell example use only ASCII letters, digits, '.', '_' and '-' in the key; other valid keys need shell quoting instead of textual substitution. Replace only the <stable-key> placeholder in the Idempotency-Key header; keep the socket path unchanged. This is a conditional example before use: {}]",
         curl_hint(&send, kind),
-        curl_hint(&agents, kind)
+        curl_hint(&agents, kind),
+        curl_hint(&keyed_send, kind)
     ))
 }
 
@@ -292,5 +306,106 @@ pub fn shell_quote(value: &str) -> String {
         value.to_string()
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod keyed_eval_tests {
+    use super::*;
+    #[test]
+    fn a_keyed_curl_example_keeps_its_header_one_argument_inside_the_codex_eval() {
+        let hint = reply_hint(
+            Path::new("/public fixture/relay.sock"),
+            Some("alice"),
+            None,
+            "42",
+            SessionKind::Codex,
+            false,
+        )
+        .unwrap();
+        let lines: Vec<_> = hint.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            !lines[0].contains("Idempotency-Key"),
+            "ordinary command remains keyless"
+        );
+        let command = lines[2]
+            .split_once("conditional example before use: ")
+            .unwrap()
+            .1
+            .strip_suffix(']')
+            .unwrap();
+        assert!(
+            command.starts_with("eval "),
+            "exercise the actual Linux Codex wrapper"
+        );
+        assert!(command.contains("<stable-key>"));
+        assert!(lines[2].contains("only ASCII letters, digits, '.', '_' and '-' in the key"));
+        assert!(lines[2]
+            .contains("other valid keys need shell quoting instead of textual substitution"));
+        // The API still accepts apostrophes; only the literal shell example
+        // has a substitution subset. Do not narrow the wire key contract.
+        assert!(crate::relay::op_sender::bounded("reply'42", "idempotency key").is_ok());
+        // The fixture supplies its stable example key. curl is a local
+        // shell function: this executes the real eval quoting, never HTTP.
+        for (key, body) in [
+            ("reply-42", "your reply"),
+            ("Reply_42.v1", "@/not-a-reply-file"),
+            ("AZaz09._-", "@literal-reply"),
+        ] {
+            assert!(crate::relay::op_sender::bounded(key, "idempotency key").is_ok());
+            let script = format!(
+                "curl() {{ printf '%s\\0' \"$@\"; }}; {}",
+                command
+                    .replace("<stable-key>", key)
+                    .replace("your reply", body)
+            );
+            struct Owned(Option<std::process::Child>);
+            impl Drop for Owned {
+                fn drop(&mut self) {
+                    if let Some(c) = self.0.as_mut() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            }
+            let mut owned = Owned(Some(
+                std::process::Command::new("bash")
+                    .args(["--noprofile", "--norc", "-c", &script])
+                    .env_remove("BASH_ENV")
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            ));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if owned.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < end,
+                    "owned quoting child deadline"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let output = owned.0.take().unwrap().wait_with_output().unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            let args: Vec<_> = text.split('\0').filter(|s| !s.is_empty()).collect();
+            assert_eq!(
+                args,
+                vec![
+                    "-s",
+                    "--unix-socket",
+                    "/public fixture/relay.sock",
+                    "http://relay/send?to=alice&reply_to=42",
+                    "--header",
+                    &format!("Idempotency-Key: {key}"),
+                    "--data-raw",
+                    body
+                ]
+            );
+        }
     }
 }

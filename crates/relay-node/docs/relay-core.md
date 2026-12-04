@@ -115,7 +115,16 @@ reach the same daemon. One transport serves every case.
 - **Shutdown.** SIGTERM, SIGINT, `daemon.shutdown`, or stdin closing (with
   `--exit-on-stdin-eof`). The daemon publishes the `shutdown` event to every
   greeted client, stops push channels, closes connections, and removes its
-  socket only if the inode is still its own.
+  socket only if the inode is still its own. Read-only mobile watches observe
+  the stop request; admitted calls retain their saved-work completion path.
+  The ten-second background grace is an observation bound, not a total shutdown
+  deadline. A missed grace makes shutdown fail and emits a warning. A running
+  blocking refresh callback is still awaited, with the instance lock retained,
+  so it cannot write after a replacement daemon takes ownership. A callback
+  that never returns therefore prevents orderly exit; a timeout does not cancel
+  it or authorize directory reuse. Callback implementations must return on
+  their own. Cooperative callback cancellation or process isolation would need
+  a separate plugin contract.
 - **Upgrades.** A client that finds a daemon on another bridge version may
   call `daemon.shutdown` without a handshake; whatever hosts the core starts
   the new binary.
@@ -311,6 +320,8 @@ behind skips the backlog: if subscribed to `status`, it receives one fresh
 | `sessions.title.set`                                | `{"source","session_id","title"}`                                                                                                                                                              | `{"title"}` after the native provider acknowledges the metadata change; trims outer whitespace, accepts 1–200 characters without control characters, and applies provider-specific limits. Uses trusted discovery to resolve the catalog identity; accepts no client paths or endpoints. Publishes sessions/uploader invalidations on success. Available without an account. See native title support (relay-desktop `session-title-editing.md`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | native session titles                                                                                                                      |
 | `sessions.managed.launch`                           | `{"kind":"grok"\|"opencode","executable","directory","session_id"}`                                                                                                                            | `{"target","title","directory"}` after the default-off probe has launched/supervised the endpoint and verified OS identity plus provider readback; endpoint, pid, socket and credentials are never accepted                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | managed provider bridge                                                                                                                    |
 | `sessions.existing.register`                        | `{"kind":"grok-open","session_id","directory"}`                                                                                                                                                | `{"target","title","directory"}` after the default-off probe (`AGENT_RELAY_ENABLE_EXISTING_GROK=1`) has found exactly one marker-free Grok leader of this user from the kernel, proved its executable, argv and socket peer, and read back model/version from a `session/load` of that session in `directory`; a session or leader the managed registry holds is refused; process, socket, endpoint and credentials are never accepted                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | already-open Grok route                                                                                                                    |
+| `sender_proof.status` | `{"name"}` | `{"local_agent_id","pending":{"operation","enrollment_request_id","abandonable"}\|null}` | 2a |
+| `sender_proof.abandon_pending` | `{"name","expected_local_agent_id","expected_enrollment_request_id"}` | `{"local_agent_id","abandoned_operation"\|null}` | 2a |
 | `agents.list`                                       | —                                                                                                                                                                                              | `{"agents":[{"name","address","target","title","registered_at","added_by_session","reply_with_final_answer","webhook":{"id","url"}\|null,"integrations":[{"provider","resource","ready","event_types"?:[]}],"push","delivery_error"}]}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2a                                                                                                                                         |
 | `agents.register`                                   | `{"target":{"kind","id"},"name"?,"description"?}`                                                                                                                                              | `{"name","address","already_registered"}`; a session already registered answers `already_registered: true`; otherwise it must be one `sessions.list` finds live (`refused`); without `name`, its suggested name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | 2a                                                                                                                                         |
 | `agents.unregister`                                 | `{"name"}`                                                                                                                                                                                     | `{}`; waits for a delivery in flight; refused while integrations remain                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 2a                                                                                                                                         |
@@ -613,6 +624,30 @@ the bridge socket is for UIs, the relay-send socket for sessions
   `activity` and serves only the bridge); a stale one of this user's is
   replaced; anything that is not a socket is never deleted. Stopping removes
   the socket and the pointer only while each is still this core's.
+
+### Explicit keys for session sends
+
+The Rust `agent-relay-node send` command accepts an optional
+`--idempotency-key <KEY>`. The native harness `send_relay_message` tool accepts
+optional `idempotency_key` alongside `to`, `text` and `reply_to`. Both forward
+only the fixed `Idempotency-Key` header through their authenticated session
+socket; neither accepts arbitrary headers, caller identities or MCP socket
+overrides. The separate `connect send` flag is a different command.
+
+```sh
+agent-relay-node send --address alice@laptop --reply-to 42 \
+  --idempotency-key manual-reply-42 --body 'The requested result'
+```
+
+The equivalent tool arguments are
+`{"to":"alice@laptop","reply_to":"42","text":"The requested result","idempotency_key":"manual-reply-42"}`.
+Keys must contain 1–255 visible ASCII bytes, with no spaces, controls or
+non-ASCII characters. The caller chooses one key per logical operation and
+reuses it unchanged with the exact recipient, parent and text after an uncertain
+answer or `send_in_doubt` timeout. These clients never mint or rotate a key.
+Ordinary keyless sends keep their existing behavior where policy allows them;
+a protected-only sender still needs an explicit key. No broader authority is
+granted by supplying one.
 
 ### Messaging etiquette and unresolved recipients
 
@@ -1097,7 +1132,7 @@ upstream request and is deleted once the SDK has it.
 | `GET /v1/agents?status=`                                            | `rk_` | `RelayCast::list_agents` — **gap**: `Agent` has no `address` (`sdk_gaps::list_agents`)                                                                                                                                                                                             |
 | `GET /v1/agents/{name}`                                             | `rk_` | `RelayCast::get_agent` — **gap**: `Agent` has no `address` (`sdk_gaps::get_agent`)                                                                                                                                                                                                 |
 | `POST /v1/agents/heartbeat`                                         | `at_` | `AgentClient::heartbeat`                                                                                                                                                                                                                                                           |
-| `GET /v1/agent`                                                     | `at_` | `AgentClient::me`                                                                                                                                                                                                                                                                  |
+| `GET /v1/agent`                                                     | `at_` / `rg_` | `AgentClient::me`; authenticated conversation-domain id (`at_` / `rg_`) via `sdk_gaps::conversation_self_id` stays separate from a Gate registration's local id                                                                                                                                                                                                                                                                  |
 | `GET /v1/workspace`                                                 | `rk_` | `RelayCast::workspace_info` — **gap**: `Workspace` requires `api_key_hash`, which the server no longer sends (`sdk_gaps::workspace_identity`)                                                                                                                                      |
 | `POST /v1/agent/node-token`                                         | `at_` | **gap**: no public method (`sdk_gaps::mint_node_token`, over the SDK's `HttpClient`)                                                                                                                                                                                               |
 | `WS /v1/node/ws`                                                    | `nt_` | **gap**: `WsClient` acks every `deliver` on the socket (terminal, before injection), omits `machine_id` from `node.register`, heartbeats every 30 s instead of 15 s, signals `Open` before the registration reply, and cannot send `origin_surface` (`sdk_gaps::open_node_socket`) |
@@ -1113,7 +1148,7 @@ upstream request and is deleted once the SDK has it.
 | `POST /v1/integrations/relayfile/inbound-target`                    | `rk_` | **gap**: no method (`sdk_gaps::relayfile_inbound_target`)                                                                                                                                                                                                                          |
 | `POST /v1/dm`                                                       | `at_` | `AgentClient::dm` for a name — **gap**: `SendDmRequest` has no `address` (exact `agent@machine` endpoint) (`sdk_gaps::dm_address`)                                                                                                                                                 |
 | `POST /v1/messages/{id}/replies`                                    | `at_` | `AgentClient::reply`                                                                                                                                                                                                                                                               |
-| `GET /v1/dm/conversations`                                          | `at_` | `AgentClient::dm_conversations` — **gap**: participants are flattened to names, losing the immutable `agent_id` exact-address proof needs (`sdk_gaps::dm_conversations`)                                                                                                           |
+| `GET /v1/dm/conversations`                                          | `at_` or `rg_` (Gate) | `AgentClient::dm_conversations` — **gap**: participants are flattened to names, losing the immutable `agent_id` exact-address proof needs (`sdk_gaps::dm_conversations`)                                                                                                           |
 | `GET /v1/dm/{id}/messages`                                          | `at_` | `AgentClient::dm_messages` — **gap**: `MessageWithMeta` has no `agent_address` or `thread_id` (`sdk_gaps::dm_messages`)                                                                                                                                                            |
 | `GET /v1/messages/{id}`                                             | `at_` | `AgentClient::message` — same gap (`sdk_gaps::message`); also the kept-message re-check (see **Kept messages**)
 | `GET /v1/deliveries/by-message/{id}`                                | `at_` | **gap**: no method (`sdk_gaps::delivery_by_message`); the kept-message re-check's owner-approval proof                                                                                                                                                                                                                            |
@@ -1657,7 +1692,12 @@ answers when all of these hold:
   every 1:1 conversation that includes the sender to have exactly the two
   of them as participants (one who left included); when the delivery names
   its `dmch_` channel, only the conversation that carried it decides. A
-  failed lookup answers nothing, and the pair (and the attestation's `exp`)
+  failed lookup answers nothing. The authenticated `GET /v1/agent` id
+  supplies self in that participant domain; relaygate's local registration
+  id remains the local/runtime authority. Both ordinary bearer reads share
+  one three-second budget and carry no sender-incarnation proof. A failed
+  or malformed self lookup never falls back to a name or local id. The pair
+  (and the attestation's `exp`)
   is checked again after Cloud's attestation, right before the answer
   settles. The same check guards a workspace leader's
   approve/deny (`spawn_leader_approvals`). An approval notice goes to a
@@ -1753,6 +1793,88 @@ received during setup stay queued until its result is committed. Pending, failed
 rejected filtered subscriptions cannot authorize delivery on the shared event
 channel.
 
+### Protected reply recovery responses
+
+A newly sent reply includes `reply` metadata describing the parent and the
+recipient check performed for that send attempt. Recovery of a protected
+operation returns the original message ID and available Engine receipt
+fields. An outcome-only or cached recovery omits `reply`: it makes no current
+send attempt, and older journal entries do not retain the original validation
+metadata. A currently checked send attempt may include `reply` even if a
+lost HTTP answer is recovered from the canonical outcome. Clients must accept
+the omitted-field variant and never infer historical validation from it.
+The same `Idempotency-Key` identifies the original operation throughout.
+
+An automatic-answer reservation also records the actual journal actor:
+aliases share reply ownership but have separate actor/key journals. Missing
+legacy actor evidence stays unknown. A competing request cannot displace a
+pending reservation; an orphan can be reclaimed only after checking the
+original actor's journal under its nonblocking exclusive lock, retained
+through the store decision. A competing fresh request returns
+`reply_answer_pending` while that unanswered reservation is live. A distinct
+manual follow-up can send without claiming another automatic answer only
+after the store already shows the original answer was claimed.
+
+Automatic final answers reserve a private frozen pre-HTTP attempt containing
+their exact text, destination, idempotency key and sender/origin scope; no
+bearer is stored. A per-owner process lock and a settled dispatch marker
+precede HTTP. A known pre-HTTP storage failure can retry only its own frozen
+attempt, while a possibly dispatched answer is never blindly replayed.
+Current effective Gate launch bindings remain required after a restart;
+another alias, invocation or origin cannot adopt the old attempt. Known
+unsent owned attempts count as answers still owed for launch release, idle
+cleanup and the existing one-hour final-answer grace, and are excluded from
+the completed-history cap. All durable unfinished attempts, including a
+possible-HTTP marker, stay outside that cap across store handles until an
+actual finish or safe retirement removes them. A crash or failed finish
+cleanup can retain an uncertain private body indefinitely; the 500-record
+limit describes completed history, not unfinished state. Protected answer ownership
+also remains outside that cap until explicit authorized answer-row retirement:
+this Store has no authoritative protected-send terminal marker and cannot infer
+one from an absent journal or a process-local observation. Those protected
+owner rows can therefore remain indefinitely. Exact owner/actor/answer-row
+presence is reread and file/directory-synced under the Store file lock before a
+protected claim is admitted; this is not an atomic remote or after-return fence. Only work in the current invocation holds its
+launch; missing volatile credentials for that invocation are unknown.
+Same-session alias changes cancel only their exact never-sent nonce and
+requeue for fresh extraction on a later pass. Changed origin, target or
+invocation retires the old attempt without reusing its body.
+
+A definite `relaygate_unauthenticated` HTTP401 records a process-local,
+exact-attempt cleanup intention. Failed cleanup writes remain distinct from
+visible writes awaiting directory settlement; neither permits another POST
+before settlement. A competing nonce or protected claim is untouched. This
+rejection fact is never serialized or acquired by another handle, so a
+restart with only a possible-HTTP marker stays unknown. Legacy omission of
+an attempt likewise cannot restore a cached never-sent flag. Ordinary
+uncertain HTTP remains terminal for automatic replay. A stale metadata-only
+save cannot unset a completed answer's claimed flag.
+
+For a previously journaled protected operation, a changed valid Gate bearer
+can recover its accepted or deleted original before loading a missing local
+runtime key. Only a canonical missing outcome proceeds to new binding;
+unavailable evidence stays in doubt. These
+checks retain each native platform's filesystem-settlement implementation;
+the Unix fault tests are not Windows power-loss qualification.
+
+### App-data storage and send admission
+
+Ordinary unsigned sends still take shared actor admission so opt-in and
+protected work cannot interleave with them. This admission requires a
+verifiable physical app-data directory, state directory and actor lock file;
+it cannot bypass an unknown journal or namespace. On Windows, the query must
+provide a usable full volume/128-bit file identity. Unsupported or zero IDs
+fail admission closed, including ordinary sends. This is an acknowledged
+availability limit, not ordinary-send support for FAT/FAT32/exFAT app-data.
+There is no legacy 64-bit fallback: ReFS does not guarantee its uniqueness.
+
+Microsoft documents the filesystem-specific
+[128-bit ID support table](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/d4bc551b-7aaf-4b4f-ba0e-3a75e7c528f0)
+and specifies that an unsupported
+[128-bit ID is zero and must be ignored](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-file_id_information).
+No actual unsupported-volume/native Windows qualification is claimed here.
+Directory-settlement requirements for protected signing remain separate.
+
 ### Sender delivery snapshots
 
 The session socket's direct `POST /send` result includes Relaycast's
@@ -1780,3 +1902,46 @@ software settlement. Neither is a semantic response. Use the persisted linked
 `reply_message_id` to identify a recorded reply. The snapshot exposes engine
 evidence as received. Independent native acceptance, explicit consumption and
 trusted SLA enrollment require separately scoped ingress and settlement seams.
+
+
+### Explicit local sender recovery
+
+These two methods use the existing privileged bridge restricted to the machine's
+current UID, like settings and agent management. They are not SEND/MCP tools and
+do not prove that a process is a human operator. Same-user processes already
+inside this local owner boundary must be trusted. A remote agent bearer is not
+authority for either method. The mutating `sender_proof.abandon_pending` also
+uses the bridge's existing person-control guard: a caller identified inside a
+registered or ambiguous agent session is refused. Run the explicit recovery
+command outside registered agent sessions. Safe `sender_proof.status` remains
+read-only under its separate policy. This classification is not human attestation
+or isolation from arbitrary same-user code.
+
+First read `agents.list` to choose the current exact name, then inspect that
+actor's pending operation and obtain its local actor ID (select the intended core socket
+with `--socket` when needed):
+
+```sh
+agent-relay-node call sender_proof.status --params '{"name":"codex-api"}' --json
+agent-relay-node call sender_proof.abandon_pending --params '{"name":"codex-api","expected_local_agent_id":"LOCAL_ID_FROM_STATUS","expected_enrollment_request_id":"EXACT_ID_FROM_STATUS"}' --json
+```
+
+Invoke the second method only for the operation you explicitly choose to
+abandon. The current name/actor pair and pending request ID are rechecked under
+the exclusive actor guard. A changed pending operation is refused. Only an
+unsigned enroll/renew or a definitively failed enroll/renew can be abandoned.
+A definitively failed (terminal) enroll/renew now remains unchanged when its
+lifecycle operation is retried, including a retry of the same kind. Choose the
+explicit abandonment above before starting a fresh enrollment request. The
+client does not clear the terminal bit and attempt a compensating restore:
+failed local sync cannot silently turn safe abandonment into uncertain work.
+Signed nonterminal work still retries its exact frozen signed operation.
+Original outgoing-message outcome recovery keeps priority over lifecycle
+intervention; abandonment does not erase or retry that message.
+Signed uncertain work and every retirement are retained; this interface cannot
+clear them. An already absent operation is an idempotent no-op. It resolves only persisted local actor metadata, so it also works without a
+current bearer or volatile launch credential. It never changes approval, runtime
+key, incarnation or an outgoing message journal, and sends
+nothing to Control, Gate, Engine or a credential provider. Unsettled local I/O
+is an error; inspect status again rather than editing private files. This is a
+local recovery tool, not authority to approve or replace enrollment.

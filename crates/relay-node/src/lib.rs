@@ -11,6 +11,11 @@ pub const BUILD_REVISION: &str = env!("RELAY_DESKTOP_REVISION");
 #[path = "../build_site.rs"]
 mod build_site;
 
+/// The core's own `cfg(test)` socket tests share the integration test
+/// support, which names this crate `agent_relay_node`.
+#[cfg(test)]
+extern crate self as agent_relay_node;
+
 pub mod cli;
 pub mod platform;
 pub mod relay;

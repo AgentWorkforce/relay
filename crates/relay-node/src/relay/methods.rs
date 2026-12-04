@@ -71,6 +71,18 @@ pub async fn call(
     raw: Value,
 ) -> Option<Result<Value, RpcError>> {
     Some(match method {
+        method::SenderProofStatus::NAME => {
+            answer::<method::SenderProofStatus, _>(raw, |request| async move {
+                core.sender_proof_status(request).await
+            })
+            .await
+        }
+        method::SenderProofAbandonPending::NAME => {
+            answer::<method::SenderProofAbandonPending, _>(raw, |request| async move {
+                core.sender_proof_abandon_pending(request).await
+            })
+            .await
+        }
         method::AgentsList::NAME => {
             answer::<method::AgentsList, _>(raw, |_| async { Ok(core.agents_list()) }).await
         }

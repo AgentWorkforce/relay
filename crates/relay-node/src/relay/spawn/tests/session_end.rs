@@ -16,6 +16,13 @@ fn accepting_relaycast() -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// Like [`accepting_relaycast`], with `queue` as the deliveries body.
 fn relaycast(queue: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    relaycast_with_queue_hook(queue, None)
+}
+
+fn relaycast_with_queue_hook(
+    queue: String,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let deleted = Arc::new(Mutex::new(Vec::new()));
@@ -49,7 +56,10 @@ fn relaycast(queue: String) -> (String, Arc<Mutex<Vec<String>>>) {
             } else {
                 let body = if method == "PATCH" {
                     r#"{"ok":true,"data":{"id":"a","name":"a","type":"agent","status":"online"}}"#
-                } else if path.contains("deliveries") {
+                } else if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
+                    if let Some(hook) = &hook {
+                        hook();
+                    }
                     // An empty queue is `{"ok":true,"data":[]}`. `data: null`
                     // is an unreadable list, and a failed read keeps an idle
                     // Grok leader.
@@ -90,6 +100,297 @@ fn gone_long_ago(core: &Core, name: &str) {
 fn registered(core: &Core, name: &str) -> bool {
     core.store
         .read(|store| store.registrations.iter().any(|r| r.name == name))
+}
+
+#[tokio::test]
+async fn an_idle_grok_removal_rechecks_ownership_and_late_owed_work() {
+    use crate::relay::store::{
+        AutomaticReplyAttempt, AutomaticReplyRecovery, AutomaticReplyRelease, Destination, Reply,
+    };
+    const CHILD: &str = "RELAY_IDLE_GROK_OWNERSHIP_TLS_CHILD";
+    const WITNESS: &str = "RELAY_IDLE_GROK_OWNERSHIP_TLS_WITNESS";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let proof_dir = tempfile::tempdir().unwrap();
+        let witness = proof_dir.path().join("all-four-scenarios-completed");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "relay::spawn::tests::session_end::an_idle_grok_removal_rechecks_ownership_and_late_owed_work",
+                "--exact", "--nocapture", "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env(WITNESS, &witness)
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start the exact TLS-isolated child regression");
+        let status =
+            match tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await {
+                Ok(status) => status.expect("wait for child regression"),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    panic!("TLS-isolated child regression exceeded 60 seconds");
+                }
+            };
+        assert!(status.success(), "exact child regression failed: {status}");
+        assert_eq!(
+            std::fs::read(&witness).expect("selected child reached the end"),
+            b"completed:4"
+        );
+        return;
+    }
+    assert!(std::env::var_os("SSL_CERT_FILE").is_none());
+    assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+    for scenario in [
+        "active-producer",
+        "late-refusal",
+        "takeover",
+        "external-completion",
+    ] {
+        let late_memo = scenario == "late-refusal";
+        let home = tempfile::tempdir().unwrap();
+        let holder: Arc<Mutex<Option<std::sync::Weak<Core>>>> = Arc::default();
+        let callback_core = holder.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let final_reads = Arc::new(AtomicUsize::new(0));
+        let final_count = final_reads.clone();
+        let (base, deleted) = relaycast_with_queue_hook(
+            r#"{"ok":true,"data":[]}"#.into(),
+            Some(Arc::new(move || {
+                let Some(core) = callback_core
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let owner = named(&core, "leader");
+                let removing = core
+                    .target_locks
+                    .get(&owner.target.key())
+                    .try_lock()
+                    .is_err();
+                if removing {
+                    final_count.fetch_add(1, Ordering::SeqCst);
+                }
+                if removing && scenario == "takeover" {
+                    // A persisted ownership transition from another handle or
+                    // custom spawner. Shipped Grok has no handover facet today.
+                    let other = crate::relay::store::StoreHandle::open(core.store.path(), "test");
+                    other
+                        .update_current(|s| {
+                            let current = s
+                                .registrations
+                                .iter_mut()
+                                .find(|r| r.agent_id == owner.agent_id)
+                                .unwrap();
+                            assert_eq!(current.target, owner.target);
+                            assert_eq!(
+                                current.spawn.as_ref().unwrap().invocation_id,
+                                owner.spawn.as_ref().unwrap().invocation_id
+                            );
+                            let spawn = current.spawn.as_mut().unwrap();
+                            spawn.taken_over_at = Some("2026-12-02T16:00:00Z".into());
+                            spawn.process = None;
+                        })
+                        .unwrap();
+                }
+                if removing && late_memo {
+                    // Model publication of the local observation while the final
+                    // queue read is in flight. Actual401 creation is socket-tested.
+                    let attempt = core
+                        .store
+                        .read(|s| s.automatic_reply_attempts.as_ref().unwrap()[0].clone());
+                    core.store.automatic_reply_releases(|r| {
+                        r.0.push(AutomaticReplyRelease {
+                            attempt,
+                            visible: false,
+                            recovery: AutomaticReplyRecovery::RequeueRefused,
+                        })
+                    });
+                }
+            })),
+        );
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core_at(home.path(), spawner.clone(), &base);
+        let observer = observed(&core);
+        spawn(&core, "leader").await;
+        core.store
+            .update(|s| {
+                let r = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.name == "leader")
+                    .unwrap();
+                r.target.kind = crate::relay::store::SessionKind::Grok;
+                r.spawn.as_mut().unwrap().harness = crate::relay::harness::grok::ID.name().into();
+                r.reply_with_final_answer = Some(true);
+            })
+            .unwrap();
+        observer.set("leader", ProcessLiveness::Running, WorkState::Idle, false);
+        core.observe_spawned().await;
+        core.ledger()
+            .lock()
+            .agents
+            .get_mut("leader")
+            .unwrap()
+            .idle_since = Some(chrono::Utc::now() - chrono::Duration::hours(25));
+        let owner = named(&core, "leader");
+        core.store
+            .update(|s| {
+                s.replies = Some(vec![Reply {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: "owed".into(),
+                    destination: Destination::thread("owed"),
+                    claimed: Some(true),
+                    sender_name: Some("alice".into()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                }]);
+                s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: "owed".into(),
+                    nonce: "local-late401".into(),
+                    sender_agent_id: owner.agent_id.clone(),
+                    invocation_id: owner.spawn.as_ref().map(|s| s.invocation_id.clone()),
+                    base_url: owner.base_url.clone(),
+                    target: owner.target.clone(),
+                    destination: Destination::thread("owed"),
+                    text: "frozen".into(),
+                    request_key: "automatic-owed".into(),
+                    may_have_sent: scenario != "external-completion",
+                }]);
+            })
+            .unwrap();
+        if scenario == "external-completion" {
+            assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+            drop_spawn_receipts(home.path());
+            // A known-unsent reservation really does keep this idle leader.
+            core.observe_spawned().await;
+            assert!(registered(&core, "leader"));
+            assert!(spawner.stopped.lock().unwrap().is_empty());
+            assert!(deleted.lock().unwrap().is_empty());
+            assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+            // Another process completes it. Do not run Core's reply loop or
+            // explicitly reload its handle: the next observe pass must adopt.
+            let other = crate::relay::store::StoreHandle::open(core.store.path(), "test");
+            other
+                .update_current(|s| {
+                    s.automatic_reply_attempts = None;
+                    let completed = s
+                        .replies
+                        .as_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|r| r.agent_id == owner.agent_id && r.message_id == "owed")
+                        .unwrap();
+                    completed.claimed = Some(true);
+                })
+                .unwrap();
+            assert!(!other.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+            assert!(
+                core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+                "the original handle is still stale before observe"
+            );
+            core.observe_spawned().await;
+            assert!(
+                !registered(&core, "leader"),
+                "observe alone adopts external completion"
+            );
+            assert_eq!(deleted.lock().unwrap().as_slice(), ["/v1/agents/leader"]);
+            assert!(spawner
+                .stopped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target.kind == crate::relay::store::SessionKind::Grok));
+            continue;
+        }
+        assert!(
+            !core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+            "without the local observation true remains uncertain"
+        );
+        drop_spawn_receipts(home.path());
+        let producer = if scenario == "active-producer" {
+            Some(core.automatic_owner_lock(&owner.agent_id).unwrap())
+        } else {
+            None
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
+                .await
+                .expect("actual setup drain must finish before idle-removal hook"),
+            "setup delivery pump health must be true before arming the idle-removal hook"
+        );
+        *holder.lock().unwrap() = Some(Arc::downgrade(&core));
+        core.observe_spawned().await;
+        assert!(
+            reads.load(Ordering::SeqCst) >= 2,
+            "initial and final queue reads completed"
+        );
+        assert_eq!(
+            final_reads.load(Ordering::SeqCst),
+            1,
+            "the final read ran under the removal target guard"
+        );
+        assert!(registered(&core, "leader"));
+        assert!(spawner.stopped.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+        if late_memo {
+            assert!(core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)));
+        }
+        *holder.lock().unwrap() = None;
+        if scenario == "takeover" {
+            let current = named(&core, "leader");
+            assert_eq!(current.target, owner.target);
+            assert_eq!(
+                current.spawn.as_ref().unwrap().invocation_id,
+                owner.spawn.as_ref().unwrap().invocation_id
+            );
+            assert!(current.spawn.as_ref().unwrap().taken_over_at.is_some());
+            assert!(current.spawn.as_ref().unwrap().process.is_none());
+            assert!(
+                !core.store.read(|s| s.owes_automatic_reply(&owner.agent_id)),
+                "the ownership guard, not owed work, prevented removal"
+            );
+            core.observe_spawned().await;
+            assert!(registered(&core, "leader"));
+            assert!(spawner.stopped.lock().unwrap().is_empty());
+            assert!(deleted.lock().unwrap().is_empty());
+            continue;
+        }
+        drop(producer);
+        core.store.automatic_reply_releases(|r| r.0.clear());
+        core.store
+            .update(|s| s.automatic_reply_attempts = None)
+            .unwrap();
+        core.observe_spawned().await;
+        assert!(
+            !registered(&core, "leader"),
+            "no owed work or active producer permits ordinary idle end"
+        );
+        assert_eq!(deleted.lock().unwrap().as_slice(), ["/v1/agents/leader"],
+            "released producer/refusal permits the actual remote cleanup, not only local forgetting");
+        assert!(
+            spawner
+                .stopped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target == &owner.target),
+            "idle ending actually stops the captured harness target"
+        );
+    }
+    std::fs::write(
+        std::env::var_os(WITNESS).expect("private child completion witness"),
+        b"completed:4",
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -348,7 +649,7 @@ fn queue_that_starts_a_turn(events: Arc<Mutex<Option<std::path::PathBuf>>>) -> S
             let reply = if method == "DELETE" {
                 "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string()
             } else {
-                if path.contains("deliveries") {
+                if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
                     use std::io::Write as _;
                     let path = events.lock().unwrap().clone();
                     let Some(path) = path else {
@@ -359,7 +660,7 @@ fn queue_that_starts_a_turn(events: Arc<Mutex<Option<std::path::PathBuf>>>) -> S
                 }
                 let body = if method == "PATCH" {
                     r#"{"ok":true,"data":{"id":"a","name":"a","type":"agent","status":"online"}}"#
-                } else if path.contains("deliveries") {
+                } else if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
                     r#"{"ok":true,"data":[]}"#
                 } else {
                     r#"{"ok":true,"data":null}"#
@@ -587,7 +888,7 @@ fn queue_that_fills_before_the_stop() -> String {
                 let body = if method == "PATCH" {
                     r#"{"ok":true,"data":{"id":"a","name":"a","type":"agent","status":"online"}}"#
                         .to_string()
-                } else if path.contains("deliveries") {
+                } else if method == "GET" && path.split('?').next() == Some("/v1/deliveries") {
                     let read = reads.fetch_add(1, Ordering::SeqCst);
                     if read == 0 {
                         r#"{"ok":true,"data":[]}"#.to_string()
@@ -757,4 +1058,294 @@ async fn a_taken_over_agent_leaves_once_the_persons_session_has_ended() {
     assert_eq!(*deleted.lock().unwrap(), ["/v1/agents/w1"]);
     // The person's process is theirs: nothing was stopped.
     assert!(spawner.stopped.lock().unwrap().is_empty());
+}
+
+// Later idle candidates adopt answers completed while an earlier queue was awaited.
+#[tokio::test]
+async fn cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_await() {
+    use crate::relay::store::{AutomaticReplyAttempt, Destination, Reply, StoreHandle};
+    const CHILD: &str = "RELAY_CR4_IDLE_TWO_CANDIDATE_CHILD";
+    const WITNESS: &str = "RELAY_CR4_IDLE_TWO_CANDIDATE_WITNESS";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let proof = tempfile::tempdir().unwrap();
+        let witness = proof.path().join("completed-three-cases");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["relay::spawn::tests::session_end::cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_await",
+                "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").env(WITNESS, &witness)
+            .env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true).spawn().unwrap();
+        let status =
+            match tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await {
+                Ok(status) => status.unwrap(),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    panic!("exact isolated child exceeded60s");
+                }
+            };
+        assert!(status.success());
+        assert_eq!(std::fs::read(&witness).unwrap(), b"completed:3");
+        return;
+    }
+    assert!(std::env::var_os("SSL_CERT_FILE").is_none());
+    assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+    for phase in ["completed", "still-owed", "adoption-failed"] {
+        let home = tempfile::tempdir().unwrap();
+        let holder: Arc<Mutex<Option<(std::sync::Weak<Core>, String)>>> = Arc::default();
+        let access = holder.clone();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let count = entered.clone();
+        let stale_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_witness = stale_seen.clone();
+        let valid_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let saved = valid_bytes.clone();
+        let (base_a, deleted_a) = relaycast_with_queue_hook(
+            r#"{"ok":true,"data":null}"#.into(), // A MUST keep before prepare_removal can adopt B.
+            Some(Arc::new(move || {
+                let Some((core, b_id)) = access
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|(weak, id)| weak.upgrade().map(|c| (c, id.clone())))
+                else {
+                    return;
+                };
+                if count.fetch_add(1, Ordering::SeqCst) != 0 {
+                    return;
+                }
+                // This executes on A's real HTTP queue handler while the actual
+                // observe loop awaits A. No Core reload is called after B's write.
+                assert!(core.store.read(|s| s.owes_automatic_reply(&b_id)));
+                if phase == "completed" {
+                    let other = StoreHandle::open(core.store.path(), "test");
+                    other
+                        .update_current(|s| {
+                            s.automatic_reply_attempts
+                                .as_mut()
+                                .unwrap()
+                                .retain(|a| a.agent_id != b_id);
+                            s.replies
+                                .as_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|r| r.agent_id == b_id)
+                                .unwrap()
+                                .claimed = Some(true);
+                        })
+                        .unwrap();
+                    assert!(!other.read(|s| s.owes_automatic_reply(&b_id)));
+                } else if phase == "adoption-failed" {
+                    *saved.lock().unwrap() = Some(std::fs::read(core.store.path()).unwrap());
+                    std::fs::write(
+                        core.store.path(),
+                        b"corrupt only during the later candidate decision",
+                    )
+                    .unwrap();
+                }
+                stale_witness.store(
+                    core.store.read(|s| s.owes_automatic_reply(&b_id)),
+                    Ordering::SeqCst,
+                );
+            })),
+        );
+        let b_reads = Arc::new(AtomicUsize::new(0));
+        let b_count = b_reads.clone();
+        let b_guarded = Arc::new(AtomicUsize::new(0));
+        let b_unguarded = Arc::new(AtomicUsize::new(0));
+        let guarded = b_guarded.clone();
+        let unguarded = b_unguarded.clone();
+        let b_access = holder.clone();
+        let (base_b, deleted_b) = relaycast_with_queue_hook(
+            r#"{"ok":true,"data":[]}"#.into(),
+            Some(Arc::new(move || {
+                b_count.fetch_add(1, Ordering::SeqCst);
+                // The holder is installed only for the measured observation,
+                // so warmup/drain/repair traffic cannot satisfy either phase.
+                if let Some(core) = b_access
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|(weak, _)| weak.upgrade())
+                {
+                    let owner = named(&core, "leader-b");
+                    let held = core
+                        .target_locks
+                        .get(&owner.target.key())
+                        .try_lock()
+                        .is_err();
+                    if held {
+                        guarded.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        unguarded.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })),
+        );
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core_at(home.path(), spawner.clone(), &base_a);
+        let observer = observed(&core);
+        spawn(&core, "leader-a").await;
+        spawn(&core, "leader-b").await;
+        core.store
+            .update(|s| {
+                for r in &mut s.registrations {
+                    r.target.kind = crate::relay::store::SessionKind::Grok;
+                    r.spawn.as_mut().unwrap().harness =
+                        crate::relay::harness::grok::ID.name().into();
+                    r.reply_with_final_answer = Some(true);
+                    if r.name == "leader-b" {
+                        r.base_url = base_b.clone();
+                        r.workspace_key =
+                            Some(crate::relay::workspace::Secret::new("rk_live_test0000"));
+                    }
+                }
+            })
+            .unwrap();
+        for name in ["leader-a", "leader-b"] {
+            observer.set(name, ProcessLiveness::Running, WorkState::Idle, false);
+        }
+        let b_before_warmup = b_reads.load(Ordering::SeqCst);
+        core.observe_spawned().await; // establish real observed idle state, no old clock yet
+        let b_after_warmup = b_reads.load(Ordering::SeqCst);
+        assert_eq!(
+            core.spawned_registrations()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["leader-a", "leader-b"],
+            "A's actual await must precede B's cached decision"
+        );
+        for name in ["leader-a", "leader-b"] {
+            core.ledger()
+                .lock()
+                .agents
+                .get_mut(name)
+                .unwrap()
+                .idle_since = Some(chrono::Utc::now() - chrono::Duration::hours(25));
+        }
+        let b = named(&core, "leader-b");
+        core.store
+            .update(|s| {
+                s.replies = Some(vec![Reply {
+                    agent_id: b.agent_id.clone(),
+                    message_id: "owed-b".into(),
+                    destination: Destination::thread("owed-b"),
+                    claimed: Some(true),
+                    sender_name: Some("alice".into()),
+                    sender_address: None,
+                    channel_id: None,
+                    routing_version: Some(1),
+                }]);
+                s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                    agent_id: b.agent_id.clone(),
+                    message_id: "owed-b".into(),
+                    nonce: "frozen-b".into(),
+                    sender_agent_id: b.agent_id.clone(),
+                    invocation_id: b.spawn.as_ref().map(|s| s.invocation_id.clone()),
+                    base_url: b.base_url.clone(),
+                    target: b.target.clone(),
+                    destination: Destination::thread("owed-b"),
+                    text: "frozen B".into(),
+                    request_key: "automatic-b".into(),
+                    may_have_sent: false,
+                }]);
+            })
+            .unwrap();
+        assert!(core.store.read(|s| s.owes_automatic_reply(&b.agent_id)));
+        assert!(core.store.error().is_none());
+        drop_spawn_receipts(home.path());
+        // Successful spawn starts an actual asynchronous queue drain. Finish
+        // its line (including response/bookkeeping), not merely its HTTP hook,
+        // before arming A's target-only side effect. No shutdown is requested.
+        let b_before_setup_drain = b_reads.load(Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
+            .await
+            .unwrap_or_else(|_| panic!("phase={phase}: actual spawn delivery lines did not settle before target observation")),
+            "phase={phase}: setup delivery pump failed before target observation");
+        let b_after_setup_drain = b_reads.load(Ordering::SeqCst);
+        *holder.lock().unwrap() = Some((Arc::downgrade(&core), b.agent_id.clone()));
+        // Count only the target observation, not earlier setup or later
+        // fixture repair/shutdown. Any initial spawn drain that overlaps this
+        // window still counts; neither negative phase tolerates an extra read.
+        let b_before_target = b_reads.load(Ordering::SeqCst);
+        let guarded_before = b_guarded.load(Ordering::SeqCst);
+        let unguarded_before = b_unguarded.load(Ordering::SeqCst);
+        core.observe_spawned().await;
+        let b_after_target = b_reads.load(Ordering::SeqCst);
+        let b_target_reads = b_after_target.checked_sub(b_before_target).unwrap();
+        let target_guarded = b_guarded
+            .load(Ordering::SeqCst)
+            .checked_sub(guarded_before)
+            .unwrap();
+        let target_unguarded = b_unguarded
+            .load(Ordering::SeqCst)
+            .checked_sub(unguarded_before)
+            .unwrap();
+        let barrier_entered = entered.load(Ordering::SeqCst) > 0;
+        let was_stale = stale_seen.load(Ordering::SeqCst);
+        let b_kept = registered(&core, "leader-b");
+        let a_kept = registered(&core, "leader-a");
+        let failure_observed = core.store.error().is_some();
+        *holder.lock().unwrap() = None;
+        if let Some(bytes) = valid_bytes.lock().unwrap().take() {
+            std::fs::write(core.store.path(), bytes).unwrap(); // fixture repair BEFORE cleanup/assertions
+            core.store.update_current(|_| ()).unwrap();
+        }
+        core.stop().await;
+        let b_after_cleanup = b_reads.load(Ordering::SeqCst);
+        eprintln!(
+            "cr4 idle phase={phase} B queue GET counts before_warmup={b_before_warmup} after_warmup={b_after_warmup} before_setup_drain={b_before_setup_drain} after_setup_drain={b_after_setup_drain} before_target={b_before_target} after_target={b_after_target} target_delta={b_target_reads} after_cleanup={b_after_cleanup}"
+        );
+        assert!(
+            barrier_entered && was_stale,
+            "phase={phase}: A's actual queue await must hold B's cached owed decision stale"
+        );
+        assert!(
+            a_kept,
+            "unreadable A queue keeps A before any final-removal adoption"
+        );
+        assert!(deleted_a.lock().unwrap().is_empty());
+        if phase == "completed" {
+            assert!(
+                !b_kept,
+                "same observation must adopt B completion after A's await"
+            );
+            assert!(
+                b_target_reads >= 2,
+                "phase={phase}: target observation must reach actual initial+final B queue checks; before={b_before_target}, after={b_after_target}"
+            );
+            assert!(target_unguarded >= 1 && target_guarded >= 1,
+                "actual initial B queue GET and final target-lock-held GET must both execute, unguarded={target_unguarded} guarded={target_guarded}");
+            assert_eq!(
+                deleted_b.lock().unwrap().as_slice(),
+                ["/v1/agents/leader-b"]
+            );
+            assert!(spawner
+                .stopped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t == &b.target));
+        } else {
+            assert!(b_kept);
+            assert_eq!(
+                b_target_reads, 0,
+                "phase={phase}: no B queue GET during target observation; before={b_before_target}, after={b_after_target}, after_cleanup={b_after_cleanup}"
+            );
+            assert_eq!(
+                (target_unguarded, target_guarded),
+                (0, 0),
+                "no initial or target-guarded B queue read in a retained/unknown phase"
+            );
+            assert!(deleted_b.lock().unwrap().is_empty());
+            assert!(spawner.stopped.lock().unwrap().is_empty());
+            assert_eq!(
+                failure_observed,
+                phase == "adoption-failed",
+                "fresh failed adoption, not cached keep alone, must record the Store error"
+            );
+        }
+    }
+    std::fs::write(std::env::var_os(WITNESS).unwrap(), b"completed:3").unwrap();
 }

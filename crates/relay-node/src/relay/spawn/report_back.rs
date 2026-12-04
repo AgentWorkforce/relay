@@ -181,6 +181,13 @@ fn plain_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn plain_agent_id(agent_id: &str) -> bool {
+    (1..=128).contains(&agent_id.len())
+        && agent_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// The identity a spawn invocation records under `name_key` and `id_key`:
 /// a plain agent name and a non-empty immutable id, both or none.
 pub(crate) fn identity_at(
@@ -192,11 +199,7 @@ pub(crate) fn identity_at(
         .as_str()
         .filter(|name| plain_name(name))?;
     let agent_id = invocation[id_key].as_str()?;
-    let plain = (1..=128).contains(&agent_id.len())
-        && agent_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    plain.then(|| SpawnRequester {
+    plain_agent_id(agent_id).then(|| SpawnRequester {
         name: name.to_string(),
         agent_id: agent_id.to_string(),
     })
@@ -323,11 +326,21 @@ fn owed_for(registration: &Registration) -> Option<Reply> {
     })
 }
 
-/// Whether `name` still belongs to the agent `agent_id` on Relaycast,
-/// asked with the workspace key; `None` when that cannot be read.
-pub async fn still_named(registration: &Registration, name: &str, agent_id: &str) -> Option<bool> {
+#[derive(Clone, Copy)]
+enum RequesterName {
+    Same,
+    Missing,
+    Different,
+    Unverified,
+}
+
+async fn requester_name_status(
+    registration: &Registration,
+    name: &str,
+    agent_id: &str,
+) -> Option<RequesterName> {
     let Some(key) = registration.workspace_key.as_ref() else {
-        return Some(false);
+        return Some(RequesterName::Unverified);
     };
     let route = crate::relay::workspace::workspace_route(
         &registration.base_url,
@@ -335,11 +348,55 @@ pub async fn still_named(registration: &Registration, name: &str, agent_id: &str
         registration.control_url.as_deref(),
     );
     let http = sdk_gaps::route_http(&route).ok()?;
-    match sdk_gaps::get_agent(&http, name).await {
-        Ok(Some(agent)) => Some(agent["id"].as_str() == Some(agent_id)),
-        Ok(None) => Some(false),
+    requester_name_lookup(&http, name, agent_id).await
+}
+
+async fn requester_name_status_with_gate(
+    registration: &Registration,
+    name: &str,
+    agent_id: &str,
+    gate_token: Option<&Secret>,
+) -> Option<RequesterName> {
+    if registration.gate.is_none() {
+        return requester_name_status(registration, name, agent_id).await;
+    }
+    // Gate already serves this filtered directory lookup with the
+    // requesting agent's own token. Never borrow a workspace/node key
+    // or treat an unavailable/hidden directory entry as its absence.
+    let Some(token) = gate_token else {
+        return Some(RequesterName::Unverified);
+    };
+    let http = sdk_gaps::http(&registration.base_url, token).ok()?;
+    requester_name_lookup(&http, name, agent_id).await
+}
+
+async fn requester_name_lookup(
+    http: &crate::relay::diagnostic_http::HttpClient,
+    name: &str,
+    agent_id: &str,
+) -> Option<RequesterName> {
+    match sdk_gaps::get_agent(http, name).await {
+        Ok(Some(agent)) => match agent["id"].as_str().filter(|id| plain_agent_id(id)) {
+            Some(id) if id == agent_id => Some(RequesterName::Same),
+            Some(_) => Some(RequesterName::Different),
+            // A malformed success is not evidence of absence or replacement.
+            // Keep the frozen work but withhold its send until lookup verifies.
+            None => None,
+        },
+        Ok(None) => Some(RequesterName::Missing),
         Err(_) => None,
     }
+}
+
+/// Whether `name` still belongs to the agent `agent_id` on Relaycast,
+/// asked with the workspace key; `None` when that cannot be read.
+/// This standalone helper has no current Gate sender credential. Gate-backed
+/// automatic answers use Core's exact captured-sender lookup below instead.
+/// Preserves the existing no-key false result without inferring another holder.
+pub async fn still_named(registration: &Registration, name: &str, agent_id: &str) -> Option<bool> {
+    requester_name_status(registration, name, agent_id)
+        .await
+        .map(|status| matches!(status, RequesterName::Same))
 }
 
 /// Whether an owed answer to `name` may go out: when `registration` was
@@ -421,6 +478,7 @@ impl Core {
         &self,
         reply: &Reply,
         registration: &Registration,
+        captured_sender: &(String, Option<String>),
     ) -> bool {
         let Destination::Dm(name) = &reply.destination else {
             return true;
@@ -428,23 +486,98 @@ impl Core {
         let Some(agent_id) = requester_check(registration, &name.value) else {
             return true;
         };
-        match still_named(registration, &name.value, agent_id).await {
-            Some(true) => true,
-            Some(false) => {
-                let _ = self.store.update(|store| {
-                    if let Some(list) = store.replies.as_mut() {
-                        list.retain(|r| {
-                            !(r.agent_id == reply.agent_id && r.message_id == reply.message_id)
-                        });
-                    }
-                });
-                self.hub.activity(
-                    Level::Warning,
-                    format!(
-                        "@{}'s final answer was not sent: @{} is no longer the agent that asked for it.",
-                        registration.name, name.value
-                    ),
+        // Freeze ownership before the lookup; a new nonce/current scope
+        // appearing while it awaits is not this cancellation's authority.
+        let (observed, gate_token) = self.store.read(|s| {
+            let observed = s
+                .automatic_reply_attempts
+                .iter()
+                .flatten()
+                .find(|a| a.agent_id == reply.agent_id && a.message_id == reply.message_id)
+                .cloned();
+            let gate_token = (|| {
+                registration.gate.as_ref()?;
+                let owner = s.registrations.iter().find(|owner| {
+                    owner.agent_id == reply.agent_id && owner.target == registration.target
+                })?;
+                let (current, token) = s.credential_named(&owner.name)?;
+                // Use only this captured sender's effective Gate view. A
+                // replaced launch, name, origin or requester is not authority
+                // to reinterpret an older answer's destination or credential.
+                if current != *registration {
+                    return None;
+                }
+                let sender = current
+                    .alias
+                    .as_ref()
+                    .map(|alias| alias.agent_id.clone())
+                    .or_else(|| s.launch_gate_of(owner).map(|gate| gate.agent_id.clone()))
+                    .unwrap_or_else(|| current.agent_id.clone());
+                let invocation = owner
+                    .spawn
+                    .as_ref()
+                    .map(|spawn| spawn.invocation_id.clone());
+                if &(sender, invocation) != captured_sender {
+                    return None;
+                }
+                Some(current.sender_token(token))
+            })();
+            (observed, gate_token)
+        });
+        match requester_name_status_with_gate(
+            registration,
+            &name.value,
+            agent_id,
+            gate_token.as_ref(),
+        )
+        .await
+        {
+            Some(RequesterName::Same) => true,
+            Some(RequesterName::Unverified) => {
+                // Missing lookup authority is not evidence the requester left.
+                // Keep the frozen reply/attempt, including possible dispatch.
+                let mut message = format!(
+                    "@{} cannot verify its requester @{} yet; its final answer remains retained until the requester can be verified.",
+                    registration.name, name.value
                 );
+                if observed
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.may_have_sent)
+                {
+                    message.push_str(" Earlier delivery may remain uncertain.");
+                }
+                self.hub.activity(Level::Warning, message);
+                false
+            }
+            Some(status) => {
+                let possible_dispatch = self.cancel_requester_reply(
+                    reply,
+                    registration,
+                    captured_sender,
+                    observed.as_ref(),
+                );
+                let detail = match status {
+                    RequesterName::Missing => {
+                        format!("the requester lookup found no agent named @{}.", name.value)
+                    }
+                    RequesterName::Different => format!(
+                        "the requester lookup for @{} returned a different agent.",
+                        name.value
+                    ),
+                    RequesterName::Unverified => format!(
+                        "the requester identity for @{} could not be verified.",
+                        name.value
+                    ),
+                    RequesterName::Same => unreachable!("matched above"),
+                };
+                let mut message = format!(
+                    "@{} cannot send its final answer: {}",
+                    registration.name, detail
+                );
+                if possible_dispatch {
+                    message.push_str(" Earlier delivery may remain uncertain.");
+                }
+                self.hub.activity(Level::Warning, message);
                 false
             }
             None => false,
@@ -851,5 +984,816 @@ mod tests {
         assert_eq!(reply.sender_name.as_deref(), Some("grokbot"));
         assert!(matches!(reply.destination, Destination::Dm(ref to) if to.value == "grokbot"));
         assert!(!reply.is_unattributed_legacy_thread_reply());
+    }
+
+    #[tokio::test]
+    async fn n41_missing_requester_key_keeps_the_entire_reply_and_attempt_until_verified() {
+        use crate::relay::store::{AutomaticReplyAttempt, StoreHandle};
+        use std::io::{BufRead, Write};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n41_missing_requester_key_keeps_the_entire_reply_and_attempt_until_verified"
+            ),
+            std::time::Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&child_home);
+        struct Server {
+            stop: Arc<AtomicBool>,
+            worker: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                if let Some(worker) = self.worker.take() {
+                    let result = worker.join();
+                    if !std::thread::panicking() {
+                        result.expect("owned requester fixture worker");
+                    }
+                }
+            }
+        }
+        for phase in ["unreserved", "reserved-unsent", "possible-dispatch"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let requests: Arc<std::sync::Mutex<Vec<(String, String, String)>>> = Arc::default();
+            let seen = requests.clone();
+            let worker = std::thread::spawn(move || {
+                while !stopping.load(Ordering::SeqCst) {
+                    let (stream, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(e) => panic!("requester fixture accept: {e}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0 && line.ends_with("\r\n"));
+                    let request = line.clone();
+                    let mut bearer = String::new();
+                    let mut complete = false;
+                    for _ in 0..32 {
+                        line.clear();
+                        assert!(
+                            reader.read_line(&mut line).unwrap() > 0 && line.ends_with("\r\n"),
+                            "complete requester headers before EOF"
+                        );
+                        if line == "\r\n" {
+                            complete = true;
+                            break;
+                        }
+                        if let Some((k, v)) = line.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") {
+                                bearer = v.trim().into();
+                            }
+                        }
+                    }
+                    assert!(complete, "bounded requester header count");
+                    let mut parts = request.split_whitespace();
+                    let method = parts.next().unwrap().to_owned();
+                    let path = parts.next().unwrap().to_owned();
+                    seen.lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), bearer.clone()));
+                    assert_eq!(
+                        (method.as_str(), path.as_str(), bearer.as_str()),
+                        (
+                            "GET",
+                            "/v1/agents/grokbot",
+                            "Bearer rk_live_requester_fixture"
+                        )
+                    );
+                    let body = r#"{"ok":true,"data":{"id":"agent_grokbot","name":"grokbot","type":"agent","status":"online"}}"#;
+                    write!(reader.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                }
+            });
+            let server = Server {
+                stop,
+                worker: Some(worker),
+            };
+            let home = tempfile::tempdir_in(&child_home).unwrap();
+            let (core, _signals) = crate::relay::daemon::lifecycle_probe::core(
+                home.path(),
+                crate::relay::daemon::Plugins::default(),
+            );
+            let mut owner = spawned(SessionKind::Codex, Some("grokbot"));
+            owner.machine_prefix = Some(core.machine_prefix.clone());
+            owner.base_url = base;
+            owner.workspace_key = None;
+            let mut reply = owed(&owner.agent_id, "spawn-inv_1", "grokbot");
+            let attempt = (phase != "unreserved").then(|| {
+                reply.claimed = Some(true);
+                AutomaticReplyAttempt {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: reply.message_id.clone(),
+                    nonce: crate::relay::store::random_uuid(),
+                    sender_agent_id: owner.agent_id.clone(),
+                    invocation_id: Some("inv_1".into()),
+                    base_url: owner.base_url.clone(),
+                    target: owner.target.clone(),
+                    destination: reply.destination.clone(),
+                    text: "frozen final answer".into(),
+                    request_key: "desktop-reply-requester-fixture".into(),
+                    may_have_sent: phase == "possible-dispatch",
+                }
+            });
+            core.store
+                .update_current(|s| {
+                    s.add(owner.clone(), Secret::new("at_requester_sender_fixture"));
+                    s.replies = Some(vec![reply.clone()]);
+                    s.automatic_reply_attempts = attempt.clone().map(|a| vec![a]);
+                })
+                .unwrap();
+            let before = core.store.snapshot();
+            let raw_before = std::fs::read(core.store.path()).unwrap();
+            let mut events = core.hub.subscribe();
+            let sender = (owner.agent_id.clone(), Some("inv_1".into()));
+            let allowed = core.requester_still_named(&reply, &owner, &sender).await;
+            let after = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+            let raw_after = std::fs::read(core.store.path()).unwrap();
+            let before_requests = requests.lock().unwrap().clone();
+            let mut uncertain = false;
+            let mut complete_drain = true;
+            loop {
+                match events.try_recv() {
+                    Ok(event) => {
+                        uncertain |= event.data["message"]
+                            .as_str()
+                            .is_some_and(|m| m.contains("Earlier delivery may remain uncertain"))
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(_) => {
+                        complete_drain = false;
+                        break;
+                    }
+                }
+            }
+            core.store
+                .update_current(|s| {
+                    s.registrations[0].workspace_key =
+                        Some(Secret::new("rk_live_requester_fixture"))
+                })
+                .unwrap();
+            let restored = core.store.snapshot();
+            let current = restored.registration_named("w1").unwrap().clone();
+            let verified = core.requester_still_named(&reply, &current, &sender).await;
+            let final_state = StoreHandle::open(core.store.path(), &core.machine_prefix).snapshot();
+            let calls = requests.lock().unwrap().clone();
+            core.stop().await;
+            drop(server);
+            assert!(
+                !allowed && before_requests.is_empty(),
+                "{phase}: missing key withholds every transport"
+            );
+            assert_eq!(
+                after, before,
+                "{phase}: full reply, exact nonce/key/body/possible-dispatch retained"
+            );
+            assert!(
+                raw_after == raw_before,
+                "no cancellation write on unknown identity"
+            );
+            assert!(complete_drain);
+            assert_eq!(uncertain, phase == "possible-dispatch");
+            assert!(verified, "restored key permits actual same-identity lookup");
+            assert_eq!(
+                calls,
+                vec![(
+                    "GET".into(),
+                    "/v1/agents/grokbot".into(),
+                    "Bearer rk_live_requester_fixture".into()
+                )]
+            );
+            assert_eq!(
+                final_state, restored,
+                "verification alone preserves all frozen work"
+            );
+        }
+        crate::relay::op_sender::fifo_test_child::complete(&child_home);
+    }
+
+    // Serial owned loopback HTTP, not a live Gate/auth grant. The actual Core
+    // register-launch call installs the volatile credential used below.
+    struct RequesterGateFixture {
+        base: String,
+        seen: std::sync::Arc<
+            std::sync::Mutex<Vec<(String, String, bool, bool, Option<String>, Value)>>,
+        >,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        lookup_hook: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+    impl RequesterGateFixture {
+        fn new(lookup: &'static str) -> Self {
+            use std::io::{BufRead, Read, Write};
+            use std::sync::atomic::Ordering;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopping = stop.clone();
+            let seen: std::sync::Arc<
+                std::sync::Mutex<Vec<(String, String, bool, bool, Option<String>, Value)>>,
+            > = Default::default();
+            let requests = seen.clone();
+            let lookup_hook: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+                Default::default();
+            let on_lookup = lookup_hook.clone();
+            let worker = std::thread::spawn(move || {
+                while !stopping.load(Ordering::SeqCst) {
+                    let (stream, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => panic!("owned Gate requester accept failed"),
+                    };
+                    // macOS may inherit the nonblocking listener mode.
+                    // Per-I/O timeouts require an explicitly blocking stream.
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0 && line.ends_with("\r\n"));
+                    let first = line.clone();
+                    let mut fields = first.split_whitespace();
+                    let method = fields.next().unwrap().to_string();
+                    let path = fields.next().unwrap().to_string();
+                    let mut own_gate = false;
+                    let mut launch = false;
+                    let mut key = None;
+                    let mut length = None;
+                    let mut complete = false;
+                    let mut header_bytes = first.len();
+                    for _ in 0..32 {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0 && line.ends_with("\r\n"));
+                        header_bytes += line.len();
+                        assert!(header_bytes <= 16_384, "owned Gate fixture header cap");
+                        if line == "\r\n" {
+                            complete = true;
+                            break;
+                        }
+                        let (name, value) =
+                            line.trim_end_matches(['\r', '\n']).split_once(':').unwrap();
+                        let value = value.trim_matches([' ', '\t']);
+                        if name.eq_ignore_ascii_case("authorization") {
+                            own_gate = value == "Bearer rg_requester_gate_fixture";
+                            launch = value == "Bearer sh_lt_requester_gate_fixture";
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            assert!(length.is_none());
+                            length = Some(value.parse::<usize>().unwrap());
+                        } else if name.eq_ignore_ascii_case("idempotency-key") {
+                            assert!(key.is_none());
+                            key = Some(value.to_string());
+                        }
+                    }
+                    assert!(complete);
+                    if method == "POST" {
+                        assert!(
+                            length.is_some(),
+                            "actual mutation has complete fixed framing"
+                        );
+                    }
+                    let count = length.unwrap_or(0);
+                    assert!(count <= 8_192);
+                    let mut body = vec![0; count];
+                    reader.read_exact(&mut body).unwrap();
+                    let body: Value = if count == 0 {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&body).unwrap()
+                    };
+                    requests.lock().unwrap().push((
+                        method.clone(),
+                        path.clone(),
+                        own_gate,
+                        launch,
+                        key,
+                        body,
+                    ));
+                    let (status, response) = match (method.as_str(), path.as_str()) {
+                        ("POST", "/v1/register") => {
+                            assert!(
+                                launch && !own_gate,
+                                "one-time launch credential only on registration"
+                            );
+                            let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                            (
+                                200,
+                                json!({"ok":true,"data":{"agent_id":"agent_gate_requester_sender", "gid":4201,
+                                "token":"rg_requester_gate_fixture", "expires_at":expires,"user_id":"user_fixture"}}),
+                            )
+                        }
+                        ("GET", "/v1/agents/grokbot") => {
+                            assert!(
+                                own_gate && !launch,
+                                "lookup uses exact effective sender's Gate token"
+                            );
+                            let hook = on_lookup.lock().unwrap().take();
+                            if let Some(hook) = hook {
+                                hook();
+                            }
+                            match lookup {
+                                "same" => (
+                                    200,
+                                    json!({"ok":true,"data":{"id":"agent_grokbot","name":"grokbot"}}),
+                                ),
+                                "different" => (
+                                    200,
+                                    json!({"ok":true,"data":{"id":"agent_new_requester","name":"grokbot"}}),
+                                ),
+                                "missing" => (
+                                    404,
+                                    json!({"ok":false,"error":{"code":"agent_not_found","message":"absent"}}),
+                                ),
+                                "hidden" => (
+                                    404,
+                                    json!({"ok":false,"error":{"code":"relaygate_not_found","message":"hidden"}}),
+                                ),
+                                "malformed" => (200, json!({"ok":true,"data":{"name":"grokbot"}})),
+                                "refused" => (
+                                    401,
+                                    json!({"ok":false,"error":{"code":"relaygate_unauthenticated","message":"expired"}}),
+                                ),
+                                "unavailable" => (
+                                    503,
+                                    json!({"ok":false,"error":{"code":"relaygate_upstream_unavailable","message":"unavailable"}}),
+                                ),
+                                _ => panic!("unknown owned Gate lookup phase"),
+                            }
+                        }
+                        ("POST", "/v1/dm") => {
+                            assert!(own_gate && !launch, "automatic answer keeps own Gate token");
+                            (
+                                200,
+                                json!({"ok":true,"data":{"conversation_id":"dm_w1_grokbot","to":"grokbot",
+                                "message":{"id":"gate-final-1"},"created_at":"2026-12-04T00:00:00Z"}}),
+                            )
+                        }
+                        _ => (
+                            400,
+                            json!({"ok":false,"error":{"code":"unexpected_fixture_request","message":"unexpected route"}}),
+                        ),
+                    };
+                    let response = response.to_string();
+                    write!(reader.get_mut(), "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                }
+            });
+            Self {
+                base,
+                seen,
+                stop,
+                lookup_hook,
+                worker: Some(worker),
+            }
+        }
+        fn on_lookup(&self, hook: impl FnOnce() + Send + 'static) {
+            let mut slot = self.lookup_hook.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some(Box::new(hook));
+        }
+        fn settle(&mut self) -> bool {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            match self.worker.take().map(|worker| worker.join()) {
+                Some(Ok(())) | None => true,
+                Some(Err(payload)) => {
+                    crate::relay::server::discard_panic_payload(payload);
+                    false
+                }
+            }
+        }
+    }
+    impl Drop for RequesterGateFixture {
+        fn drop(&mut self) {
+            let _ = self.settle();
+        }
+    }
+
+    #[tokio::test]
+    async fn n44_gate_requester_lookup_uses_its_exact_launch_and_retains_unknown_work() {
+        use crate::relay::store::AutomaticReplyAttempt;
+        let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n44_gate_requester_lookup_uses_its_exact_launch_and_retains_unknown_work"
+            ),
+            Duration::from_secs(60),
+        ) else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&child_home);
+        for phase in [
+            "same",
+            "hidden",
+            "missing",
+            "different",
+            "malformed",
+            "unavailable",
+            "refused",
+            "lost-launch",
+            "changed-launch",
+            "changed-invocation",
+            "non-gate",
+        ] {
+            for possible in [false, true] {
+                let lookup = match phase {
+                    "same" | "hidden" | "missing" | "different" | "malformed" | "unavailable"
+                    | "refused" => phase,
+                    _ => "same",
+                };
+                let mut gate = RequesterGateFixture::new(lookup);
+                let home = tempfile::tempdir_in(&child_home).unwrap();
+                let (core, _signals) = crate::relay::daemon::lifecycle_probe::core(
+                    home.path(),
+                    crate::relay::daemon::Plugins::default(),
+                );
+                let mut owner = spawned(SessionKind::Codex, Some("grokbot"));
+                owner.machine_prefix = Some(core.machine_prefix.clone());
+                owner.base_url = "https://unused-upstream.invalid".into();
+                owner.workspace_key = None;
+                owner.spawn.as_mut().unwrap().gate_launch = phase != "non-gate";
+                core.store
+                    .update_current(|s| {
+                        s.add(owner.clone(), Secret::new("at_unused_sender_fixture"));
+                    })
+                    .unwrap();
+                if phase != "non-gate" {
+                    core.register_launch_at_gate(
+                        &gate.base,
+                        &owner.name,
+                        "inv_1",
+                        Secret::new("sh_lt_requester_gate_fixture"),
+                    )
+                    .await
+                    .unwrap();
+                }
+                let captured = core
+                    .store
+                    .read(|s| s.credential_named(&owner.name).unwrap().0);
+                let sender_id = if phase == "non-gate" {
+                    owner.agent_id.clone()
+                } else {
+                    "agent_gate_requester_sender".into()
+                };
+                let sender = (sender_id.clone(), Some("inv_1".into()));
+                let mut reply = owed(&owner.agent_id, &first_message_id("inv_1"), "grokbot");
+                reply.claimed = Some(true);
+                let attempt = AutomaticReplyAttempt {
+                    agent_id: owner.agent_id.clone(),
+                    message_id: reply.message_id.clone(),
+                    nonce: crate::relay::store::random_uuid(),
+                    sender_agent_id: sender_id,
+                    invocation_id: Some("inv_1".into()),
+                    base_url: captured.base_url.clone(),
+                    target: captured.target.clone(),
+                    destination: reply.destination.clone(),
+                    text: "frozen Gate final answer".into(),
+                    request_key: "gate-requester-identity-fixture".into(),
+                    may_have_sent: possible,
+                };
+                core.store
+                    .update_current(|s| {
+                        s.replies = Some(vec![reply.clone()]);
+                        s.automatic_reply_attempts = Some(vec![attempt]);
+                    })
+                    .unwrap();
+                match phase {
+                    "lost-launch" => core.store.launch_gates(|gates| {
+                        gates.0.remove(&owner.name);
+                    }),
+                    "changed-launch" => core.store.launch_gates(|gates| {
+                        gates.0.get_mut(&owner.name).unwrap().agent_id =
+                            "replacement_gate_sender".into();
+                    }),
+                    "changed-invocation" => {
+                        core.store
+                            .update_current(|s| {
+                                s.registrations[0].spawn.as_mut().unwrap().invocation_id =
+                                    "other_invocation".into()
+                            })
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                let before = core.store.snapshot();
+                let before_bytes = std::fs::read(core.store.path()).unwrap();
+                let request_count = gate.seen.lock().unwrap().len();
+                let allowed = core.requester_still_named(&reply, &captured, &sender).await;
+                let after = core.store.snapshot();
+                let after_bytes = std::fs::read(core.store.path()).unwrap();
+                let calls = gate.seen.lock().unwrap()[request_count..].to_vec();
+                core.stop().await;
+                let healthy = gate.settle();
+                assert!(healthy, "owned Gate requester worker settled");
+                assert_eq!(
+                    allowed,
+                    phase == "same",
+                    "{phase}: only positively same identity allows a later send"
+                );
+                let unverified = matches!(
+                    phase,
+                    "lost-launch" | "changed-launch" | "changed-invocation" | "non-gate"
+                );
+                if unverified {
+                    assert!(calls.is_empty(), "{phase}: no borrowed credential lookup");
+                } else {
+                    assert!(!calls.is_empty() && calls.iter().all(|r|r.0=="GET" && r.1=="/v1/agents/grokbot" && r.2 && !r.3 && r.4.is_none() && r.5.is_null()),
+                        "{phase}: only exact Gate-authorized directory reads; no mutation or workspace bearer");
+                }
+                if !possible && matches!(phase, "missing" | "different") {
+                    let mut expected = before.clone();
+                    expected.replies = None;
+                    expected.automatic_reply_attempts = None;
+                    assert_eq!(
+                        after, expected,
+                        "{phase}: only exact known-unsent work is cancelled"
+                    );
+                } else {
+                    assert_eq!(
+                        after, before,
+                        "{phase}: preserve whole frozen work, sender and possible history"
+                    );
+                    assert!(
+                        after_bytes == before_bytes,
+                        "{phase}: no cancellation write on unknown/possible identity"
+                    );
+                }
+                assert_eq!(after.launch_gates.0,before.launch_gates.0,
+                    "{phase}: exact volatile launch map is unchanged independently of Store equality");
+            }
+        }
+        crate::relay::op_sender::fifo_test_child::complete(&child_home);
+    }
+
+    #[tokio::test]
+    async fn n44_a_gate_launch_checks_its_requester_and_sends_one_frozen_automatic_answer() {
+        use crate::relay::store::AutomaticReplyAttempt;
+        let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n44_a_gate_launch_checks_its_requester_and_sends_one_frozen_automatic_answer"
+            ),
+            Duration::from_secs(30),
+        ) else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&child_home);
+        for node_key in [false, true] {
+            let mut gate = RequesterGateFixture::new("same");
+            let home = tempfile::tempdir_in(&child_home).unwrap();
+            let (core, _signals) = crate::relay::daemon::lifecycle_probe::core(
+                home.path(),
+                crate::relay::daemon::Plugins::default(),
+            );
+            let mut owner = spawned(SessionKind::Codex, Some("grokbot"));
+            owner.machine_prefix = Some(core.machine_prefix.clone());
+            owner.base_url = "https://unused-upstream.invalid".into();
+            owner.workspace_key = node_key.then(|| Secret::new("sh_wk_unborrowed_node_fixture"));
+            owner.control_url = node_key.then(|| "https://unused-control.invalid".into());
+            owner.spawn.as_mut().unwrap().gate_launch = true;
+            core.store
+                .update_current(|s| {
+                    s.add(owner.clone(), Secret::new("at_unused_sender_fixture"));
+                })
+                .unwrap();
+            core.register_launch_at_gate(
+                &gate.base,
+                &owner.name,
+                "inv_1",
+                Secret::new("sh_lt_requester_gate_fixture"),
+            )
+            .await
+            .unwrap();
+            let effective = core
+                .store
+                .read(|s| s.credential_named(&owner.name).unwrap().0);
+            let mut reply = owed(&owner.agent_id, &first_message_id("inv_1"), "grokbot");
+            reply.claimed = Some(true);
+            let key = "gate-frozen-final-answer-fixture";
+            core.store
+                .update_current(|s| {
+                    s.replies = Some(vec![reply.clone()]);
+                    s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                        agent_id: owner.agent_id.clone(),
+                        message_id: reply.message_id.clone(),
+                        nonce: crate::relay::store::random_uuid(),
+                        sender_agent_id: "agent_gate_requester_sender".into(),
+                        invocation_id: Some("inv_1".into()),
+                        base_url: effective.base_url.clone(),
+                        target: owner.target.clone(),
+                        destination: reply.destination.clone(),
+                        text: "frozen Gate final answer".into(),
+                        request_key: key.into(),
+                        may_have_sent: false,
+                    }]);
+                })
+                .unwrap();
+            let launch_before = core.store.read(|s| s.launch_gates.0.clone());
+            // Both the pre-renewal and under-Gate-lock checks use the actual
+            // requester path; reserve/admit/send/terminal cleanup are production.
+            core.check_replies().await;
+            core.check_replies().await;
+            let no_longer_owed = core
+                .store
+                .read(|s| !s.owes_automatic_reply(&owner.agent_id));
+            let launch_after = core.store.read(|s| s.launch_gates.0.clone());
+            let calls = gate.seen.lock().unwrap().clone();
+            core.stop().await;
+            let healthy = gate.settle();
+            assert!(
+                healthy && no_longer_owed,
+                "actual owner and answer settlement completed"
+            );
+            assert_eq!(
+                launch_after, launch_before,
+                "automatic final answer preserves its exact volatile launch credential"
+            );
+            let registrations: Vec<_> = calls
+                .iter()
+                .filter(|r| r.0 == "POST" && r.1 == "/v1/register")
+                .collect();
+            let lookups: Vec<_> = calls.iter().filter(|r| r.0 == "GET").collect();
+            let sends: Vec<_> = calls
+                .iter()
+                .filter(|r| r.0 == "POST" && r.1 == "/v1/dm")
+                .collect();
+            assert_eq!(
+                (registrations.len(), lookups.len(), sends.len()),
+                (1, 2, 1),
+                "actual registration, two requester checks and one final effect"
+            );
+            assert_eq!(
+                calls.len(),
+                4,
+                "no alternate send, refresh, node broker or extra authority call"
+            );
+            assert!(
+                registrations[0].3
+                    && !registrations[0].2
+                    && registrations[0].5 == json!({"name":"w1"})
+            );
+            assert!(lookups.iter().all(|r| r.1 == "/v1/agents/grokbot"
+                && r.2
+                && !r.3
+                && r.4.is_none()
+                && r.5.is_null()));
+            assert!(sends[0].2 && !sends[0].3 && sends[0].4.as_deref() == Some(key));
+            assert_eq!(
+                sends[0].5,
+                json!({"to":"grokbot","text":"frozen Gate final answer","mode":"wait"})
+            );
+        }
+        crate::relay::op_sender::fifo_test_child::complete(&child_home);
+    }
+
+    #[tokio::test]
+    async fn n44_gate_lookup_cannot_cancel_or_send_after_its_captured_launch_is_replaced() {
+        use crate::relay::store::AutomaticReplyAttempt;
+        let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n44_gate_lookup_cannot_cancel_or_send_after_its_captured_launch_is_replaced"
+            ),
+            Duration::from_secs(45),
+        ) else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&child_home);
+        for answer in ["same", "missing"] {
+            for change in ["sender", "invocation"] {
+                let mut gate = RequesterGateFixture::new(answer);
+                let home = tempfile::tempdir_in(&child_home).unwrap();
+                let (core, _signals) = crate::relay::daemon::lifecycle_probe::core(
+                    home.path(),
+                    crate::relay::daemon::Plugins::default(),
+                );
+                let mut owner = spawned(SessionKind::Codex, Some("grokbot"));
+                owner.machine_prefix = Some(core.machine_prefix.clone());
+                owner.base_url = "https://unused-upstream.invalid".into();
+                owner.workspace_key = None;
+                owner.spawn.as_mut().unwrap().gate_launch = true;
+                core.store
+                    .update_current(|s| {
+                        s.add(owner.clone(), Secret::new("at_unused_sender_fixture"));
+                    })
+                    .unwrap();
+                core.register_launch_at_gate(
+                    &gate.base,
+                    &owner.name,
+                    "inv_1",
+                    Secret::new("sh_lt_requester_gate_fixture"),
+                )
+                .await
+                .unwrap();
+                let effective = core
+                    .store
+                    .read(|s| s.credential_named(&owner.name).unwrap().0);
+                let mut reply = owed(&owner.agent_id, &first_message_id("inv_1"), "grokbot");
+                reply.claimed = Some(true);
+                core.store
+                    .update_current(|s| {
+                        s.replies = Some(vec![reply.clone()]);
+                        s.automatic_reply_attempts = Some(vec![AutomaticReplyAttempt {
+                            agent_id: owner.agent_id.clone(),
+                            message_id: reply.message_id.clone(),
+                            nonce: crate::relay::store::random_uuid(),
+                            sender_agent_id: "agent_gate_requester_sender".into(),
+                            invocation_id: Some("inv_1".into()),
+                            base_url: effective.base_url.clone(),
+                            target: owner.target.clone(),
+                            destination: reply.destination.clone(),
+                            text: "frozen Gate final answer".into(),
+                            request_key: "gate-held-lookup-fixture".into(),
+                            may_have_sent: false,
+                        }]);
+                    })
+                    .unwrap();
+                let changed: std::sync::Arc<std::sync::Mutex<Option<Store>>> = Default::default();
+                let expected = changed.clone();
+                let change_core = core.clone();
+                gate.on_lookup(move || {
+                    // This callback runs only after the actual GET arrived,
+                    // before its identity response. No fake result is supplied
+                    // to Core and the original captured sender is unchanged.
+                    if change == "sender" {
+                        change_core.store.launch_gates(|gates| {
+                            gates.0.get_mut("w1").unwrap().agent_id =
+                                "replacement_gate_sender".into();
+                        });
+                    } else {
+                        change_core
+                            .store
+                            .update_current(|s| {
+                                s.registrations[0].spawn.as_mut().unwrap().invocation_id =
+                                    "replacement_invocation".into();
+                            })
+                            .unwrap();
+                    }
+                    *expected.lock().unwrap() = Some(change_core.store.snapshot());
+                });
+                core.check_replies().await;
+                let after = core.store.snapshot();
+                let expected = changed.lock().unwrap().take();
+                let calls = gate.seen.lock().unwrap().clone();
+                core.stop().await;
+                let healthy = gate.settle();
+                assert!(
+                    healthy && expected.is_some(),
+                    "actual lookup arrived and owned server settled"
+                );
+                let expected = expected.unwrap();
+                assert_eq!(
+                    after, expected,
+                    "{answer}/{change}: no old lookup cancellation or replacement claim"
+                );
+                assert_eq!(after.launch_gates.0,expected.launch_gates.0,
+                    "{answer}/{change}: preserve exact replacement launch map, not Store's intentionally ignored volatile equality");
+                assert_eq!(
+                    calls.len(),
+                    2,
+                    "only launch registration and original lookup, no later effect"
+                );
+                assert!(
+                    calls[1].0 == "GET"
+                        && calls[1].1 == "/v1/agents/grokbot"
+                        && calls[1].2
+                        && !calls[1].3
+                );
+                assert!(
+                    calls.iter().all(|r| !(r.0 == "POST" && r.1 == "/v1/dm")),
+                    "no all-key message POST"
+                );
+            }
+        }
+        crate::relay::op_sender::fifo_test_child::complete(&child_home);
     }
 }

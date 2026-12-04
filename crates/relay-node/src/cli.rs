@@ -83,6 +83,47 @@ fn run(cli: Cli) -> Result<()> {
 mod socket_request_tests {
     use super::*;
 
+    #[test]
+    fn sender_recovery_uses_the_existing_call_command_syntax() {
+        for (method, value) in [
+            (
+                "sender_proof.status",
+                serde_json::json!({"name":"codex-api"}),
+            ),
+            (
+                "sender_proof.abandon_pending",
+                serde_json::json!({"name":"codex-api","expected_local_agent_id":"local-fixture","expected_enrollment_request_id":"request-fixture"}),
+            ),
+        ] {
+            let encoded = value.to_string();
+            let parsed = Cli::try_parse_from([
+                "agent-relay-node",
+                "call",
+                method,
+                "--params",
+                &encoded,
+                "--json",
+            ])
+            .unwrap();
+            assert!(parsed.json);
+            match parsed.command {
+                Commands::Node(relay_commands::RelayCommands::Call {
+                    method: actual,
+                    params,
+                    socket,
+                }) => {
+                    assert_eq!(actual, method);
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&params).unwrap(),
+                        value
+                    );
+                    assert!(socket.is_none());
+                }
+                _ => panic!("shipped call command must parse"),
+            }
+        }
+    }
+
     // Review on #2132: a profile id may start with a hyphen (a build in
     // `com.agentrelay.desktop.-acme`); every command a build writes names it
     // as `--profile=<id>`, which clap reads as the value.

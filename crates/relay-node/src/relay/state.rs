@@ -514,6 +514,7 @@ pub struct Hub {
     status: Mutex<Status>,
     seq: Mutex<u64>,
     events: broadcast::Sender<Event>,
+    shutdown_notice: Mutex<Option<Event>>,
 }
 
 /// How many events a slow client may fall behind before it lags and is sent
@@ -536,6 +537,7 @@ impl Hub {
             }),
             seq: Mutex::new(0),
             events,
+            shutdown_notice: Mutex::new(None),
         }
     }
 
@@ -587,7 +589,18 @@ impl Hub {
     }
 
     pub fn shutting_down(&self) {
-        self.publish(&ShutdownNotice {});
+        // Serialize concurrent shutdown callers until publication is complete.
+        // A mere atomic once flag could let another caller expose stop first.
+        let mut published = self.shutdown_notice.lock().unwrap();
+        if published.is_none() {
+            *published = self.publish_retaining(&ShutdownNotice {}, true);
+        }
+    }
+
+    /// Original once-only terminal event, retained for lagging greeted clients.
+    /// The mutex is released before callers await any response queue.
+    pub(crate) fn shutdown_event(&self) -> Option<Event> {
+        self.shutdown_notice.lock().unwrap().clone()
     }
 
     /// Tells subscribers to re-fetch a listing.
@@ -611,14 +624,23 @@ impl Hub {
 
     /// Sends `data` on its own topic, the only one the registry allows it.
     fn publish<E: EventData>(&self, data: &E) {
+        let _ = self.publish_retaining(data, false);
+    }
+
+    // Only shutdown needs a retained copy. Other publications transfer their
+    // owned payload to broadcast without cloning its JSON under the seq lock.
+    fn publish_retaining<E: EventData>(&self, data: &E, retain: bool) -> Option<Event> {
         let data = serde_json::to_value(data).expect("event payloads serialize");
         let mut seq = self.seq.lock().unwrap();
         *seq += 1;
-        let _ = self.events.send(Event {
+        let event = Event {
             topic: E::TOPIC,
             seq: *seq,
             data,
-        });
+        };
+        let retained = retain.then(|| event.clone());
+        let _ = self.events.send(event);
+        retained
     }
 }
 

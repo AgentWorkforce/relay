@@ -28,24 +28,45 @@ impl Store {
             ours.ingress_records.as_ref(),
             theirs.ingress_records.as_ref(),
         ]);
+        let ordinary_fallback_history = ordinary_fallbacks::History::merged([
+            base.ordinary_fallback_history.as_ref(),
+            ours.ordinary_fallback_history.as_ref(),
+            theirs.ordinary_fallback_history.as_ref(),
+        ]);
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.ingress_records = ingress_records;
+            result.ordinary_fallback_history = ordinary_fallback_history;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
+            super::integration::reconcile_removal_cleanup(&mut result, base, ours, theirs);
+            result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
+            result.preserve_reply_claim_conflicts(&[base, ours, theirs]);
+            result.remember_reply_channel_evidence(&[base, ours, theirs]);
+            result.preserve_automatic_conflicts(&[base, ours, theirs]);
+            result.normalize_reply_ownership();
             return result;
         }
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
             result.ingress_records = ingress_records;
+            result.ordinary_fallback_history = ordinary_fallback_history;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
+            super::integration::reconcile_removal_cleanup(&mut result, base, ours, theirs);
+            result.collapse_duplicate_reply_rows();
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
+            result.preserve_reply_claim_conflicts(&[base, ours, theirs]);
+            result.remember_reply_channel_evidence(&[base, ours, theirs]);
+            result.preserve_automatic_conflicts(&[base, ours, theirs]);
+            result.normalize_reply_ownership();
             return result;
         }
         let (registrations, tokens) = merge_agents(base, ours, theirs);
@@ -53,6 +74,7 @@ impl Store {
             registrations,
             tokens,
             ingress_records,
+            ordinary_fallback_history,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
             agent_repositories: merge_maps(
                 &base.agent_repositories,
@@ -242,11 +264,40 @@ impl Store {
                 theirs.replies.as_deref().unwrap_or_default(),
                 |r| (r.agent_id.clone(), r.message_id.clone()),
             )),
+            reply_channel_evidence: None, // exact live-parent union below, including legacy omissions
             reply_routes: non_empty(merge_keyed(
                 base.reply_routes.as_deref().unwrap_or_default(),
                 ours.reply_routes.as_deref().unwrap_or_default(),
                 theirs.reply_routes.as_deref().unwrap_or_default(),
                 |r| (r.agent_id.clone(), r.message_id.clone()),
+            )),
+            pre_queue_intents: non_empty(merge_pre_queue_intents(
+                base.pre_queue_intents.as_deref().unwrap_or_default(),
+                ours.pre_queue_intents.as_deref().unwrap_or_default(),
+                theirs.pre_queue_intents.as_deref().unwrap_or_default(),
+            )),
+            reply_claims: non_empty(merge_keyed(
+                base.reply_claims.as_deref().unwrap_or_default(),
+                ours.reply_claims.as_deref().unwrap_or_default(),
+                theirs.reply_claims.as_deref().unwrap_or_default(),
+                // Preserve distinct conflicting ownership evidence. A merge
+                // cannot elect a winner merely by collapsing the answer key.
+                |c| {
+                    (
+                        c.agent_id.clone(),
+                        c.message_id.clone(),
+                        c.owner.clone(),
+                        c.journal_actor_id.clone(),
+                    )
+                },
+            )),
+            automatic_reply_attempts: non_empty(merge_automatic_reply_attempts(
+                base.automatic_reply_attempts.as_deref().unwrap_or_default(),
+                ours.automatic_reply_attempts.as_deref().unwrap_or_default(),
+                theirs
+                    .automatic_reply_attempts
+                    .as_deref()
+                    .unwrap_or_default(),
             )),
             injected_delivery_ids: merge_keyed(
                 &base.injected_delivery_ids,
@@ -297,20 +348,25 @@ impl Store {
                 None
             } else {
                 Some(merge_keyed(
-                    base.pending_native_settlements.as_deref().unwrap_or_default(),
+                    base.pending_native_settlements
+                        .as_deref()
+                        .unwrap_or_default(),
                     ours.pending_native_settlements
                         .as_deref()
                         .or(base.pending_native_settlements.as_deref())
                         .unwrap_or_default(),
-                    theirs.pending_native_settlements
+                    theirs
+                        .pending_native_settlements
                         .as_deref()
                         .or(base.pending_native_settlements.as_deref())
                         .unwrap_or_default(),
-                    |pending| (
-                        pending.base_url.clone(),
-                        pending.recipient_id.clone(),
-                        pending.delivery_id.clone(),
-                    ),
+                    |pending| {
+                        (
+                            pending.base_url.clone(),
+                            pending.recipient_id.clone(),
+                            pending.delivery_id.clone(),
+                        )
+                    },
                 ))
             },
             in_doubt_delivery_ids: merge_keyed(
@@ -321,7 +377,14 @@ impl Store {
             ),
             // Never saved: the holder keeps its own (`HandleState::saved`).
             launch_gates: Default::default(),
+            automatic_reply_releases: Default::default(),
         };
+        result.retire_duplicate_pre_queue_intents(&[base, ours, theirs]);
+        result.merge_reply_claimed(base, ours, theirs);
+        result.preserve_reply_claim_conflicts(&[base, ours, theirs]);
+        result.remember_reply_channel_evidence(&[base, ours, theirs]);
+        result.preserve_automatic_conflicts(&[base, ours, theirs]);
+        result.normalize_reply_ownership();
         for list in [
             &mut result.in_doubt_delivery_ids,
             &mut result.refused_delivery_ids,
@@ -350,10 +413,360 @@ impl Store {
         result.tidy_activation_failures();
         preserve_spawn_origins(&mut result, &[ours, theirs, base]);
         super::integration::preserve_filters(&mut result, &[ours, theirs, base]);
+        super::integration::reconcile_removal_cleanup(&mut result, base, ours, theirs);
         // A save made before the organization's lock arrived must not leave
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
         result
+    }
+
+    // Match merge_keyed's first row per owner+parent on both fast paths too.
+
+    // Conflict evidence is not a winner election. A legacy omission may not
+    // make a known ambiguous parent unique while its row remains live.
+    // Explicit row retirement is the existing authority to end that history.
+    fn preserve_automatic_conflicts(&mut self, inputs: &[&Store]) {
+        let live: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.clone(), r.message_id.clone()))
+            .collect();
+        // Actual retirement of a known parent ends its automatic reservation
+        // on full and fast merges alike. Missing from every input is unknown,
+        // not evidence that an orphan attempt has been deliberately retired.
+        let retired: HashSet<_> = inputs
+            .iter()
+            .flat_map(|store| store.replies.iter().flatten())
+            .map(|row| (row.agent_id.clone(), row.message_id.clone()))
+            .filter(|parent| !live.contains(parent))
+            .collect();
+        if let Some(mut attempts) = self.automatic_reply_attempts.take() {
+            attempts.retain(|attempt| {
+                !retired.contains(&(attempt.agent_id.clone(), attempt.message_id.clone()))
+            });
+            self.automatic_reply_attempts = (!attempts.is_empty()).then_some(attempts);
+        }
+        // Preserve ordered OCCURRENCES, not just first-seen distinct tuples.
+        // A legacy subset of [A,B,A,C] must not reconstruct [A,A,B,C].
+        let mut wanted = HashMap::new();
+        let mut wanted_order = Vec::new();
+        for input in inputs {
+            let mut parents = HashMap::new();
+            for a in input.automatic_reply_attempts.iter().flatten() {
+                *parents
+                    .entry((a.agent_id.clone(), a.message_id.clone()))
+                    .or_insert(0usize) += 1;
+            }
+            let mut counts = HashMap::new();
+            for a in input.automatic_reply_attempts.iter().flatten() {
+                let parent = (a.agent_id.clone(), a.message_id.clone());
+                if !live.contains(&parent) || parents[&parent] < 2 {
+                    continue;
+                }
+                let key = automatic_attempt_identity(a);
+                let occurrence = counts.entry(key.clone()).or_insert(0usize);
+                *occurrence += 1;
+                let maximum = wanted.entry(key).or_insert(0usize);
+                if *occurrence > *maximum {
+                    wanted_order.push(a.clone());
+                    *maximum = *occurrence;
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        // Index once, preserving each parent's occurrence order and the
+        // first-seen parent order used for previously omitted witnesses.
+        let mut by_parent: HashMap<_, Vec<_>> = HashMap::new();
+        let mut parent_order = Vec::new();
+        for attempt in wanted_order {
+            let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
+            by_parent
+                .entry(parent.clone())
+                .or_insert_with(|| {
+                    parent_order.push(parent);
+                    Vec::new()
+                })
+                .push(attempt);
+        }
+        let list = self.automatic_reply_attempts.get_or_insert_with(Vec::new);
+        let old = std::mem::take(list);
+        // A complete parent subsequence already preserves every ordered
+        // witness. Keep its positions among other parents, avoiding a no-op
+        // decision rewriting an otherwise settled Store.
+        let mut present_by_parent: HashMap<_, Vec<_>> = HashMap::new();
+        for attempt in &old {
+            if wanted.contains_key(&automatic_attempt_identity(attempt)) {
+                present_by_parent
+                    .entry((attempt.agent_id.clone(), attempt.message_id.clone()))
+                    .or_default()
+                    .push(automatic_attempt_identity(attempt));
+            }
+        }
+        let complete: HashSet<_> = by_parent
+            .iter()
+            .filter_map(|(parent, witnesses)| {
+                let required: Vec<_> = witnesses.iter().map(automatic_attempt_identity).collect();
+                present_by_parent
+                    .get(parent)
+                    .is_some_and(|present| *present == required)
+                    .then(|| parent.clone())
+            })
+            .collect();
+        for attempt in old {
+            let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
+            if complete.contains(&parent) {
+                by_parent.remove(&parent);
+                list.push(attempt);
+            } else if wanted.contains_key(&automatic_attempt_identity(&attempt)) {
+                let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
+                if let Some(witnesses) = by_parent.remove(&parent) {
+                    list.extend(witnesses);
+                }
+            } else {
+                list.push(attempt);
+            }
+        }
+        for parent in parent_order {
+            if let Some(witnesses) = by_parent.remove(&parent) {
+                list.extend(witnesses);
+            }
+        }
+    }
+
+    // Channel observations are facts, not routing rows and not a permanent
+    // classification against whichever integration channel is selected now.
+    // Preserve known facts across legacy omissions, only for live parents.
+    pub(super) fn remember_reply_channel_evidence(&mut self, inputs: &[&Store]) {
+        let live: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+            .collect();
+        let mut facts = BTreeSet::new();
+        for source in std::iter::once(&*self).chain(inputs.iter().copied()) {
+            for fact in source.reply_channel_evidence.iter().flatten() {
+                if live.contains(&(fact.agent_id.as_str(), fact.message_id.as_str())) {
+                    facts.insert(fact.clone());
+                }
+            }
+            // Routes can learn a channel after the primary reply was saved
+            // without one. Retain that non-routable fact before route eviction.
+            for route in source.reply_routes.iter().flatten() {
+                if live.contains(&(route.agent_id.as_str(), route.message_id.as_str())) {
+                    if let Some(channel) = &route.channel_id {
+                        facts.insert(ReplyChannelEvidence {
+                            agent_id: route.agent_id.clone(),
+                            message_id: route.message_id.clone(),
+                            channel_id: channel.clone(),
+                        });
+                    }
+                    if route
+                        .channel_id
+                        .as_deref()
+                        .is_none_or(|id| id.starts_with("dmch_"))
+                        && matches!(
+                            route.kind.as_deref(),
+                            Some("channel" | "mention" | "message")
+                        )
+                    {
+                        // Empty channelID records only the known non-private
+                        // classification. It is never a route or channel ID
+                        // used for remote work or integration authorization.
+                        facts.insert(ReplyChannelEvidence {
+                            agent_id: route.agent_id.clone(),
+                            message_id: route.message_id.clone(),
+                            channel_id: String::new(),
+                        });
+                    }
+                }
+            }
+            for row in source.replies.iter().flatten() {
+                if live.contains(&(row.agent_id.as_str(), row.message_id.as_str())) {
+                    if let Some(channel) = &row.channel_id {
+                        facts.insert(ReplyChannelEvidence {
+                            agent_id: row.agent_id.clone(),
+                            message_id: row.message_id.clone(),
+                            channel_id: channel.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        self.reply_channel_evidence = (!facts.is_empty()).then(|| facts.into_iter().collect());
+    }
+
+    pub(super) fn collapse_duplicate_reply_rows(&mut self) {
+        let mut seen = HashSet::new();
+        if let Some(rows) = self.replies.as_mut() {
+            rows.retain(|row| seen.insert((row.agent_id.clone(), row.message_id.clone())));
+        }
+    }
+
+    fn merge_reply_claimed(&mut self, base: &Store, ours: &Store, theirs: &Store) {
+        // Deletion of a baseline answer dominates stale edits to its metadata
+        // or claimed bit. Independent new rows still use the keyed merge, and
+        // genuine releases remain changes while both sides retain the row.
+        fn index(store: &Store) -> HashMap<(&str, &str), &Reply> {
+            let mut rows = HashMap::new();
+            for row in store.replies.iter().flatten() {
+                rows.entry((row.agent_id.as_str(), row.message_id.as_str()))
+                    .or_insert(row);
+            }
+            rows
+        }
+        // Keep the original first-match semantics for duplicate keys.
+        let before = index(base);
+        let ours_live = index(ours);
+        let theirs_live = index(theirs);
+        if let Some(rows) = self.replies.as_mut() {
+            rows.retain(|r| {
+                let key = (r.agent_id.as_str(), r.message_id.as_str());
+                !before.contains_key(&key)
+                    || (ours_live.contains_key(&key) && theirs_live.contains_key(&key))
+            });
+            if rows.is_empty() {
+                self.replies = None;
+            }
+        }
+        // A retained stale routing edit cannot undo a completed automatic
+        // claim. A baseline-claimed -> unclaimed release remains a real change.
+        for row in self.replies.iter_mut().flatten() {
+            let key = (row.agent_id.as_str(), row.message_id.as_str());
+            let Some(our_row) = ours_live.get(&key) else {
+                continue;
+            };
+            let Some(their_row) = theirs_live.get(&key) else {
+                continue;
+            };
+            let before = before.get(&key);
+            let ours_claimed = our_row.claimed == Some(true);
+            let theirs_claimed = their_row.claimed == Some(true);
+            let claimed = match before {
+                None => ours_claimed || theirs_claimed,
+                Some(before) if ours_claimed == (before.claimed == Some(true)) => theirs_claimed,
+                Some(_) => ours_claimed,
+            };
+            row.claimed = claimed.then_some(true);
+        }
+    }
+
+    fn retire_duplicate_pre_queue_intents(&mut self, inputs: &[&Store]) {
+        fn identity(c: &ReplyClaim) -> (&str, Option<&str>, &str) {
+            (&c.message_id, c.journal_actor_id.as_deref(), &c.owner)
+        }
+        let mut duplicate = HashSet::new();
+        for input in inputs {
+            let mut seen = HashSet::new();
+            for intent in input.pre_queue_intents.iter().flatten() {
+                let key = identity(intent);
+                if !seen.insert(key) {
+                    duplicate.insert(key);
+                }
+            }
+        }
+        // Duplicate persisted intents are invalid, not two equivalent
+        // authorization grants. A merge may retire them, never deduplicate
+        // them into a newly authorizing single operation. The immutable
+        // operation identity survives a supported canonical-owner rekey.
+        if let Some(mut intents) = self.pre_queue_intents.take() {
+            intents.retain(|c| !duplicate.contains(&identity(c)));
+            self.pre_queue_intents = (!intents.is_empty()).then_some(intents);
+        }
+    }
+
+    fn preserve_reply_claim_conflicts(&mut self, inputs: &[&Store]) {
+        // Keyed claim merging and the fast clones may already have retained
+        // ownership rows for a reply that this merge actually retired. Clear
+        // only keys with a known input parent and no resulting live parent;
+        // a claim orphaned in every input remains unknown, not proof of release.
+        let live: HashSet<_> = self
+            .replies
+            .iter()
+            .flatten()
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+            .collect();
+        let retired: HashSet<_> = inputs
+            .iter()
+            .flat_map(|s| s.replies.iter().flatten())
+            .map(|r| (r.agent_id.as_str(), r.message_id.as_str()))
+            .filter(|key| !live.contains(key))
+            .collect();
+        if let Some(mut claims) = self.reply_claims.take() {
+            claims.retain(|c| !retired.contains(&(c.agent_id.as_str(), c.message_id.as_str())));
+            self.reply_claims = (!claims.is_empty()).then_some(claims);
+        }
+        // Older writers may omit a conflict found on any merge input. That
+        // omission is not evidence of resolution while the answer is live.
+        // Uncontested omissions retain their normal unknown/deletion meaning.
+        let mut grouped: HashMap<_, Vec<&ReplyClaim>> = HashMap::new();
+        let mut order = Vec::new();
+        for claim in inputs.iter().flat_map(|s| s.reply_claims.iter().flatten()) {
+            let parent = (claim.agent_id.as_str(), claim.message_id.as_str());
+            grouped
+                .entry(parent)
+                .or_insert_with(|| {
+                    order.push(parent);
+                    Vec::new()
+                })
+                .push(claim);
+        }
+        let claim_identity = |claim: &ReplyClaim| {
+            (
+                claim.agent_id.clone(),
+                claim.message_id.clone(),
+                claim.owner.clone(),
+                claim.journal_actor_id.clone(),
+            )
+        };
+        let mut retained: HashSet<_> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .map(claim_identity)
+            .collect();
+        for (agent, message) in order {
+            let conflict = grouped.remove(&(agent, message)).unwrap();
+            let distinct: HashSet<_> = conflict
+                .iter()
+                .map(|c| (c.owner.as_str(), c.journal_actor_id.as_deref()))
+                .collect();
+            if distinct.len() < 2 || !live.contains(&(agent, message)) {
+                continue;
+            }
+            let claims = self.reply_claims.get_or_insert_with(Vec::new);
+            for claim in conflict {
+                if retained.insert(claim_identity(claim)) {
+                    claims.push(claim.clone());
+                }
+            }
+        }
+    }
+
+    fn normalize_reply_ownership(&mut self) {
+        // A stale injection can add an unclaimed row concurrently with a
+        // claimed placeholder. Preserved ownership is authoritative for an
+        // existing row; never fabricate an answer from an orphan claim.
+        let owned: std::collections::HashSet<_> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .map(|claim| (claim.agent_id.clone(), claim.message_id.clone()))
+            .chain(
+                self.automatic_reply_attempts
+                    .iter()
+                    .flatten()
+                    .map(|attempt| (attempt.agent_id.clone(), attempt.message_id.clone())),
+            )
+            .collect();
+        for row in self.replies.iter_mut().flatten() {
+            if owned.contains(&(row.agent_id.clone(), row.message_id.clone())) {
+                row.claimed = Some(true);
+            }
+        }
     }
 
     /// Two processes that each registered the same session leave two agents
@@ -443,6 +856,43 @@ fn union(ours: &Option<Vec<String>>, theirs: &Option<Vec<String>>) -> Option<Vec
     Some(all)
 }
 
+/// Retirement of a baseline-known operation also retires a stale rekeyed
+/// form. The immutable journal actor/key/parent identifies the operation;
+/// its answer owner may move. Two different owner moves are ambiguous and
+/// authorize neither. This does not reconstruct unobserved migration history.
+fn merge_pre_queue_intents(
+    base: &[ReplyClaim],
+    ours: &[ReplyClaim],
+    theirs: &[ReplyClaim],
+) -> Vec<ReplyClaim> {
+    let same_operation = |a: &ReplyClaim, b: &ReplyClaim| {
+        a.journal_actor_id == b.journal_actor_id
+            && a.owner == b.owner
+            && a.message_id == b.message_id
+    };
+    let merged = merge_keyed(base, ours, theirs, |c| {
+        (
+            c.agent_id.clone(),
+            c.message_id.clone(),
+            c.journal_actor_id.clone(),
+            c.owner.clone(),
+        )
+    });
+    merged
+        .iter()
+        .filter(|intent| {
+            !base.iter().any(|old| {
+                same_operation(old, intent)
+                    && (!ours.iter().any(|c| same_operation(c, old))
+                        || !theirs.iter().any(|c| same_operation(c, old)))
+            }) && !merged
+                .iter()
+                .any(|other| same_operation(other, intent) && other.agent_id != intent.agent_id)
+        })
+        .cloned()
+        .collect()
+}
+
 fn pick<T: Clone + PartialEq>(base: &T, ours: &T, theirs: &T) -> T {
     if ours == base {
         theirs.clone()
@@ -453,6 +903,61 @@ fn pick<T: Clone + PartialEq>(base: &T, ours: &T, theirs: &T) -> T {
 
 /// A list merged entry by entry: `theirs`' order, then entries only `ours`
 /// has. An entry removed on either side stays removed.
+
+// The complete tuple, including the phase bit. Occurrence tags preserve even
+// byte-identical duplicate records: duplicates remain non-authorizing at the
+// current-file uniqueness fence. A single legitimate phase/release still uses
+// the ordinary three-way deletion/change rules.
+fn automatic_attempt_identity(a: &AutomaticReplyAttempt) -> impl std::hash::Hash + Eq + Clone {
+    let destination = match &a.destination {
+        Destination::Dm(p) => (0u8, p.value.clone()),
+        Destination::Address(p) => (1u8, p.value.clone()),
+        Destination::Thread(p) => (2u8, p.value.clone()),
+    };
+    (
+        (
+            a.agent_id.clone(),
+            a.message_id.clone(),
+            a.nonce.clone(),
+            a.sender_agent_id.clone(),
+            a.invocation_id.clone(),
+            a.base_url.clone(),
+        ),
+        (
+            a.target.clone(),
+            destination,
+            a.text.clone(),
+            a.request_key.clone(),
+            a.may_have_sent,
+        ),
+    )
+}
+fn merge_automatic_reply_attempts(
+    base: &[AutomaticReplyAttempt],
+    ours: &[AutomaticReplyAttempt],
+    theirs: &[AutomaticReplyAttempt],
+) -> Vec<AutomaticReplyAttempt> {
+    let tagged = |list: &[AutomaticReplyAttempt]| {
+        let mut counts = HashMap::new();
+        list.iter()
+            .map(|a| {
+                let n = counts
+                    .entry(automatic_attempt_identity(a))
+                    .or_insert(0usize);
+                let result = (a.clone(), *n);
+                *n += 1;
+                result
+            })
+            .collect::<Vec<_>>()
+    };
+    merge_keyed(&tagged(base), &tagged(ours), &tagged(theirs), |(a, n)| {
+        (automatic_attempt_identity(a), *n)
+    })
+    .into_iter()
+    .map(|(a, _)| a)
+    .collect()
+}
+
 fn merge_keyed<T: Clone + PartialEq, K: std::hash::Hash + Eq>(
     base: &[T],
     ours: &[T],

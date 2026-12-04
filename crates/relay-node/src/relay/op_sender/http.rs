@@ -37,20 +37,59 @@ fn bearer_ok(bearer: &str) -> bool {
     !bearer.is_empty() && bearer.len() <= 4096 && bearer.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
+/// Local transport setup failure; distinct from Engine enrollment refusals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientConfigurationError {
+    InvalidOrigin,
+    InvalidBearer,
+    UnsafeTrust,
+}
+impl ClientConfigurationError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::InvalidOrigin => "Protected sending requires an HTTPS origin without a path, credentials, query or fragment.",
+            Self::InvalidBearer => "Protected sending requires a nonempty visible-ASCII bearer.",
+            Self::UnsafeTrust => "Remove SSL_CERT_FILE/SSL_CERT_DIR overrides and use the operating system trust store for protected sending.",
+        }
+    }
+}
+
 impl Client {
     /// Exactly an HTTPS origin (no path, user info, query or fragment) and a
     /// non-empty visible-ASCII bearer. Nothing is sent in the clear.
-    pub fn new(base_url: &str, bearer: &str) -> Result<Client, TransportError> {
-        let refused = TransportError::Refused(Refusal::Other);
-        let url = url::Url::parse(base_url).map_err(|_| refused.clone())?;
+    pub fn new(base_url: &str, bearer: &str) -> Result<Client, ClientConfigurationError> {
+        Client::new_checked(
+            base_url,
+            bearer,
+            crate::relay::websocket_tls::platform_root_environment_is_safe(),
+        )
+    }
+
+    /// [`Client::new`] given whether the platform trust environment is safe
+    /// (no file-selected roots), so the origin checks can be tested apart
+    /// from the process environment.
+    fn new_checked(
+        base_url: &str,
+        bearer: &str,
+        environment_is_safe: bool,
+    ) -> Result<Client, ClientConfigurationError> {
+        let url = url::Url::parse(base_url).map_err(|_| ClientConfigurationError::InvalidOrigin)?;
         let origin_only = (url.path() == "/" || url.path().is_empty())
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
             && url.host().is_some();
-        if url.scheme() != "https" || !origin_only || !bearer_ok(bearer) {
-            return Err(refused);
+        if url.scheme() != "https" || !origin_only {
+            return Err(ClientConfigurationError::InvalidOrigin);
+        }
+        if !bearer_ok(bearer) {
+            return Err(ClientConfigurationError::InvalidBearer);
+        }
+        // The same platform trust as every other Cloud and SDK client:
+        // file-selected roots (SSL_CERT_FILE/DIR) are refused, as there.
+        if !environment_is_safe {
+            return Err(ClientConfigurationError::UnsafeTrust);
         }
         Ok(Client::build(url.origin().ascii_serialization(), bearer))
     }
@@ -72,13 +111,24 @@ impl Client {
     }
 
     fn build(base_url: String, bearer: &str) -> Client {
+        // The operating system's roots, shared with the Cloud, SDK and
+        // WebSocket clients (`websocket_tls`), so a Relaycast or proxy
+        // certificate the platform trusts works here too: never ureq's
+        // bundled roots alone.
+        let builder = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .redirects(0)
+            .tls_config(crate::relay::websocket_tls::client_config());
+        // Tests only: a local HTTPS fake's own CA, for its origin alone.
+        #[cfg(test)]
+        let builder = match crate::relay::test_tls::for_origin(&base_url) {
+            Some(config) => builder.tls_config(config),
+            None => builder,
+        };
         Client {
             base_url,
             bearer: bearer.to_string(),
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(20))
-                .redirects(0)
-                .build(),
+            agent: builder.build(),
         }
     }
 
@@ -151,7 +201,7 @@ fn read_capped(response: ureq::Response) -> Option<Value> {
 /// A non-success answer as a fixed category. Only the documented code in
 /// the structured `{"ok": false, "error": {"code": …}}` envelope is read.
 fn refusal(status: u16, value: &Value) -> TransportError {
-    if status == 503 {
+    if !matches!(status, 401 | 403 | 409 | 410 | 429) {
         return TransportError::Unavailable;
     }
     let code = match (
@@ -161,24 +211,29 @@ fn refusal(status: u16, value: &Value) -> TransportError {
         (Some(Value::Bool(false)), Some(Value::String(code))) => code.as_str(),
         _ => "",
     };
-    match code {
-        "sender_incarnation_unavailable" => TransportError::Unavailable,
-        "sender_challenge_expired" => TransportError::ChallengeExpired,
-        "sender_incarnation_stale" => TransportError::Refused(Refusal::Stale),
-        "sender_incarnation_invalid" => TransportError::Refused(Refusal::Invalid),
-        "sender_enrollment_conflict" => TransportError::Refused(Refusal::EnrollmentConflict),
-        "idempotency_key_reused" => TransportError::Refused(Refusal::IdempotencyReused),
-        "sender_original_unavailable" => TransportError::Refused(Refusal::OriginalUnavailable),
-        "rate_limited" => TransportError::Refused(Refusal::RateLimited),
+    match (status, code) {
+        (_, "sender_incarnation_unavailable") => TransportError::Unavailable,
+        (409, "sender_challenge_expired") => TransportError::ChallengeExpired,
+        (409, "sender_incarnation_stale") => TransportError::Refused(Refusal::Stale),
+        (403, "sender_incarnation_invalid") => TransportError::Refused(Refusal::Invalid),
+        (409, "sender_enrollment_conflict") => TransportError::Refused(Refusal::EnrollmentConflict),
+        (409, "idempotency_key_reused") => TransportError::Refused(Refusal::IdempotencyReused),
+        (410, "sender_original_unavailable") => {
+            TransportError::Refused(Refusal::OriginalUnavailable)
+        }
+        (429, "rate_limited") => TransportError::Refused(Refusal::RateLimited),
         _ if status == 429 => TransportError::Refused(Refusal::RateLimited),
         // A 410 without the documented code does not establish a deleted
         // original: no definite answer.
         _ if status == 410 => TransportError::Unavailable,
-        _ if status == 401 || status == 403 => TransportError::Refused(Refusal::Unauthorized),
-        // An unexpected success may have committed; a redirect or server
-        // error says nothing either way: all are no usable answer.
-        _ if (200..400).contains(&status) || status >= 500 => TransportError::Unavailable,
-        _ => TransportError::Refused(Refusal::Other),
+        _ if status == 401 => TransportError::Refused(Refusal::Unauthorized),
+        _ if status == 403 => TransportError::Refused(Refusal::Forbidden),
+        // An unexpected success may have committed; a redirect, a server
+        // error or any refusal without a documented code says nothing of an
+        // earlier attempt (a proxy's 404, say): all are no usable answer, so
+        // nothing is recorded as refused and the operation stays
+        // recoverable.
+        _ => TransportError::Unavailable,
     }
 }
 
@@ -222,6 +277,10 @@ fn receipt_id(receipt: &serde_json::Map<String, Value>) -> Option<String> {
 }
 
 impl EnrollmentTransport for Client {
+    fn bearer_sha256(&self) -> Option<String> {
+        Some(super::sha256_hex(self.bearer.as_bytes()))
+    }
+
     fn challenge(&self, request: &ChallengeRequest) -> Result<Challenge, TransportError> {
         let data = self.post_json("/v1/agent/sender-incarnation/challenge", request, &[200])?;
         Ok(Challenge {
@@ -276,6 +335,29 @@ pub struct Receipt {
     pub receipt: serde_json::Map<String, Value>,
 }
 
+// Explicit supported encoded Receipt bound, independent of raw HTTP body
+// size: JSON number normalization and repeated id fields can expand encoding.
+// An accepted larger response remains InDoubt; never a NoWrite/refusal proof.
+pub(super) const MAX_ENCODED_RECEIPT_BYTES: usize = 2_000_000;
+fn checked_receipt(receipt: Receipt) -> Result<Receipt, SendError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .filter(|n| *n <= MAX_ENCODED_RECEIPT_BYTES)
+                .ok_or_else(|| std::io::Error::other("protected receipt exceeds encoded bound"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(&mut Count(0), &receipt).map_err(|_| SendError::InDoubt)?;
+    Ok(receipt)
+}
+
 /// A protected send, built once and frozen: the exact body bytes, the
 /// incarnation it was signed under, its Idempotency-Key and both proof
 /// headers. Every attempt sends exactly these; nothing is ever re-signed
@@ -291,6 +373,7 @@ pub struct ProtectedSend {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError {
+    Configuration(ClientConfigurationError),
     /// No enrolled incarnation, no key, or the operator's approval no longer
     /// names it: OP sending is unconfigured. Ordinary messaging is a
     /// separate, unqualified path.
@@ -305,13 +388,48 @@ pub enum SendError {
     InDoubt,
     /// The original was accepted and later deleted.
     OriginalUnavailable,
+    /// The operation's automatic-answer claim could not be saved, so its
+    /// send was not made (this attempt sent nothing).
+    ClaimNotSaved,
+    /// The answer this operation was to claim was already given by another
+    /// producer (the automatic reply), so it was not sent. Every attempt of
+    /// this operation claims before it sends, so none of them was sent.
+    AnswerTaken,
+    /// Another operation still owns a pre-queue automatic-answer right.
+    /// The current attempt has not sent. A protected operation may already
+    /// be journaled Pending with may_have_sent=false; preserve its exact key
+    /// and retry after the reservation settles.
+    AnswerReserved,
+    /// The answer this operation fixed is no longer remembered, so whether
+    /// another producer gave it is unknown: the operation may only learn its
+    /// original outcome, never send.
+    AnswerUnknown,
+    /// The outcome lookup itself was refused (a bearer refused or forbidden,
+    /// rate limited, …). That says nothing of whether the original was
+    /// accepted: the operation stays pending and in doubt.
+    OutcomeRefused(Refusal),
     /// An enroll, renew or retire is pending for this actor: no protected
     /// send until it finishes.
     LifecyclePending,
+    /// A definitively failed enroll or renew needs explicit operator recovery.
+    LifecycleTerminal,
+    /// An unsigned enroll or renew may be explicitly abandoned by its operator.
+    LifecycleUnsigned,
     /// Another call is working on this actor; nothing was built.
     Busy,
     /// The actor's state could not be made durable before signing.
     Storage,
+}
+
+/// A signed uncertain operation and every retirement are never abandonable.
+pub(super) fn lifecycle_error(pending: &super::enrollment::Pending) -> SendError {
+    if pending.terminal && pending.operation != super::Operation::Retire {
+        SendError::LifecycleTerminal
+    } else if pending.operation != super::Operation::Retire && pending.signature.is_none() {
+        SendError::LifecycleUnsigned
+    } else {
+        SendError::LifecyclePending
+    }
 }
 
 impl ProtectedSend {
@@ -346,8 +464,8 @@ impl ProtectedSend {
         states.settle().map_err(|_| SendError::Storage)?;
         keys.settle().map_err(|_| SendError::Storage)?;
         let state = states.load(agent).map_err(|_| SendError::Storage)?;
-        if state.pending.is_some() {
-            return Err(SendError::LifecyclePending);
+        if let Some(pending) = &state.pending {
+            return Err(lifecycle_error(pending));
         }
         let incarnation = state.incarnation.ok_or(SendError::Unconfigured)?;
         // The operator's current approval must still name this incarnation's
@@ -395,7 +513,7 @@ impl ProtectedSend {
         ];
         match client.post(&self.path, &self.body, &headers, &[200, 201]) {
             Ok(data) => match receipt_id(&data) {
-                Some(message_id) => Ok(Receipt {
+                Some(message_id) => checked_receipt(Receipt {
                     message_id,
                     receipt: data,
                 }),
@@ -428,7 +546,7 @@ impl ProtectedSend {
                     if receipt_id(receipt).as_deref() != Some(message_id.as_str()) {
                         return Err(SendError::InDoubt);
                     }
-                    Ok(Receipt {
+                    checked_receipt(Receipt {
                         message_id,
                         receipt: receipt.clone(),
                     })
@@ -439,13 +557,17 @@ impl ProtectedSend {
             Err(TransportError::Refused(Refusal::OriginalUnavailable)) => {
                 Err(SendError::OriginalUnavailable)
             }
-            Err(TransportError::Refused(refusal)) => Err(SendError::Refused(refusal)),
+            Err(TransportError::Refused(refusal)) => Err(SendError::OutcomeRefused(refusal)),
             Err(_) => Err(SendError::InDoubt),
         }
     }
 }
 
-#[cfg(test)]
+// Protected-mode tests need real directory sync, which protected mode
+// requires and which is Unsupported off Unix (where protected mode is
+// refused instead: see `op_sender::tests` and the injected `test_sync`
+// cases). They are compiled and run on Unix only.
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::super::enrollment::{run, EnrollError, Operation, SenderStates};
     use super::*;
@@ -459,6 +581,7 @@ pub(crate) mod tests {
 
     #[derive(Clone, Debug)]
     pub(crate) struct Seen {
+        pub(crate) method: String,
         pub(crate) path: String,
         pub(crate) headers: Vec<(String, String)>,
         pub(crate) body: Vec<u8>,
@@ -475,62 +598,503 @@ pub(crate) mod tests {
 
     pub(crate) type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
 
-    /// A fake Engine speaking the real `{"ok", "data"}` / `{"ok": false,
-    /// "error": {"code", "message"}}` envelopes. `None` drops the connection
-    /// without answering (a lost response).
-    pub(crate) fn fake_engine(responder: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
-                    continue;
-                }
-                let path = line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_string();
-                let mut headers = Vec::new();
-                loop {
-                    let mut h = String::new();
-                    reader.read_line(&mut h).unwrap();
-                    let h = h.trim_end();
-                    if h.is_empty() {
-                        break;
+    /// Owning log handle. Clones keep the listener alive; the last handle
+    /// stops and joins its worker, including an unfinished socket exchange.
+    #[derive(Clone)]
+    pub(crate) struct OwnedEngineSeen {
+        log: Arc<Mutex<Vec<Seen>>>,
+        server: Arc<OwnedEngineServer>,
+    }
+    impl std::ops::Deref for OwnedEngineSeen {
+        type Target = Arc<Mutex<Vec<Seen>>>;
+        fn deref(&self) -> &Self::Target {
+            &self.log
+        }
+    }
+    struct OwnedEngineServer {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        last_exchange_error: Arc<Mutex<Option<std::io::ErrorKind>>>,
+        incoming_deadline: Option<Arc<Mutex<Option<std::time::Instant>>>>,
+        worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    }
+    impl Drop for OwnedEngineServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Stop is published first. The controlled partial-read factory
+            // then permits a finite fallback even if stop checking regresses.
+            if let Some(deadline) = &self.incoming_deadline {
+                *deadline.lock().unwrap() =
+                    Some(std::time::Instant::now() + Duration::from_secs(2));
+            }
+            if let Some(worker) = self.worker.take() {
+                worker.thread().unpark();
+                let result = worker.join();
+                if !std::thread::panicking() {
+                    match result {
+                        Ok(result) => result.expect("owned fake Engine failed"),
+                        Err(panic) => std::panic::resume_unwind(panic),
                     }
-                    if let Some((n, v)) = h.split_once(':') {
-                        headers.push((n.trim().to_string(), v.trim().to_string()));
-                    }
-                }
-                let length = headers
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.parse().ok())
-                    .unwrap_or(0);
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let request = Seen {
-                    path,
-                    headers,
-                    body,
-                };
-                log.lock().unwrap().push(request.clone());
-                if let Some((status, json)) = responder(&request) {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-                        json.len()
-                    );
                 }
             }
+        }
+    }
+    struct EngineIo {
+        tcp: std::net::TcpStream,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        deadline: std::time::Instant,
+        incoming_deadline: Option<Arc<Mutex<Option<std::time::Instant>>>>,
+    }
+    impl EngineIo {
+        fn stopped(&self) -> bool {
+            self.stop.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn check(&self) -> std::io::Result<()> {
+            if self.stopped() {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            let deadline = self
+                .incoming_deadline
+                .as_ref()
+                .map(|deadline| *deadline.lock().unwrap())
+                .unwrap_or(Some(self.deadline));
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                // A stop may have arrived after the first check, including
+                // while a preempted worker held a now-expired fallback.
+                return Err(if self.stopped() {
+                    std::io::ErrorKind::ConnectionAborted
+                } else {
+                    std::io::ErrorKind::TimedOut
+                }
+                .into());
+            }
+            Ok(())
+        }
+    }
+    impl std::io::Read for EngineIo {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                self.check()?;
+                match self.tcp.read(bytes) {
+                    Ok(n) => {
+                        self.received
+                            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(n);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(5))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    impl std::io::Write for EngineIo {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            loop {
+                self.check()?;
+                match self.tcp.write(bytes) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(5))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.check()
+        }
+    }
+    fn engine_exchange(
+        io: EngineIo,
+        log: &Mutex<Vec<Seen>>,
+        responder: &Responder,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(io);
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        let mut remaining = 16 * 1024;
+        let mut read_line = |reader: &mut BufReader<EngineIo>| -> std::io::Result<String> {
+            let mut line = String::new();
+            let count = reader
+                .by_ref()
+                .take(remaining as u64)
+                .read_line(&mut line)?;
+            remaining -= count;
+            if count == 0 || !line.ends_with("\r\n") {
+                return Err(invalid());
+            }
+            Ok(line)
+        };
+        let line = read_line(&mut reader)?;
+        let mut fields = line.trim_end_matches("\r\n").split(' ');
+        let method = fields.next().ok_or_else(invalid)?;
+        let path = fields.next().ok_or_else(invalid)?.to_string();
+        let version = fields.next().ok_or_else(invalid)?;
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || !path.starts_with('/')
+            || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+            || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            || fields.next().is_some()
+        {
+            return Err(invalid());
+        }
+        let mut headers = Vec::new();
+        loop {
+            let header = read_line(&mut reader)?;
+            if header == "\r\n" {
+                break;
+            }
+            let (name, value) = header
+                .trim_end_matches("\r\n")
+                .split_once(':')
+                .ok_or_else(invalid)?;
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+            {
+                return Err(invalid());
+            }
+            headers.push((
+                name.to_string(),
+                value.trim_matches([' ', '\t']).to_string(),
+            ));
+        }
+        if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            return Err(invalid());
+        }
+        let hosts: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .collect();
+        if version == "HTTP/1.1" && (hosts.len() != 1 || hosts[0].1.is_empty()) {
+            return Err(invalid());
+        }
+        let mut lengths = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        let length = match lengths.next() {
+            Some((_, value)) => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                value.parse::<usize>().map_err(|_| invalid())?
+            }
+            None => 0,
+        };
+        if lengths.next().is_some() || length > 1_000_000 {
+            return Err(invalid());
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        reader.get_ref().check()?;
+        // The private control freezes only incomplete input. Full requests
+        // retain the normal finite response-write budget below.
+        reader.get_mut().incoming_deadline = None;
+        let request = Seen {
+            method: method.to_string(),
+            path,
+            headers,
+            body,
+        };
+        log.lock().unwrap().push(request.clone());
+        if let Some((status, json)) = responder(&request) {
+            reader.get_mut().deadline = std::time::Instant::now() + Duration::from_secs(2);
+            write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len())?;
+        }
+        Ok(())
+    }
+
+    /// A fake Engine with real envelopes and an owned listener/worker.
+    /// None drops one connection, simulating a lost answer.
+    pub(crate) fn fake_engine(responder: Responder) -> (String, OwnedEngineSeen) {
+        fake_engine_with_incoming_deadline(responder, false)
+    }
+
+    fn fake_engine_with_incoming_deadline(
+        responder: Responder,
+        freeze_until_stop: bool,
+    ) -> (String, OwnedEngineSeen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress = received.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
+        let last_exchange_error = Arc::new(Mutex::new(None));
+        let exchange_error = last_exchange_error.clone();
+        let incoming_deadline = freeze_until_stop.then(|| Arc::new(Mutex::new(None)));
+        let worker_deadline = incoming_deadline.clone();
+        let worker = std::thread::spawn(move || {
+            let result = (|| -> std::io::Result<()> {
+                while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((tcp, _)) => {
+                            tcp.set_nonblocking(true)?;
+                            let io = EngineIo {
+                                tcp,
+                                stop: stopping.clone(),
+                                received: progress.clone(),
+                                deadline: std::time::Instant::now() + Duration::from_secs(2),
+                                incoming_deadline: worker_deadline.clone(),
+                            };
+                            // A malformed, closed, timed-out or interrupted exchange
+                            // drops only its socket. Callback panics still fail the test.
+                            if let Err(error) = engine_exchange(io, &log, &responder) {
+                                *exchange_error.lock().unwrap() = Some(error.kind());
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(Duration::from_millis(10))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            result
         });
-        (url, seen)
+        (
+            url,
+            OwnedEngineSeen {
+                log: seen,
+                server: Arc::new(OwnedEngineServer {
+                    stop,
+                    received,
+                    finished,
+                    last_exchange_error,
+                    incoming_deadline,
+                    worker: Some(worker),
+                }),
+            },
+        )
+    }
+
+    #[test]
+    fn fake_engine_log_owns_and_joins_idle_and_partial_exchanges() {
+        use std::sync::atomic::Ordering;
+        for partial in [
+            None,
+            Some(b"POST /partial HTTP/1.1\r\nX-Held: ".as_slice()),
+            Some(
+                b"POST /partial HTTP/1.1\r\nHost: localhost\r\nContent-Length:9\r\n\r\nx"
+                    .as_slice(),
+            ),
+        ] {
+            let (url, seen) = fake_engine_with_incoming_deadline(
+                Box::new(|_| ok(serde_json::json!({"owned":true}))),
+                partial.is_some(),
+            );
+            let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+            let mut complete =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            complete
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            complete
+                .write_all(b"GET /positive HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            complete.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.contains("\"owned\":true"));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            let finished = seen.server.finished.clone();
+            let progress = seen.server.received.clone();
+            let exchange_error = seen.server.last_exchange_error.clone();
+            let log = seen.log.clone();
+            let retained = seen.clone();
+            drop(seen);
+            let mut held = None;
+            if let Some(bytes) = partial {
+                let before = progress.load(Ordering::SeqCst);
+                let mut socket =
+                    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+                socket.write_all(bytes).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while progress.load(Ordering::SeqCst) < before + bytes.len() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "worker did not read incomplete request"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                held = Some(socket);
+            }
+            assert!(!finished.load(Ordering::SeqCst));
+            drop(retained); // Last owning log: stop, wake and join before fixture storage drops.
+            assert!(finished.load(Ordering::SeqCst));
+            if partial.is_some() {
+                assert_eq!(
+                    *exchange_error.lock().unwrap(),
+                    Some(std::io::ErrorKind::ConnectionAborted),
+                    "last-owner stop, not request timeout, must end the partial exchange"
+                );
+            } else {
+                assert_eq!(*exchange_error.lock().unwrap(), None);
+            }
+            assert_eq!(
+                log.lock().unwrap().len(),
+                1,
+                "partial request was never recorded"
+            );
+            assert!(
+                std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err()
+            );
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn fake_engine_rejects_incomplete_request_lines_before_recording_or_responding() {
+        for request_line in [
+            "GET /missing-version",
+            "GET /bad-version HTTP/2",
+            "GET /extra HTTP/1.1 extra",
+            "POST /bad HTTP/1.1\r\nContent-Length: 0\r\ncontent-length: 2",
+            "POST /bad HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 0",
+            "POST /bad HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0",
+            "POST /bad HTTP/1.1\r\nContent-Length:+0",
+            "POST /bad HTTP/1.1\r\nTransfer-Encoding:chunked",
+            "POST /bad HTTP/1.1\r\nX-Fixture:a\0b",
+        ] {
+            let (url, seen) = fake_engine(Box::new(|r| {
+                assert_eq!(r.path, "/complete");
+                ok(serde_json::json!({"complete":true}))
+            }));
+            let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+            let mut bad =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(bad, "{request_line}\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            match bad.read_to_end(&mut response) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("malformed request did not close: {other:?}"),
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while seen.server.last_exchange_error.lock().unwrap().is_none() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            assert_eq!(
+                *seen.server.last_exchange_error.lock().unwrap(),
+                Some(std::io::ErrorKind::InvalidData)
+            );
+            assert!(seen.lock().unwrap().is_empty());
+            assert!(response.is_empty());
+            let mut good =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            good.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            good.write_all(b"GET /complete HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            good.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.contains("\"complete\":true"));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn n47_fake_http11_requires_one_nonempty_host_before_log_and_responder() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        for headers in [
+            "",
+            "Host: localhost\r\nhOsT: duplicate\r\n",
+            "Host: \r\n",
+            "Host: localhost\r\n",
+        ] {
+            let responses = Arc::new(AtomicUsize::new(0));
+            let invoked = responses.clone();
+            let (url, seen) = fake_engine(Box::new(move |_| {
+                invoked.fetch_add(1, SeqCst);
+                ok(serde_json::json!({"healthy":true}))
+            }));
+            let log = seen.log.clone();
+            let error = seen.server.last_exchange_error.clone();
+            let done = seen.server.finished.clone();
+            let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+            let mut stream =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let sent = write!(
+                stream,
+                "POST /strict HTTP/1.1\r\n{headers}Content-Length: 2\r\n\r\n{{}}"
+            );
+            let mut response = String::new();
+            let read = stream.read_to_string(&mut response);
+            drop(stream);
+            drop(seen); // stop+join actual worker before assertions
+            let valid = headers == "Host: localhost\r\n";
+            assert!(sent.is_ok());
+            assert!(done.load(SeqCst));
+            assert!(
+                read.is_ok()
+                    || read
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+            assert_eq!(responses.load(SeqCst), usize::from(valid));
+            assert_eq!(log.lock().unwrap().len(), usize::from(valid));
+            if valid {
+                assert!(response.starts_with("HTTP/1.1 200 "));
+                assert!(error.lock().unwrap().is_none());
+            } else {
+                assert!(response.is_empty());
+                assert_eq!(
+                    *error.lock().unwrap(),
+                    Some(std::io::ErrorKind::InvalidData)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n47_supported_receipt_bound_is_measured_after_serialization() {
+        let mut receipt = Receipt {
+            message_id: "101".into(),
+            receipt: serde_json::json!({"id":"101","text":""})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        let empty = serde_json::to_vec(&receipt).unwrap().len();
+        receipt.receipt.insert(
+            "text".into(),
+            Value::String("x".repeat(MAX_ENCODED_RECEIPT_BYTES - empty)),
+        );
+        assert_eq!(
+            serde_json::to_vec(&receipt).unwrap().len(),
+            MAX_ENCODED_RECEIPT_BYTES
+        );
+        assert!(checked_receipt(receipt.clone()).is_ok());
+        if let Some(Value::String(text)) = receipt.receipt.get_mut("text") {
+            text.push('x');
+        }
+        assert!(matches!(checked_receipt(receipt), Err(SendError::InDoubt)));
     }
 
     pub(crate) fn ok(data: Value) -> Option<(u16, String)> {
@@ -550,6 +1114,66 @@ pub(crate) mod tests {
 
     /// The enrollment routes, like the Engine: the record echoes the
     /// request's key and ref; a retire answer confirms it explicitly.
+    #[test]
+    fn fake_engine_partial_exchange_timeout_is_distinct_from_owner_stop() {
+        // Receipt and the timeout phase have separate bounded observations.
+        // Queueing bytes in the client kernel is not evidence of worker receipt.
+        let (url, seen) = fake_engine_with_incoming_deadline(
+            Box::new(|_| ok(serde_json::json!({"unreachable":true}))),
+            true,
+        );
+        let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+        let mut socket =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        let partial = b"POST /partial HTTP/1.1\r\nHost: localhost\r\nContent-Length:9\r\n\r\nx";
+        socket.write_all(partial).unwrap();
+        let receipt_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen
+            .server
+            .received
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < partial.len()
+        {
+            assert!(
+                std::time::Instant::now() < receipt_deadline,
+                "the owned worker must receive the actual partial request before arming its timeout"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        *seen
+            .server
+            .incoming_deadline
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap() = Some(std::time::Instant::now() + Duration::from_secs(2));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.server.last_exchange_error.lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "actual incomplete exchange must expire while owner remains live"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert_eq!(
+            seen.server
+                .received
+                .load(std::sync::atomic::Ordering::SeqCst),
+            partial.len(),
+            "the actual valid headers and partial body were read before timeout"
+        );
+        assert_eq!(
+            *seen.server.last_exchange_error.lock().unwrap(),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(!seen.server.stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(seen.lock().unwrap().is_empty());
+        let finished = seen.server.finished.clone();
+        drop(seen); // still owns and joins the listener after timeout
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+        drop(socket);
+    }
+
     pub(crate) fn enrollment_answer(request: &Seen) -> Option<(u16, String)> {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         match request.path.as_str() {
@@ -712,8 +1336,8 @@ pub(crate) mod tests {
 
     #[test]
     fn production_clients_require_an_https_origin_and_a_bearer() {
-        assert!(Client::new("https://engine.example", "at_live_x").is_ok());
-        assert!(Client::new("https://engine.example/", "at_live_x").is_ok());
+        assert!(Client::new_checked("https://engine.example", "at_live_x", true).is_ok());
+        assert!(Client::new_checked("https://engine.example/", "at_live_x", true).is_ok());
         for bad in [
             "http://engine.example",
             "http://127.0.0.1:9",
@@ -724,14 +1348,25 @@ pub(crate) mod tests {
             "ftp://engine.example",
             "nope",
         ] {
-            assert!(Client::new(bad, "at_live_x").is_err(), "{bad}");
+            assert!(
+                Client::new_checked(bad, "at_live_x", true).is_err(),
+                "{bad}"
+            );
         }
         for bearer in ["", "has space", "line\nbreak"] {
             assert!(
-                Client::new("https://engine.example", bearer).is_err(),
+                Client::new_checked("https://engine.example", bearer, true).is_err(),
                 "{bearer:?}"
             );
         }
+        // File-selected trust roots (SSL_CERT_FILE/DIR) are refused.
+        assert!(matches!(
+            Client::new_checked("https://engine.example", "at_live_x", false),
+            Err(ClientConfigurationError::UnsafeTrust)
+        ));
+        assert!(ClientConfigurationError::UnsafeTrust
+            .message()
+            .contains("SSL_CERT_FILE/SSL_CERT_DIR"));
     }
 
     #[test]
@@ -921,8 +1556,10 @@ pub(crate) mod tests {
             "k-3",
         )
         .unwrap();
+        // A refusal without a documented code is no answer: the outcome is
+        // asked (here the fake answers 410 for it), never a recorded refusal.
         let other = reply.send(&client);
-        assert_eq!(other, Err(SendError::Refused(Refusal::Other)));
+        assert_eq!(other, Err(SendError::OriginalUnavailable));
         for error in [format!("{stale:?}"), format!("{other:?}")] {
             assert!(!error.contains(SENTINEL), "{error}");
         }
@@ -962,6 +1599,88 @@ pub(crate) mod tests {
         assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
         *lost.lock().unwrap() = true;
         assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+    }
+
+    #[test]
+    fn refusal_codes_do_not_turn_unexpected_statuses_into_terminal_answers() {
+        let documented = [
+            (
+                409,
+                "sender_incarnation_stale",
+                TransportError::Refused(Refusal::Stale),
+            ),
+            (
+                403,
+                "sender_incarnation_invalid",
+                TransportError::Refused(Refusal::Invalid),
+            ),
+            (
+                409,
+                "sender_enrollment_conflict",
+                TransportError::Refused(Refusal::EnrollmentConflict),
+            ),
+            (
+                409,
+                "idempotency_key_reused",
+                TransportError::Refused(Refusal::IdempotencyReused),
+            ),
+            (
+                410,
+                "sender_original_unavailable",
+                TransportError::Refused(Refusal::OriginalUnavailable),
+            ),
+            (
+                429,
+                "rate_limited",
+                TransportError::Refused(Refusal::RateLimited),
+            ),
+        ];
+        for (expected_status, code, expected) in documented {
+            let body = serde_json::json!({"ok":false,"error":{"code":code}});
+            assert_eq!(refusal(expected_status, &body), expected);
+            for status in [200, 201, 202, 302, 400, 404, 500, 502, 503] {
+                assert_eq!(
+                    refusal(status, &body),
+                    TransportError::Unavailable,
+                    "{status}/{code}"
+                );
+            }
+        }
+        for (status, expected) in [
+            (401, Refusal::Unauthorized),
+            (403, Refusal::Forbidden),
+            (429, Refusal::RateLimited),
+        ] {
+            assert_eq!(
+                refusal(status, &Value::Null),
+                TransportError::Refused(expected)
+            );
+        }
+        assert_eq!(refusal(410, &Value::Null), TransportError::Unavailable);
+    }
+
+    #[test]
+    fn a_proxy_502_with_a_stale_code_recovers_the_original_receipt() {
+        let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
+            "/v1/dm" => fail(502, "sender_incarnation_stale"),
+            "/v1/agent/sender-incarnation/outcome" => ok(serde_json::json!({
+                "status":"accepted", "message_id":"500000000000000077",
+                "outcome":{"id":"500000000000000077"},
+            })),
+            _ => enrollment_answer(r),
+        }));
+        let (_folder, states, keys, client) = enrolled(&url);
+        let send = ProtectedSend::build(&states, &keys, "local-1", "/v1/dm", &dm(), "proxy-stale")
+            .unwrap();
+        assert_eq!(send.send(&client).unwrap().message_id, "500000000000000077");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|r| r.path == "/v1/dm").count(), 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1017,7 +1736,7 @@ pub(crate) mod tests {
             run(&states, &keys, "local-1", Operation::Renew, &unreachable),
             Err(EnrollError::Transport(_))
         ));
-        assert_eq!(build(), Err(SendError::LifecyclePending));
+        assert_eq!(build(), Err(SendError::LifecycleUnsigned));
         // No incarnation at all: unconfigured; channel posts are not proof operations.
         assert_eq!(
             ProtectedSend::build(&states, &keys, "local-2", "/v1/dm", &dm(), "k").map(|_| ()),

@@ -11,6 +11,8 @@
 //! Windows), `daemon.shutdown`, or — with `--exit-on-stdin-eof`, when a
 //! parent app hosts it — its stdin closing.
 
+mod blocking_writes;
+pub(crate) use blocking_writes::SocketWrites;
 mod watchers;
 use crate::relay::agents::KeyedLocks;
 use crate::relay::backoff::{BackoffNotice, RelaycastBackoff, WorkspaceScope};
@@ -151,6 +153,12 @@ pub struct Core {
     discovery_problem: Mutex<Option<String>>,
     push: tokio::sync::Mutex<PushManager>,
     shutdown: watch::Sender<bool>,
+    // OP admission/dispatch and delivery attachment stores can outlive a cancelled request await.
+    // The actual closure owns a permit until all its local writes finish.
+    blocking_writes: Arc<blocking_writes::Tracker>,
+    // Nested maintenance producers are quiesced by the daemon, not by a
+    // standalone socket stop while unrelated Core watchers may remain live.
+    blocking_write_producers: Arc<blocking_writes::Tracker>,
     pub machine_prefix: String,
     #[doc(hidden)]
     pub store: StoreHandle,
@@ -207,7 +215,7 @@ pub struct Core {
     pub(crate) gate_renewals: Mutex<crate::relay::agents::GateRenewals>,
     /// Gate agents whose undo could not delete them yet; empty without a
     /// gate.
-    pub(crate) gate_cleanups: Mutex<Vec<crate::relay::agents::GateCleanup>>,
+    pub(crate) gate_cleanups: Mutex<crate::relay::agents::GateCleanups>,
     pub(crate) delivery: Mutex<DeliveryState>,
     pub(crate) claude_delivery: ClaudeDeliveryPolicy,
     pub(crate) mobile_claude_plugins: crate::relay::claude_mobile_plugin::Installations,
@@ -321,6 +329,8 @@ impl Core {
             discovery_problem: Mutex::new(None),
             push: tokio::sync::Mutex::new(push),
             shutdown,
+            blocking_writes: Default::default(),
+            blocking_write_producers: Default::default(),
             machine_prefix,
             store,
             plugins,
@@ -512,10 +522,20 @@ impl Core {
             let mut current = self.workspace.lock().unwrap();
             let changed = *current != found;
             *current = found.clone();
+            if changed {
+                #[cfg(test)]
+                workspace_verification::discovery_publication_probe::entered(&self.store.path());
+                // Publish Pending while the same credential lock still owns
+                // the install: no observer may pair this key with the prior
+                // key's Verified status.
+                self.hub.update(|status| {
+                    status.workspace = WorkspaceStatus::discovered(found.as_ref())
+                        .keeping_plan_of(&status.workspace);
+                });
+            }
             changed
         };
         if changed {
-            self.publish_rediscovered_workspace(found.as_ref());
             match &found {
                 Some(workspace) => self.hub.activity(
                     Level::Info,
@@ -598,7 +618,17 @@ impl Core {
     }
 
     pub fn request_shutdown(&self) {
-        let _ = self.shutdown.send(true);
+        // Every greeted connection can observe this stop immediately. Queue
+        // its once-only notice BEFORE waking it, independent of runner delay.
+        self.hub.shutting_down();
+        // A runner may not have subscribed yet. Keep the request for future
+        // receivers too; watch::Sender::send discards it when none exist.
+        #[cfg(test)]
+        lifecycle_probe::shutdown_stop_boundary(
+            &self.store.path(),
+            self.hub.shutdown_event().is_some(),
+        );
+        self.shutdown.send_replace(true);
     }
 
     pub fn shutdown_requested(&self) -> watch::Receiver<bool> {
@@ -610,10 +640,90 @@ impl Core {
         *self.shutdown.borrow()
     }
 
+    /// Tracked blocking writes remain owned even if its request deadline
+    /// drops the returned JoinHandle. Acquire before enqueueing the closure.
+    pub(crate) fn spawn_blocking_write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let permit = self.blocking_writes.start();
+        let socket = SocketWrites::capture();
+        let socket_permit = socket.as_ref().map(SocketWrites::start);
+        tokio::task::spawn_blocking(move || {
+            let owned = move || {
+                let _permit = permit;
+                let _socket_permit = socket_permit;
+                work()
+            };
+            match socket {
+                Some(scope) => scope.sync_scope(owned),
+                None => owned(),
+            }
+        })
+    }
+
+    /// Own a built-in asynchronous write-capable task through the same
+    /// final writer fence. Acquire BEFORE spawn; nested tasks must acquire
+    /// their own permit before the outer task can release its permit.
+    /// The fence observes counts and never prevents this continuous handoff.
+    pub(crate) fn spawn_owned_write<T: Send + 'static>(
+        &self,
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let permit = self.blocking_writes.start();
+        let socket = SocketWrites::capture();
+        let socket_permit = socket.as_ref().map(SocketWrites::start);
+        tokio::spawn(async move {
+            let owned = async move {
+                let _permit = permit;
+                let _socket_permit = socket_permit;
+                work.await
+            };
+            match socket {
+                Some(scope) => scope.scope(owned).await,
+                None => owned.await,
+            }
+        })
+    }
+
+    /// Keep a nested producer counted from before it is spawned until its
+    /// future is dropped. A cancelled outer JoinSet may not yet have polled
+    /// cancellation of an inner producer that is about to enqueue a writer.
+    pub(crate) fn blocking_write_producer(&self) -> impl Send + 'static {
+        self.blocking_write_producers.start()
+    }
+
+    /// Called only after top maintenance supervisors are stopped/joined.
+    /// Then no nested producer can enqueue a writer after the writer fence.
+    pub(crate) async fn blocking_write_producers_stopped(&self) -> bool {
+        let stopped = self.blocking_write_producers.stopped();
+        tokio::pin!(stopped);
+        #[cfg(test)]
+        {
+            let first = futures_util::poll!(&mut stopped);
+            lifecycle_probe::producer_fence(&self.store.path(), first.is_pending());
+            if let std::task::Poll::Ready(healthy) = first {
+                return healthy;
+            }
+        }
+        stopped.await
+    }
+
+    pub(crate) async fn blocking_writes_stopped(&self) -> bool {
+        self.blocking_writes.stopped().await
+    }
+
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
         self.hub.shutting_down();
+        self.stop_runtime().await;
+    }
+
+    async fn stop_runtime(&self) {
         self.push.lock().await.stop().await;
+        // The push consumer is already quiesced during runner shutdown.
+        // Its Stopped signals cannot clear the snapshot after it has joined.
+        self.hub.update(|status| status.push.clear());
         self.stop_spawn_node().await;
     }
 }
@@ -888,20 +998,157 @@ pub async fn run(
 
 async fn run_with(
     core: Arc<Core>,
-    mut socket: BoundSocket,
+    socket: BoundSocket,
     signals: mpsc::UnboundedReceiver<PushSignal>,
     stop_signals: Option<StopSignals>,
 ) -> Result<()> {
+    run_with_replies(core, socket, signals, stop_signals, true).await
+}
+
+/// Deterministic unit fixtures drive `check_replies` themselves. They omit the
+/// background reply/inbox loop while retaining the socket, delivery, push and
+/// shutdown paths. No installed switch.
+#[cfg(test)]
+pub(crate) async fn run_with_manual_replies(
+    core: Arc<Core>,
+    socket: BoundSocket,
+    signals: mpsc::UnboundedReceiver<PushSignal>,
+) -> Result<()> {
+    run_with_replies(core, socket, signals, StopSignals::register(), false).await
+}
+
+async fn run_with_replies(
+    core: Arc<Core>,
+    socket: BoundSocket,
+    signals: mpsc::UnboundedReceiver<PushSignal>,
+    stop_signals: Option<StopSignals>,
+    background_replies: bool,
+) -> Result<()> {
+    let result = run_owned_with_replies(
+        core.clone(),
+        socket,
+        signals,
+        stop_signals,
+        background_replies,
+    )
+    .await;
+    #[cfg(test)]
+    exit_probe::exiting(&core, result.is_ok());
+    result
+}
+
+async fn run_owned_with_replies(
+    core: Arc<Core>,
+    mut socket: BoundSocket,
+    signals: mpsc::UnboundedReceiver<PushSignal>,
+    stop_signals: Option<StopSignals>,
+    background_replies: bool,
+) -> Result<()> {
+    // Own signal observation before startup effects. Poll a buffered OS signal
+    // immediately; later select it alongside sync without cancelling sync work.
+    let mut startup_signal = Box::pin(stop_on_signals(core.clone(), stop_signals));
+    let _ = futures_util::FutureExt::now_or_never(startup_signal.as_mut());
+    // A watcher may request shutdown before the runner is first polled.
+    // Do not start discovery, registration, networking or background tasks
+    // once that request is already retained.
+    if core.stopping() {
+        // A public in-process caller may already have used this Core before
+        // starting its runner. Quiesce push producers before the final line
+        // fence, but retain the spawn runtime used by admitted effects until
+        // the actual delivery and writer owners have settled.
+        core.push.lock().await.stop().await;
+        let pumps_settled = core.deliveries_stopped().await;
+        let producers_settled = core.blocking_write_producers_stopped().await;
+        let writers_settled = runner_writers_stopped(&core).await;
+        core.stop().await;
+        if !pumps_settled || !producers_settled || !writers_settled {
+            anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
+        }
+        return Ok(());
+    }
     let waker = core.clone();
     let pump = tokio::spawn(
         core.clone()
-            .pump_push_signals(signals, move |agent, frame| waker.wake(agent, frame)),
+            .pump_push_signals(signals, move |agent, frame| {
+                #[cfg(test)]
+                lifecycle_probe::pump_wake(&waker.store.path());
+                waker.wake(agent, frame)
+            }),
     );
-    let refresher = tokio::spawn(refresh::run(core.clone()));
-    core.sync_agents().await;
-    let delivery = tokio::spawn(core.clone().delivery_loop());
-    let replies = tokio::spawn(core.clone().reply_loop());
-    let signal_watch = tokio::spawn(stop_on_signals(core.clone(), stop_signals));
+    let mut refresher = Some(tokio::spawn(refresh::run(core.clone())));
+    {
+        let sync = async {
+            if !core.stopping() {
+                #[cfg(test)]
+                lifecycle_probe::sync_started(&core.store.path());
+                core.sync_agents().await;
+            }
+        };
+        tokio::pin!(sync);
+        tokio::select! {
+            biased;
+            _ = startup_signal.as_mut() => { sync.await; }
+            _ = &mut sync => {}
+        }
+    }
+    // Account for a signal queued during sync's final Ready poll too.
+    // A completed signal future already set stopping=true; never repoll it.
+    if !core.stopping() {
+        let _ = futures_util::FutureExt::now_or_never(startup_signal.as_mut());
+    }
+    // sync_agents may have awaited an in-flight reconciliation while a
+    // retained stop arrived. Only the pump and refresher exist at this point;
+    // own their settlement instead of starting later services after the stop.
+    if core.stopping() {
+        if let Some(account) = &core.plugins.account {
+            account.shutdown().await;
+        }
+        // Startup sync may have opened channels before observing the stop.
+        // Stop those producers without tearing down native effect dependencies.
+        core.push.lock().await.stop().await;
+        let push_settled = stop_push_pump(pump).await;
+        let mut delivery = None;
+        let mut replies = None;
+        let settlement = background_settlement(
+            &core,
+            &mut delivery,
+            &mut replies,
+            &mut refresher,
+            core.deliveries_stopped(),
+        )
+        .await;
+        let settled = matches!(settlement, Ok(true));
+        if !settled {
+            core.hub.activity(
+                Level::Warning,
+                "Stopped before background work settled; state must not be reused yet.",
+            );
+        }
+        if settlement.is_err() {
+            #[cfg(test)]
+            lifecycle_probe::retained_drain(&core.store.path());
+            // Startup's push pump may already have started an injection. Keep
+            // its async save/ack owner AND every blocking pass alive to finish.
+            let _ = settle_background(
+                &mut delivery,
+                &mut replies,
+                &mut refresher,
+                core.deliveries_stopped(),
+                &core.store.path(),
+            )
+            .await;
+        }
+        let producers_settled = core.blocking_write_producers_stopped().await;
+        let writers_settled = runner_writers_stopped(&core).await;
+        core.stop().await;
+        if !settled || !producers_settled || !writers_settled || !push_settled {
+            anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
+        }
+        return Ok(());
+    }
+    let mut delivery = Some(tokio::spawn(core.clone().delivery_loop()));
+    let mut replies = background_replies.then(|| tokio::spawn(core.clone().reply_loop()));
+    let signal_watch = tokio::spawn(startup_signal);
     let account = core
         .plugins
         .account
@@ -913,7 +1160,7 @@ async fn run_with(
     let listener = socket
         .take_listener()
         .context("the socket is already being served")?;
-    let server = tokio::spawn(server::accept_loop(
+    let mut server = tokio::spawn(server::accept_loop(
         listener,
         core.clone(),
         core.shutdown_requested(),
@@ -921,13 +1168,24 @@ async fn run_with(
     let relay_send = serve_relay_send(&core);
     let watchers = watchers::start(&core);
 
-    tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
+    let members = tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
     let _ = stopping.wait_for(|stop| *stop).await;
+    // Greeted bridge clients begin their bounded flush on this stop watch.
+    // Publish before any retained effect/refresh join can outlive that window.
+    core.hub.shutting_down();
+    // Quiesce this producer before the final delivery/writer observations.
+    // A finished panic is not normal shutdown cancellation.
+    let push_settled = stop_push_pump(pump).await;
 
-    if let Some(relay_send) = relay_send {
-        relay_send.stop().await;
-    }
-    drop(watchers);
+    let outbound_settled = if let Some(relay_send) = relay_send {
+        relay_send.stop().await
+    } else {
+        true
+    };
+    #[cfg(test)]
+    lifecycle_probe::outbound_settled(&core.store.path(), outbound_settled);
+    let watchers_settled = watchers.stop().await;
+    let producers_settled = core.blocking_write_producers_stopped().await;
     if let Some(account) = account {
         account.abort();
     }
@@ -937,28 +1195,205 @@ async fn run_with(
     // Work in progress settles before the core stops: an injection is
     // recorded and acknowledged (or a restart would inject it again), a
     // registration is saved or removed, and an answer claimed is sent.
-    let settled = async {
-        let _ = delivery.await;
-        core.deliveries_stopped().await;
-        let _ = replies.await;
-    };
-    if tokio::time::timeout(Duration::from_secs(10), settled)
-        .await
-        .is_err()
-    {
+    let settlement = background_settlement(
+        &core,
+        &mut delivery,
+        &mut replies,
+        &mut refresher,
+        core.deliveries_stopped(),
+    )
+    .await;
+    let fully_settled = matches!(settlement, Ok(true));
+    if !fully_settled {
         core.hub.activity(
             Level::Warning,
-            "Stopped before a delivery or automatic answer settled.",
+            "Stopped before background work settled; state must not be reused yet.",
         );
     }
-    core.stop().await;
-    refresher.abort();
+    if settlement.is_err() {
+        #[cfg(test)]
+        lifecycle_probe::retained_drain(&core.store.path());
+        // The missed grace remains an error, but is not cancellation proof.
+        // Retain the real supervisor/reply futures and delivery lines so a
+        // blocking effect still gets its async save/ack bookkeeping. This may
+        // outlive the grace; never release serve's instance lock around it.
+        let _ = settle_background(
+            &mut delivery,
+            &mut replies,
+            &mut refresher,
+            core.deliveries_stopped(),
+            &core.store.path(),
+        )
+        .await;
+    }
+    // Runtime dependencies remain until admitted calls complete bookkeeping;
+    // the bridge shutdown frame was already published before retained joins.
     signal_watch.abort();
+    let _ = signal_watch.await;
     // Connections flush the shutdown event and close; give them a moment.
-    let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
-    pump.abort();
+    let server_result = match tokio::time::timeout(Duration::from_secs(1), &mut server).await {
+        Ok(result) => result,
+        Err(_) => {
+            // The accept loop owns admitted calls. Dropping/aborting it
+            // cancels their async bookkeeping while blocking effects can
+            // continue (for example a takeover stopping its process).
+            // Socket writer flushing remains bounded inside each connection.
+            core.hub.activity(
+                Level::Warning,
+                "Waiting for admitted calls to finish before stopping.",
+            );
+            server.await
+        }
+    };
+    let server_stopped = matches!(server_result, Ok(true));
+    // Admitted calls can time out while their tracked blocking closure is
+    // still writing. No admitted producer remains after both server drains.
+    let writers_settled = runner_writers_stopped(&core).await;
+    core.stop_runtime().await;
+    let members_settled = stop_cancellable_background_task(members).await;
     drop(socket);
+    if !fully_settled
+        || !outbound_settled
+        || !server_stopped
+        || !watchers_settled
+        || !producers_settled
+        || !writers_settled
+        || !push_settled
+        || !members_settled
+    {
+        anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
+    }
     Ok(())
+}
+
+/// Stops only the push-signal consumer; an abort we request is expected,
+/// whereas a panic remains failed settlement even if it preceded shutdown.
+async fn stop_push_pump(pump: tokio::task::JoinHandle<()>) -> bool {
+    stop_cancellable_background_task(pump).await
+}
+
+// Read-only background services may be cancelled, but an already-failed
+// task retains failure and its arbitrary panic payload must be consumed safely.
+async fn stop_cancellable_background_task(pump: tokio::task::JoinHandle<()>) -> bool {
+    let requested_abort = !pump.is_finished();
+    if requested_abort {
+        pump.abort();
+    }
+    match pump.await {
+        Ok(()) => true,
+        Err(error) if error.is_cancelled() => requested_abort,
+        Err(error) => {
+            let _ = background_joined::<()>(Err(error));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod push_pump_health_tests;
+
+#[cfg(test)]
+pub(crate) mod exit_probe;
+#[cfg(test)]
+pub(crate) mod lifecycle_probe;
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+pub(crate) mod settlement_probe;
+#[cfg(test)]
+pub(crate) mod watcher_write_probe;
+
+// Keep the observer on the actual runner-owned future. A separate caller's
+// fence poll cannot prove that this runner reached the boundary.
+async fn runner_writers_stopped(core: &Core) -> bool {
+    let stopped = core.blocking_writes_stopped();
+    tokio::pin!(stopped);
+    #[cfg(test)]
+    {
+        let first = futures_util::poll!(&mut stopped);
+        lifecycle_probe::runner_writer_fence(&core.store.path(), first.is_pending());
+        if let std::task::Poll::Ready(healthy) = first {
+            return healthy;
+        }
+    }
+    stopped.await
+}
+
+/// Construct the real grace deadline once. The test probe records this exact
+/// deadline, not a guessed number of scheduler yields before timer creation.
+async fn background_settlement(
+    core: &Core,
+    delivery: &mut Option<tokio::task::JoinHandle<()>>,
+    replies: &mut Option<tokio::task::JoinHandle<()>>,
+    refresher: &mut Option<tokio::task::JoinHandle<std::result::Result<(), ()>>>,
+    pumps: impl std::future::Future<Output = bool>,
+) -> std::result::Result<bool, tokio::time::error::Elapsed> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(10);
+    let store_path = core.store.path();
+    let settlement = tokio::time::timeout_at(
+        deadline,
+        settle_background(delivery, replies, refresher, pumps, &store_path),
+    );
+    #[cfg(test)]
+    settlement_probe::armed(&core.store.path(), started, deadline);
+    #[cfg(not(test))]
+    let _ = core;
+    settlement.await
+}
+
+/// A failed worker must not take the remaining workers' grace period away.
+/// Borrowed handles survive an observation timeout so callers can still join
+/// the actual work instead of mistaking a dropped future for cancellation.
+async fn settle_background(
+    delivery: &mut Option<tokio::task::JoinHandle<()>>,
+    replies: &mut Option<tokio::task::JoinHandle<()>>,
+    refresher: &mut Option<tokio::task::JoinHandle<std::result::Result<(), ()>>>,
+    pumps: impl std::future::Future<Output = bool>,
+    _store_path: &Path,
+) -> bool {
+    let mut joined = true;
+    if let Some(task) = delivery.as_mut() {
+        joined &= background_joined(task.await).is_some();
+        *delivery = None;
+    }
+    joined &= pumps.await;
+    if let Some(handle) = replies.as_mut() {
+        joined &= background_joined(handle.await).is_some();
+        *replies = None;
+    }
+    if let Some(handle) = refresher.as_mut() {
+        // Both a panic in the async wrapper and the actual blocking pass are
+        // failed settlement; neither may be converted into a healthy exit.
+        #[cfg(test)]
+        let result = {
+            let first = futures_util::poll!(&mut *handle);
+            lifecycle_probe::refresh_join(_store_path, first.is_pending());
+            match first {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => handle.await,
+            }
+        };
+        #[cfg(not(test))]
+        let result = handle.await;
+        joined &= matches!(background_joined(result), Some(Ok(())));
+        *refresher = None;
+    }
+    joined
+}
+
+// A failed wrapper may itself carry an extension's arbitrary panic payload.
+// Consume it safely before checking health or settling the remaining owners.
+fn background_joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            None
+        }
+    }
 }
 
 /// Serves the relay-send socket when the core is built with one; a socket
@@ -970,8 +1405,14 @@ fn serve_relay_send(core: &Arc<Core>) -> Option<RelaySocket> {
         relay_send.direct_delivery.clone(),
     ));
     if relay_send.agent_led_defaults_at_start {
-        let setup = outbound.clone();
-        tokio::spawn(async move { setup.setup().apply_defaults().await });
+        // Hold the same watch read lock that request_shutdown must acquire
+        // for its write: stop and pre-spawn permit admission have one order.
+        // A task admitted first keeps its ordinary owned-writer drain.
+        let stopping = core.shutdown.borrow();
+        if !*stopping {
+            let setup = outbound.clone();
+            core.spawn_owned_write(async move { setup.setup().apply_defaults().await });
+        }
     }
     match RelaySocket::start(
         outbound,
@@ -979,7 +1420,13 @@ fn serve_relay_send(core: &Arc<Core>) -> Option<RelaySocket> {
         &relay_send.pointer,
         relay_send.serving.clone(),
     ) {
-        Ok(socket) => Some(socket),
+        Ok(socket) => {
+            // The actual session listener/serving handle exists now. Shutdown
+            // entry is not evidence this optional service ever started.
+            #[cfg(test)]
+            lifecycle_probe::outbound_started(&core.store.path());
+            Some(socket)
+        }
         Err(message) => {
             core.hub.activity(Level::Warning, message);
             None
@@ -1050,7 +1497,10 @@ impl StopSignals {
 }
 
 async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals>) {
-    let Some(mut signals) = signals else { return };
+    let Some(mut signals) = signals else {
+        std::future::pending::<()>().await;
+        return;
+    };
     signals.recv().await;
     core.request_shutdown();
 }
@@ -1169,6 +1619,44 @@ mod key_migration_tests {
         Core::new(config).0
     }
 
+    #[test]
+    fn new18_shutdown_requested_before_a_runner_subscribes_remains_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let core = test_core(home.path());
+        assert_eq!(
+            core.shutdown.receiver_count(),
+            0,
+            "no daemon task has subscribed"
+        );
+        assert!(!core.stopping());
+        core.request_shutdown();
+        assert!(
+            core.stopping(),
+            "pre-start shutdown is retained without a receiver"
+        );
+        let later = core.shutdown_requested();
+        assert!(
+            *later.borrow(),
+            "a later runner starts in the stopping state"
+        );
+        drop(later);
+        core.request_shutdown();
+        assert!(
+            *core.shutdown_requested().borrow(),
+            "repeated requests remain retained"
+        );
+        let active_home = tempfile::tempdir().unwrap();
+        let active = test_core(active_home.path());
+        let mut receiver = active.shutdown_requested();
+        assert!(!*receiver.borrow());
+        active.request_shutdown();
+        assert!(
+            receiver.has_changed().unwrap(),
+            "a running subscriber is notified too"
+        );
+        assert!(*receiver.borrow_and_update());
+    }
+
     fn workspace(key: &str) -> Workspace {
         Workspace {
             key: Secret::new(key),
@@ -1178,6 +1666,23 @@ mod key_migration_tests {
             control_url: None,
             gate_url: None,
         }
+    }
+
+    // These bookkeeping controls model a completed verification explicitly.
+    // The HTTP/race controls use the actual verifier instead of this setup.
+    fn resolve_verified_migration(core: &Core, key: &str, id: &str) {
+        let expected = workspace(key);
+        {
+            let current = core.workspace.lock().unwrap();
+            if current.as_ref() == Some(&expected) {
+                core.hub.update(|status| {
+                    status.workspace = WorkspaceStatus::discovered(Some(&expected));
+                    status.workspace.verification = Verification::Verified;
+                    status.workspace.workspace_id = Some(id.into());
+                });
+            }
+        }
+        core.resolve_pending_key_migration(&expected, Some(id));
     }
 
     fn registration(name: &str, key: &str) -> Registration {
@@ -1286,7 +1791,7 @@ mod key_migration_tests {
         // The verify this refresh was about to make failed: nothing ran, the
         // record stays. A later refresh verifies the replacement to the same
         // workspace — the saved copy follows it now.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert!(core
             .store
             .read(|store| store.pending_key_migrations.is_none()));
@@ -1319,7 +1824,7 @@ mod key_migration_tests {
             .store
             .read(|store| store.pending_key_migrations.is_some()));
 
-        core.resolve_pending_key_migration(Some("rw_two"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_two");
 
         assert!(core
             .store
@@ -1331,7 +1836,7 @@ mod key_migration_tests {
         );
 
         // Back on the debt's workspace: the record still resolves.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert!(core
             .store
             .read(|store| store.pending_key_migrations.is_none()));
@@ -1355,7 +1860,7 @@ mod key_migration_tests {
             .read(|store| store.pending_key_migrations.is_some()));
 
         *core.workspace.lock().unwrap() = None;
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
 
         assert!(core
             .store
@@ -1403,7 +1908,7 @@ mod key_migration_tests {
             .read(|store| store.pending_key_migrations.is_some()));
 
         // The resolve attempt while storage is still down keeps the debt.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert_eq!(
             core.store
                 .read(|store| store.registrations[0].workspace_key.clone()),
@@ -1412,7 +1917,7 @@ mod key_migration_tests {
 
         // Storage recovers: the unchanged-refresh resolve migrates the copy.
         fs::set_permissions(&app_data, fs::Permissions::from_mode(0o755)).unwrap();
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_new", "rw_one");
         assert_eq!(
             core.store
                 .read(|store| store.registrations[0].workspace_key.clone()),
@@ -1469,7 +1974,7 @@ mod key_migration_tests {
             .any(|m| m.old_key == Secret::new("rk_live_b")));
 
         // C verifies to the same workspace: both owed sources migrate.
-        core.resolve_pending_key_migration(Some("rw_one"));
+        resolve_verified_migration(&core, "rk_live_c", "rw_one");
         assert!(core
             .store
             .read(|store| store.pending_key_migrations.is_none()));
@@ -1491,3 +1996,340 @@ mod key_migration_tests {
 }
 
 mod refresh;
+
+#[cfg(all(test, unix))]
+mod retained_prerun_stop_runner_tests {
+    use super::*;
+    use crate::relay::protocol::Topic;
+    use crate::relay::push::PushState;
+    use crate::relay::settings_watch::SettingsExtension;
+    use serde_json::{Map, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSettings(Arc<AtomicUsize>);
+    impl SettingsExtension for CountingSettings {
+        fn get(&self) -> Map<String, Value> {
+            Map::new()
+        }
+        fn set(&self, _key: &str, _value: &Value) -> Option<Result<(), String>> {
+            None
+        }
+        fn reclaim(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Requests shutdown if an assertion before the normal stop path panics.
+    struct StopOnDrop(Arc<Core>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.request_shutdown();
+        }
+    }
+
+    fn core_at(home: &Path, reclaims: Arc<AtomicUsize>) -> Arc<Core> {
+        let config = Config {
+            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+            home: home.into(),
+            app_data_dir: home.join("app-data"),
+            env: BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: DeliveryTiming::default(),
+        };
+        // Existing default NoSessions/NoInjector/SignedOut fakes; no workspace
+        // or registrations mean no real remote client or provider is selected.
+        let mut plugins = Plugins::default();
+        plugins.settings.push(Arc::new(CountingSettings(reclaims)));
+        Core::with_plugins(config, plugins).0
+    }
+
+    #[tokio::test]
+    async fn a_retained_prerun_stop_skips_real_runner_startup_and_cleans_its_socket() {
+        let home = tempfile::tempdir().unwrap();
+        let reclaims = Arc::new(AtomicUsize::new(0));
+        let core = core_at(home.path(), reclaims.clone());
+        let _stop_on_panic = StopOnDrop(core.clone());
+        let startup = lifecycle_probe::SyncProbe::new(&core.store.path());
+        let socket_path = core.config.paths.socket.clone();
+        let socket = BoundSocket::bind(&core.config.paths).unwrap();
+        assert!(
+            socket_path.exists(),
+            "the actual bound socket must need cleanup"
+        );
+        let store_path = core.config.app_data_dir.join(app_store::STORE_FILE);
+        let disk_before = fs::read(&store_path).unwrap();
+        core.hub.update(|s| {
+            s.push
+                .insert("stale-startup-sentinel".into(), PushState::Live);
+        });
+        let mut events = core.hub.subscribe();
+        let (tx, signals) = mpsc::unbounded_channel();
+        tx.send(PushSignal::State {
+            agent: "queued-pump-sentinel".into(),
+            state: PushState::Live,
+        })
+        .unwrap();
+        core.request_shutdown();
+        assert!(
+            core.stopping(),
+            "retained stop is set before entering real run_with"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(core.clone(), socket, signals, None),
+        )
+        .await
+        .expect("already-stopped runner must terminate")
+        .unwrap();
+
+        let snapshot = core.hub.snapshot();
+        assert!(
+            !startup.started(),
+            "the pre-stopped runner must skip the actual startup sync boundary"
+        );
+        assert!(
+            snapshot.push.is_empty(),
+            "normal stop cleanup clears stale push state without starting sync"
+        );
+        assert!(
+            !snapshot.push.contains_key("queued-pump-sentinel"),
+            "prequeued input must not be processed by a newly spawned pump"
+        );
+        assert_eq!(
+            reclaims.load(Ordering::SeqCst),
+            0,
+            "the refresher must not reclaim even a fake settings hook"
+        );
+        assert_eq!(
+            fs::read(&store_path).unwrap(),
+            disk_before,
+            "this pre-stopped no-provider fixture adds no persistent startup work"
+        );
+        assert!(
+            tx.send(PushSignal::State {
+                agent: "after-return".into(),
+                state: PushState::Live,
+            })
+            .is_err(),
+            "signal receiver is dropped, not left in a detached pump"
+        );
+        assert!(
+            !socket_path.exists(),
+            "BoundSocket return drops only its own socket inode"
+        );
+        let mut shutdowns = 0;
+        while let Ok(event) = events.try_recv() {
+            shutdowns += usize::from(event.topic == Topic::Shutdown);
+            assert!(
+                !(event.topic == Topic::Activity
+                    && event.data["message"] == "Agent Relay core started."),
+                "pre-stopped runner must never announce successful startup"
+            );
+        }
+        assert_eq!(shutdowns, 1, "Core::stop cleanup still runs exactly once");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_real_runner_still_syncs_refreshes_and_pumps_before_clean_stop() {
+        let home = tempfile::tempdir().unwrap();
+        let reclaims = Arc::new(AtomicUsize::new(0));
+        let core = core_at(home.path(), reclaims.clone());
+        let _stop_on_panic = StopOnDrop(core.clone());
+        let startup = lifecycle_probe::SyncProbe::new(&core.store.path());
+        let socket_path = core.config.paths.socket.clone();
+        let socket = BoundSocket::bind(&core.config.paths).unwrap();
+        core.hub.update(|s| {
+            s.push
+                .insert("stale-startup-sentinel".into(), PushState::Live);
+        });
+        let mut events = core.hub.subscribe();
+        let (tx, signals) = mpsc::unbounded_channel();
+        let running = core.clone();
+        let mut task = tokio::spawn(async move { run_with(running, socket, signals, None).await });
+        // Record phase results without panicking while the real runner is
+        // alive; request shutdown and join before asserting those results.
+        let startup_seen = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Ok(event) = events.recv().await else {
+                    return false;
+                };
+                if event.topic == Topic::Activity
+                    && event.data["message"] == "Agent Relay core started."
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        let startup_synced = !core
+            .hub
+            .snapshot()
+            .push
+            .contains_key("stale-startup-sentinel");
+        let signal_sent = tx
+            .send(PushSignal::State {
+                agent: "live-pump-positive".into(),
+                state: PushState::Live,
+            })
+            .is_ok();
+        let pump_and_refresh = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if core.hub.snapshot().push.get("live-pump-positive") == Some(&PushState::Live)
+                    && reclaims.load(Ordering::SeqCst) > 0
+                {
+                    break;
+                }
+                // Reclaim happens in spawn_blocking and may publish no event.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        core.request_shutdown();
+        let (on_time, mut result) =
+            lifecycle_probe::joined_within(Duration::from_secs(15), &mut task).await;
+        if result.is_err() {
+            let (_, cleanup) =
+                lifecycle_probe::joined_within(Duration::from_secs(5), &mut task).await;
+            result = cleanup;
+        }
+        if result.is_err() {
+            // A task abort cannot stop an admitted blocking callback.
+            // Retain its backing on unproven settlement.
+            let _ = home.keep();
+            panic!("ordinary runner did not settle after bounded cleanup");
+        }
+        assert!(
+            on_time,
+            "ordinary runner exceeded its shutdown watchdog after cleanup"
+        );
+        assert!(
+            matches!(result, Ok(Ok(Ok(())))),
+            "clean ordinary shutdown: {result:?}"
+        );
+        assert!(
+            core.status().push.is_empty(),
+            "stopped push channels must not remain Live"
+        );
+        assert!(startup_seen, "ordinary real runner must reach startup");
+        assert!(
+            startup.started(),
+            "the ordinary runner must cross the actual startup sync boundary"
+        );
+        assert!(
+            startup_synced,
+            "ordinary startup must still run real sync_agents"
+        );
+        assert!(
+            signal_sent && pump_and_refresh,
+            "ordinary pump and fake refresh side effects must occur"
+        );
+        assert!(!socket_path.exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod refresh_lock_tests;
+
+#[cfg(test)]
+mod background_grace_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn a_join_error_preserves_other_workers_grace_and_reports_failure_after_their_completion()
+    {
+        struct DestructivePayload(Arc<AtomicBool>);
+        impl Drop for DestructivePayload {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("fixture background payload destructor must never run");
+            }
+        }
+        let pumped = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let payload_dropped = Arc::new(AtomicBool::new(false));
+        let failed_payload = payload_dropped.clone();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let mut delivery = Some(tokio::spawn(async move {
+            std::panic::panic_any(DestructivePayload(failed_payload))
+        }));
+        while !delivery.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let wrote = finished.clone();
+        let mut replies = Some(tokio::spawn(async move {
+            held.await.unwrap();
+            wrote.store(true, Ordering::SeqCst);
+        }));
+        let mut refresher = Some(tokio::spawn(async { Ok(()) }));
+        let drain_witness = pumped.clone();
+        let result = {
+            let settling = settle_background(
+                &mut delivery,
+                &mut replies,
+                &mut refresher,
+                async move {
+                    drain_witness.store(true, Ordering::SeqCst);
+                    true
+                },
+                Path::new(""),
+            );
+            tokio::pin!(settling);
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut settling).await;
+            let completed_early = early.is_ok();
+            let pumps_observed = pumped.load(Ordering::SeqCst);
+            let unfinished_while_held = !finished.load(Ordering::SeqCst);
+            let _ = release.send(());
+            let final_result = match early {
+                Ok(value) => value,
+                Err(_) => tokio::time::timeout(Duration::from_secs(5), &mut settling)
+                    .await
+                    .expect("remaining worker drains within grace"),
+            };
+            (
+                completed_early,
+                pumps_observed,
+                unfinished_while_held,
+                final_result,
+            )
+        };
+        assert!(
+            !result.0,
+            "delivery panic must not skip another admitted worker"
+        );
+        assert!(
+            result.1 && result.2,
+            "pumps drain before waiting for the held reply"
+        );
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "held worker completes before error returns"
+        );
+        assert!(!result.3, "panic remains failed settlement");
+        assert!(
+            !payload_dropped.load(Ordering::SeqCst),
+            "settlement never drops arbitrary panic payloads"
+        );
+        assert!(delivery.is_none() && replies.is_none() && refresher.is_none());
+
+        let mut delivery = Some(tokio::spawn(async {}));
+        let mut replies = Some(tokio::spawn(async {}));
+        let mut refresher = Some(tokio::spawn(async { Ok(()) }));
+        assert!(
+            settle_background(
+                &mut delivery,
+                &mut replies,
+                &mut refresher,
+                async { true },
+                Path::new("")
+            )
+            .await,
+            "healthy completed workers retain success"
+        );
+    }
+}

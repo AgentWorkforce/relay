@@ -19,7 +19,10 @@
 //!
 //! An owner is never transferred: a record that already names one is left
 //! as it is, and an agent credited here keeps its binding
-//! (`Store::agent_owners`) whoever signs in later. Nothing is written while
+//! (`Store::agent_owners`) whoever signs in later. A node credential can read
+//! and reconcile an existing owner, but Control does not broker agent metadata
+//! PATCH: first-time credit remains unavailable with that credential.
+//! Nothing is written while
 //! the claim is unanswered or another account's; the spawned agents are
 //! looked at again on every lifecycle pass, so an agent spawned before this
 //! (or before the claim settled) is credited once it can be.
@@ -89,7 +92,7 @@ impl Core {
                 .filter(|r| r.agent_id == agent_id && r.spawn.is_some() && r.gate.is_none())
                 .cloned()
         });
-        let Some(registration) = registration else {
+        let Some(mut registration) = registration else {
             return Credit::Left;
         };
         if self.store.read(|s| s.agent_owners.contains_key(agent_id)) {
@@ -113,8 +116,13 @@ impl Core {
         // A saved key rejected since a rotation is replaced, as for writes.
         if let Some(Err(error)) = &lookup {
             match self.prove_rejected_key(&registration, &key, error).await {
-                KeyProof::Current(current) => {
+                KeyProof::Current {
+                    key: current,
+                    control_url,
+                } => {
+                    registration.workspace_key = Some(current.clone());
                     key = current;
+                    registration.control_url = control_url;
                     lookup = self.read_record(&registration, &key).await;
                 }
                 KeyProof::Unreachable => return Credit::Left,
@@ -137,6 +145,12 @@ impl Core {
             Some(_) => return Credit::Left,
             None => {}
         }
+        // Control brokers agent lookup for node credentials, not metadata PATCH.
+        // The verified lookup may reconcile an existing owner above; naming one
+        // for the first time stays unavailable, with no invented write route.
+        if workspace::is_node_key(key.expose()) {
+            return Credit::Later;
+        }
         let workspace = self.relaycast_scope(&registration.base_url, &key);
         if !self.relaycast_write_allowed(&workspace) {
             return Credit::Later;
@@ -154,6 +168,12 @@ impl Core {
             .write_with_saved_key(&registration, &key, |key| {
                 let metadata = metadata.clone();
                 async move {
+                    // Key proof may select a node credential only on retry.
+                    // That read capability never authorizes this first-time
+                    // metadata PATCH, even at a verified Control origin.
+                    if workspace::is_node_key(key.expose()) {
+                        return Err(crate::relay::node_credential::unavailable());
+                    }
                     client::update_agent_metadata(base, &key, name, metadata, Some(status)).await
                 }
             })

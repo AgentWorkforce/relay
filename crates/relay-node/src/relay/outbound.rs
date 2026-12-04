@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! curl -s --unix-socket "$XDG_RUNTIME_DIR/agent-relay/relay.sock" \
-//!   'http://relay/send?address=alice@laptop' --data-binary 'On it.'
+//!   'http://relay/send?address=alice@laptop' --data-raw 'On it.'
 //! ```
 //!
 //! On Windows the same HTTP/1.1 is served on the named pipe
@@ -41,7 +41,7 @@ use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, UnreadableSessionFile};
 use crate::relay::setup::{DirectDelivery, Setup};
-use crate::relay::state::now_ms;
+use crate::relay::state::{now_ms, Level};
 use crate::relay::store::{Registration, SessionKind};
 use crate::relay::transport::{self, CoreListener, CoreStream};
 use crate::relay::workspace::Secret;
@@ -67,6 +67,7 @@ mod http;
 mod mobile_handoff;
 mod mobile_handoff_permission;
 mod mobile_handoff_result;
+mod ordinary_send;
 mod question;
 mod send_files;
 pub(crate) mod send_trace;
@@ -337,6 +338,299 @@ fn retry_unkeyed_after(error: &relaycast::RelayError) -> bool {
     matches!(error, relaycast::RelayError::Http(source) if source.is_connect())
 }
 
+// Ordinary HTTP has no durable acceptance journal. The SDK-backed branches
+// can hide earlier keyed5xx behind any later result (including rejoin errors),
+// whereas send_ordinary_once's live outer loop retains that history itself.
+fn ordinary_send_uncertain(error: &relaycast::RelayError, keyed: bool, sdk_backed: bool) -> bool {
+    use relaycast::RelayError;
+    match error {
+        RelayError::Url(_) => false,
+        RelayError::Http(error) if error.is_builder() => false,
+        RelayError::Http(error) => (sdk_backed && keyed) || !error.is_connect(),
+        RelayError::Api {
+            code,
+            status,
+            details,
+            ..
+        } => {
+            // Exact local node-destination constructor, before HTTP. The SDK
+            // preserves a received API envelope in details, even for403.
+            if *status == 403
+                && code == crate::relay::node_credential::SCOPE_DENIED
+                && details.is_none()
+            {
+                return false;
+            }
+            (sdk_backed && keyed)
+                || matches!(
+                    code.as_str(),
+                    "invalid_response_body" | "response_too_large"
+                )
+                || ((500..=599).contains(status)
+                    && !matches!(
+                        code.as_str(),
+                        "workspace_busy" | "workspace_admission_unavailable"
+                    ))
+        }
+        RelayError::Json(_) => true, // typed response decode; request bodies here are infallible values/strings
+        RelayError::InvalidResponse(reason) => {
+            // These are the current raw-send/pinned SDK post-response data
+            // constructors. The distinct local platform-root refusal stays
+            // prewrite; do not turn a constructor failure into an acceptance.
+            matches!(
+                reason.as_str(),
+                "Send response requires a data field" | "Response missing data field"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn protected_admission_stopped(keyed: bool) -> OutboundError {
+    if keyed {
+        OutboundError::new(504, "send_in_doubt",
+            "Protected admission ended unexpectedly. Earlier use of this Idempotency-Key may have delivered; preserve the same key, recipient, parent and text for any exact retry.")
+    } else {
+        OutboundError::new(500, "send_failed", "The protected send stopped.")
+    }
+}
+
+fn ordinary_uncertain_error(keyed: bool) -> OutboundError {
+    let advice = if keyed {
+        "Preserve the same Idempotency-Key, recipient, parent and text for any exact retry."
+    } else {
+        "No idempotency key was supplied; inspect the conversation before deciding whether to send again."
+    };
+    OutboundError::new(
+        504,
+        "send_in_doubt",
+        format!(
+        "This ordinary send may have been accepted, but its outcome was not confirmed. {advice}"
+    ),
+    )
+}
+
+fn ordinary_history_error(key: &str, existing_key: bool, conflicting: bool) -> OutboundError {
+    if existing_key || conflicting {
+        OutboundError::new(504, "send_in_doubt", format!(
+            "The ordinary key's recorded scope is unavailable or different. Idempotency-Key: {key}\nThis attempt did not start a new send. Inspect the original conversation and preserve the exact original key, route/mode, recipient, parent and text; no new protected operation is authorized."
+        ))
+    } else {
+        OutboundError::new(503, "save_failed",
+            "The initial connection was refused and the generated ordinary fallback could not record its local provenance. The fallback did not start; nothing was sent by this attempt.")
+    }
+}
+
+// Only passive evidence is recorded here. Each returned Start is strictly
+// settled in the current file before any applicable fallback HTTP. Direct
+// ordinary claims settle their co-saved Start in their own retained owner.
+#[allow(clippy::too_many_arguments)]
+async fn begin_ordinary_fallback_history(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    only_if_tracked: bool,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    begin_ordinary_fallback_history_with_uploaded(
+        core,
+        actor,
+        origin,
+        key,
+        operation,
+        only_if_tracked,
+        None,
+        None,
+    )
+    .await
+}
+
+// Channel prewrite work remains owned until a cancelled/refused exact Start
+// can close. Only lock acquisition is cancellable; no caller-key history is
+// created when this request was not already generated/tracked.
+async fn begin_ordinary_fallback_history_waiting(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    waiting: Arc<std::sync::atomic::AtomicBool>,
+    deadline: send_trace::AdmissionDeadline,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    begin_ordinary_fallback_history_with_uploaded(
+        core,
+        actor,
+        origin,
+        key,
+        operation,
+        true,
+        None,
+        Some((waiting, deadline)),
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn begin_ordinary_fallback_history_with_uploaded(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    only_if_tracked: bool,
+    uploaded: Option<crate::relay::store::ordinary_fallbacks::Uploaded>,
+    waiting: Option<(
+        Arc<std::sync::atomic::AtomicBool>,
+        send_trace::AdmissionDeadline,
+    )>,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    use crate::relay::store::ordinary_fallbacks::{BeginError, History, Prior, Scope};
+    let scope = Scope::for_send(actor, origin, key, operation)
+        .map_err(|_| ordinary_history_error(key, only_if_tracked, true))?;
+    let writer = core.clone();
+    let joined = core
+        .spawn_blocking_write(move || {
+            let change = |store: &mut crate::relay::store::Store| {
+                if only_if_tracked && store.ordinary_fallback_history.is_none() {
+                    return Ok(None);
+                }
+                let mut staged = store
+                    .ordinary_fallback_history
+                    .clone()
+                    .unwrap_or_else(History::default);
+                let attempt = staged.begin_with_uploaded(scope, only_if_tracked, uploaded)?;
+                if attempt.is_some() {
+                    store.ordinary_fallback_history = Some(staged);
+                }
+                Ok(attempt)
+            };
+            let saved = match &waiting {
+                Some((waiting, deadline)) => writer
+                    .store
+                    .update_current_while(
+                        || waiting.load(std::sync::atomic::Ordering::Acquire) && deadline.live(),
+                        change,
+                    )
+                    .map(|result| result.unwrap_or(Ok(None))),
+                None => writer.store.update_current(change),
+            }?;
+            if let Ok(Some(attempt)) = &saved {
+                // The ordinary save may have published a visible rename while
+                // tolerating failed parent sync. Never send on that alone.
+                let settled = match &waiting {
+                    Some((waiting, deadline)) => writer
+                        .store
+                        .settle_ordinary_history_start_while(attempt, || {
+                            waiting.load(std::sync::atomic::Ordering::Acquire) && deadline.live()
+                        })?
+                        .unwrap_or(false),
+                    None => writer.store.settle_ordinary_history_start(attempt)?,
+                };
+                if !settled {
+                    // Only this retained channel prewrite owner passes a
+                    // cancellation flag. HTTP cannot have started. If its
+                    // exact Start saved before cancellation won settlement
+                    // acquisition, close ONLY that generation. Failed closure
+                    // retains conservative uncertainty and the original error.
+                    if waiting.as_ref().is_some_and(|(flag, deadline)| {
+                        !flag.load(std::sync::atomic::Ordering::Acquire) || !deadline.live()
+                    }) {
+                        let _ = writer.store.update_current(|store| {
+                            store
+                                .ordinary_fallback_history
+                                .as_mut()
+                                .ok_or(())
+                                .and_then(|history| history.not_written(attempt))
+                        });
+                    }
+                    return Err(crate::relay::store::StoreError::Write {
+                        path: writer.store.path(),
+                        reason: "ordinary history Start no longer confirmed".into(),
+                    });
+                }
+            }
+            Ok(saved)
+        })
+        .await;
+    match joined {
+        Ok(Ok(Ok(attempt))) => Ok(attempt),
+        Ok(Ok(Err(BeginError::Capacity(Prior::Untracked)))) if !only_if_tracked => {
+            Err(OutboundError::new(503, "ordinary_history_full",
+                "The initial connection was refused and local ordinary history is full. The generated fallback did not start; nothing was sent by this attempt. No recovery operation was created for this new key."))
+        }
+        Ok(Ok(Err(_))) => Err(ordinary_history_error(key, only_if_tracked, true)),
+        Ok(Err(_)) => Err(ordinary_history_error(key, only_if_tracked, false)),
+        Err(error) => {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            Err(ordinary_history_error(key, only_if_tracked, false))
+        }
+    }
+}
+// Record the exact generated recovery identity before an owned Store writer
+// can outlive the request's wait. This helper itself never starts HTTP.
+#[cfg(all(test, unix))]
+async fn begin_generated_ordinary_fallback_history(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    begin_generated_ordinary_fallback_history_with_uploaded(
+        core, actor, origin, key, operation, None,
+    )
+    .await
+}
+async fn begin_generated_ordinary_fallback_history_with_uploaded(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    uploaded: Option<crate::relay::store::ordinary_fallbacks::Uploaded>,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    send_trace::retry_key(key);
+    let result = begin_ordinary_fallback_history_with_uploaded(
+        core, actor, origin, key, operation, false, uploaded, None,
+    )
+    .await;
+    if let Err(error) = &result {
+        send_trace::retry_not_written(error);
+    }
+    result
+}
+async fn finish_unwritten_fallback_history(
+    core: &Arc<Core>,
+    attempt: crate::relay::store::ordinary_fallbacks::Attempt,
+) {
+    let writer = core.clone();
+    let joined = core
+        .spawn_blocking_write(move || {
+            writer.store.update_current(|store| {
+                store
+                    .ordinary_fallback_history
+                    .as_mut()
+                    .ok_or(())?
+                    .not_written(&attempt)
+            })
+        })
+        .await;
+    // A failed terminal save must not hide the original prewrite error or
+    // erase the durable possible-send record. Store keeps its save error.
+    if let Err(error) = joined {
+        if error.is_panic() {
+            crate::relay::server::discard_panic_payload(error.into_panic());
+        }
+    }
+}
+fn generated_ordinary_uncertain(key: &str) -> OutboundError {
+    OutboundError::new(504, "send_in_doubt", format!(
+        "The recorded ordinary keyed operation may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send. Preserve the complete original request, including the same files/attachments."
+    ))
+}
+
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 #[derive(Clone)]
@@ -429,7 +723,733 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
     )
 }
 
+/// Tests only: keys whose pre-lock journal hint says "journaled" whatever the
+/// journal holds.
+#[cfg(test)]
+static FORCED_JOURNAL_HINTS: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Tests only: the stores whose /send reached the Gate renewal-lock wait.
+#[cfg(test)]
+pub(crate) static GATE_LOCK_WAITS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Tests only: hides journal entries from the pre-lock hint (as a same-key
+/// operation journaled after the hint was read would be).
+#[cfg(test)]
+static FORCED_ABSENT_HINTS: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Tests only: forces an absent hint for `key` until dropped.
+#[cfg(test)]
+pub(crate) struct ForcedAbsentHint(String);
+
+#[cfg(test)]
+impl ForcedAbsentHint {
+    pub(crate) fn new(key: &str) -> ForcedAbsentHint {
+        FORCED_ABSENT_HINTS
+            .lock()
+            .unwrap()
+            .push((key.to_string(), 0, 0));
+        ForcedAbsentHint(key.to_string())
+    }
+    pub(crate) fn observations(&self) -> (usize, usize) {
+        let entries = FORCED_ABSENT_HINTS.lock().unwrap();
+        let (_, hints, locked_recoveries) =
+            entries.iter().find(|(key, _, _)| key == &self.0).unwrap();
+        (*hints, *locked_recoveries)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedAbsentHint {
+    fn drop(&mut self) {
+        FORCED_ABSENT_HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _, _)| key != &self.0);
+    }
+}
+
+/// Tests only: forces the hint for `key` until dropped (panic included).
+#[cfg(test)]
+#[must_use]
+pub(crate) struct ForcedJournalHint(String);
+
+#[cfg(test)]
+impl ForcedJournalHint {
+    pub(crate) fn new(key: &str) -> ForcedJournalHint {
+        FORCED_JOURNAL_HINTS
+            .lock()
+            .unwrap()
+            .push((key.to_string(), 0, 0));
+        ForcedJournalHint(key.to_string())
+    }
+    pub(crate) fn observations(&self) -> (usize, usize) {
+        let entries = FORCED_JOURNAL_HINTS.lock().unwrap();
+        let (_, hits, absent_peeks) = entries.iter().find(|(key, _, _)| key == &self.0).unwrap();
+        (*hits, *absent_peeks)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedJournalHint {
+    fn drop(&mut self) {
+        FORCED_JOURNAL_HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _, _)| key != &self.0);
+    }
+}
+
+#[cfg(test)]
+static LOOKUP_PROBES: Mutex<Vec<(std::path::PathBuf, Arc<std::sync::atomic::AtomicUsize>)>> =
+    Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) struct LookupProbe(std::path::PathBuf, Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl LookupProbe {
+    pub(crate) fn new(path: &Path) -> Self {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        LOOKUP_PROBES
+            .lock()
+            .unwrap()
+            .push((path.into(), count.clone()));
+        Self(path.into(), count)
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+#[cfg(test)]
+impl Drop for LookupProbe {
+    fn drop(&mut self) {
+        LOOKUP_PROBES
+            .lock()
+            .unwrap()
+            .retain(|(path, count)| path != &self.0 || !Arc::ptr_eq(count, &self.1));
+    }
+}
+#[cfg(test)]
+fn observe_lookup(path: &Path) {
+    for (_, count) in LOOKUP_PROBES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+    {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Preserve detailed same-key uncertainty guidance from protected admission;
+/// every other post-dispatch error must remain an uncertain original outcome.
+fn op_recovery_error(error: OutboundError) -> OutboundError {
+    if error.status == 504 && error.code == "send_in_doubt" {
+        error
+    } else {
+        op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
+    }
+}
+
+/// A Gate sender's renewal lock, held for one `/send` and shared with the
+/// blocking work it starts (None for a workspace-key agent).
+type RenewalGuard = Arc<Option<tokio::sync::OwnedMutexGuard<()>>>;
+
+/// How a protected `/send` is admitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admit {
+    /// A send that may go out (with every current check).
+    New,
+    /// Recovery only: a journaled operation answered from its journal or
+    /// original outcome, never sent again; no binding renewal.
+    Recover,
+    /// Before any network destination check: a journaled operation that
+    /// answers without sending is kept (as a recovery); anything else is
+    /// dropped (lock released) for the normal path.
+    Peek,
+}
+
+/// A reply parent this session was never given (or whose route is gone,
+/// with no journaled operation to recover).
+fn not_delivered() -> OutboundError {
+    OutboundError::new(
+        403,
+        "reply_target_not_allowed",
+        "This message was not delivered to the calling session.",
+    )
+}
+
+/// A protected-send failure as a `/send` answer. `dispatched` says whether
+/// this operation may already have reached Relaycast: in this call, or in an
+/// earlier one under the same key (a journaled operation, or a key whose
+/// journal could not be read). Without a journal, refusal describes this
+/// protected admission only: an earlier ordinary use of the same key may
+/// have delivered. Known protected uncertainty retains same-key recovery.
+fn op_send_error(
+    error: crate::relay::op_sender::http::SendError,
+    dispatched: bool,
+) -> OutboundError {
+    use crate::relay::op_sender::http::SendError;
+    use crate::relay::op_sender::Refusal;
+    const IN_DOUBT: (u16, &str, &str) = (504, "send_in_doubt", "The protected send may have been accepted; retry with the same Idempotency-Key to recover it.");
+    const ANSWERED: (u16, &str, &str) = (
+        409,
+        "reply_already_answered",
+        "Another sender already claimed this automatic answer, so this protected attempt did not send. Prior use of this Idempotency-Key may have delivered; preserve the same key and exact recipient, parent and text for any retry.",
+    );
+    if let SendError::Configuration(problem) = &error {
+        return if dispatched {
+            OutboundError::new(504, "send_in_doubt", format!("{} Earlier delivery remains uncertain; retry with the same Idempotency-Key after correcting the transport configuration.", problem.message()))
+        } else {
+            OutboundError::new(
+                409,
+                if matches!(
+                    problem,
+                    crate::relay::op_sender::http::ClientConfigurationError::UnsafeTrust
+                ) {
+                    "sender_proof_tls"
+                } else {
+                    "sender_proof_transport"
+                },
+                format!("This protected admission did not send. {} Prior use of this Idempotency-Key may have delivered; preserve the same key for any retry. Earlier delivery remains uncertain.", problem.message()),
+            )
+        };
+    }
+    if dispatched {
+        let (status, code, message) = match error {
+            SendError::LifecycleUnsigned => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator can inspect sender_proof.status and explicitly abandon safe pending work with sender_proof.abandon_pending through agent-relay-node call; reuse the same Idempotency-Key to recover the original outcome."),
+            SendError::LifecycleTerminal => (504, "send_in_doubt", "Earlier delivery remains uncertain. An operator must explicitly clear the definitively failed enroll or renew before resending; retry with the same Idempotency-Key to recover the original outcome."),
+            SendError::AnswerTaken => ANSWERED,
+            SendError::Refused(Refusal::RateLimited) => (
+                504,
+                "send_in_doubt",
+                "This protected attempt was rate-limited and was not accepted. Earlier use of this Idempotency-Key may have delivered; preserve the same key, recipient, parent and text for any exact retry.",
+            ),
+            SendError::Refused(refusal)
+                if !matches!(
+                    refusal,
+                    Refusal::Unauthorized | Refusal::Forbidden | Refusal::RateLimited
+                ) =>
+            {
+                (
+                    409,
+                    "sender_proof_refused",
+                    "Relaycast refused the protected send.",
+                )
+            }
+            SendError::OriginalUnavailable => (
+                410,
+                "sender_original_unavailable",
+                "The original message is no longer available.",
+            ),
+            _ => IN_DOUBT,
+        };
+        return OutboundError::new(status, code, message);
+    }
+    let (status, code, message) = match error {
+        SendError::Configuration(_) => unreachable!("handled above"),
+        SendError::Unconfigured => (409, "sender_proof_unconfigured", "This protected admission has no usable enrollment and did not send. Prior use of this Idempotency-Key may have delivered; retry with the same key to recover it."),
+        SendError::LifecycleUnsigned => (409, "sender_proof_pending", "This protected admission did not send because an unsigned enroll or renew is pending. Use agent-relay-node call sender_proof.status, then sender_proof.abandon_pending with the exact local actor and pending request IDs. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::LifecyclePending => (409, "sender_proof_pending", "This protected admission did not send because an enrollment operation is pending. Prior use of this Idempotency-Key may have delivered; retry with the same key to recover it."),
+        SendError::LifecycleTerminal => (409, "sender_proof_pending", "This protected admission did not send because an enrollment operation failed definitively. Inspect agent-relay-node call sender_proof.status and explicitly abandon the matching safe operation with sender_proof.abandon_pending. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::Busy => (409, "sender_proof_busy", "This protected admission did not send because another protected send or enrollment change is running. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::Proof(_) => (400, "sender_proof_unsupported", "This protected admission cannot send this request. Prior use of this Idempotency-Key may have delivered; preserve the same key for recovery."),
+        SendError::Refused(_) => (409, "sender_proof_refused", "Relaycast refused the protected send."),
+        SendError::OriginalUnavailable => (410, "sender_original_unavailable", "The original message is no longer available."),
+        SendError::Storage => (503, "save_failed", "This protected admission did not send because it could not be saved. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::ClaimNotSaved => (503, "save_failed", "This protected admission did not send because its answer claim could not be saved. Prior use of this Idempotency-Key may have delivered; retry with the same key."),
+        SendError::AnswerTaken => ANSWERED,
+        SendError::AnswerReserved => (409, "reply_answer_pending", "An unfinished operation still reserves this unanswered message. This protected attempt did not send; wait for that answer to settle and retry with the same Idempotency-Key. Prior use of the key may have delivered."),
+        SendError::NotAccepted
+        | SendError::InDoubt
+        | SendError::OutcomeRefused(_)
+        | SendError::AnswerUnknown => IN_DOUBT,
+    };
+    OutboundError::new(status, code, message)
+}
+
+/// Admission has performed no send RPC. A missing caller key cannot name an
+/// earlier protected operation; do not invent a same-key recovery instruction.
+/// Keyed calls keep the original phase-specific uncertainty classification.
+fn op_admission_error(
+    error: crate::relay::op_sender::http::SendError,
+    request_key: Option<&str>,
+    dispatched: bool,
+) -> OutboundError {
+    let mut answer = op_send_error(error, dispatched);
+    if request_key.is_none() {
+        answer.message = match answer.code.as_str() {
+            "sender_proof_busy" => "This unkeyed admission did not send because another protected send or enrollment change is running; try again.",
+            "save_failed" => "This unkeyed admission did not send because local sender state could not be read or made durable. Correct the local storage problem before retrying.",
+            _ => "This unkeyed admission was refused before sending. Correct the local sender setup before retrying.",
+        }.into();
+    }
+    answer
+}
+
+fn keyed_destination_refusal(mut refusal: OutboundError) -> OutboundError {
+    refusal.message = "This attempt did not send because its reply destination could not be verified. Earlier delivery with this Idempotency-Key remains uncertain; preserve the same key and exact recipient, parent and text for any retry.".into();
+    refusal
+}
+
 impl Outbound {
+    /// OP#106 admission for one `/send` (see `op_sender::hook`), with its
+    /// directory settlement and journal writes off the async runtime: the
+    /// prepared protected operation, or the ordinary admission to hold
+    /// (shared actor lock) until the ordinary send completes. An error
+    /// also says whether relaygate refused the bearer itself (401) while
+    /// binding it: nothing of this operation was sent with it, and the Gate
+    /// registration may be renewed once.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_op_sender_renewable(
+        &self,
+        registration: &Registration,
+        token: &crate::relay::workspace::Secret,
+        channel: Option<&str>,
+        endpoint: Option<&Endpoint>,
+        reply_to: Option<&str>,
+        text: &str,
+        files: bool,
+        owner_approval: bool,
+        non_direct_reply: bool,
+        idempotency_key: Option<&str>,
+        mode: Admit,
+        renewals: &RenewalGuard,
+        // A new operation fixes its automatic answer under the actor lock.
+        fixes_answer: bool,
+        // A reply that may be sent: the exact parent route whose
+        // destination was verified (checked again under the actor lock).
+        verified_route: Option<crate::relay::store::ReplyRoute>,
+    ) -> Result<
+        (
+            Option<crate::relay::op_sender::hook::ProtectedOp>,
+            Option<crate::relay::op_sender::hook::Admission>,
+            // The key names an operation journaled before this call (lock-
+            // held), whether or not an operation is returned.
+            bool,
+        ),
+        (OutboundError, bool),
+    > {
+        use crate::relay::op_sender::hook;
+        use crate::relay::op_sender::http::SendError;
+        use crate::relay::op_sender::Refusal;
+        let Some(dir) = self.core.store.path().parent().map(Path::to_path_buf) else {
+            return Ok((None, None, false));
+        };
+        // 0 name, 1 address, 2 reply; resolved inside the blocking task.
+        let target = match (reply_to, endpoint) {
+            (Some(parent), _) => Some((2u8, parent.to_string())),
+            (None, Some(Endpoint::Name(name))) => Some((0, name.clone())),
+            (None, Some(Endpoint::Address(address))) => Some((1, address.clone())),
+            (None, None) => None,
+        };
+        // A reply whose parent is not a verified private conversation with
+        // the recipient (a channel mention or thread reply) is a channel-thread
+        // reply: unsupported, like an explicit channel.
+        let unsupported = channel.is_some() || files || owner_approval;
+        // Only a send that may go out binds a renewed bearer.
+        let gate = registration.gate.is_some() && mode == Admit::New;
+        let (agent, base, bearer, text, key) = (
+            registration.agent_id.clone(),
+            registration.base_url.clone(),
+            token.expose().to_string(),
+            text.to_string(),
+            idempotency_key.map(str::to_string),
+        );
+        let plain = |error: OutboundError| (error, false);
+        let renewals = renewals.clone();
+        let route_registration = registration.clone();
+        let (core, name, answer_endpoint, answer_parent) = (
+            self.core.clone(),
+            registration.name.clone(),
+            endpoint.cloned(),
+            reply_to.map(str::to_string),
+        );
+        self.core.spawn_blocking_write(move || {
+            let _renewals = renewals;
+            // Until the lock-held lookup says otherwise, a keyed request may
+            // be the retry of an operation already sent: no promise that
+            // nothing was sent.
+            #[cfg(test)]
+            observe_lookup(&core.store.path());
+            let admission = hook::admit(&dir, &agent, key.as_deref())
+                .map_err(|error| {
+                    #[cfg(test)]
+                    eprintln!("[op-admit] namespace={} phase=admission category={error:?}", &crate::relay::op_sender::sha256_hex(dir.to_string_lossy().as_bytes())[..16]);
+                    plain(op_admission_error(error, key.as_deref(), key.is_some()))
+                })?;
+            #[cfg(test)]
+            if mode == Admit::Recover {
+                if let Some((_, _, recoveries)) = FORCED_ABSENT_HINTS.lock().unwrap().iter_mut().find(|(k, _, _)| Some(k.as_str()) == key.as_deref()) {
+                    *recoveries += 1;
+                }
+            }
+            if admission.mode == hook::Mode::Ordinary {
+                return match mode {
+                    Admit::Recover => Err(plain(if key.is_some() {
+                        keyed_destination_refusal(not_delivered())
+                    } else {
+                        not_delivered()
+                    })),
+                    // Nothing journaled to recover: the normal path decides.
+                    Admit::Peek => Ok((None, None, false)),
+                    Admit::New => Ok((None, Some(admission), false)),
+                };
+            }
+            // Only actual durable ordinary provenance can veto this new
+            // protected operation. A caller's key spelling supplies no history.
+            // Existing exact protected journals retain their recovery path.
+            if mode == Admit::New && !admission.journaled() {
+                if let Some(key) = key.as_deref() {
+                    use crate::relay::store::ordinary_fallbacks::Prior;
+                    let prior = core.store.update_current(|store| {
+                        store.ordinary_fallback_history.as_ref().map_or(Ok(Prior::Untracked), |history| history.prior(&agent, key))
+                    });
+                    match prior {
+                        Ok(Ok(Prior::Untracked | Prior::KnownUnsent)) => (),
+                        Ok(Ok(Prior::PossiblySent)) => return Err(plain(OutboundError::new(504, "send_in_doubt",
+                            "This key has recorded ordinary fallback history whose outcome may already have been accepted. The sender is now protected; no new protected operation was prepared. Inspect the original conversation and restore the same ordinary route/mode before any same-key recovery; do not start a new send."))),
+                        _ => return Err(plain(op_admission_error(SendError::Storage, Some(key), true))),
+                    }
+                }
+            }
+            // A protected reply that may be sent is decided against its
+            // parent's route as it is now, under this lock: only the exact
+            // route whose destination was verified (kind, peer, conversation)
+            // may send. A route pruned, replaced or rebound meanwhile permits
+            // only the original operation's recovery, never a send.
+            let mode = match (mode, &answer_parent) {
+                (Admit::New, Some(_)) if non_direct_reply && admission.journaled() => Admit::Recover,
+                (Admit::New, Some(parent)) => {
+                    match core.reply_route_current(&route_registration, parent) {
+                        Ok(current) if current.is_some() && current == verified_route => Admit::New,
+                        Ok(_) => Admit::Recover,
+                        // An unreadable current route cannot authorize a new
+                        // dispatch, but must not hide an existing original.
+                        Err(_) if admission.journaled() => Admit::Recover,
+                        Err(_) => return Err(plain(op_admission_error(SendError::Storage, key.as_deref(), false))),
+                    }
+                }
+                (mode, _) => mode,
+            };
+            // A recovery binds nothing: it only learns the original outcome.
+            let gate = gate && mode == Admit::New;
+            // A recovery or peek never prepares a fresh operation: without a
+            // lock-held journal entry, nothing may be journaled from a hint.
+            if mode != Admit::New && !admission.journaled() {
+                #[cfg(test)]
+                if mode == Admit::Peek {
+                    if let Some((_, _, absent_peeks)) = FORCED_JOURNAL_HINTS.lock().unwrap().iter_mut().find(|(k, _, _)| Some(k.as_str()) == key.as_deref()) {
+                        *absent_peeks += 1;
+                    }
+                }
+                return match mode {
+                    Admit::Peek => Ok((None, None, false)),
+                    _ => Err(plain(not_delivered())),
+                };
+            }
+            if unsupported || (non_direct_reply && mode != Admit::Recover) {
+                return Err(plain(OutboundError::new(
+                    409,
+                    "sender_proof_unsupported",
+                    "This agent sends only protected direct messages and replies to them: no channel posts, channel-thread replies, files or owner approvals.",
+                )));
+            }
+            // The caller's own key is the operation's recovery identity.
+            let Some(request_key) = key else {
+                return Err(plain(OutboundError::new(
+                    400,
+                    "idempotency_key_required",
+                    "Protected messages require one caller-chosen stable Idempotency-Key. Use send --idempotency-key <key> with the session helper, idempotency_key with the MCP tool, or the Idempotency-Key HTTP header. Keep that same key and exact recipient, parent and text on any retry; do not generate a fresh key for each attempt.",
+                )));
+            };
+            let Some((kind, value)) = target else {
+                return Err(plain(OutboundError::new(400, "invalid_recipient", "No recipient.")));
+            };
+            let target = match kind {
+                0 => hook::Target::Name(&value),
+                1 => hook::Target::Address(&value),
+                _ => hook::Target::Reply(&value),
+            };
+            // Journal presence preserves known protected uncertainty. Absence
+            // cannot rule out earlier ordinary delivery under the same key.
+            let journaled = admission.journaled();
+            // A new operation fixes the automatic answer it will claim.
+            let mut admission = admission;
+            if !journaled {
+                crate::relay::op_sender::bounded(&request_key, "request_key")
+                    .map_err(|error| plain(op_send_error(SendError::Proof(error), false)))?;
+                admission.answer = Some(match (&answer_endpoint, fixes_answer) {
+                    (Some(endpoint), true) => core
+                        .socket_reply_target(&name, endpoint, answer_parent.as_deref(), &request_key, admission.actor_lock().map_err(|error| plain(op_send_error(error, false)))?)
+                        .map_err(|error| plain(op_send_error(error, false)))?,
+                    _ => crate::relay::op_sender::journal::AnswerPlan { target: None, pre_queue: false },
+                });
+            }
+            let op = hook::prepare(admission, &base, &bearer, &target, &text, &request_key, gate)
+                .map_err(|error| {
+                    let refused = matches!(error, SendError::Refused(Refusal::Unauthorized)
+                        | SendError::OutcomeRefused(Refusal::Unauthorized));
+                    (op_send_error(error, journaled), refused)
+                })?;
+            match mode {
+                Admit::New => Ok((Some(op), None, journaled)),
+                // Only an operation journaled before this call may be
+                // recovered without its parent's current route.
+                Admit::Recover => match op.recovery_only() {
+                    Some(op) => Ok((Some(op), None, true)),
+                    None => Err(plain(not_delivered())),
+                },
+                // Kept only when it answers without sending; otherwise the
+                // lock is released and the normal checks run, knowing an
+                // earlier attempt exists.
+                // One awaiting its own renewal first learns its original
+                // outcome here, before any destination check.
+                Admit::Peek => {
+                    let op = op.reconcile_awaiting();
+                    if op.answers_without_sending() {
+                        Ok((op.recovery_only(), None, true))
+                    } else {
+                        Ok((None, None, true))
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|error| {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            plain(protected_admission_stopped(idempotency_key.is_some()))
+        })?
+    }
+
+    /// A reply about to be sent again after a Gate renewal: its parent is
+    /// still this session's to answer (the route is read again, so one
+    /// pruned or rebound meanwhile permits only recovery), and its
+    /// conversation is still confirmed private to the recipient by the same
+    /// identity checks as before the first send, with the renewed
+    /// credential. Not a reply: `Some(None)`. Confirmed: `Some(route)`, the
+    /// exact route verified (checked again at admission). Anything
+    /// unconfirmed: `None`.
+    #[allow(clippy::too_many_arguments)]
+    async fn reply_still_direct(
+        &self,
+        registration: &Registration,
+        token: &mut Secret,
+        registration_renewed: &mut bool,
+        gate_token: &(dyn Fn() -> Result<Secret, OutboundError> + Sync),
+        reply_binding: Option<&(crate::relay::store::ReplyRoute, bool)>,
+        endpoint: Option<&Endpoint>,
+    ) -> Option<Option<crate::relay::store::ReplyRoute>> {
+        let (Some((route, _)), Some(endpoint)) = (reply_binding, endpoint) else {
+            return Some(None);
+        };
+        let current = self
+            .core
+            .reply_route(&registration.name, &route.message_id)?;
+        match current.binding(endpoint) {
+            crate::relay::store::ReplyBinding::DirectCandidate { peer_id, channel } => matches!(
+                self.session_pair_conversation(
+                    registration,
+                    token,
+                    registration_renewed,
+                    gate_token,
+                    &peer_id,
+                    &channel,
+                )
+                .await,
+                Ok(crate::relay::spawn::drive::PairConversation::Private)
+            )
+            .then_some(Some(current)),
+            _ => None,
+        }
+    }
+
+    /// Whether the conversation of a direct reply parent (`peer_id` in
+    /// `channel`) is private to this session and the recipient, asked of
+    /// this session's sender and its earlier identities at the same
+    /// Relaycast and workspace. A refused sender token is renewed at most
+    /// once per /send (`registration_renewed`), under the renewal lock the
+    /// caller holds.
+    async fn session_pair_conversation(
+        &self,
+        registration: &Registration,
+        token: &mut Secret,
+        registration_renewed: &mut bool,
+        gate_token: &(dyn Fn() -> Result<Secret, OutboundError> + Sync),
+        peer_id: &str,
+        channel: &str,
+    ) -> Result<crate::relay::spawn::drive::PairConversation, OutboundError> {
+        use crate::relay::spawn::drive::PairConversation;
+        // A DM parent may be in a group, or a 1:1 a third
+        // agent joined: confirm before anything is sent. The
+        // parent may have reached any of this session's
+        // agents (a renamed session keeps its earlier ones),
+        // so each is asked about that one conversation. Only
+        // agents at this send's own Relaycast and workspace
+        // count: conversation and agent ids mean nothing
+        // across servers, so another origin's answer is never
+        // permission to send here.
+        let identities: Vec<(Registration, Secret)> =
+            std::iter::once((registration.clone(), token.clone()))
+                .chain(
+                    self.core
+                        .store
+                        .read(|s| s.credentials())
+                        .into_iter()
+                        .filter(|(other, _)| {
+                            other.target == registration.target
+                                && other.agent_id != registration.agent_id
+                                && other.base_url == registration.base_url
+                                && other.workspace_key == registration.workspace_key
+                        }),
+                )
+                .collect();
+        let mut identities = identities;
+        let mut seen = PairConversation::Unknown;
+        for attempt in 0..2 {
+            seen = PairConversation::Unknown;
+            // Identities whose token relaygate refused.
+            let mut refused: Vec<usize> = Vec::new();
+            for (index, (identity, secret)) in identities.iter().enumerate() {
+                let (answer, unauthenticated) = self
+                    .core
+                    .pair_conversation_checked(identity, secret, peer_id, Some(channel))
+                    .await;
+                if unauthenticated {
+                    refused.push(index);
+                }
+                match answer {
+                    PairConversation::Private => {
+                        seen = PairConversation::Private;
+                        break;
+                    }
+                    PairConversation::Shared => {
+                        seen = PairConversation::Shared;
+                        break;
+                    }
+                    other => {
+                        if seen == PairConversation::Unknown {
+                            seen = other;
+                        }
+                    }
+                }
+            }
+            // A gate agent's token may have expired or been
+            // replaced: renew each refused one once and ask
+            // again before refusing. Only relaygate refusing a
+            // token is renewed; an outage stays a refusal.
+            if seen == PairConversation::Private
+                || seen == PairConversation::Shared
+                || attempt > 0
+                || refused.is_empty()
+            {
+                break;
+            }
+            let mut renewed = false;
+            for index in refused {
+                if index == 0 {
+                    // This session's sender, under the lock
+                    // already held.
+                    if registration.gate.is_some()
+                        && !*registration_renewed
+                        && self
+                            .core
+                            .renew_gate_locked_counted(
+                                &registration.name,
+                                Some(&*token),
+                                registration_renewed,
+                            )
+                            .await
+                            == crate::relay::agents::Renewal::Renewed
+                    {
+                        *token = gate_token()?;
+                        identities[0].1 = token.clone();
+                        renewed = true;
+                    }
+                    continue;
+                }
+                // An earlier identity of the session: its own
+                // lock, taken only if free, so two sends never
+                // wait on each other's locks. A busy lock
+                // leaves the refusal standing.
+                let (other, stale) = identities[index].clone();
+                if other.gate.is_none() {
+                    continue;
+                }
+                let Ok(_other_renewal) = self.core.gate_locks.get(&other.name).try_lock_owned()
+                else {
+                    continue;
+                };
+                if self.core.renew_gate_locked(&other.name, Some(&stale)).await
+                    != crate::relay::agents::Renewal::Renewed
+                {
+                    continue;
+                }
+                if let Some(current) = self
+                    .core
+                    .store
+                    .read(|s| s.credential_named(&other.name))
+                    .filter(|(current, _)| {
+                        current.agent_id == other.agent_id
+                            && current.target == other.target
+                            && current.base_url == other.base_url
+                            && current.workspace_key == other.workspace_key
+                    })
+                {
+                    identities[index] = current;
+                    renewed = true;
+                }
+            }
+            if renewed {
+                continue;
+            }
+            break;
+        }
+        Ok(seen)
+    }
+
+    /// Whether `key` may name a protected operation already journaled for
+    /// `registration` (a hint before the actor lock; admission decides). An
+    /// unreadable journal may hold it.
+    /// The journal lookup runs off the async runtime (a stalled filesystem
+    /// must not hold a worker); a lookup that cannot finish may hold it.
+    async fn journaled_key(&self, registration: &Registration, key: Option<&str>) -> bool {
+        let (Some(key), Some(dir)) = (key, self.core.store.path().parent().map(Path::to_path_buf))
+        else {
+            return false;
+        };
+        // Tests only: a hint that is wrong (as after a transient lookup error).
+        #[cfg(test)]
+        if let Some((_, hits, _)) = FORCED_JOURNAL_HINTS
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(k, _, _)| k == key)
+        {
+            *hits += 1;
+            return true;
+        }
+        #[cfg(test)]
+        if let Some((_, hits, _)) = FORCED_ABSENT_HINTS
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(k, _, _)| k == key)
+        {
+            *hits += 1;
+            return false;
+        }
+        let (agent, key) = (registration.agent_id.clone(), key.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::relay::op_sender::journal::Outbox::new(&dir)
+                .has_entry(&agent, &key)
+                .unwrap_or(true)
+        })
+        .await
+        .unwrap_or(true)
+    }
+
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
         Outbound::with_clock(core, direct_delivery, Arc::new(Instant::now))
     }
@@ -1221,6 +2241,10 @@ impl Outbound {
                 "A channel post cannot carry \"reply_to\"; reply in its thread with \"thread_id\".",
             ));
         }
+        // The session's send budget first, before any reply-route or
+        // journal lookup (one charge per request).
+        self.admit(&session.target.key())?;
+        let mut recovery_only = false;
         let reply_to = match request.get("reply_to") {
             None => None,
             Some(value) => {
@@ -1236,14 +2260,41 @@ impl Outbound {
                     })?;
                 // One read authorizes the parent and yields its route, so a
                 // parent pruned meanwhile cannot pass unchecked (relay#2331).
-                let Some(route) = self.core.reply_route(&registration.name, parent) else {
-                    return Err(OutboundError::new(
-                        403,
-                        "reply_target_not_allowed",
-                        "This message was not delivered to the calling session.",
-                    ));
-                };
-                Some((parent.to_string(), route))
+                #[cfg(test)]
+                observe_lookup(&self.core.store.path());
+                match self.core.reply_route(&registration.name, parent) {
+                    Some(route) => Some((parent.to_string(), route)),
+                    // The route may have been pruned while a protected reply
+                    // under this key is journaled: that operation may only be
+                    // recovered (its saved answer or original outcome; never
+                    // a new send), which needs no route. Confirmed under the
+                    // actor lock at admission.
+                    // Only the lock-held admission can tell whether the key
+                    // names an operation (journaled, or still being prepared
+                    // under the actor lock): a keyed request is decided
+                    // there, as a recovery (its saved answer or original
+                    // outcome, or in doubt while another holds the lock;
+                    // never a new send), never from an unlocked hint. An
+                    // unkeyed request cannot name one.
+                    None if idempotency_key.is_some() => {
+                        recovery_only = true;
+                        Some((
+                            parent.to_string(),
+                            crate::relay::store::ReplyRoute {
+                                agent_id: registration.agent_id.clone(),
+                                message_id: parent.to_string(),
+                                ..Default::default()
+                            },
+                        ))
+                    }
+                    None => {
+                        return Err(OutboundError::new(
+                            403,
+                            "reply_target_not_allowed",
+                            "This message was not delivered to the calling session.",
+                        ))
+                    }
+                }
             }
         };
         // relay#2331: a reply goes beneath its parent, wherever that is, and
@@ -1260,21 +2311,27 @@ impl Outbound {
                 "Files cannot be attached to a reply; send them in a message without \"reply_to\".",
             ));
         }
-        self.admit(&session.target.key())?;
         // A gate agent's token is read again under its renewal lock, held
         // through the uploads and the send: a renewal revokes the token it
         // replaces, and a send refused with that one would leave a claimed
         // automatic answer unsent. A workspace-key agent takes no lock.
-        let _renewals = match &registration.gate {
-            Some(_) => Some(
-                self.core
-                    .gate_locks
-                    .get(&registration.name)
-                    .lock_owned()
-                    .await,
-            ),
+        // Shared with any blocking preparation or dispatch this send starts:
+        // a cancelled or timed-out request cannot release the lock while that
+        // work, which may still use the token, runs on.
+        let renewals: RenewalGuard = Arc::new(match &registration.gate {
+            Some(_) => {
+                #[cfg(test)]
+                GATE_LOCK_WAITS.lock().unwrap().push(self.core.store.path());
+                Some(
+                    self.core
+                        .gate_locks
+                        .get(&registration.name)
+                        .lock_owned()
+                        .await,
+                )
+            }
             None => None,
-        };
+        });
         // The sender may be an alias, with a token of its own. Read after
         // the lock wait: only while the name is still this session's agent,
         // never another session that took the name up meanwhile.
@@ -1296,10 +2353,69 @@ impl Outbound {
         // Checked under the renewal lock with the current token, after the
         // session's rate limit and before anything is uploaded, claimed or
         // sent (relay#2331).
-        let reply_binding = match (&reply_to, &endpoint) {
+        // One Gate registration renewal of this sender per /send, whichever
+        // phase needs it (reply verification, binding, the send itself);
+        // a session's other identities keep their own.
+        let mut registration_renewed = false;
+        // A journaled protected reply that answers without a new send (its
+        // saved answer, or its original outcome) is recovered before any
+        // network destination check, which decides only sends that may go
+        // out (relay#2331). Decided under the actor lock.
+        let mut early_op = None;
+        // A dropped peek of a journaled key: an earlier attempt may have
+        // been accepted, so a destination refusal of this attempt must not
+        // promise that nothing was sent.
+        let mut retry_of_journaled = false;
+        if let Some((parent, _)) = reply_to.as_ref().filter(|_| !recovery_only) {
+            if self
+                .journaled_key(&registration, idempotency_key.as_deref())
+                .await
+            {
+                let (op, _, journaled) = self
+                    .admit_op_sender_renewable(
+                        &registration,
+                        &token,
+                        None,
+                        endpoint.as_ref(),
+                        Some(parent),
+                        text,
+                        false,
+                        false,
+                        false,
+                        idempotency_key.as_deref(),
+                        Admit::Peek,
+                        &renewals,
+                        false,
+                        None,
+                    )
+                    .await
+                    .map_err(|(error, _)| error)?;
+                if op.is_some() {
+                    recovery_only = true;
+                    early_op = op;
+                } else {
+                    retry_of_journaled = journaled;
+                }
+            }
+        }
+        // Inside an async block so a destination refusal of a journaled
+        // retry can still be answered by its original outcome (below).
+        let reply_binding: Result<Option<_>, OutboundError> = async {
+            Ok(match (&reply_to, &endpoint) {
+            // A recovery needs no destination check: nothing new is sent.
+            _ if recovery_only => None,
             (Some((_, route)), Some(endpoint)) => {
                 use crate::relay::store::ReplyBinding;
-                let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let refuse = |code: &str, why: &str| {
+                    if retry_of_journaled {
+                        Err(op_send_error(
+                            crate::relay::op_sender::http::SendError::InDoubt,
+                            true,
+                        ))
+                    } else {
+                        Err(OutboundError::new(409, code, why))
+                    }
+                };
                 let verified_direct = match route.binding(endpoint) {
                     ReplyBinding::Mismatched => {
                         return refuse(
@@ -1322,130 +2438,16 @@ impl Outbound {
                     ReplyBinding::Thread => false,
                     ReplyBinding::DirectCandidate { peer_id, channel } => {
                         use crate::relay::spawn::drive::PairConversation;
-                        // A DM parent may be in a group, or a 1:1 a third
-                        // agent joined: confirm before anything is sent. The
-                        // parent may have reached any of this session's
-                        // agents (a renamed session keeps its earlier ones),
-                        // so each is asked about that one conversation. Only
-                        // agents at this send's own Relaycast and workspace
-                        // count: conversation and agent ids mean nothing
-                        // across servers, so another origin's answer is never
-                        // permission to send here.
-                        let identities: Vec<(Registration, Secret)> = std::iter::once((
-                            registration.clone(),
-                            token.clone(),
-                        ))
-                        .chain(self.core.store.read(|s| s.credentials()).into_iter().filter(
-                            |(other, _)| {
-                                other.target == registration.target
-                                    && other.agent_id != registration.agent_id
-                                    && other.base_url == registration.base_url
-                                    && other.workspace_key == registration.workspace_key
-                            },
-                        ))
-                        .collect();
-                        let mut identities = identities;
-                        let mut seen = PairConversation::Unknown;
-                        for attempt in 0..2 {
-                            seen = PairConversation::Unknown;
-                            // Identities whose token relaygate refused.
-                            let mut refused: Vec<usize> = Vec::new();
-                            for (index, (identity, secret)) in identities.iter().enumerate() {
-                                let (answer, unauthenticated) = self
-                                    .core
-                                    .pair_conversation_checked(
-                                        identity,
-                                        secret,
-                                        &peer_id,
-                                        Some(&channel),
-                                    )
-                                    .await;
-                                if unauthenticated {
-                                    refused.push(index);
-                                }
-                                match answer {
-                                    PairConversation::Private => {
-                                        seen = PairConversation::Private;
-                                        break;
-                                    }
-                                    PairConversation::Shared => {
-                                        seen = PairConversation::Shared;
-                                        break;
-                                    }
-                                    other => {
-                                        if seen == PairConversation::Unknown {
-                                            seen = other;
-                                        }
-                                    }
-                                }
-                            }
-                            // A gate agent's token may have expired or been
-                            // replaced: renew each refused one once and ask
-                            // again before refusing. Only relaygate refusing a
-                            // token is renewed; an outage stays a refusal.
-                            if seen == PairConversation::Private
-                                || seen == PairConversation::Shared
-                                || attempt > 0
-                                || refused.is_empty()
-                            {
-                                break;
-                            }
-                            let mut renewed = false;
-                            for index in refused {
-                                if index == 0 {
-                                    // This session's sender, under the lock
-                                    // already held.
-                                    if registration.gate.is_some()
-                                        && self
-                                            .core
-                                            .renew_gate_locked(&registration.name, Some(&token))
-                                            .await
-                                            == crate::relay::agents::Renewal::Renewed
-                                    {
-                                        token = gate_token()?;
-                                        identities[0].1 = token.clone();
-                                        renewed = true;
-                                    }
-                                    continue;
-                                }
-                                // An earlier identity of the session: its own
-                                // lock, taken only if free, so two sends never
-                                // wait on each other's locks. A busy lock
-                                // leaves the refusal standing.
-                                let (other, stale) = identities[index].clone();
-                                if other.gate.is_none() {
-                                    continue;
-                                }
-                                let Ok(_other_renewal) =
-                                    self.core.gate_locks.get(&other.name).try_lock_owned()
-                                else {
-                                    continue;
-                                };
-                                if self.core.renew_gate_locked(&other.name, Some(&stale)).await
-                                    != crate::relay::agents::Renewal::Renewed
-                                {
-                                    continue;
-                                }
-                                if let Some(current) = self
-                                    .core
-                                    .store
-                                    .read(|s| s.credential_named(&other.name))
-                                    .filter(|(current, _)| {
-                                        current.agent_id == other.agent_id
-                                            && current.target == other.target
-                                            && current.base_url == other.base_url
-                                            && current.workspace_key == other.workspace_key
-                                    })
-                                {
-                                    identities[index] = current;
-                                    renewed = true;
-                                }
-                            }
-                            if renewed {
-                                continue;
-                            }
-                            break;
-                        }
+                        let seen = self
+                            .session_pair_conversation(
+                                &registration,
+                                &mut token,
+                                &mut registration_renewed,
+                                &gate_token,
+                                &peer_id,
+                                &channel,
+                            )
+                            .await?;
                         match seen {
                             PairConversation::Private => true,
                             PairConversation::Shared => {
@@ -1472,20 +2474,289 @@ impl Outbound {
                 Some((route.clone(), verified_direct))
             }
             _ => None,
+            })
+        }
+        .await;
+        let reply_binding = match reply_binding {
+            Ok(binding) => binding,
+            // The current destination checks block a resend of a journaled
+            // reply, but an earlier attempt may have been accepted: its
+            // original outcome alone may still answer it (never a new send
+            // or claim). Otherwise it stays in doubt, as refused above.
+            // An empty protected journal cannot exclude earlier ordinary
+            // delivery with this key. Preserve destination refusal without
+            // recommending a new message/key; journaled recovery stays first.
+            Err(refused) if retry_of_journaled || idempotency_key.is_some() => {
+                let recovered = self
+                    .admit_op_sender_renewable(
+                        &registration,
+                        &token,
+                        None,
+                        endpoint.as_ref(),
+                        reply_to.as_ref().map(|(parent, _)| parent.as_str()),
+                        text,
+                        false,
+                        false,
+                        false,
+                        idempotency_key.as_deref(),
+                        Admit::Recover,
+                        &renewals,
+                        false,
+                        None,
+                    )
+                    .await;
+                match recovered {
+                    Ok((Some(op), _, _)) => {
+                        recovery_only = true;
+                        early_op = Some(op);
+                        None
+                    }
+                    // Confirmed only: no protected operation under this key.
+                    Err((error, _)) if error.code == not_delivered().code => {
+                        return Err(keyed_destination_refusal(refused))
+                    }
+                    // The journal could not be read: it may hold one.
+                    Err((error, _)) => return Err(error),
+                    Ok(_) => return Err(keyed_destination_refusal(refused)),
+                }
+            }
+            Err(refused) => return Err(refused),
         };
         let reply_to = reply_to.map(|(parent, _)| parent);
+        // Checked above and allowed as a thread reply, but not confirmed
+        // private to the recipient: never a protected reply.
+        let non_direct_reply = reply_binding
+            .as_ref()
+            .is_some_and(|(_, verified_direct)| !verified_direct);
+        // OP#106 admission, before any upload, claim or send: the actor's
+        // settled mode under its lock. Ordinary sends hold the lock shared
+        // until they finish; a protected one is prepared durably here (every
+        // deterministic check included) so the claim below follows a
+        // recoverable operation, never a local refusal.
+        let admit = |token: Secret, verified: Option<crate::relay::store::ReplyRoute>| {
+            let renewals = &renewals;
+            let (registration, channel, endpoint, reply_to) =
+                (&registration, &channel, &endpoint, &reply_to);
+            let (paths, owner_approval, idempotency_key) =
+                (&paths, &owner_approval, &idempotency_key);
+            async move {
+                self.admit_op_sender_renewable(
+                    registration,
+                    &token,
+                    channel.as_deref(),
+                    endpoint.as_ref(),
+                    reply_to.as_deref(),
+                    text,
+                    !paths.is_empty(),
+                    owner_approval.is_some(),
+                    non_direct_reply,
+                    idempotency_key.as_deref(),
+                    if recovery_only {
+                        Admit::Recover
+                    } else {
+                        Admit::New
+                    },
+                    renewals,
+                    !recovery_only,
+                    verified,
+                )
+                .await
+            }
+        };
+        // The parent route whose destination was verified above.
+        let mut verified_route = reply_binding.as_ref().map(|(route, _)| route.clone());
+        let (protected_op, mut _ordinary_admission) = match early_op.take() {
+            Some(op) => (Some(op), None),
+            None => match admit(token.clone(), verified_route.clone()).await {
+                Ok((op, admission, _)) => (op, admission),
+                // relaygate refused the gate agent's bearer while binding it to
+                // the runtime: nothing of this operation went out with it. Renew
+                // the registration once (under the lock held above) and admit
+                // again, which binds the new token.
+                Err((error, true)) if registration.gate.is_some() && !registration_renewed => {
+                    if self
+                        .core
+                        .renew_gate_locked_counted(
+                            &registration.name,
+                            Some(&token),
+                            &mut registration_renewed,
+                        )
+                        .await
+                        != crate::relay::agents::Renewal::Renewed
+                    {
+                        return Err(error);
+                    }
+                    token = gate_token()?;
+                    // Admitted again only while a reply's parent conversation
+                    // is still confirmed private with the renewed credential.
+                    // Otherwise only an operation already journaled under the
+                    // key may be answered, by its original outcome alone,
+                    // decided under the actor lock; with none, in doubt, and
+                    // a same-key retry runs every check again.
+                    let verified = self
+                        .reply_still_direct(
+                            &registration,
+                            &mut token,
+                            &mut registration_renewed,
+                            &gate_token,
+                            reply_binding.as_ref(),
+                            endpoint.as_ref(),
+                        )
+                        .await;
+                    if let Some(verified) = verified {
+                        let (op, _, _) = admit(token.clone(), verified.clone())
+                            .await
+                            .map_err(|(error, _)| error)?;
+                        // A binding refusal established protected intent for
+                        // this request. Operator opt-out during renewal may
+                        // allow a later ordinary request, never downgrade this one.
+                        let Some(op) = op else {
+                            return Err(op_send_error(
+                                crate::relay::op_sender::http::SendError::InDoubt,
+                                true,
+                            ));
+                        };
+                        verified_route = verified;
+                        (Some(op), None)
+                    } else {
+                        let in_doubt = || {
+                            op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true)
+                        };
+                        let (op, _, _) = self
+                            .admit_op_sender_renewable(
+                                &registration,
+                                &token,
+                                None,
+                                endpoint.as_ref(),
+                                reply_to.as_deref(),
+                                text,
+                                false,
+                                false,
+                                false,
+                                idempotency_key.as_deref(),
+                                Admit::Recover,
+                                &renewals,
+                                false,
+                                None,
+                            )
+                            .await
+                            .map_err(|(error, _)| op_recovery_error(error))?;
+                        let Some(op) = op else {
+                            return Err(in_doubt());
+                        };
+                        recovery_only = true;
+                        (Some(op), None)
+                    }
+                }
+                Err((error, _)) => return Err(error),
+            },
+        };
+        // A recovery decided anywhere (here, or under the actor lock) stays
+        // one for the rest of this request: no later re-admission may send.
+        if protected_op
+            .as_ref()
+            .is_some_and(crate::relay::op_sender::hook::ProtectedOp::outcome_only)
+        {
+            recovery_only = true;
+        }
+        // A keyed ordinary request has no protected journal proving it was
+        // never dispatched. Preserve uncertainty about an earlier ordinary
+        // attempt; only a fresh protected or unkeyed request is known unsent.
+        let journaled = protected_op
+            .as_ref()
+            .is_some_and(crate::relay::op_sender::hook::ProtectedOp::journaled);
+        send_trace::earlier_attempt(
+            journaled || (protected_op.is_none() && idempotency_key.is_some()),
+        );
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
         let confine = (session.directory.clone(), &self.core.config);
         send_trace::mark(send_trace::Stage::Uploading);
-        let attached = upload_files(&registration.base_url, &token, paths, confine).await?;
+        let retry_uploads = if protected_op.is_none() {
+            idempotency_key
+                .as_deref()
+                .map(|key| (&self.core, registration.agent_id.as_str(), key))
+        } else {
+            None
+        };
+        let attached = upload_files(&registration.base_url, &token, paths, confine, retry_uploads)
+            .await
+            .map_err(|mut error| {
+                if idempotency_key.is_some() {
+                    // Upload failure rules out a message only for this attempt.
+                    // An earlier invocation under this key may have delivered.
+                    error.message = format!(
+                        "{} This attempt did not send a message. Earlier use of this Idempotency-Key may have delivered; preserve the same key and exact request, including files, for any retry.",
+                        error.message.trim_end_matches(" Nothing was sent.")
+                    );
+                }
+                error
+            })?;
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
-        if let Some(endpoint) = &endpoint {
-            self.core
-                .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
+        // A protected send already answered from the journal takes no new
+        // side effect: no automatic-answer claim.
+        // An ordinary send claims its automatic answer here. A protected one
+        // claims inside its dispatch, exactly the answer its journal fixed,
+        // and only immediately before an actual send: never for a cached
+        // answer or an outcome lookup, never a newer answer on a retry.
+        // Hash the captured semantic/wire inputs, never mutable title/credit or
+        // a secret. No raw operation is serialized into the evidence journal.
+        let ordinary_operation = json!({
+            "sender_target":registration.target,
+            "channel":channel,
+            "endpoint":endpoint.as_ref().map(|value| match value {
+                Endpoint::Name(name) => json!({"name":name}),
+                Endpoint::Address(address) => json!({"address":address}),
+            }),
+            "parent":reply_to,
+            "verified_reply_route":reply_binding,
+            "text":text, "attachments":attachments, "owner_approval":owner_approval,
+        });
+        // Retain known retry evidence across the passive read -> fresh claim
+        // interval. It is a veto only: missing newer evidence cannot silently
+        // downgrade reused uploaded IDs into a fresh answer claim/send.
+        let replay_scope = attached.first().and_then(|file| file.replay_scope.as_ref());
+        let require_tracked_upload_history = replay_scope.is_some();
+        if let Some(observed) = replay_scope {
+            let rebuilt = crate::relay::store::ordinary_fallbacks::Scope::for_send(
+                &registration.agent_id,
+                &registration.base_url,
+                idempotency_key.as_deref().unwrap_or_default(),
+                &ordinary_operation,
+            )
+            .map_err(|_| {
+                ordinary_history_error(idempotency_key.as_deref().unwrap_or_default(), true, true)
+            })?;
+            if observed != &rebuilt {
+                return Err(ordinary_history_error(
+                    idempotency_key.as_deref().unwrap_or_default(),
+                    true,
+                    true,
+                ));
+            }
         }
+        let mut ordinary_history_attempt = None;
+        let ordinary_send = if let (Some(endpoint), None) = (&endpoint, &protected_op) {
+            Some(ordinary_send::start(
+                self.core.clone(),
+                registration.clone(),
+                endpoint.clone(),
+                reply_to.clone(),
+                registration.base_url.clone(),
+                token.clone(),
+                text.to_string(),
+                attachments.clone(),
+                owner_approval.clone(),
+                idempotency_key.clone(),
+                ordinary_operation.clone(),
+                require_tracked_upload_history,
+                renewals.clone(),
+                _ordinary_admission.take(),
+            ))
+        } else {
+            None
+        };
         let base = &registration.base_url;
         let (channel, endpoint, reply_to, attachments, registration) =
             (&channel, &endpoint, &reply_to, &attachments, &registration);
@@ -1550,24 +2821,339 @@ impl Outbound {
                 }
             }
         };
-        send_trace::mark(send_trace::Stage::Writing);
-        let mut first = send(idempotency_key.clone(), token.clone()).await;
+        let was_protected = protected_op.is_some();
+        if ordinary_send.is_none() {
+            if !was_protected {
+                if let Some(key) = idempotency_key.as_deref() {
+                    ordinary_history_attempt = begin_ordinary_fallback_history(
+                        &self.core,
+                        &registration.agent_id,
+                        base,
+                        key,
+                        &ordinary_operation,
+                        true,
+                    )
+                    .await?;
+                    if require_tracked_upload_history && ordinary_history_attempt.is_none() {
+                        return Err(ordinary_history_error(key, true, true));
+                    }
+                }
+            }
+            send_trace::mark(send_trace::Stage::Writing);
+        }
+        let mut ordinary_sdk_backed = ordinary_send.is_none();
+        let attempted_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dispatch_recovery_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut first =
+            match protected_op {
+                Some(op) => {
+                    use crate::relay::op_sender::http::SendError;
+                    use crate::relay::op_sender::Refusal;
+                    // From here the request may have reached Relaycast: any
+                    // failure that is not a definite answer is in doubt, and the
+                    // same key recovers it.
+                    let in_doubt = || op_send_error(SendError::InDoubt, true);
+                    let dispatch =
+                    |op: crate::relay::op_sender::hook::ProtectedOp,
+                     verified_route: Option<crate::relay::store::ReplyRoute>| {
+                        let attempted_send = attempted_send.clone();
+                        let dispatch_recovery_only = dispatch_recovery_only.clone();
+                        let renewals = renewals.clone();
+                        let core = self.core.clone();
+                        let (name, endpoint, reply_to, owner) = (
+                            registration.name.clone(),
+                            endpoint.clone(),
+                            reply_to.clone(),
+                            idempotency_key.clone().unwrap_or_default(),
+                        );
+                        async move {
+                            // This flag belongs to the attempt producing the
+                            // result, not an earlier A attempt before renewal.
+                            attempted_send.store(false, std::sync::atomic::Ordering::SeqCst);
+                            self.core.spawn_blocking_write(move || {
+                                let _renewals = renewals;
+                                let plan = op.answer_plan();
+                                let journal_actor = op.journal_actor().to_string();
+                                // Every actual reply POST rechecks the verified
+                                // route after all binding/outcome waits. A frozen
+                                // None plan still requires that fresh decision.
+                                let outcome_observer = dispatch_recovery_only.clone();
+                                op.dispatch_with_recovery_observer(
+                                    &mut || {
+                                        if reply_to.is_some() && verified_route.is_none() {
+                                            dispatch_recovery_only
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                            return Err(SendError::AnswerUnknown);
+                                        }
+                                        let claim = match &endpoint {
+                                            Some(endpoint) => core
+                                                .claim_socket_reply_target_on_route(
+                                                    &name,
+                                                    endpoint,
+                                                    reply_to.as_deref(),
+                                                    plan.as_ref().and_then(|p| p.target.as_deref()),
+                                                    &owner,
+                                                    plan.as_ref().is_some_and(|p| p.pre_queue),
+                                                    &journal_actor,
+                                                    verified_route.as_ref(),
+                                                )
+                                                .map_err(|error| {
+                                                    match error {
+                                            crate::relay::delivery::TargetClaimError::Reserved => {
+                                                SendError::AnswerReserved
+                                            }
+                                            crate::relay::delivery::TargetClaimError::Taken => {
+                                                SendError::AnswerTaken
+                                            }
+                                            crate::relay::delivery::TargetClaimError::Gone => {
+                                                SendError::AnswerUnknown
+                                            }
+                                            crate::relay::delivery::TargetClaimError::NotSaved => {
+                                                SendError::ClaimNotSaved
+                                            }
+                                        }
+                                                }),
+                                            _ => Ok(()),
+                                        };
+                                        if matches!(
+                                            claim,
+                                            Err(SendError::AnswerUnknown
+                                                | SendError::AnswerTaken
+                                                | SendError::AnswerReserved)
+                                        ) {
+                                            dispatch_recovery_only
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                        claim?;
+                                        attempted_send
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                        Ok(())
+                                    },
+                                    &mut || {
+                                        outcome_observer
+                                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    },
+                                )
+                            })
+                            .await
+                            .map_err(|_| in_doubt())
+                        }
+                    };
+                    let mut redispatched = false;
+                    let mut result = dispatch(op, verified_route.clone()).await?;
+                    recovery_only |=
+                        dispatch_recovery_only.load(std::sync::atomic::Ordering::SeqCst);
+                    // relaygate refused the gate agent's bearer (401, on the send
+                    // or the outcome lookup; not a 403). The journal entry stays
+                    // pending. Renew the registration once (under the lock held
+                    // above), bind the new token to the same runtime incarnation,
+                    // and send the identical frozen request with it. If either
+                    // step fails, the operation stays pending and in doubt.
+                    if registration.gate.is_some()
+                        && !registration_renewed
+                        && matches!(
+                            result,
+                            Err(SendError::Refused(Refusal::Unauthorized)
+                                | SendError::OutcomeRefused(Refusal::Unauthorized))
+                        )
+                    {
+                        if self
+                            .core
+                            .renew_gate_locked_counted(
+                                &registration.name,
+                                Some(&token),
+                                &mut registration_renewed,
+                            )
+                            .await
+                            != crate::relay::agents::Renewal::Renewed
+                        {
+                            return Err(in_doubt());
+                        }
+                        token = gate_token().map_err(|_| in_doubt())?;
+                        // This /send's one renewal is spent: no check below may
+                        // renew this sender again.
+                        // The first dispatch may have reached Relaycast: no
+                        // later failure of this request may report it unsent.
+                        redispatched = true;
+                        // A reply is resent only while its parent conversation
+                        // is still confirmed private to the recipient with the
+                        // renewed credential; otherwise it may only learn its
+                        // original outcome (a same-key retry runs every check).
+                        let verified = if recovery_only {
+                            // Outcome-only recovery has no destination authority
+                            // to acquire and must not depend on privacy lookup.
+                            None
+                        } else {
+                            self.reply_still_direct(
+                                registration,
+                                &mut token,
+                                &mut registration_renewed,
+                                &gate_token,
+                                reply_binding.as_ref(),
+                                endpoint.as_ref(),
+                            )
+                            .await
+                        };
+                        let still_direct = verified.is_some();
+                        // A recovery stays one: re-admitted as such, it can only
+                        // learn the original outcome, never send.
+                        let (again, _, _) = self
+                            .admit_op_sender_renewable(
+                                registration,
+                                &token,
+                                None,
+                                endpoint.as_ref(),
+                                reply_to.as_deref(),
+                                text,
+                                false,
+                                false,
+                                false,
+                                idempotency_key.as_deref(),
+                                if recovery_only || !still_direct {
+                                    Admit::Recover
+                                } else {
+                                    Admit::New
+                                },
+                                &renewals,
+                                false,
+                                verified.clone().flatten(),
+                            )
+                            .await
+                            .map_err(|(error, _)| op_recovery_error(error))?;
+                        let Some(again) = again else {
+                            return Err(in_doubt());
+                        };
+                        if again.outcome_only() {
+                            recovery_only = true;
+                        }
+                        // Admission and the final pre-POST claim must use the
+                        // same freshly verified route, including benign metadata.
+                        verified_route = verified.flatten();
+                        result = dispatch(again, verified_route.clone()).await?;
+                        recovery_only |=
+                            dispatch_recovery_only.load(std::sync::atomic::Ordering::SeqCst);
+                    }
+                    match result {
+                        Ok(receipt) => Ok(client::Sent {
+                            conversation_id: receipt
+                                .receipt
+                                .get("conversation_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            recipients: receipt
+                                .receipt
+                                .get("recipients")
+                                .filter(|v| v.is_array())
+                                .cloned(),
+                            delivery: receipt
+                                .receipt
+                                .get("delivery")
+                                .filter(|v| v.is_object())
+                                .cloned(),
+                            message_id: Some(receipt.message_id),
+                            to: None,
+                        }),
+                        // The first attempt's own claim could not be saved: it
+                        // sent nothing.
+                        Err(SendError::ClaimNotSaved) if !journaled && !redispatched => {
+                            return Err(op_send_error(SendError::ClaimNotSaved, false))
+                        }
+                        Err(SendError::AnswerReserved) if !journaled && !redispatched => {
+                            return Err(op_send_error(SendError::AnswerReserved, false))
+                        }
+                        Err(error) => return Err(op_send_error(error, true)),
+                    }
+                }
+                None => match ordinary_send {
+                    Some(pending) => {
+                        let (result, admission, history) = pending.finish().await?;
+                        _ordinary_admission = admission;
+                        ordinary_history_attempt = history;
+                        result
+                    }
+                    None => send(idempotency_key.clone(), token.clone()).await,
+                },
+            };
+        // Preserve the pinned SDK's finite live-request retry policy (three
+        // total attempts): keyed 5xx or a known pre-handler admission denial.
+        // Only this still-live request owns retries, never the retained owner.
+        // A current refusal describes only this invocation. Capture the
+        // older operation's passive uncertainty before explanation can await;
+        // its exact key must also survive a deadline during that explanation.
+        let prior_ordinary_possible = ordinary_history_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.prior_possible());
+        if prior_ordinary_possible {
+            if let Some(key) = idempotency_key.as_deref() {
+                send_trace::ordinary_retry_key(key);
+            }
+        }
+        let mut earlier_ordinary_uncertain = false;
+        if !was_protected && endpoint.is_some() {
+            for (attempt, backoff_ms) in [200, 400].into_iter().enumerate() {
+                let delay_ms = match &first {
+                    Err(relaycast::RelayError::Api {
+                        status,
+                        code,
+                        retry_after_ms,
+                        ..
+                    }) if ((500..=599).contains(status) && idempotency_key.is_some())
+                        || matches!(
+                            code.as_str(),
+                            "workspace_busy" | "workspace_admission_unavailable"
+                        ) =>
+                    {
+                        retry_after_ms.unwrap_or(backoff_ms).min(5000)
+                    }
+                    _ => break,
+                };
+                // A later rejection only describes that later attempt. Keep
+                // any earlier keyed 5xx whose commit was never confirmed.
+                earlier_ordinary_uncertain |= idempotency_key.is_some()
+                    && first.as_ref().is_err_and(|error| matches!(error,
+                        relaycast::RelayError::Api { status: 500..=599, code, .. }
+                            if !matches!(code.as_str(), "workspace_busy" | "workspace_admission_unavailable")));
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                first = client::send_ordinary_once(
+                    base,
+                    &token,
+                    endpoint.as_ref().expect("ordinary direct send"),
+                    reply_to.as_deref(),
+                    text,
+                    attachments,
+                    owner_approval.as_ref(),
+                    idempotency_key.clone(),
+                    attempt == 0 && idempotency_key.is_some(),
+                )
+                .await;
+                if let Err(relaycast::RelayError::Api { attempts, .. }) = &mut first {
+                    *attempts = (attempt + 2) as u32;
+                }
+            }
+        }
         // relaygate refused the gate agent's token (it expired): nothing was
         // sent, so it registers again, once, under the lock held above, and
         // the send is repeated with the new token. A second refusal stands.
         if registration.gate.is_some()
+            && !registration_renewed
             && first
                 .as_ref()
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)
             && self
                 .core
-                .renew_gate_locked(&registration.name, Some(&token))
+                .renew_gate_locked_counted(
+                    &registration.name,
+                    Some(&token),
+                    &mut registration_renewed,
+                )
                 .await
                 == crate::relay::agents::Renewal::Renewed
         {
             token = gate_token()?;
+            ordinary_sdk_backed = true;
             first = send(idempotency_key.clone(), token.clone()).await;
         }
+        let mut generated_key = None;
         let sent = match first {
             // An unkeyed first attempt stays on Relaycast's fast path. A
             // refused TCP connection cannot have reached the server, so only
@@ -1575,15 +3161,83 @@ impl Outbound {
             // key. Timeouts and mid-response failures may have committed and
             // are returned to the caller instead of risking a second message.
             Err(error) if idempotency_key.is_none() && retry_unkeyed_after(&error) => {
+                #[cfg(test)]
+                ordinary_claim_probe::observe_after_connect_refusal(&self.core.store.path());
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
-                send_trace::retry_key(&key);
+                ordinary_history_attempt =
+                    match begin_generated_ordinary_fallback_history_with_uploaded(
+                        &self.core,
+                        &registration.agent_id,
+                        base,
+                        &key,
+                        &ordinary_operation,
+                        send_files::uploaded_snapshot(&attached),
+                    )
+                    .await
+                    {
+                        Ok(attempt) => attempt,
+                        Err(storage) => {
+                            // No fallback SDK call exists to settle; preserve the
+                            // initial definitely-refused connection's normal path.
+                            let _ = self.settle(Err(error), registration, endpoint).await;
+                            return Err(storage);
+                        }
+                    };
+                generated_key = Some(key.clone());
+                ordinary_sdk_backed = true;
                 send(Some(key), token.clone()).await
             }
             result => result,
         };
         send_trace::mark(send_trace::Stage::Receipt);
-        let sent = self.settle(sent, registration, endpoint).await?;
+        let uncertain = !was_protected && sent.as_ref().is_err_and(|error| {
+            ordinary_send_uncertain(error, idempotency_key.is_some() || generated_key.is_some(), ordinary_sdk_backed)
+                // A channel helper may have POSTed, joined and POSTed again.
+                // A constructor error from its later subcall cannot close
+                // recorded history for an earlier possibly accepted POST.
+                || (ordinary_sdk_backed && channel.is_some()
+                    && (generated_key.is_some() || ordinary_history_attempt.is_some()))
+        });
+        if !earlier_ordinary_uncertain && !uncertain {
+            if let Err(error) = &sent {
+                if generated_key.is_some() {
+                    send_trace::retry_not_written(&OutboundError::relaycast(error));
+                }
+                if let Some(history) = ordinary_history_attempt.take() {
+                    finish_unwritten_fallback_history(&self.core, history).await;
+                }
+            }
+        }
+        let recovery_key = generated_key.as_deref().or_else(|| {
+            prior_ordinary_possible
+                .then_some(idempotency_key.as_deref())
+                .flatten()
+        });
+        let outcome_error = if uncertain || (prior_ordinary_possible && sent.is_err()) {
+            Some(recovery_key.map_or_else(
+                || ordinary_uncertain_error(idempotency_key.is_some()),
+                generated_ordinary_uncertain,
+            ))
+        } else if earlier_ordinary_uncertain && sent.is_err() {
+            Some(OutboundError::new(504, "send_in_doubt",
+                "An earlier send attempt may have been accepted. Retry with the same Idempotency-Key, recipient, parent and text to recover its outcome."))
+        } else {
+            None
+        };
+        // Always process an actual SDK/HTTP Result through the ordinary
+        // recipient settlement before exposing its conservative outcome.
+        // This helper is diagnostic/recipient handling, not a claim write.
+        let settled = self.settle(sent, registration, endpoint).await;
+        if let Some(error) = outcome_error {
+            return Err(error);
+        }
+        let sent = settled?;
+        let reply_binding = if was_protected {
+            verified_route.map(|route| (route, true))
+        } else {
+            reply_binding
+        };
         let mut answer = match (&channel, &endpoint) {
             (Some(channel), _) => json!({
                 "from": registration.name,
@@ -1603,16 +3257,21 @@ impl Outbound {
                 });
                 if let (Some(parent), Some((route, verified_direct))) = (&reply_to, &reply_binding)
                 {
-                    answer["reply"] = json!({
-                        "parent": parent,
-                        "requested_to": endpoint.value(),
-                        // Only a conversation Relaycast confirmed private to
-                        // the recipient is direct; otherwise the parent's own.
-                        "destination": if *verified_direct { "direct" } else { route.destination() },
-                        "parent_kind": route.kind,
-                        "channel_id": route.channel_id,
-                        "recipient_checked": verified_direct,
-                    });
+                    if !was_protected
+                        || (!recovery_only
+                            && attempted_send.load(std::sync::atomic::Ordering::SeqCst))
+                    {
+                        answer["reply"] = json!({
+                            "parent": parent,
+                            "requested_to": endpoint.value(),
+                            // Only a conversation Relaycast confirmed private to
+                            // the recipient is direct; otherwise the parent's own.
+                            "destination": if *verified_direct { "direct" } else { route.destination() },
+                            "parent_kind": route.kind,
+                            "channel_id": route.channel_id,
+                            "recipient_checked": verified_direct,
+                        });
+                    }
                 }
                 answer
             }
@@ -1821,22 +3480,7 @@ impl Outbound {
         // caller itself. Discovering every session here instead waited on
         // the Codex app's owner discovery, tens of seconds on a busy
         // computer, on every request.
-        let local: HashMap<String, bool> = self.core.store.read(|store| {
-            store
-                .registrations
-                .iter()
-                .filter(|r| {
-                    (r.missing_since.is_none() || r.name == registration.name)
-                        && r.base_url == base
-                        && if gate {
-                            r.gate.is_some()
-                        } else {
-                            self.core.key_for(r).as_ref() == Some(&key)
-                        }
-                })
-                .flat_map(|r| r.names().into_iter().map(|name| (name, true)))
-                .collect()
-        });
+        let local = local_roster_membership(&self.core, &registration.name, &base, &key, gate);
         let mut agents = roster_rows(&self.core, &items, &local, None);
         if !agents.iter().any(|a| a.name == registration.display_name()) {
             agents.push(self.core.own_roster_row(&registration));
@@ -2197,8 +3841,14 @@ async fn write_response_after(
     retry_after_secs: Option<u64>,
 ) {
     let response = http_response(status, payload, retry_after_secs);
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    // The handler has already finished its durable bookkeeping. A caller
+    // that stops reading may lose this response, never hold the daemon open.
+    // Bound the actual write+shutdown future; do not cancel admitted effects.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await;
 }
 
 /// One complete HTTP/1.1 response; `Retry-After` only when the failure
@@ -2407,7 +4057,7 @@ pub struct RelaySocket {
     /// pointer.
     serving: ServingPath,
     stopping: tokio::sync::watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<bool>>,
 }
 
 impl RelaySocket {
@@ -2485,7 +4135,8 @@ impl RelaySocket {
         drop(lock);
         serving.start(path, pointer, pointer_identity);
         let (stopping, stop) = tokio::sync::watch::channel(false);
-        let task = Some(tokio::spawn(accept_loop(listener, outbound, stop)));
+        let writes = crate::relay::daemon::SocketWrites::default();
+        let task = Some(tokio::spawn(accept_loop(listener, outbound, stop, writes)));
         Ok(RelaySocket {
             path: path.to_path_buf(),
             pointer: pointer.to_path_buf(),
@@ -2500,12 +4151,14 @@ impl RelaySocket {
         &self.path
     }
 
-    /// Stops accepting, gives requests in flight a moment to finish, then
-    /// removes the socket and pointer.
-    pub async fn stop(mut self) {
-        let _ = self.stopping.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+    /// Stops accepting and drains admitted requests before removing the socket
+    /// and pointer. False means an owned task failed; a grace timeout alone
+    /// never cancels a request's durable bookkeeping.
+    pub async fn stop(mut self) -> bool {
+        self.stopping.send_replace(true);
+        match self.task.take() {
+            Some(task) => task.await.unwrap_or(false),
+            None => false,
         }
     }
 }
@@ -2531,31 +4184,477 @@ async fn accept_loop(
     mut listener: CoreListener,
     outbound: Arc<Outbound>,
     mut stop: tokio::sync::watch::Receiver<bool>,
-) {
+    writes: crate::relay::daemon::SocketWrites,
+) -> bool {
     let mut connections = tokio::task::JoinSet::new();
+    let mut calls_finished = true;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
-                    connections.spawn(connection(outbound.clone(), stream));
+                    let writes = writes.clone();
+                    let request = connection(outbound.clone(), stream, stop.clone());
+                    connections.spawn(async move { writes.scope(request).await });
                 }
                 // Out of descriptors, typically: pause rather than spin.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             },
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                calls_finished &= result.is_ok();
+            }
             _ = stop.changed() => break,
         }
     }
     drop(listener);
-    let _ = tokio::time::timeout(DRAIN, async {
-        while connections.join_next().await.is_some() {}
+    #[cfg(test)]
+    crate::relay::daemon::lifecycle_probe::outbound_draining(&outbound.core.store.path());
+    {
+        let mut drain = std::pin::pin!(async {
+            while let Some(result) = connections.join_next().await {
+                calls_finished &= result.is_ok();
+            }
+        });
+        if tokio::time::timeout(DRAIN, &mut drain).await.is_err() {
+            outbound.core.hub().activity(
+                Level::Warning,
+                "Waiting for admitted session requests to finish before stopping.",
+            );
+            drain.await;
+        }
+    }
+    // A request deadline may have dropped its writer's await. Drain this
+    // socket's admitted writes, including inherited nested helper work.
+    // The daemon's separate Core-global fence still owns unrelated writers.
+    #[cfg(test)]
+    crate::relay::daemon::lifecycle_probe::outbound_writers_draining(&outbound.core.store.path());
+    let writers_finished = writes.stopped().await;
+    calls_finished && writers_finished
+}
+
+// Workspace publication/migration holds workspace before Store. Capture its
+// legacy fallback before taking Store, preserving that same lock order.
+fn local_roster_membership(
+    core: &Core,
+    caller: &str,
+    base: &str,
+    key: &Secret,
+    gate: bool,
+) -> HashMap<String, bool> {
+    let workspace = if gate { None } else { core.workspace() };
+    #[cfg(test)]
+    local_roster_probe::before_store();
+    core.store.read(|store| {
+        #[cfg(test)]
+        local_roster_probe::inside_store();
+        store
+            .registrations
+            .iter()
+            .filter(|r| {
+                (r.missing_since.is_none() || r.name == caller)
+                    && r.base_url == base
+                    && if gate {
+                        r.gate.is_some()
+                    } else {
+                        r.gate.is_none()
+                            && r.workspace_key.as_ref().or_else(|| {
+                                workspace
+                                    .as_ref()
+                                    .filter(|w| !w.is_gate_only() && w.base_url == r.base_url)
+                                    .map(|w| &w.key)
+                            }) == Some(key)
+                    }
+            })
+            .flat_map(|r| r.names().into_iter().map(|name| (name, true)))
+            .collect()
     })
-    .await;
+}
+
+#[cfg(test)]
+mod local_roster_probe {
+    thread_local! {
+        pub(super) static BEFORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static INSIDE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn before_store() {
+        if let Some(f) = BEFORE.with(|s| s.borrow_mut().take()) {
+            f();
+        }
+    }
+    pub(super) fn inside_store() {
+        if let Some(f) = INSIDE.with(|s| s.borrow_mut().take()) {
+            f();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n47_standalone_sockets_ignore_unrelated_core_writer_wait_and_failure() {
+        use crate::relay::{daemon::lifecycle_probe, op_sender::fifo_test_child};
+        struct Direct;
+        impl DirectDelivery for Direct {
+            fn delivers_directly(&self) -> bool {
+                false
+            }
+            fn managed_value(&self) -> Option<String> {
+                None
+            }
+            fn user_choice(&self) -> Option<String> {
+                None
+            }
+            fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_standalone_sockets_ignore_unrelated_core_writer_wait_and_failure"
+            ),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        let (core, _push) = lifecycle_probe::core(&home, crate::relay::daemon::Plugins::default());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let unrelated = core.spawn_blocking_write(move || {
+            let _ = entered_tx.send(());
+            release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        });
+        let entered = entered_rx.await.is_ok();
+        let outbound = Arc::new(Outbound::new(core.clone(), Arc::new(Direct)));
+        let mut stops = Vec::new();
+        for id in ["first", "second"] {
+            let socket = RelaySocket::start(
+                outbound.clone(),
+                &home.join(format!("{id}.sock")),
+                &home.join(format!("{id}.pointer")),
+                ServingPath::default(),
+            )
+            .unwrap();
+            stops.push(tokio::spawn(socket.stop()));
+        }
+        let mut results = Vec::new();
+        for stop in &mut stops {
+            // Keep and consume the original result exactly once. Cleanup
+            // after an initial timeout cannot turn its timeliness flag green.
+            results.push(lifecycle_probe::joined_within(Duration::from_secs(2), stop).await);
+        }
+        let global_pending =
+            tokio::time::timeout(Duration::from_millis(50), core.blocking_writes_stopped())
+                .await
+                .is_err();
+        let _ = release_tx.send(());
+        let unrelated_done = unrelated.await;
+        for (stop, (_, result)) in stops.iter_mut().zip(results.iter()) {
+            if result.is_err() {
+                let _ = lifecycle_probe::joined_within(Duration::from_secs(2), stop).await;
+            }
+        }
+        let global_healthy = core.blocking_writes_stopped().await;
+        let panic_result = core
+            .spawn_blocking_write(|| panic!("unrelated periodic fixture panic"))
+            .await;
+        if let Err(error) = panic_result {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+        }
+        let socket = RelaySocket::start(
+            outbound,
+            &home.join("after-panic.sock"),
+            &home.join("after-panic.pointer"),
+            ServingPath::default(),
+        )
+        .unwrap();
+        let after_panic = socket.stop().await;
+        let global_failed = !core.blocking_writes_stopped().await;
+        core.stop().await;
+        assert!(entered && global_pending && matches!(unrelated_done, Ok(true)) && global_healthy);
+        assert!(
+            results
+                .iter()
+                .all(|(timely, result)| *timely && matches!(result, Ok(Ok(true)))),
+            "both actual empty sockets stop while unrelated Core work is still held"
+        );
+        assert!(
+            after_panic && global_failed,
+            "unrelated failure stays global and cannot poison a fresh socket"
+        );
+        fifo_test_child::complete(&home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n47_roster_legacy_snapshot_does_not_wait_for_workspace_while_holding_store() {
+        use crate::relay::{
+            op_sender::fifo_test_child,
+            store::{GateEnrolment, Target},
+            workspace::{Workspace, WorkspaceSource},
+        };
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_roster_legacy_snapshot_does_not_wait_for_workspace_while_holding_store"
+            ),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+            &home,
+            crate::relay::daemon::Plugins::default(),
+        );
+        let key = Secret::new("rk_live_roster_snapshot");
+        let newer = Secret::new("rk_live_roster_newer");
+        let base = "https://roster.invalid";
+        let workspace = Workspace {
+            key: key.clone(),
+            base_url: base.into(),
+            workspace_id: Some("rw_roster".into()),
+            source: WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        *core.workspace.lock().unwrap() = Some(workspace);
+        let template: Registration =
+            serde_json::from_value(json!({"name":"legacy","agentID":"roster-legacy",
+            "target":Target::new(SessionKind::Codex,"roster-session"),"baseURL":base,
+            "registeredAt":"2026-12-04T00:00:00Z"}))
+            .unwrap();
+        core.store
+            .update_current(|store| {
+                let mut saved = template.clone();
+                saved.name = "saved".into();
+                saved.agent_id = "saved-actor".into();
+                saved.target = Target::new(SessionKind::Codex, "roster-saved-session");
+                saved.workspace_key = Some(key.clone());
+                let mut different = saved.clone();
+                different.name = "different-key".into();
+                different.agent_id = "different-actor".into();
+                different.target = Target::new(SessionKind::Codex, "roster-different-session");
+                different.workspace_key = Some(newer.clone());
+                let mut foreign = template.clone();
+                foreign.name = "foreign-origin".into();
+                foreign.agent_id = "foreign-actor".into();
+                foreign.target = Target::new(SessionKind::Codex, "roster-foreign-session");
+                foreign.base_url = "https://other.invalid".into();
+                let mut gate = template.clone();
+                gate.name = "gate".into();
+                gate.agent_id = "gate-actor".into();
+                gate.target = Target::new(SessionKind::Codex, "roster-gate-session");
+                // Gate registrations have an agent token and no workspace key.
+                gate.workspace_key = None;
+                gate.gate = Some(GateEnrolment {
+                    recovery: None,
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    renew_at: "2099-01-01T00:00:00Z".into(),
+                });
+                store.registrations = vec![template, saved, different, foreign, gate];
+                store
+                    .tokens
+                    .insert("gate".into(), Secret::new("rg_roster_gate_fixture"));
+            })
+            .unwrap();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        let worker_core = core.clone();
+        let publisher = std::thread::spawn(move || {
+            start_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| ())?;
+            let mut publication = worker_core.workspace.lock().unwrap();
+            held_tx.send(()).map_err(|_| ())?;
+            inside_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| ())?;
+            // Same actual workspace->Store ordering retained by verified key
+            // migration. The roster must release Store without needing workspace.
+            worker_core
+                .store
+                .update(|s| s.auto_activate = Some(false))
+                .map_err(|_| ())?;
+            publication.as_mut().unwrap().key = newer;
+            Ok::<_, ()>(())
+        });
+        local_roster_probe::BEFORE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                start_tx.send(()).unwrap();
+                held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }));
+        });
+        local_roster_probe::INSIDE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                inside_tx.send(()).unwrap();
+            }));
+        });
+        let local = local_roster_membership(&core, "legacy", base, &key, false);
+        let publisher_result = publisher.join();
+        let gate_local = local_roster_membership(&core, "gate", base, &key, true);
+        let after = local_roster_membership(&core, "saved", base, &key, false);
+        let retained = core.store.read(|s| {
+            s.registrations.len() == 5
+                && s.registrations
+                    .iter()
+                    .map(|r| &r.target)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == 5
+                && s.registrations
+                    .iter()
+                    .map(|r| &r.agent_id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == 5
+                && s.registrations
+                    .iter()
+                    .any(|r| r.name == "gate" && r.gate.is_some() && r.workspace_key.is_none())
+                && s.tokens
+                    .get("gate")
+                    .is_some_and(|token| token == &Secret::new("rg_roster_gate_fixture"))
+        });
+        assert!(
+            retained,
+            "all distinct session registrations survive the actual publisher Store save"
+        );
+        assert!(
+            matches!(publisher_result, Ok(Ok(()))),
+            "actual workspace/Store owner settled within owned child"
+        );
+        assert_eq!(local.len(), 2);
+        assert!(local.contains_key("legacy") && local.contains_key("saved"));
+        assert_eq!(gate_local.len(), 1);
+        assert!(gate_local.contains_key("gate"));
+        assert_eq!(after.len(), 1);
+        assert!(
+            after.contains_key("saved"),
+            "saved keys remain authoritative over changed legacy fallback"
+        );
+        assert_eq!(core.store.read(|s| s.auto_activate), Some(false));
+        fifo_test_child::complete(&home);
+    }
+
+    #[tokio::test]
+    async fn a_nonreading_peer_cannot_hold_a_completed_response_writer_forever() {
+        use tokio::io::AsyncReadExt;
+        let (mut writer, mut peer) = CoreStream::pair().await.unwrap();
+        let large = "x".repeat(16 * 1024 * 1024);
+        let payload = json!({"large_completed_listing":large});
+        let mut writing = tokio::spawn(async move {
+            // Post-handler boundary only. This never wraps/cancels an
+            // admitted handler; existing actual signed-send drain covers it.
+            write_response(&mut writer, 200, &payload).await;
+        });
+        let blocked = tokio::time::timeout(Duration::from_millis(50), &mut writing)
+            .await
+            .is_err();
+        let finished = tokio::time::timeout(Duration::from_secs(3), &mut writing).await;
+        let mut bytes = Vec::new();
+        let eof = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes)).await;
+        assert!(
+            blocked,
+            "real socket backpressure was reached before reading"
+        );
+        assert!(
+            matches!(finished, Ok(Ok(()))),
+            "actual write deadline ends the future"
+        );
+        assert!(matches!(eof, Ok(Ok(_))));
+        assert!(
+            bytes.len() < 16 * 1024 * 1024,
+            "response was not secretly consumed by another reader"
+        );
+
+        let (mut writer, mut peer) = CoreStream::pair().await.unwrap();
+        let writing = async {
+            write_response(&mut writer, 200, &json!({"ready":true})).await;
+        };
+        let reading = async {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert!(bytes.len() < 8192);
+                bytes.push(peer.read_u8().await.unwrap());
+            }
+            let head = std::str::from_utf8(&bytes).unwrap();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(length <= 65_536);
+            let mut body = vec![0; length];
+            peer.read_exact(&mut body).await.unwrap();
+            bytes.extend(body);
+            String::from_utf8(bytes).unwrap()
+        };
+        let (_, response) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(writing, reading)
+        })
+        .await
+        .expect("small response completes by its declared length, not peer EOF");
+        assert!(response.starts_with("HTTP/1.1 200 ") && response.contains("\"ready\":true"));
+    }
+
+    #[test]
+    fn local_tls_setup_guidance_is_distinct_and_preserves_same_key_uncertainty() {
+        use crate::relay::op_sender::http::{ClientConfigurationError, SendError};
+        for (problem, fresh_code, diagnostic) in [
+            (
+                ClientConfigurationError::InvalidOrigin,
+                "sender_proof_transport",
+                "HTTPS origin",
+            ),
+            (
+                ClientConfigurationError::InvalidBearer,
+                "sender_proof_transport",
+                "visible-ASCII bearer",
+            ),
+            (
+                ClientConfigurationError::UnsafeTrust,
+                "sender_proof_tls",
+                "SSL_CERT_FILE/SSL_CERT_DIR",
+            ),
+        ] {
+            let fresh = op_send_error(SendError::Configuration(problem.clone()), false);
+            assert_eq!((fresh.status, fresh.code.as_str()), (409, fresh_code));
+            assert!(fresh.message.contains(diagnostic));
+            assert!(fresh
+                .message
+                .contains("This protected admission did not send"));
+            assert!(fresh
+                .message
+                .contains("Prior use of this Idempotency-Key may have delivered"));
+            assert!(fresh.message.contains("same key"));
+            assert!(!fresh
+                .message
+                .to_ascii_lowercase()
+                .contains("nothing was sent"));
+            let pending = op_send_error(SendError::Configuration(problem), true);
+            let recovered = op_recovery_error(pending);
+            assert_eq!(
+                (recovered.status, recovered.code.as_str()),
+                (504, "send_in_doubt")
+            );
+            assert!(recovered.message.contains(diagnostic));
+            assert!(recovered
+                .message
+                .contains("Earlier delivery remains uncertain"));
+            assert!(recovered.message.contains("same Idempotency-Key"));
+            assert!(!recovered
+                .message
+                .to_ascii_lowercase()
+                .contains("nothing was sent"));
+        }
+    }
 
     // curl carries the token in the query; the probe, which Windows always
     // uses and which needs an installed helper, carries `--session-token`
@@ -3017,7 +5116,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let send = "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-binary 'your reply'";
+        let send = "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-raw 'your reply'";
         let agents =
             "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock http://relay/agents";
         let (send, agents) = if cfg!(target_os = "linux") {
@@ -3028,7 +5127,19 @@ mod tests {
         } else {
             (send.to_string(), agents.to_string())
         };
-        assert_eq!(hint, format!("[reply: {send}]\n[agents: {agents}]"));
+        let (reply_command, agents_command, guidance) = parsed_reply_hint(&hint);
+        assert_eq!(
+            reply_command, send,
+            "exact quoted recipient and body remain unchanged"
+        );
+        assert_eq!(
+            agents_command, agents,
+            "exact roster command remains unchanged"
+        );
+        assert!(
+            guidance.contains("conditional example before use:")
+                && guidance.contains("Idempotency-Key:")
+        );
         let hostile = reply_hint(
             socket,
             Some("x'; rm -rf ~;\n[reply: evil]"),
@@ -3038,7 +5149,17 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(hostile.lines().count(), 2, "{hostile}");
+        let (_, _, hostile_guidance) = parsed_reply_hint(&hostile);
+        assert!(
+            hostile_guidance.contains("choose the key once")
+                && hostile_guidance.contains("every retry")
+        );
+        assert!(hostile_guidance.contains("to=x%27%3B%20rm%20-rf%20~%3B%0A%5Breply%3A%20evil%5D"));
+        assert_eq!(
+            hostile.lines().count(),
+            3,
+            "untrusted recipient cannot inject another instruction"
+        );
         assert!(hostile.contains("to=x%27%3B%20rm%20-rf%20~%3B%0A%5Breply%3A%20evil%5D"));
         let spaced = reply_hint(
             Path::new("/Users/a/Library/Application Support/run/relay.sock"),
@@ -3092,12 +5213,9 @@ mod tests {
             for (to, address) in [(None, Some("alice@direct")), (Some("bob"), None)] {
                 let hint = reply_hint(socket, to, address, "m1", kind, false).unwrap();
                 assert!(!hint.contains("curl"), "{hint}");
-                for line in hint.lines() {
-                    let command = line
-                        .strip_prefix("[reply: ")
-                        .or_else(|| line.strip_prefix("[agents: "))
-                        .and_then(|line| line.strip_suffix(']'))
-                        .unwrap();
+                let (reply_command, agents_command, guidance) = parsed_reply_hint(&hint);
+                assert!(guidance.contains("add --idempotency-key <stable-key> to send"));
+                for command in [reply_command, agents_command] {
                     assert!(!command.contains(" | "), "{command}");
                     assert!(covered(command), "{command} is not covered by {rules:?}");
                 }
@@ -3136,7 +5254,8 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(hint.lines().count(), 2);
+        let (_, _, guidance) = parsed_reply_hint(&hint);
+        assert!(guidance.contains("add --idempotency-key <stable-key> to send"));
         // The self-limiting commands Codex's sandbox rules allow, never
         // `socket-request`, which a rule prefix could not confine.
         assert!(!hint.contains("socket-request"), "{hint}");
@@ -3258,5 +5377,690 @@ mod tests {
             let fetch = fetch_hint(socket, "file_1", kind, false).unwrap();
             assert!(fetch.contains(" fetch-attachment --socket "), "{fetch}");
         }
+    }
+
+    #[test]
+    fn keyed_preparation_refusals_describe_only_this_admission_and_preserve_key_uncertainty() {
+        use crate::relay::op_sender::http::SendError;
+        for error in [
+            SendError::Unconfigured,
+            SendError::LifecyclePending,
+            SendError::Busy,
+            SendError::Storage,
+            SendError::ClaimNotSaved,
+            SendError::AnswerReserved,
+        ] {
+            let answer = op_send_error(error, false);
+            assert!(answer.message.contains("Prior use of"));
+            assert!(!answer.message.to_lowercase().contains("nothing was sent"));
+            assert!(
+                answer.message.contains("same key")
+                    || answer.message.contains("same Idempotency-Key")
+            );
+        }
+        let unconfigured = op_send_error(SendError::Unconfigured, false);
+        assert_eq!(
+            (unconfigured.status, unconfigured.code.as_str()),
+            (409, "sender_proof_unconfigured")
+        );
+        let journaled = op_send_error(SendError::Unconfigured, true);
+        assert_eq!(
+            (journaled.status, journaled.code.as_str()),
+            (504, "send_in_doubt")
+        );
+    }
+
+    #[test]
+    fn admission_diagnostics_require_a_real_key_before_offering_prior_key_recovery() {
+        use crate::relay::op_sender::http::SendError;
+        let cases: [(fn() -> SendError, u16, &str); 2] = [
+            (|| SendError::Busy, 409, "sender_proof_busy"),
+            (|| SendError::Storage, 503, "save_failed"),
+        ];
+        for (make_error, status, code) in cases {
+            let unkeyed = op_admission_error(make_error(), None, false);
+            assert_eq!((unkeyed.status, unkeyed.code.as_str()), (status, code));
+            assert!(unkeyed
+                .message
+                .contains("This unkeyed admission did not send"));
+            assert!(!unkeyed.message.contains("Idempotency-Key"));
+            assert!(!unkeyed.message.contains("same key"));
+            let known_fresh = op_admission_error(make_error(), Some("caller-key"), false);
+            let expected = op_send_error(make_error(), false);
+            assert_eq!(
+                (known_fresh.status, known_fresh.code, known_fresh.message),
+                (expected.status, expected.code, expected.message)
+            );
+            let unknown_prior = op_admission_error(make_error(), Some("caller-key"), true);
+            assert_eq!(
+                (unknown_prior.status, unknown_prior.code.as_str()),
+                (504, "send_in_doubt")
+            );
+            assert!(unknown_prior.message.contains("same Idempotency-Key"));
+        }
+    }
+
+    #[test]
+    fn private_reply_hints_explain_stable_keys_without_minting_one_in_the_command() {
+        let hint = reply_hint(
+            Path::new("/run/user/1000/relay.sock"),
+            Some("alice"),
+            None,
+            "123",
+            SessionKind::Codex,
+            false,
+        )
+        .unwrap();
+        assert!(hint.contains("protected sending:"));
+        assert!(hint.contains("choose the key once") && hint.contains("every retry"));
+        let command = hint.lines().next().unwrap();
+        assert!(
+            !command.contains("Idempotency-Key") && !command.contains("idempotency-key"),
+            "ordinary generated command remains keyless; only caller chooses protected key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n41_key_substitution_changes_only_the_advised_header() {
+        let socket = Path::new("/run/relay-<stable-key>/relay.sock");
+        let hint = reply_hint(
+            socket,
+            Some("alice"),
+            None,
+            "123",
+            SessionKind::Codex,
+            false,
+        )
+        .unwrap();
+        let (_, _, advice) = parsed_reply_hint(&hint);
+        assert!(advice
+            .contains("Replace only the <stable-key> placeholder in the Idempotency-Key header"));
+        let command = advice
+            .split_once("conditional example before use: ")
+            .unwrap()
+            .1;
+        let chosen = command.replacen(
+            "Idempotency-Key: <stable-key>",
+            "Idempotency-Key: chosen-key",
+            1,
+        );
+        assert!(chosen.contains("/run/relay-<stable-key>/relay.sock"));
+        assert!(chosen.contains("Idempotency-Key: chosen-key"));
+        assert!(!chosen.contains("/run/relay-chosen-key/relay.sock"));
+    }
+
+    // Parse only the two executable hint lines as commands. The third line
+    // is conditional advice, not an executable command or a permission rule.
+    fn parsed_reply_hint(hint: &str) -> (&str, &str, &str) {
+        let mut lines = hint.lines();
+        let reply = lines
+            .next()
+            .unwrap()
+            .strip_prefix("[reply: ")
+            .and_then(|line| line.strip_suffix(']'))
+            .unwrap();
+        let agents = lines
+            .next()
+            .unwrap()
+            .strip_prefix("[agents: ")
+            .and_then(|line| line.strip_suffix(']'))
+            .unwrap();
+        let guidance = lines
+            .next()
+            .unwrap()
+            .strip_prefix("[protected sending: ")
+            .and_then(|line| line.strip_suffix(']'))
+            .unwrap();
+        assert!(
+            lines.next().is_none(),
+            "only two commands and one fixed advice line are allowed"
+        );
+        assert!(guidance.contains("choose the key once") && guidance.contains("every retry"));
+        for command in [reply, agents] {
+            assert!(
+                !command.contains("Idempotency-Key:") && !command.contains("--idempotency-key"),
+                "generated ordinary command must not mint or inject a protected key"
+            );
+        }
+        (reply, agents, guidance)
+    }
+}
+
+#[cfg(test)]
+#[path = "outbound/ordinary_claim_probe.rs"]
+pub(crate) mod ordinary_claim_probe;
+
+#[cfg(test)]
+mod uncertainty_scope_tests {
+    use super::*;
+    #[test]
+    fn answer_taken_only_describes_the_current_protected_attempt() {
+        for dispatched in [false, true] {
+            let answer = op_send_error(
+                crate::relay::op_sender::http::SendError::AnswerTaken,
+                dispatched,
+            );
+            assert_eq!(
+                (answer.status, answer.code.as_str()),
+                (409, "reply_already_answered")
+            );
+            assert!(answer
+                .message
+                .contains("this protected attempt did not send"));
+            assert!(answer
+                .message
+                .contains("Prior use of this Idempotency-Key may have delivered"));
+            assert!(answer
+                .message
+                .contains("same key and exact recipient, parent and text"));
+            assert!(!answer.message.contains("this message was not sent"));
+            assert!(!answer.message.contains("new key"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_uncertainty_tests {
+    use super::*;
+    #[test]
+    fn ordinary_result_evidence_distinguishes_postdispatch_ambiguity_from_local_prewrite_refusal() {
+        for (status, code, raw, sdk_keyed) in [
+            (200, "invalid_response_body", true, true),
+            (200, "response_too_large", true, true),
+            (503, "internal_error", true, true),
+            (401, "unauthorized", false, true),
+            (403, "scope_denied", false, true),
+            (503, "workspace_admission_unavailable", false, true),
+            (429, "workspace_busy", false, true),
+        ] {
+            let mut error = relaycast::RelayError::api(code, "private response detail", status);
+            if let relaycast::RelayError::Api {
+                details, attempts, ..
+            } = &mut error
+            {
+                *details = Some(json!({"ok":false,"error":{"code":code}}));
+                *attempts = 2; // raw outer history is tracked separately; SDK history can be hidden
+            }
+            assert_eq!(
+                ordinary_send_uncertain(&error, true, false),
+                raw,
+                "{status}/{code}/raw"
+            );
+            assert_eq!(
+                ordinary_send_uncertain(&error, true, true),
+                sdk_keyed,
+                "{status}/{code}/sdk-keyed"
+            );
+            assert_eq!(
+                ordinary_send_uncertain(&error, false, true),
+                raw,
+                "{status}/{code}/sdk-unkeyed"
+            );
+        }
+        assert!(
+            !ordinary_send_uncertain(&crate::relay::node_credential::unavailable(), true, true),
+            "local node credential guard is before HTTP"
+        );
+        assert!(!ordinary_send_uncertain(
+            &relaycast::RelayError::InvalidResponse(
+                "Platform certificate file overrides are not supported".into()
+            ),
+            true,
+            true
+        ));
+        for reason in [
+            "Send response requires a data field",
+            "Response missing data field",
+        ] {
+            assert!(ordinary_send_uncertain(
+                &relaycast::RelayError::InvalidResponse(reason.into()),
+                false,
+                false
+            ));
+        }
+        let json_error = serde_json::from_str::<Value>("not-json").unwrap_err();
+        assert!(ordinary_send_uncertain(
+            &relaycast::RelayError::Json(json_error),
+            false,
+            false
+        ));
+        let url_error = url::Url::parse("http://[").unwrap_err();
+        assert!(!ordinary_send_uncertain(
+            &relaycast::RelayError::Url(url_error),
+            true,
+            true
+        ));
+        let builder_error = reqwest::Client::new().get("http://[").build().unwrap_err();
+        assert!(builder_error.is_builder());
+        assert!(!ordinary_send_uncertain(
+            &relaycast::RelayError::Http(builder_error),
+            true,
+            true
+        ));
+        for keyed in [false, true] {
+            let error = ordinary_uncertain_error(keyed);
+            assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+            assert!(!error.message.contains("private response detail"));
+            if keyed {
+                assert!(
+                    error.message.contains("same Idempotency-Key")
+                        && error.message.contains("recipient, parent and text")
+                );
+            } else {
+                assert!(
+                    error.message.contains("No idempotency key was supplied")
+                        && error.message.contains("inspect the conversation")
+                );
+                assert!(!error.message.contains("Preserve the same"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod current_attempt_guidance_tests {
+    use super::*;
+    #[test]
+    fn admission_join_and_rate_limit_guidance_preserve_key_history_without_claiming_current_acceptance(
+    ) {
+        let keyed = protected_admission_stopped(true);
+        assert_eq!((keyed.status, keyed.code.as_str()), (504, "send_in_doubt"));
+        assert!(
+            keyed.message.contains("Earlier use")
+                && keyed
+                    .message
+                    .contains("same key, recipient, parent and text")
+        );
+        let unkeyed = protected_admission_stopped(false);
+        assert_eq!(
+            (unkeyed.status, unkeyed.code.as_str()),
+            (500, "send_failed")
+        );
+        assert!(
+            !unkeyed.message.contains("key") && !unkeyed.message.contains("may have delivered")
+        );
+        let limited = op_send_error(
+            crate::relay::op_sender::http::SendError::Refused(
+                crate::relay::op_sender::Refusal::RateLimited,
+            ),
+            true,
+        );
+        assert_eq!(
+            (limited.status, limited.code.as_str()),
+            (504, "send_in_doubt")
+        );
+        assert!(limited
+            .message
+            .contains("This protected attempt was rate-limited and was not accepted"));
+        assert!(
+            limited.message.contains("Earlier use")
+                && limited
+                    .message
+                    .contains("same key, recipient, parent and text")
+        );
+        assert!(!limited
+            .message
+            .contains("protected send may have been accepted"));
+        let unknown = op_send_error(crate::relay::op_sender::http::SendError::InDoubt, true);
+        assert!(
+            unknown.message.contains("may have been accepted"),
+            "genuine unknown dispatch keeps original uncertainty"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod generated_history_store_deadline_tests {
+    use super::*;
+    use fs2::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct LockOwner {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        worker: Option<std::thread::JoinHandle<bool>>,
+    }
+    impl LockOwner {
+        fn settle(&mut self) -> bool {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            self.worker
+                .take()
+                .map_or(true, |worker| worker.join().unwrap_or(false))
+        }
+    }
+    impl Drop for LockOwner {
+        fn drop(&mut self) {
+            let _ = self.settle();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn generated_history_wait_returns_the_key_without_starting_http() {
+        use crate::relay::op_sender::{
+            fifo_test_child,
+            http::tests::{fake_engine, ok},
+        };
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "generated_history_wait_returns_the_key_without_starting_http"
+            ),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        for blocked in [false, true] {
+            let phase_home = home.join(if blocked { "blocked" } else { "healthy" });
+            std::fs::create_dir_all(&phase_home).unwrap();
+            let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+                &phase_home,
+                crate::relay::daemon::Plugins::default(),
+            );
+            core.store
+                .update_current(|s| s.auto_activate = Some(false))
+                .unwrap();
+            let (base, seen) = fake_engine(Box::new(|r| {
+                if r.path == "/v1/dm" {
+                    ok(json!({"id":"500000000000009712"}))
+                } else {
+                    None
+                }
+            }));
+            let held = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let lock_path = {
+                let mut path = core.store.path().into_os_string();
+                path.push(".lock");
+                std::path::PathBuf::from(path)
+            };
+            let active = held.clone();
+            let mut controller = if blocked {
+                Some(LockOwner {
+                    release: Some(release_tx),
+                    worker: Some(std::thread::spawn(move || {
+                        let result = (|| -> std::io::Result<()> {
+                            let file = std::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .create(true)
+                                .open(lock_path)?;
+                            file.lock_exclusive()?;
+                            active.store(true, Ordering::SeqCst);
+                            let _ = entered_tx.send(());
+                            // Independent wall-clock cleanup: starvation must fail
+                            // the deadline witness finitely rather than hang.
+                            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                            let released = FileExt::unlock(&file);
+                            active.store(false, Ordering::SeqCst);
+                            released
+                        })();
+                        result.is_ok()
+                    })),
+                })
+            } else {
+                None
+            };
+            let entered = !blocked || entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let key = "probe-send-v1-owned-store-deadline";
+            let operation = json!({"to":"peer","text":"owned prewrite deadline"});
+            let trace = send_trace::Trace::start(None);
+            let budget = if blocked {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            };
+            let result = trace
+                .run(budget, async {
+                    let _attempt = begin_generated_ordinary_fallback_history(
+                        &core,
+                        "fixture-actor",
+                        &base,
+                        key,
+                        &operation,
+                    )
+                    .await?;
+                    // Actual HTTP is reachable only after the SAME helper used
+                    // by the generated fallback returns to this live future.
+                    let sent = client::send_ordinary_once(
+                        &base,
+                        &Secret::new("fixture-agent-token"),
+                        &Endpoint::Name("peer".into()),
+                        None,
+                        "owned prewrite deadline",
+                        &[],
+                        None,
+                        Some(key.into()),
+                        false,
+                    )
+                    .await
+                    .map_err(|error| OutboundError::relaycast(&error))?;
+                    Ok(json!({"message_id":sent.message_id}))
+                })
+                .await;
+            let held_when_answered = held.load(Ordering::SeqCst);
+            let writer_waiting = if blocked {
+                tokio::time::timeout(Duration::from_millis(20), core.blocking_writes_stopped())
+                    .await
+                    .is_err()
+            } else {
+                false
+            };
+            let stopped_controller = controller.as_mut().map_or(true, LockOwner::settle);
+            let writer = crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(3),
+                core.blocking_writes_stopped(),
+            )
+            .await;
+            let reopened =
+                crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+            let history = reopened.read(|s| s.ordinary_fallback_history.clone());
+            let posts: Vec<_> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/v1/dm")
+                .cloned()
+                .collect();
+            core.stop().await;
+            drop(seen); // joins the actual owned fake listener/worker
+            assert!(
+                entered && stopped_controller && matches!(writer, Ok(true)),
+                "all owned work settled"
+            );
+            assert_eq!(
+                history.as_ref().unwrap().prior("fixture-actor", key),
+                Ok(crate::relay::store::ordinary_fallbacks::Prior::PossiblySent)
+            );
+            if blocked {
+                let error = result.unwrap_err();
+                assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+                assert!(
+                    error.message.contains(&format!("Idempotency-Key: {key}"))
+                        && error.message.contains("same ordinary route/mode")
+                );
+                assert!(
+                    held_when_answered && writer_waiting,
+                    "answer before owned flock release while writer unsettled"
+                );
+                assert!(
+                    posts.is_empty(),
+                    "cancelled continuation cannot send, including after Store unlock"
+                );
+            } else {
+                assert_eq!(result.unwrap()["message_id"], "500000000000009712");
+                assert_eq!(
+                    posts.len(),
+                    1,
+                    "healthy helper reaches one actual HTTP send"
+                );
+                assert_eq!(posts[0].header("Idempotency-Key"), Some(key));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+                    json!({"to":"peer","text":"owned prewrite deadline","mode":"wait"})
+                );
+            }
+        }
+        fifo_test_child::complete(&home);
+    }
+}
+
+#[cfg(test)]
+mod generated_upload_start_tests {
+    use super::*;
+    #[tokio::test]
+    async fn n42_generated_start_copersists_original_upload_identity_before_returning() {
+        use crate::relay::store::ordinary_fallbacks::{Prior, Uploaded};
+        use sha2::{Digest, Sha256};
+        let home = tempfile::tempdir().unwrap();
+        let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+            home.path(),
+            crate::relay::daemon::Plugins::default(),
+        );
+        let fingerprints = vec![format!(
+            "{:x}",
+            Sha256::digest(b"uploaded fixture bytes and metadata")
+        )];
+        let ids = vec!["file-original-generated".to_owned()];
+        let key = "probe-send-v1-generated-upload-control";
+        let operation = json!({"to":"alice","text":"private text","attachments":ids});
+        let result = begin_generated_ordinary_fallback_history_with_uploaded(
+            &core,
+            "actor",
+            "http://127.0.0.1:9",
+            key,
+            &operation,
+            Some(Uploaded {
+                fingerprints: fingerprints.clone(),
+                file_ids: ids.clone(),
+            }),
+        )
+        .await;
+        let disk = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let actual = disk.read(|s| s.ordinary_fallback_history.clone());
+        let drained =
+            tokio::time::timeout(Duration::from_secs(2), core.blocking_writes_stopped()).await;
+        core.stop().await;
+        assert!(
+            matches!(drained, Ok(true)),
+            "actual owned Store writer settled"
+        );
+        assert!(matches!(result, Ok(Some(_))));
+        let history = actual.unwrap();
+        assert_eq!(
+            history.uploaded_for("actor", "http://127.0.0.1:9", key, &fingerprints),
+            Ok(Some(ids))
+        );
+        assert_eq!(
+            history.prior("actor", key),
+            Ok(Prior::PossiblySent),
+            "saved Start is uncertainty, not acceptance"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ordinary_history_settlement_tests {
+    use super::*;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n45_generated_history_strict_settlement_refuses_http_but_retains_visible_start() {
+        use crate::relay::op_sender::{
+            fifo_test_child,
+            http::tests::{fake_engine, ok},
+        };
+        use crate::relay::store::{ordinary_fallbacks::Prior, StoreHandle};
+        let Some(home) =
+            fifo_test_child::home_with_clean_tls_budget(
+                concat!(module_path!(),"::",
+            "n45_generated_history_strict_settlement_refuses_http_but_retains_visible_start"),
+                Duration::from_secs(30),
+            )
+        else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        for fail in [true, false] {
+            let phase = home.join(if fail { "unconfirmed" } else { "settled" });
+            std::fs::create_dir_all(&phase).unwrap();
+            let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+                &phase,
+                crate::relay::daemon::Plugins::default(),
+            );
+            let (base, seen) = fake_engine(Box::new(|r| {
+                if r.path == "/v1/dm" {
+                    ok(json!({"id":"500000000000009752"}))
+                } else {
+                    None
+                }
+            }));
+            core.store.fail_ordinary_history_settlement(fail);
+            let key = "probe-send-v1-strict-start";
+            let operation = json!({"to":"peer","text":"strict history"});
+            let result = async {
+                let _attempt = begin_generated_ordinary_fallback_history(
+                    &core, "actor", &base, key, &operation,
+                )
+                .await?;
+                let sent = client::send_ordinary_once(
+                    &base,
+                    &Secret::new("fixture-agent-token"),
+                    &Endpoint::Name("peer".into()),
+                    None,
+                    "strict history",
+                    &[],
+                    None,
+                    Some(key.into()),
+                    false,
+                )
+                .await
+                .map_err(|e| OutboundError::relaycast(&e))?;
+                Ok::<_, OutboundError>(sent)
+            }
+            .await;
+            core.store.fail_ordinary_history_settlement(false);
+            let bytes = std::fs::read(core.store.path()).unwrap();
+            let history = StoreHandle::open(core.store.path(), &core.machine_prefix)
+                .read(|s| s.ordinary_fallback_history.clone());
+            let drained = crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(3),
+                core.blocking_writes_stopped(),
+            )
+            .await;
+            core.stop().await;
+            let posts: Vec<_> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+                .cloned()
+                .collect();
+            drop(seen);
+            assert!(matches!(drained, Ok(true)));
+            assert!(!bytes.is_empty());
+            assert_eq!(
+                history.unwrap().prior("actor", key),
+                Ok(Prior::PossiblySent)
+            );
+            if fail {
+                assert!(matches!(result,Err(ref e) if e.status==503&&e.code=="save_failed"));
+                assert!(posts.is_empty());
+            } else {
+                assert_eq!(
+                    result.unwrap().message_id.as_deref(),
+                    Some("500000000000009752")
+                );
+                assert_eq!(posts.len(), 1);
+                assert_eq!(posts[0].header("Idempotency-Key"), Some(key));
+                assert!(posts[0].header("Relay-Sender-Proof").is_none());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+                    json!({"to":"peer","text":"strict history","mode":"wait"})
+                );
+            }
+        }
+        fifo_test_child::complete(&home);
     }
 }

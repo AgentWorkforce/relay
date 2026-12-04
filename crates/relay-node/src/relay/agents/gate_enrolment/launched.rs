@@ -15,10 +15,23 @@
 
 use super::*;
 use crate::relay::sdk_gaps::{
-    gate_refresh, gate_register_launch, GATE_DENIED, GATE_NAME_SCOPE, GATE_NAME_TAKEN,
-    GATE_UNAUTHENTICATED, GATE_UNAVAILABLE,
+    gate_register_launch, GATE_DENIED, GATE_NAME_SCOPE, GATE_NAME_TAKEN, GATE_UNAUTHENTICATED,
+    GATE_UNAVAILABLE,
 };
 use crate::relay::store::LaunchGate;
+
+/// Result of the local release decision, not a remote exactly-once proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndedGateRelease {
+    Completed,
+    Owed,
+    RetryStore,
+}
+impl EndedGateRelease {
+    pub(crate) fn needs_retry(self) -> bool {
+        matches!(self, Self::Owed | Self::RetryStore)
+    }
+}
 
 impl Core {
     /// Registers launched agent `name` at relaygate `gate_url` with its
@@ -63,51 +76,95 @@ impl Core {
     /// reported without the token; the registration expires at the gate
     /// with it.
     pub(crate) async fn release_launch_gate(&self, name: &str, invocation_id: &str) {
-        self.release_launch_gate_unless(name, invocation_id, None)
+        self.release_launch_gate_unless(name, invocation_id, None, |_| Some(()))
             .await;
     }
 
     /// Like [`Core::release_launch_gate`] for a launch whose process ended,
     /// except while agent `agent_id` still owes an automatic answer: that
-    /// answer goes out with this registration, which is then kept until the
-    /// agent leaves. Decided under the gate lock an answer's send holds, so
+    /// answer goes out with this registration. End reconciliation retries
+    /// release after the answer settles (ordinary agent removal can release
+    /// it too). Decided under the gate lock an answer's send holds, so
     /// a send whose claim is then released (a refused token) is seen as
     /// still owed.
+    // Direct low-level test callers exercise owed/release decisions alone.
+    // Production end reconciliation must supply its post-wait scoped permit.
+    #[cfg(test)]
     pub(crate) async fn release_ended_launch_gate(
         &self,
         name: &str,
         invocation_id: &str,
         agent_id: &str,
-    ) {
-        self.release_launch_gate_unless(name, invocation_id, Some(agent_id))
-            .await;
+    ) -> EndedGateRelease {
+        self.release_ended_launch_gate_if(name, invocation_id, agent_id, |_| Some(()))
+            .await
     }
 
-    async fn release_launch_gate_unless(
+    /// The permit is obtained from the fresh Store decision AFTER the Gate
+    /// lock wait and retained through the finite local credential mutation.
+    /// A failed/contended proof retains release responsibility for a retry.
+    pub(crate) async fn release_ended_launch_gate_if<P>(
+        &self,
+        name: &str,
+        invocation_id: &str,
+        agent_id: &str,
+        current: impl FnOnce(&crate::relay::store::Store) -> Option<P> + Send,
+    ) -> EndedGateRelease {
+        #[cfg(test)]
+        crate::relay::daemon::lifecycle_probe::ended_gate_waiting(&self.store.path());
+        self.release_launch_gate_unless(name, invocation_id, Some(agent_id), current)
+            .await
+    }
+
+    async fn release_launch_gate_unless<P>(
         &self,
         name: &str,
         invocation_id: &str,
         owing: Option<&str>,
-    ) {
+        current: impl FnOnce(&crate::relay::store::Store) -> Option<P> + Send,
+    ) -> EndedGateRelease {
         let lock = self.gate_locks.get(name);
         let _renewals = lock.lock().await;
-        if let Some(agent_id) = owing {
-            let owes_answer = self.store.read(|store| {
-                store
-                    .replies
-                    .iter()
-                    .flatten()
-                    .any(|reply| reply.agent_id == agent_id && reply.claimed != Some(true))
-            });
-            if owes_answer {
-                return;
-            }
-        }
-        let Some(launched) = self.store.launch_gates(|gates| match gates.0.get(name) {
-            Some(held) if held.invocation_id == invocation_id => gates.0.remove(name),
-            _ => None,
-        }) else {
-            return;
+        let launched = match owing {
+            Some(agent_id) => match self.store.update_current(|store| {
+                // The returned guard lives through owes/removal, but is never
+                // retained across HTTP. An earlier boolean preflight would
+                // leave a publication gap after the Gate wait.
+                let Some(_permit) = current(store) else {
+                    return (None, None);
+                };
+                let owes_answer = store.registrations.iter().any(|r| {
+                    r.agent_id == agent_id
+                        && r.spawn
+                            .as_ref()
+                            .is_some_and(|s| s.invocation_id == invocation_id)
+                }) && store.owes_automatic_reply(agent_id);
+                if owes_answer {
+                    return (Some(true), None);
+                }
+                let released = match store.launch_gates.0.get(name) {
+                    Some(held) if held.invocation_id == invocation_id => {
+                        store.launch_gates.0.remove(name)
+                    }
+                    _ => None,
+                };
+                (Some(false), released)
+            }) {
+                Err(_) | Ok((None, _)) => return EndedGateRelease::RetryStore,
+                Ok((Some(true), _)) => return EndedGateRelease::Owed,
+                Ok((Some(false), held)) => held,
+            },
+            // Explicit unconditional cleanup keeps its existing volatile-only
+            // behavior; no new persisted-work decision is required here.
+            None => self.store.launch_gates(|gates| match gates.0.get(name) {
+                Some(held) if held.invocation_id == invocation_id => gates.0.remove(name),
+                _ => None,
+            }),
+        };
+        // Failed deciding saves retain both persisted work and this handle's
+        // held registration. The local owed decision/removal is atomic.
+        let Some(launched) = launched else {
+            return EndedGateRelease::Completed;
         };
         self.forget_gate_renewal(name);
         if let Err(error) = gate_delete_self(&launched.gate_url, &launched.token).await {
@@ -116,6 +173,7 @@ impl Core {
                 format!("@{name} could not be released at relaygate: {error}. It expires there with its token."),
             );
         }
+        EndedGateRelease::Completed
     }
 
     /// Renews launched agent `name`'s registration with a refresh of its
@@ -131,7 +189,24 @@ impl Core {
         token: &Secret,
         gate: &GateEnrolment,
     ) -> Renewal {
-        let refreshed = match gate_refresh(gate_url, token).await {
+        let mut attempted = false;
+        self.refresh_launch_gate_counted(name, gate_url, token, gate, &mut attempted)
+            .await
+    }
+
+    pub(super) async fn refresh_launch_gate_counted(
+        &self,
+        name: &str,
+        gate_url: &str,
+        token: &Secret,
+        gate: &GateEnrolment,
+        attempted: &mut bool,
+    ) -> Renewal {
+        let refreshed = match crate::relay::sdk_gaps::gate_refresh_counted(
+            gate_url, token, attempted,
+        )
+        .await
+        {
             Ok(refreshed) => refreshed,
             Err(error) => {
                 let expired = chrono::DateTime::parse_from_rfc3339(&gate.expires_at)

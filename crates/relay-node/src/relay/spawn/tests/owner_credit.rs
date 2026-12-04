@@ -308,3 +308,706 @@ async fn nothing_is_credited_until_the_node_is_claimed_for_the_person_signed_in(
     eventually(|| core.store.read(|s| s.agent_owners.contains_key("agent_w1"))).await;
     assert!(roster_row(&core, &rest.record("w1")).is_self);
 }
+
+// A separate owned loopback broker; never changes the existing Rest fixture.
+struct CreditBroker {
+    url: String,
+    seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    bodies: Arc<Mutex<Vec<(String, String, Value)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for CreditBroker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let result = worker.join();
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+}
+fn credit_broker(
+    answer: impl Fn(&str, &str, &str) -> (u16, Value) + Send + 'static,
+) -> CreditBroker {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = stop.clone();
+    let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+    let log = seen.clone();
+    let bodies: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
+    let body_log = bodies.clone();
+    let worker = std::thread::spawn(move || {
+        while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::park_timeout(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("owned broker accept: {error}"),
+            };
+            // macOS accepts inherit the listener's nonblocking flag. A timed
+            // blocking read must wait for headers rather than discard WouldBlock.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                if bytes.len() >= 16 * 1024
+                    || std::time::Instant::now() >= deadline
+                    || stopping.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            // The header bound ends at its terminator. A coalesced body
+            // belongs to the separate framing/length checks below.
+            if end + 4 > 16 * 1024 || std::time::Instant::now() >= deadline {
+                continue;
+            }
+            let Ok(head) = std::str::from_utf8(&bytes[..end]) else {
+                continue;
+            };
+            let mut words = head.lines().next().unwrap_or_default().split_whitespace();
+            let method = words.next().unwrap_or_default();
+            let path = words.next().unwrap_or_default();
+            let bearer = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            let length: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            assert!(length <= 64 * 1024, "owned credit request body bound");
+            let mut request_body = bytes[end + 4..].to_vec();
+            assert!(
+                request_body.len() <= length,
+                "owned fixture accepts one framed request"
+            );
+            while request_body.len() < length
+                && std::time::Instant::now() < deadline
+                && !stopping.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let remaining = (length - request_body.len()).min(buffer.len());
+                match stream.read(&mut buffer[..remaining]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request_body.extend_from_slice(&buffer[..n]),
+                }
+            }
+            if request_body.len() != length {
+                continue;
+            }
+            let parsed = if length == 0 {
+                Value::Null
+            } else {
+                serde_json::from_slice(&request_body).expect("actual credit PATCH is JSON")
+            };
+            body_log
+                .lock()
+                .unwrap()
+                .push((method.into(), bearer.clone(), parsed));
+            log.lock()
+                .unwrap()
+                .push((method.into(), path.into(), bearer.clone()));
+            let (status, body) = answer(method, path, &bearer);
+            let body = body.to_string();
+            let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    CreditBroker {
+        url,
+        seen,
+        bodies,
+        stop,
+        worker: Some(worker),
+    }
+}
+
+#[tokio::test]
+async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_proof() {
+    if credit_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_proof"
+    )) {
+        return;
+    }
+    for phase in ["owned", "foreign", "unowned"] {
+        let foreign = phase == "foreign";
+        let already_owned = phase != "unowned";
+        let old = credit_broker(|_, _, _| {
+            (
+                401,
+                json!({"ok":false,"error":{"code":"token_invalid","message":"expired fixture"}}),
+            )
+        });
+        let owner_hash = crate::relay::people::identity_hash(USER);
+        let current = credit_broker(move |method, path, bearer| {
+            assert_eq!(method, "GET");
+            assert_eq!(path, "/relay-node/v1/agents/w1");
+            assert_eq!(bearer, "Bearer sh_wk_current_fixture");
+            (
+                200,
+                json!({"ok":true,"data":{"id":if foreign {"foreign-agent"} else {"agent_w1"},"name":"w1","type":"agent","status":"offline",
+                "metadata":if already_owned {json!({"owner_hash":owner_hash})} else {json!({})}}}),
+            )
+        });
+        let home = tempfile::tempdir().unwrap();
+        let cast_server = credit_broker(|_, _, _| {
+            (
+                500,
+                json!({"ok":false,"error":{"code":"unexpected_direct_route","message":"node credential must not arrive here"}}),
+            )
+        });
+        let cast = cast_server.url.as_str();
+        let core = core_signed_in(
+            home.path(),
+            Arc::new(FakeSpawner::default()),
+            Arc::new(SignedIn),
+            cast,
+        );
+        claimed(&core, USER, "me");
+        core.store.update_current(|s| {
+            // This tests credit for an already saved spawn, not node enrollment.
+            // Stop the helper's queued node reconciliation before its first await.
+            s.accept_spawns = Some(false);
+            let registration = serde_json::from_value(json!({
+                "name":"w1","agentID":"agent_w1","baseURL":cast,"controlURL":old.url,
+                "workspaceKey":"sh_wk_old_fixture","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-03T00:00:00Z","spawn":{"nodeID":"node_desktop_1","nodeName":"desk","invocationID":"inv_w1","harness":"codex"}
+            })).unwrap();
+            s.add(registration, crate::relay::workspace::Secret::new("at_fixture"));
+        }).unwrap();
+        *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
+            key: crate::relay::workspace::Secret::new("sh_wk_current_fixture"),
+            base_url: cast.into(),
+            workspace_id: Some(WORKSPACE.into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: Some(current.url.clone()),
+            gate_url: None,
+        });
+        assert!(
+            core.wanted_spawn_node().is_err(),
+            "credit-only fixture must not start a node enrollment producer"
+        );
+        assert!(
+            core.node_owner("node_desktop_1").is_some(),
+            "credit fixture: exact node claim is available before lookup"
+        );
+        let workspace = core
+            .workspace()
+            .expect("credit fixture: current workspace is present");
+        assert!(
+            workspace.base_url == cast
+                && workspace.key.expose() == "sh_wk_current_fixture"
+                && workspace.control_url.as_deref() == Some(current.url.as_str()),
+            "credit fixture: exact current origin/key/broker scope is installed"
+        );
+        assert!(crate::relay::sdk_gaps::workspace_http(&workspace).is_ok(),
+            "credit fixture: current broker transport can be constructed under existing trust fences");
+        let saved = core
+            .store
+            .read(|s| s.registration_named("w1").cloned())
+            .unwrap();
+        assert!(
+            saved.base_url == cast
+                && saved.control_url.as_deref() == Some(old.url.as_str())
+                && saved
+                    .workspace_key
+                    .as_ref()
+                    .is_some_and(|key| key.expose() == "sh_wk_old_fixture"),
+            "credit fixture: exact saved origin/key/broker scope is installed"
+        );
+        let log_before: std::collections::HashSet<_> = crate::relay::request_log::snapshot()
+            .entries
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            core.credit_spawned("w1", "agent_w1"),
+        )
+        .await
+        .unwrap();
+        let old_calls = old.seen.lock().unwrap().clone();
+        let new_calls = current.seen.lock().unwrap().clone();
+        assert_eq!(result, if foreign {Credit::Left} else if already_owned {Credit::Credited} else {Credit::Later},
+            "credit fixture phase: foreign={foreign}, old_requests={}, current_requests={}, node_owner_available={}, current_scope_unchanged={}",
+            old_calls.len(), new_calls.len(), core.node_owner("node_desktop_1").is_some(),
+            core.workspace().is_some_and(|w| w.base_url == workspace.base_url && w.key == workspace.key && w.control_url == workspace.control_url));
+        assert!(
+            core.workspace()
+                .is_some_and(|current| current.base_url == workspace.base_url
+                    && current.key == workspace.key
+                    && current.control_url == workspace.control_url),
+            "{phase}: credit does not select another workspace"
+        );
+        assert_eq!(
+            core.store.read(|s| s.agent_owners.contains_key("agent_w1")),
+            !foreign && already_owned
+        );
+        assert!(!old_calls.is_empty(), "actual saved broker was refused");
+        assert!(
+            old_calls
+                .iter()
+                .all(|(method, path, bearer)| method == "GET"
+                    && path == "/relay-node/v1/agents/w1"
+                    && bearer == "Bearer sh_wk_old_fixture"),
+            "never leak the proved replacement bearer to the stale Control route"
+        );
+        assert_eq!(
+            new_calls.len(),
+            if foreign { 1 } else { 2 },
+            "proof plus fresh credit reread only after exact same-agent proof"
+        );
+        assert!(
+            new_calls.iter().all(|(method, _, _)| method == "GET"),
+            "node read reconciliation or unavailable metadata write sends no PATCH"
+        );
+        assert!(
+            cast_server.seen.lock().unwrap().is_empty(),
+            "no node bearer reaches Relaycast directly"
+        );
+        assert!(crate::relay::request_log::snapshot().entries.into_iter().all(|entry| {
+            let origin = url::Url::parse(&entry.endpoint).ok().map(|url| url.origin().ascii_serialization());
+            log_before.contains(&entry.id) || entry.method != "SDK: update_agent_metadata"
+                || origin.as_deref().is_none_or(|origin|
+                    ![cast, old.url.as_str(), current.url.as_str()].contains(&origin))
+        }), "this fixture's unsupported node write is refused before metadata publication; unrelated test origins do not count");
+        crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
+            let kept = s.registration_named("w1").unwrap();
+            assert_eq!(
+                kept.workspace_key.as_ref().unwrap().expose(),
+                if foreign {
+                    "sh_wk_old_fixture"
+                } else {
+                    "sh_wk_current_fixture"
+                }
+            );
+            assert_eq!(
+                kept.control_url.as_deref(),
+                Some(if foreign {
+                    old.url.as_str()
+                } else {
+                    current.url.as_str()
+                })
+            );
+        });
+        core.stop().await;
+        drop(core);
+        drop(current);
+        drop(old);
+    }
+}
+
+// This unit fixture uses the SDK's real trust guard. Only the exact child has
+// inherited file-selected roots removed; the parent and production stay intact.
+fn credit_clean_roots(full_name: &str) -> bool {
+    if !["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
+    let selector = full_name
+        .strip_prefix("agent_relay_node::")
+        .expect("unit module includes the crate prefix");
+    let output = tempfile::tempfile().unwrap();
+    struct Owned(std::process::Child);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Owned(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", selector, "--nocapture", "--test-threads=1"])
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .stdout(std::process::Stdio::from(output.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(output.try_clone().unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        let observed = child.0.try_wait().unwrap();
+        // Check a fresh clock after the OS poll, before accepting an exit:
+        // parent descheduling must not qualify a late-completed child.
+        assert!(
+            std::time::Instant::now() < deadline,
+            "credit child exceeded bound"
+        );
+        if let Some(status) = observed {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    use std::io::{Read as _, Seek as _};
+    let mut output = output;
+    output.rewind().unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert!(
+        status.success(),
+        "exact credit fixture child failed: status={status}; output={text}"
+    );
+    assert!(
+        text.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "exact credit child must really execute: output={text}"
+    );
+    true
+}
+
+#[tokio::test]
+async fn first_time_credit_never_promotes_a_retry_node_credential_to_patch_authority() {
+    if credit_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "first_time_credit_never_promotes_a_retry_node_credential_to_patch_authority"
+    )) {
+        return;
+    }
+    for node_retry in [true, false] {
+        let new_key = if node_retry {
+            "sh_wk_retry_fixture"
+        } else {
+            "rk_live_retry_fixture"
+        };
+        let broker = credit_broker(move |method, path, bearer| {
+            assert_eq!(
+                (method, path, bearer),
+                (
+                    "GET",
+                    "/relay-node/v1/agents/w1",
+                    "Bearer sh_wk_retry_fixture"
+                )
+            );
+            (
+                200,
+                json!({"ok":true,"data":{"id":"agent_w1","name":"w1","type":"agent","status":"offline","metadata":{}}}),
+            )
+        });
+        let cast = credit_broker(move |method, path, bearer| {
+            assert_eq!(path, "/v1/agents/w1");
+            assert!(
+                bearer == "Bearer rk_live_initial_fixture"
+                    || (!node_retry && bearer == "Bearer rk_live_retry_fixture"),
+                "no retry node credential reaches Relaycast"
+            );
+            if method == "PATCH" && bearer == "Bearer rk_live_initial_fixture" {
+                (
+                    401,
+                    json!({"ok":false,"error":{"code":"unauthorized","message":"expired initial fixture"}}),
+                )
+            } else {
+                assert!(method == "GET" || (!node_retry && method == "PATCH"));
+                (
+                    200,
+                    json!({"ok":true,"data":{"id":"agent_w1","name":"w1","type":"agent","status":"offline","metadata":{}}}),
+                )
+            }
+        });
+        let home = tempfile::tempdir().unwrap();
+        let core = core_signed_in(
+            home.path(),
+            Arc::new(FakeSpawner::default()),
+            Arc::new(SignedIn),
+            &cast.url,
+        );
+        claimed(&core, USER, "me");
+        core.store.update_current(|s| {
+            s.accept_spawns=Some(false);
+            let owner=serde_json::from_value(json!({"name":"w1","agentID":"agent_w1","baseURL":cast.url,
+                "workspaceKey":"rk_live_initial_fixture","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+                "registeredAt":"2026-12-03T00:00:00Z","spawn":{"nodeID":"node_desktop_1","nodeName":"desk","invocationID":"inv_w1","harness":"codex"}})).unwrap();
+            s.add(owner,crate::relay::workspace::Secret::new("at_fixture"));
+        }).unwrap();
+        *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
+            key: crate::relay::workspace::Secret::new(new_key),
+            base_url: cast.url.clone(),
+            workspace_id: Some(WORKSPACE.into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: node_retry.then(|| broker.url.clone()),
+            gate_url: None,
+        });
+        assert!(core.wanted_spawn_node().is_err());
+        assert!(core.node_owner("node_desktop_1").is_some());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            core.credit_spawned("w1", "agent_w1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            if node_retry {
+                Credit::Later
+            } else {
+                Credit::Credited
+            }
+        );
+        let calls = cast.seen.lock().unwrap().clone();
+        let expected_metadata =
+            Value::Object(core.node_owner("node_desktop_1").unwrap().metadata());
+        let patches: Vec<_> = cast
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "PATCH")
+            .cloned()
+            .collect();
+        assert_eq!(patches.len(), if node_retry { 1 } else { 2 });
+        for (_, _, body) in &patches {
+            assert_eq!(
+                body["metadata"], expected_metadata,
+                "real PATCH publishes owner metadata"
+            );
+        }
+        if !node_retry {
+            assert_eq!(patches[1].1, "Bearer rk_live_retry_fixture");
+        }
+        assert_eq!(
+            calls.iter().filter(|(m, _, _)| m == "PATCH").count(),
+            if node_retry { 1 } else { 2 },
+            "first refused PATCH is real; only ordinary workspace credential may retry"
+        );
+        assert_eq!(
+            calls.first().unwrap(),
+            &(
+                "GET".into(),
+                "/v1/agents/w1".into(),
+                "Bearer rk_live_initial_fixture".into()
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                "PATCH".into(),
+                "/v1/agents/w1".into(),
+                "Bearer rk_live_initial_fixture".into()
+            )
+        );
+        if node_retry {
+            assert_eq!(
+                calls.len(),
+                2,
+                "node-scoped proof cannot add a direct GET or PATCH"
+            );
+        } else {
+            assert_eq!(
+                calls,
+                vec![
+                    (
+                        "GET".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_initial_fixture".into()
+                    ),
+                    (
+                        "PATCH".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_initial_fixture".into()
+                    ),
+                    (
+                        "GET".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_retry_fixture".into()
+                    ),
+                    (
+                        "PATCH".into(),
+                        "/v1/agents/w1".into(),
+                        "Bearer rk_live_retry_fixture".into()
+                    ),
+                ],
+                "the replacement-key same-agent proof precedes the only metadata retry"
+            );
+        }
+        assert_eq!(
+            broker.seen.lock().unwrap().len(),
+            if node_retry { 1 } else { 0 },
+            "same-agent proof actually reaches the selected route"
+        );
+        assert!(
+            broker
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(m, _, _)| m == "GET"),
+            "no invented broker PATCH"
+        );
+        assert_eq!(
+            core.store.read(|s| s.agent_owners.contains_key("agent_w1")),
+            !node_retry,
+            "unsupported retry stays Later with no owner bind"
+        );
+        crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
+            let row = s.registration_named("w1").unwrap();
+            assert_eq!(
+                row.workspace_key.as_ref().unwrap().expose(),
+                new_key,
+                "actual same-agent proof may retain typed credential progress"
+            );
+            assert_eq!(
+                row.control_url.as_deref(),
+                node_retry.then_some(broker.url.as_str())
+            );
+        });
+        core.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn credit_tracks_proved_key_progress_across_lookup_then_patch_rotations() {
+    if credit_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "credit_tracks_proved_key_progress_across_lookup_then_patch_rotations"
+    )) {
+        return;
+    }
+    type Effect = Box<dyn FnOnce() + Send>;
+    let hook: Arc<Mutex<Option<Effect>>> = Arc::default();
+    let effect = hook.clone();
+    let cast = credit_broker(move |method, path, bearer| {
+        assert_eq!(path, "/v1/agents/w1");
+        if (method, bearer) == ("GET", "Bearer rk_live_k0_fixture") {
+            return (
+                401,
+                json!({"ok":false,"error":{"code":"unauthorized","message":"old lookup key"}}),
+            );
+        }
+        if (method, bearer) == ("PATCH", "Bearer rk_live_k1_fixture") {
+            effect
+                .lock()
+                .unwrap()
+                .take()
+                .expect("actual K1 PATCH must advance available workspace key")();
+            return (
+                401,
+                json!({"ok":false,"error":{"code":"unauthorized","message":"old patch key"}}),
+            );
+        }
+        assert!(matches!(
+            (method, bearer),
+            ("GET", "Bearer rk_live_k1_fixture")
+                | ("GET", "Bearer rk_live_k2_fixture")
+                | ("PATCH", "Bearer rk_live_k2_fixture")
+        ));
+        (
+            200,
+            json!({"ok":true,"data":{"id":"agent_w1","name":"w1","type":"agent","status":"offline","metadata":{}}}),
+        )
+    });
+    let home = tempfile::tempdir().unwrap();
+    let core = core_signed_in(
+        home.path(),
+        Arc::new(FakeSpawner::default()),
+        Arc::new(SignedIn),
+        &cast.url,
+    );
+    claimed(&core, USER, "me");
+    core.store.update_current(|s| {
+        s.accept_spawns=Some(false);
+        let owner=serde_json::from_value(json!({"name":"w1","agentID":"agent_w1","baseURL":cast.url,
+            "workspaceKey":"rk_live_k0_fixture","target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+            "registeredAt":"2026-12-03T00:00:00Z","spawn":{"nodeID":"node_desktop_1","nodeName":"desk","invocationID":"inv_w1","harness":"codex"}})).unwrap();
+        s.add(owner,crate::relay::workspace::Secret::new("at_fixture"));
+    }).unwrap();
+    let workspace = crate::relay::workspace::Workspace {
+        key: crate::relay::workspace::Secret::new("rk_live_k1_fixture"),
+        base_url: cast.url.clone(),
+        workspace_id: Some(WORKSPACE.into()),
+        source: crate::relay::workspace::WorkspaceSource::Cloud,
+        control_url: None,
+        gate_url: None,
+    };
+    *core.workspace.lock().unwrap() = Some(workspace.clone());
+    let changing = core.clone();
+    let mut next = workspace;
+    next.key = crate::relay::workspace::Secret::new("rk_live_k2_fixture");
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        *changing.workspace.lock().unwrap() = Some(next)
+    }));
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        core.credit_spawned("w1", "agent_w1"),
+    )
+    .await
+    .unwrap();
+    let calls = cast.seen.lock().unwrap().clone();
+    let bodies = cast.bodies.lock().unwrap().clone();
+    let expected = Value::Object(core.node_owner("node_desktop_1").unwrap().metadata());
+    let local = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix)
+        .read(|s| {
+            (
+                s.registration_named("w1").unwrap().clone(),
+                s.agent_owners.contains_key("agent_w1"),
+            )
+        });
+    core.stop().await;
+    assert_eq!(result, Credit::Credited);
+    assert!(
+        hook.lock().unwrap().is_none(),
+        "second rotation occurs only at real K1 PATCH"
+    );
+    let expected_calls = [
+        ("GET", "rk_live_k0_fixture"),
+        ("GET", "rk_live_k1_fixture"),
+        ("GET", "rk_live_k1_fixture"),
+        ("PATCH", "rk_live_k1_fixture"),
+        ("GET", "rk_live_k2_fixture"),
+        ("PATCH", "rk_live_k2_fixture"),
+    ];
+    assert_eq!(calls.len(), expected_calls.len());
+    for ((method, path, bearer), (m, k)) in calls.iter().zip(expected_calls) {
+        assert_eq!(method, m);
+        assert_eq!(path, "/v1/agents/w1");
+        assert_eq!(bearer, &format!("Bearer {k}"));
+    }
+    let patches: Vec<_> = bodies.iter().filter(|(m, _, _)| m == "PATCH").collect();
+    assert_eq!(patches.len(), 2);
+    for (_, _, body) in patches {
+        assert_eq!(body["metadata"], expected);
+    }
+    assert!(local.1);
+    assert_eq!(
+        local.0.workspace_key.as_ref().unwrap().expose(),
+        "rk_live_k2_fixture"
+    );
+    assert!(local.0.control_url.is_none());
+}

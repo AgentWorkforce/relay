@@ -18,9 +18,16 @@
 #![allow(dead_code)] // wired into enrollment and sends in the next milestone
 
 mod enrollment;
+mod lock_namespace;
 pub use enrollment::*;
+pub mod hook;
 pub mod http;
 pub mod journal;
+pub mod operator;
+// Protected sends through the socket need real directory sync: Unix only
+// (see the note on the protected test modules).
+#[cfg(all(test, unix))]
+mod socket_tests;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -330,9 +337,29 @@ pub type SyncDir = fn(&Path) -> std::io::Result<()>;
 /// The real directory sync. Where it cannot be done, the persistence
 /// guarantee is refused rather than assumed.
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_sync::unsupported(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "directory sync is unsupported here (test)",
+        ));
+    }
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = std::fs::OpenOptions::new();
+        // The general sync callback also syncs a private directory's parent,
+        // whose path may be an ordinary supported alias. Require the opened
+        // object to be a directory without blocking on a swapped FIFO.
+        // settle_dir separately refuses a non-plain outbox/state entry.
+        options
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK);
+        let file = options.open(dir)?;
+        if !file.metadata()?.is_dir() {
+            return Err(std::io::Error::other("directory sync requires a directory"));
+        }
+        file.sync_all()
     }
     #[cfg(not(unix))]
     {
@@ -344,12 +371,91 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod fifo_test_child;
+
+/// Tests only: directory sync reported Unsupported (as on Windows) under a
+/// registered directory, so the real core paths can be driven on Unix.
+#[cfg(test)]
+pub(crate) mod test_sync {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static UNSUPPORTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Withdraws its directory when dropped.
+    #[must_use]
+    pub struct Unsupported(PathBuf);
+
+    impl Drop for Unsupported {
+        fn drop(&mut self) {
+            let mut paths = UNSUPPORTED.lock().unwrap();
+            if let Some(at) = paths.iter().position(|d| d == &self.0) {
+                paths.remove(at);
+            }
+        }
+    }
+
+    pub fn unsupported_under(dir: &Path) -> Unsupported {
+        UNSUPPORTED.lock().unwrap().push(dir.to_path_buf());
+        Unsupported(dir.to_path_buf())
+    }
+
+    pub(super) fn unsupported(dir: &Path) -> bool {
+        UNSUPPORTED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| dir.starts_with(d))
+    }
+
+    #[test]
+    fn overlapping_guards_with_the_same_directory_each_keep_their_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = unsupported_under(dir.path());
+        let second = unsupported_under(dir.path());
+        assert!(unsupported(dir.path()));
+        drop(first);
+        assert!(unsupported(dir.path()), "second guard still owns an entry");
+        drop(second);
+        assert!(!unsupported(dir.path()));
+    }
+}
+
 /// Runtime keys by Core-local actor id, in the core's private directory.
 /// Callers outside `enrollment::run` must hold the actor's lock
 /// (`SenderStates::lock`).
+#[derive(Clone)]
 pub struct KeyStore {
     dir: PathBuf,
     sync: SyncDir,
+}
+
+// The descriptor check belongs to the open, even after an earlier lstat.
+// A swapped writerless FIFO must fail without ever blocking for a writer.
+fn open_runtime_key_after_stat(path: &Path) -> Result<Option<std::fs::File>, ProofError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Reject a symlink replacement, and never block opening a FIFO
+        // swapped in after lstat. The opened descriptor is checked again.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ProofError::Key("runtime key could not be read")),
+    };
+    if !file
+        .metadata()
+        .map_err(|_| ProofError::Key("runtime key could not be read"))?
+        .is_file()
+    {
+        return Err(ProofError::Key("runtime key is not a regular file"));
+    }
+    Ok(Some(file))
 }
 
 impl KeyStore {
@@ -368,20 +474,54 @@ impl KeyStore {
         Ok(self.dir.join(format!("{}.pkcs8", local_id(agent_id)?)))
     }
 
+    /// `settle` with the underlying I/O error kind kept.
+    pub fn settle_io(&self) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "runtime key directory is not a directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        settle_dir(&self.dir, self.sync)
+    }
+
     /// Makes whatever key entries are visible durable (see
     /// `SenderStates::settle`). A missing directory has nothing to settle.
     pub fn settle(&self) -> Result<(), ProofError> {
-        settle_dir(&self.dir, self.sync)
+        self.settle_io()
             .map_err(|_| ProofError::Key("runtime key could not be made durable"))
     }
 
     /// The actor's key, if one was created.
     pub fn load(&self, agent_id: &str) -> Result<Option<RuntimeKey>, ProofError> {
-        match std::fs::read(self.path(agent_id)?) {
-            Ok(bytes) => RuntimeKey::from_pkcs8(&bytes).map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(ProofError::Key("runtime key could not be read")),
+        use std::io::Read as _;
+        let path = self.path(agent_id)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(ProofError::Key("runtime key is not a regular file"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ProofError::Key("runtime key could not be read")),
         }
+        let Some(file) = open_runtime_key_after_stat(&path)? else {
+            return Ok(None);
+        };
+        // Ed25519 PKCS#8 is small; malformed regular files cannot force an
+        // unbounded allocation while receipt recovery owns the actor lock.
+        let mut bytes = Vec::new();
+        file.take(65537)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ProofError::Key("runtime key could not be read"))?;
+        if bytes.len() > 65536 {
+            return Err(ProofError::Key("runtime key is too large"));
+        }
+        RuntimeKey::from_pkcs8(&bytes).map(Some)
     }
 
     /// A fresh key for an explicit enrollment or replacement, durable (file
@@ -433,6 +573,16 @@ impl KeyStore {
 /// previous creation whose parent sync failed is visible but not durable,
 /// and a retry must repair it rather than trust that it exists.
 pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
+    plain_private_dir(dir)?;
+    if let Some(parent) = dir.parent() {
+        sync(parent)?;
+    }
+    Ok(())
+}
+
+/// [`private_dir`] without the durability sync (a lock file's directory):
+/// a plain 0700 directory, never a symlink or a non-directory.
+pub(crate) fn plain_private_dir(dir: &Path) -> std::io::Result<()> {
     // Never through a symlink (which would redirect the writes and the
     // mode change to its target), and never over a non-directory.
     let refuse = || {
@@ -456,9 +606,6 @@ pub(crate) fn private_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    if let Some(parent) = dir.parent() {
-        sync(parent)?;
-    }
     Ok(())
 }
 
@@ -468,7 +615,12 @@ pub(crate) fn settle_dir(dir: &Path, sync: SyncDir) -> std::io::Result<()> {
     // Only a directory that is positively absent has nothing to settle; one
     // whose metadata cannot be read is an error, never taken as absent.
     match std::fs::symlink_metadata(dir) {
-        Ok(_) => {}
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "directory settlement requires a plain directory",
+            ))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
@@ -513,6 +665,47 @@ pub(crate) fn write_private(
     sync(dir).map_err(|_| ProofError::Key("runtime key could not be made durable"))
 }
 
+/// Where directory sync is Unsupported (off Unix), protected mode is
+/// refused natively and ordinary sends are unaffected.
+#[cfg(all(test, not(unix)))]
+mod unsupported_platform_tests {
+    use super::*;
+
+    #[test]
+    fn protected_mode_is_refused_where_directory_sync_is_unsupported() {
+        let folder = tempfile::tempdir().unwrap();
+        // Opting in is refused natively ...
+        assert!(SenderStates::new(folder.path())
+            .set_approved_ref("local-1", Some("ref"))
+            .is_err());
+        // ... and an approved state written by other means still never
+        // admits a protected operation: it fails closed.
+        let states = folder.path().join("op-sender-state");
+        std::fs::create_dir_all(&states).unwrap();
+        let approved = SenderState {
+            approved_enrollment_ref: Some("ref".into()),
+            ..Default::default()
+        };
+        std::fs::write(
+            states.join("local-2.json"),
+            serde_json::to_vec(&approved).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            hook::admit(folder.path(), "local-2", Some("k")),
+            Err(http::SendError::Storage)
+        ));
+    }
+
+    // Ordinary sends are unaffected.
+    #[test]
+    fn ordinary_admission_works_where_directory_sync_is_unsupported() {
+        let folder = tempfile::tempdir().unwrap();
+        let admission = hook::admit(folder.path(), "local-1", None).unwrap();
+        assert_eq!(admission.mode, hook::Mode::Ordinary);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +730,14 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&target, folder.path().join("op-sender-keys")).unwrap();
         assert!(KeyStore::new(folder.path()).create("local-1").is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        // Nor is a symlinked state directory, even just to take a lock.
+        std::os::unix::fs::symlink(&target, folder.path().join("op-sender-state")).unwrap();
+        assert!(SenderStates::new(folder.path())
+            .lock_shared("local-1")
+            .is_err());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
@@ -755,6 +956,8 @@ mod tests {
         );
     }
 
+    // Real key durability: Unix only (see `unsupported_platform_tests`).
+    #[cfg(unix)]
     #[test]
     fn runtime_keys_are_per_actor_private_and_never_overwritten() {
         let folder = tempfile::tempdir().unwrap();
@@ -795,5 +998,163 @@ mod tests {
         let shown = format!("{replacement:?}");
         assert!(shown.contains(&replacement.public_key()));
         assert!(!shown.to_lowercase().contains("pkcs8"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn n10_runtime_key_fifo_is_rejected_without_a_writer_and_regular_restore_still_loads() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "n10_runtime_key_fifo_is_rejected_without_a_writer_and_regular_restore_still_loads"
+        )) else {
+            return;
+        };
+        let keys = KeyStore::new(&home);
+        let public = keys.create("n10-actor").unwrap().public_key();
+        let path = keys.path("n10-actor").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            keys.load("n10-actor").unwrap().unwrap().public_key(),
+            public
+        );
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Parent arms its load watchdog only after this explicit start. It
+        // can kill/reap a blocking regression; no racy FIFO rescue writer exists.
+        fifo_test_child::loading(&home);
+        let result = keys.load("n10-actor");
+        let still_fifo = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let restored = keys.load("n10-actor").unwrap().unwrap().public_key();
+        assert!(
+            result.is_err() && still_fifo,
+            "nonregular key refused and not replaced"
+        );
+        assert_eq!(restored, public);
+        fifo_test_child::complete(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n39_runtime_key_open_boundary_refuses_writerless_fifo_and_restores_regular_key() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "n39_runtime_key_open_boundary_refuses_writerless_fifo_and_restores_regular_key"
+        )) else {
+            return;
+        };
+        let keys = KeyStore::new(&home);
+        let public = keys.create("open-boundary-actor").unwrap().public_key();
+        let path = keys.path("open-boundary-actor").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fifo_test_child::loading(&home);
+        // Invoke the SAME production open step after a real post-stat swap.
+        // Without O_NONBLOCK, this no-writer open hangs and the parent fails.
+        let refused = open_runtime_key_after_stat(&path).is_err();
+        let still_fifo = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let restored_open = open_runtime_key_after_stat(&path).unwrap().is_some();
+        let restored_public = keys
+            .load("open-boundary-actor")
+            .unwrap()
+            .unwrap()
+            .public_key();
+        assert!(refused && still_fifo && restored_open);
+        assert_eq!(restored_public, public);
+        fifo_test_child::complete(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n10_runtime_key_symlink_and_oversized_regular_file_are_not_accepted_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let keys = KeyStore::new(folder.path());
+        let public = keys.create("n10-actor").unwrap().public_key();
+        let path = keys.path("n10-actor").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let target = folder.path().join("other.pkcs8");
+        std::fs::write(&target, &bytes).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(
+            keys.load("n10-actor").is_err(),
+            "do not read a matching key through a symlink"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, vec![0; 131072]).unwrap();
+        assert!(matches!(
+            keys.load("n10-actor"),
+            Err(ProofError::Key("runtime key is too large"))
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            keys.load("n10-actor").unwrap().unwrap().public_key(),
+            public
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod settlement_directory_tests {
+    use super::*;
+    #[test]
+    fn outbox_settlement_refuses_fifo_and_regular_file_with_absence_and_directory_positives() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _};
+        let Some(home) = fifo_test_child::home(concat!(
+            module_path!(),
+            "::",
+            "outbox_settlement_refuses_fifo_and_regular_file_with_absence_and_directory_positives"
+        )) else {
+            return;
+        };
+        let outbox = journal::Outbox::new(&home);
+        let dir = home.join("op-sender-outbox");
+        assert!(
+            outbox.settle().is_ok(),
+            "confirmed absence needs no directory"
+        );
+        let states = SenderStates::new(&home);
+        let owner = states.lock("settle-actor").unwrap();
+        let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fifo_test_child::loading(&home);
+        assert!(outbox.settle().is_err());
+        assert!(
+            sync_dir(&dir).is_err(),
+            "actual open refuses FIFO even after metadata changes"
+        );
+        assert!(std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        assert!(matches!(
+            states.lock("settle-actor"),
+            Err(EnrollError::Busy)
+        ));
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert!(outbox.settle().is_err());
+        assert!(sync_dir(&dir).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(outbox.settle().is_ok());
+        drop(owner);
+        fifo_test_child::complete(&home);
     }
 }

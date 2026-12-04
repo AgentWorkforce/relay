@@ -599,12 +599,37 @@ async fn an_idle_connect_inbox_backs_off_and_a_delivery_or_send_makes_it_fast_ag
                 .is_some_and(|delivery| delivery.state == "acked")
     })
     .await;
-    let after_delivery = reads();
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    assert!(
-        reads() >= after_delivery + 2,
-        "a delivery puts the inbox back on the fast poll"
+    // ACK observation can lag the first empty read after delivery. Anchor
+    // the unchanged window to the fake's recorded ACK, not a later counter
+    // sample that could already include that first fast read.
+    let authorization = format!("Bearer {token}");
+    let acknowledgements: Vec<_> = h
+        .connect_fake
+        .calls("POST", &format!("/v1/deliveries/{delivery}/ack"))
+        .into_iter()
+        .filter(|r| r.authorization.as_deref() == Some(authorization.as_str()))
+        .collect();
+    assert_eq!(
+        acknowledgements.len(),
+        1,
+        "one exact delivery acknowledgement"
     );
+    let acknowledged_at = acknowledgements[0].received_at;
+    let deadline = acknowledged_at + Duration::from_millis(450);
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    let fast_reads: Vec<_> = h
+        .connect_fake
+        .calls("GET", "/v1/deliveries")
+        .into_iter()
+        .filter(|r| {
+            r.authorization.as_deref() == Some(authorization.as_str())
+                && r.received_at > acknowledged_at
+                && r.received_at <= deadline
+        })
+        .map(|r| r.received_at.duration_since(acknowledged_at).as_millis())
+        .collect();
+    assert!(fast_reads.len() >= 2,
+        "a delivery puts the inbox back on the fast poll; reads within450ms after its ACK: {fast_reads:?}");
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     h.call_text(IN_CODEX, "POST", "/connect/send?to=connect-host", "Yes.")
@@ -2292,25 +2317,102 @@ async fn a_session_sends_as_itself_by_name_or_address() {
 
 #[tokio::test]
 async fn an_unkeyed_server_failure_is_not_retried_or_keyed() {
-    let h = Harness::start().await;
+    let mut h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
+    let token = h.fake.agent("codex-api").unwrap().token;
     h.fake.set_failing(&["POST /v1/dm"]);
 
-    let error = h
+    let result = h
         .call(
             IN_CODEX,
             "POST",
             "/send",
             json!({"to": "alice", "text": "Try once."}),
         )
-        .await
-        .unwrap_err();
-    assert_eq!(error.status, 503);
+        .await;
+    // Observe the actual retained send owner through daemon settlement, not
+    // a timer or an early request-log snapshot. No late retry may escape it.
+    h.core.request_shutdown();
+    h.settle_runner().await;
     let attempts = h.fake.calls("POST", "/v1/dm");
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].idempotency_key, None);
-    h.stop().await;
+    let message_posts: Vec<_> = h
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "POST"
+                && (request.path == "/v1/dm" || request.path.ends_with("/replies"))
+        })
+        .collect();
+    let other_origin_posts: Vec<_> = h
+        .connect_fake
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "POST"
+                && (request.path == "/v1/dm" || request.path.ends_with("/replies"))
+        })
+        .collect();
+    h.stop().await; // consumes the already-settled harness before hard assertions
+
+    let error = result.unwrap_err();
+    assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        error
+            .message
+            .contains("ordinary send may have been accepted")
+            && error.message.contains("No idempotency key was supplied")
+            && error
+                .message
+                .contains("inspect the conversation before deciding whether to send again"),
+        "a received generic503 cannot prove an unkeyed mutation was not accepted"
+    );
+    assert!(
+        !error.message.contains("Idempotency-Key:")
+            && !error.message.contains("Preserve the same Idempotency-Key")
+            && !error
+                .message
+                .to_ascii_lowercase()
+                .contains("nothing was sent")
+            && !error.message.to_ascii_lowercase().contains("new key"),
+        "no invented recovery key, never-sent verdict, or new-key retry advice"
+    );
+    assert_eq!(
+        attempts.len(),
+        1,
+        "one actual DM after the owned daemon settled"
+    );
+    assert_eq!(
+        message_posts.len(),
+        1,
+        "no hidden reply or additional-key POST"
+    );
+    assert!(
+        other_origin_posts.is_empty(),
+        "no retry through the other fixture origin"
+    );
+    let attempt = &attempts[0];
+    assert_eq!(
+        (
+            attempt.method.as_str(),
+            attempt.path.as_str(),
+            attempt.query.as_str()
+        ),
+        ("POST", "/v1/dm", "")
+    );
+    assert_eq!(
+        attempt.authorization.as_deref(),
+        Some(format!("Bearer {token}").as_str())
+    );
+    assert_eq!(
+        attempt.idempotency_key, None,
+        "no generated or hidden key on the actual wire"
+    );
+    assert_eq!(
+        attempt.body,
+        json!({"to":"alice","text":"Try once.","mode":"wait"})
+    );
 }
 
 #[tokio::test]
@@ -2359,7 +2461,12 @@ async fn sent_deliveries_query_uses_the_calling_sessions_agent_token() {
     assert!(h.fake.calls("GET", upstream).is_empty());
 
     let unknown = h
-        .call(IN_CODEX, "GET", "/messages?sent_message_id=missing", Value::Null)
+        .call(
+            IN_CODEX,
+            "GET",
+            "/messages?sent_message_id=missing",
+            Value::Null,
+        )
         .await;
     assert_eq!(code(unknown).0, 404);
     let requests = h.fake.calls("GET", upstream);
@@ -2424,13 +2531,23 @@ async fn sent_deliveries_recover_original_message_after_alias_token_expires() {
     h.fake.expire_agent_token("current");
 
     let result = h
-        .call(IN_CODEX, "GET", &format!("/messages?sent_message_id={message_id}"), Value::Null)
+        .call(
+            IN_CODEX,
+            "GET",
+            &format!("/messages?sent_message_id={message_id}"),
+            Value::Null,
+        )
         .await
         .unwrap();
     assert_eq!(result["deliveries"][0]["id"], delivery_id);
-    let requests = h.fake.calls("GET", &format!("/v1/messages/{message_id}/deliveries"));
+    let requests = h
+        .fake
+        .calls("GET", &format!("/v1/messages/{message_id}/deliveries"));
     let expired_bearer = format!("Bearer {expired}");
-    assert_eq!(requests[0].authorization.as_deref(), Some(expired_bearer.as_str()));
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some(expired_bearer.as_str())
+    );
     assert_eq!(requests.len(), 2);
     h.stop().await;
 }
@@ -3156,6 +3273,25 @@ async fn bad_files_are_refused_before_anything_is_sent() {
         error.message
     );
     assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    let keyed = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to":"alice","text":"x","files":[ok_path]}),
+            "earlier-upload-key",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(keyed.code, "attachment_upload_failed");
+    assert!(keyed.message.contains("a.txt"));
+    assert!(keyed.message.contains("This attempt did not send"));
+    assert!(
+        keyed.message.contains("Earlier use")
+            && keyed.message.contains("same key and exact request")
+    );
+    assert!(!keyed.message.contains("Nothing was sent"));
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
     h.stop().await;
 }
 
@@ -3212,6 +3348,151 @@ async fn a_session_replies_only_beneath_what_it_was_sent() {
         .calls("POST", &format!("/v1/messages/{message}/replies"));
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].body["text"], "The lint step.");
+    h.stop().await;
+}
+
+// Opting in needs real directory sync, which protected mode requires and
+// which is Unsupported off Unix (where opt-in is refused instead).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_opted_in_agent_never_sends_unsigned_and_refuses_files_and_channels() {
+    // OP#106: once an operator sets an agent's approved enrollment ref, its
+    // DMs and replies go only through the protected path, keyed by the
+    // caller. Here the fake Relaycast is plain HTTP, so the protected client
+    // refuses it in preflight: the send fails closed before any claim, and
+    // never falls back to an ordinary unsigned DM.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let private = h.core.store.path().parent().unwrap().to_path_buf();
+    let agent_id = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    agent_relay_node::relay::op_sender::SenderStates::new(&private)
+        .set_approved_ref(&agent_id, Some("approved-test"))
+        .unwrap();
+    // An eligible, unclaimed automatic answer to alice: what a send to her
+    // would claim.
+    let owner = agent_id.clone();
+    h.core
+        .store
+        .update(move |s| {
+            use agent_relay_node::relay::store::{Destination, Reply};
+            s.replies.get_or_insert_with(Vec::new).push(Reply {
+                agent_id: owner,
+                message_id: "4242".into(),
+                destination: Destination::thread("4242"),
+                claimed: None,
+                sender_name: Some("alice".into()),
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            });
+        })
+        .unwrap();
+    let claimed = || {
+        h.core.store.read(|s| {
+            s.replies
+                .iter()
+                .flatten()
+                .find(|r| r.message_id == "4242")
+                .and_then(|r| r.claimed)
+        })
+    };
+    let dms = h.fake.calls("POST", "/v1/dm").len();
+    let claims = h.core.store.read(|s| s.replies.clone());
+    // No caller key: refused before anything, since an uncertain protected
+    // send could not be recovered.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x"})
+            )
+            .await
+        ),
+        (400, "idempotency_key_required".into())
+    );
+    // Keyed, but the base is not HTTPS: a deterministic preflight refusal.
+    assert_eq!(
+        code(
+            h.call_with_key(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x"}),
+                "op-key-1"
+            )
+            .await
+        ),
+        (409, "sender_proof_transport".into())
+    );
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        dms,
+        "no unsigned fallback"
+    );
+    assert_eq!(
+        h.core.store.read(|s| s.replies.clone()),
+        claims,
+        "no claim consumed"
+    );
+    assert_eq!(claimed(), None, "the eligible answer is still unclaimed");
+    // Files, channel posts and channel-thread replies are refused before any
+    // upload or reply.
+    let dir = sendable_dir();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, b"hi").unwrap();
+    for body in [
+        json!({"to": "alice", "text": "x", "files": [file.to_str().unwrap()]}),
+        json!({"channel": "general", "text": "x"}),
+        json!({"channel": "general", "thread_id": "123", "text": "x"}),
+    ] {
+        assert_eq!(
+            code(
+                h.call_with_key(IN_CODEX, "POST", "/send", body.clone(), "op-key-2")
+                    .await
+            ),
+            (409, "sender_proof_unsupported".into()),
+            "{body}"
+        );
+    }
+    assert!(h.fake.calls("POST", "/v1/files/upload").is_empty());
+    assert!(h.fake.calls("POST", "/v1/messages/123/replies").is_empty());
+    assert!(
+        h.fake
+            .calls("POST", "/v1/channels/general/messages")
+            .is_empty(),
+        "no ordinary channel post"
+    );
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        dms,
+        "no DM (text-only or otherwise) for an unsupported send"
+    );
+    // Opting out restores ordinary messaging for new operations.
+    agent_relay_node::relay::op_sender::SenderStates::new(&private)
+        .set_approved_ref(&agent_id, None)
+        .unwrap();
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "back to normal"}),
+        )
+        .await
+        .unwrap();
+    assert!(sent["message_id"].is_string());
+    // The fixture was claimable all along: the ordinary send claims it.
+    assert_eq!(claimed(), Some(true));
     h.stop().await;
 }
 
@@ -3638,6 +3919,7 @@ async fn a_session_folder_that_never_answers_leaves_the_core_responsive() {
         .expect("the core stops while a lookup is still hung")
         .unwrap()
         .unwrap();
+    h._temp.disable_cleanup(false); // actual manually joined runner proved healthy
 }
 
 #[tokio::test]
@@ -4948,13 +5230,60 @@ async fn subscribed_channel_posts_in_one_pass_become_one_turn_with_reply_instruc
     assert_eq!(dms.len(), 1);
     assert!(dms[0].text.starts_with("[via Agent Relay — from @alice"));
 
-    // Both posts' threads may be answered through the socket.
+    // A key from an unresolved generated ordinary DM cannot become a
+    // channel reply. Seed only passive evidence, never route authority.
+    use sha2::{Digest, Sha256};
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let (actor, origin) = h.core.store.read(|s| {
+        let owner = s
+            .registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap();
+        (owner.agent_id.clone(), owner.base_url.clone())
+    });
+    let key = "generated-dm-scope";
+    let key_hash = digest(key.as_bytes());
+    let history = json!({"records": {(format!("{actor}:{key_hash}")): [{
+        "scope":{"actorId":actor,"originSha256":digest(origin.as_bytes()),
+            "keySha256":key_hash,"operationSha256":digest(b"original DM operation")},
+        "generation":"original-dm-generation","notWritten":false
+    }]}});
+    h.core
+        .store
+        .update_current(|s| {
+            s.ordinary_fallback_history = Some(serde_json::from_value(history.clone()).unwrap())
+        })
+        .unwrap();
+    let refusal = h
+        .call_with_key(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"channel":"swarm","thread_id":m1,"text":"Thanks."}),
+            key,
+        )
+        .await
+        .unwrap_err();
+    assert!(refusal.message.contains("recorded scope"));
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{m1}/replies"))
+        .is_empty());
+    assert_eq!(
+        h.core
+            .store
+            .read(|s| serde_json::to_value(&s.ordinary_fallback_history).unwrap()),
+        history
+    );
+    // A fresh, untracked key still sends through the actual authorized route.
     let sent = h
-        .call(
+        .call_with_key(
             IN_CODEX,
             "POST",
             "/send",
             json!({"channel": "#swarm", "thread_id": m1, "text": "Thanks."}),
+            "fresh-channel-key",
         )
         .await
         .unwrap();
@@ -6952,4 +7281,362 @@ async fn registered_pi_and_omp_sessions_read_whoami_and_agents_and_send() {
     assert_eq!(h.fake.calls("POST", "/v1/dm").len(), 2);
     assert_ne!(names[0], names[1]);
     h.stop().await;
+}
+
+#[tokio::test]
+async fn gate_reply_uses_the_authenticated_actor_when_registration_id_is_distinct() {
+    if gate_identity_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "gate_reply_uses_the_authenticated_actor_when_registration_id_is_distinct"
+    )) {
+        return;
+    }
+    let h = Harness::start_gate().await;
+    h.fake
+        .set_gate_registration_id("codex-api", Some("gate_registration_row_only"));
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    let actor = h.fake.agent("codex-api").unwrap();
+    assert_ne!(actor.id, "gate_registration_row_only");
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let before = h.fake.calls("GET", "/v1/agent").len();
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to":"alice","text":"Actor-checked answer.","reply_to":parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    let self_lookups = h.fake.calls("GET", "/v1/agent");
+    assert!(
+        self_lookups.len() > before,
+        "current authenticated self endpoint is actually consulted"
+    );
+    assert_eq!(
+        self_lookups.last().unwrap().authorization,
+        gate_bearer(&actor.token)
+    );
+    let conversations = h.fake.calls("GET", "/v1/dm/conversations");
+    assert_eq!(
+        conversations.last().unwrap().authorization,
+        gate_bearer(&actor.token)
+    );
+    assert_eq!(
+        h.fake
+            .calls("POST", &format!("/v1/messages/{parent}/replies"))
+            .len(),
+        1
+    );
+    h.stop().await;
+}
+
+fn gate_identity_clean_roots(full_name: &str) -> bool {
+    if !["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
+    let selector = full_name
+        .strip_prefix("relay_outbound::")
+        .expect("integration module includes the crate prefix");
+    let output = tempfile::tempfile().unwrap();
+    struct Owned(std::process::Child);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Owned(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", selector, "--nocapture", "--test-threads=1"])
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .stdout(std::process::Stdio::from(output.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(output.try_clone().unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        let observed = child.0.try_wait().unwrap();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Gate identity child exceeded bound"
+        );
+        if let Some(status) = observed {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    use std::io::{Read as _, Seek as _};
+    let mut output = output;
+    output.rewind().unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    assert!(
+        status.success(),
+        "exact Gate identity fixture child failed ({status}):\n{text}"
+    );
+    assert!(
+        text.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "exact Gate identity child must really execute"
+    );
+    true
+}
+
+#[tokio::test]
+async fn default_fake_dm_keeps_its_private_parent_when_a_plain_send_answers_it() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+    // A hinted ordinary delivery normally grants a manual route only. This
+    // fixture explicitly enables final answers so actual delivery queues the
+    // opportunity that the subsequent ordinary socket send must consume.
+    h.core
+        .store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_dm("alice", "codex-api", "Default DM question");
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        while h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() != Some("acked") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let item = h.fake.delivery_state(&delivery).map(|d| d.item);
+    let actor = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    let before = h.core.store.read(|s| {
+        s.replies
+            .iter()
+            .flatten()
+            .find(|r| r.agent_id == actor && r.message_id == parent)
+            .cloned()
+    });
+    let prior_posts = h.fake.calls("POST", "/v1/dm").len();
+    let response = if delivered {
+        Some(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to":"alice","text":"Default DM answer"}),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let after = h.core.store.read(|s| {
+        s.replies
+            .iter()
+            .flatten()
+            .find(|r| r.agent_id == actor && r.message_id == parent)
+            .cloned()
+    });
+    let posts = h.fake.calls("POST", "/v1/dm").len();
+    let explicit_replies = h
+        .fake
+        .calls("POST", &format!("/v1/messages/{parent}/replies"))
+        .len();
+    h.stop().await;
+    assert!(
+        delivered,
+        "actual default DM delivery completed before the send"
+    );
+    let item = item.unwrap();
+    assert_eq!(item["channel_id"], "dmch_alice_codex-api");
+    assert_eq!(item["message"]["channel_id"], item["channel_id"]);
+    assert!(
+        before
+            .as_ref()
+            .is_some_and(|r| r.claimed != Some(true)
+                && r.channel_id.as_deref() == Some("dmch_alice_codex-api")),
+        "default DM is a real open reply opportunity on its stored private route"
+    );
+    assert!(
+        matches!(response, Some(Ok(_))),
+        "ordinary send completed: {response:?}"
+    );
+    assert!(
+        after.is_some_and(|r| r.claimed == Some(true)),
+        "the implicit answer claims its exact default-DM parent"
+    );
+    assert_eq!(posts, prior_posts + 1);
+    assert_eq!(
+        explicit_replies, 0,
+        "plain named DM stays a plain DM while consuming its own opportunity"
+    );
+}
+
+#[tokio::test]
+async fn n32_ordinary_keyed_retry_keeps_earlier_uncertainty_and_healthy_recovery() {
+    if gate_identity_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n32_ordinary_keyed_retry_keeps_earlier_uncertainty_and_healthy_recovery"
+    )) {
+        return;
+    }
+    for mode in [
+        "server-then-auth",
+        "all-server",
+        "server-then-success",
+        "admission-then-auth",
+    ] {
+        let h = Harness::start().await;
+        h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+        h.fake.seed_agent("alice", "agent", json!({}));
+        let errors: &[(u16, &str)] = match mode {
+            "server-then-auth" => &[(503, "internal_error"), (401, "unauthorized")],
+            "all-server" => &[
+                (503, "internal_error"),
+                (502, "internal_error"),
+                (500, "internal_error"),
+            ],
+            "server-then-success" => &[(503, "internal_error")],
+            _ => &[(429, "workspace_busy"), (401, "unauthorized")],
+        };
+        h.fake.set_api_error_sequence("POST /v1/dm", errors);
+        let before = h.fake.calls("POST", "/v1/dm").len();
+        let key = "n32-ordinary-fixed-key";
+        let request = json!({"to":"alice","text":"retry-history-fixture"});
+        let result = h
+            .call_with_key(IN_CODEX, "POST", "/send", request.clone(), key)
+            .await;
+        let recorded = h.fake.call_recorder();
+        h.stop().await;
+        let calls = recorded("POST", "/v1/dm")[before..].to_vec();
+        assert_eq!(
+            calls.len(),
+            if mode == "all-server" { 3 } else { 2 },
+            "{mode}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.idempotency_key.as_deref() == Some(key)),
+            "{mode}: exact key survives each real HTTP retry"
+        );
+        assert_eq!(
+            calls[0].body,
+            json!({"to":"alice","text":"retry-history-fixture","mode":"wait"}),
+            "{mode}: actual first body matches the requested operation"
+        );
+        assert!(
+            calls.windows(2).all(|pair| pair[0].body == pair[1].body),
+            "{mode}: same body on every actual attempt"
+        );
+        match mode {
+            "server-then-success" => {
+                assert!(result.unwrap()["message_id"].is_string());
+            }
+            "admission-then-auth" => {
+                let error = result.unwrap_err();
+                assert_eq!((error.status, error.code.as_str()), (401, "unauthorized"));
+            }
+            _ => {
+                let error = result.unwrap_err();
+                assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+                assert!(error.message.contains("same Idempotency-Key"));
+                assert!(!error.message.contains("retry-history-fixture"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn actual_daemon_caller_lookup_consumes_the_installed_gate_and_reports_explicit_release() {
+    use std::sync::mpsc::{channel, Sender};
+    use support::bridge::CallerGate;
+    struct Resume(Option<Sender<()>>);
+    impl Resume {
+        fn release(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+    let h = Harness::start().await;
+    h.sessions.call_from(
+        std::process::id() as i32,
+        session(SessionKind::Codex, CODEX, "/fixture/caller-gate"),
+    );
+    let (entered, entered_rx) = channel();
+    let (resume_tx, resume) = channel();
+    let (outcome, outcome_rx) = channel();
+    let mut release = Resume(Some(resume_tx));
+    *h.sessions.16.lock().unwrap() = Some(CallerGate {
+        entered,
+        resume,
+        outcome,
+    });
+    let socket = h.relay_socket.clone();
+    let mut request = tokio::spawn(async move { http(&socket, &get("/whoami")).await });
+    let entered =
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(3))).await;
+    let pending_before_release = !request.is_finished();
+    let consumed_by_caller = h.sessions.16.lock().unwrap().is_none();
+    release.release(); // always before any request settlement or assertions
+    let outcome =
+        tokio::task::spawn_blocking(move || outcome_rx.recv_timeout(Duration::from_secs(3))).await;
+    let (on_time, result) = match tokio::time::timeout(Duration::from_secs(10), &mut request).await
+    {
+        Ok(result) => (true, Some(result)),
+        Err(_) => {
+            request.abort();
+            let _ = request.await;
+            (false, None)
+        }
+    };
+    h.stop().await; // consumes and settles the actual daemon before assertions
+    assert!(
+        matches!(entered, Ok(Ok(()))),
+        "actual installed caller gate was entered"
+    );
+    assert!(
+        pending_before_release && consumed_by_caller,
+        "the real daemon lookup consumed the installed one-shot gate and waited for its owner"
+    );
+    assert!(
+        matches!(outcome, Ok(Ok(Ok(())))),
+        "actual CallerGate completed through explicit release, not disconnect or timeout"
+    );
+    assert!(on_time, "actual caller request settled after release");
+    let (status, body) = result.unwrap().unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["data"]["session_id"], CODEX);
+    assert_eq!(body["data"]["registered"], false);
 }

@@ -49,15 +49,16 @@ impl Outbound {
         self.admit(&session.target.key())?;
         let source = files::RelaycastFiles::new(&registration.base_url, &token);
         let root = self.core.config.app_data_dir.join(files::ATTACHMENTS_DIR);
-        let attachment = files::fetch_by_id(&source, &root, file_id, files::FETCH_TIMEOUT)
-            .await
-            .map_err(|reason| {
-                OutboundError::new(
-                    502,
-                    "attachment_fetch_failed",
-                    format!("Could not fetch {file_id}: {reason}."),
-                )
-            })?;
+        let attachment =
+            files::fetch_by_id_owned(&self.core, &source, &root, file_id, files::FETCH_TIMEOUT)
+                .await
+                .map_err(|reason| {
+                    OutboundError::new(
+                        502,
+                        "attachment_fetch_failed",
+                        format!("Could not fetch {file_id}: {reason}."),
+                    )
+                })?;
         let path = match &attachment.local {
             Some(Ok(path)) => path.display().to_string(),
             _ => String::new(),

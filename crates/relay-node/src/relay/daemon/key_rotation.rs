@@ -27,8 +27,10 @@ impl Core {
         // status: the displaced key and the workspace id it last VERIFIED to
         // — a discovery-recorded id is a claim, not a verification, so it
         // cannot anchor a migration.
-        let displaced = self.workspace.lock().ok().and_then(|w| w.clone());
-        let prior = self.status().workspace;
+        let (displaced, prior) = {
+            let current = self.workspace.lock().unwrap();
+            (current.clone(), self.status().workspace)
+        };
         let prior_workspace_id = match prior.verification {
             Verification::Verified => prior.workspace_id,
             _ => None,
@@ -38,18 +40,34 @@ impl Core {
             // daemon stopping mid-rotation — leaves the displaced key's saved
             // copies owed a rewrite a later refresh can still perform.
             self.record_pending_key_migration(displaced.as_ref(), prior_workspace_id.as_deref());
-            if let Ok(status) = self.verify_workspace().await {
-                self.resolve_pending_key_migration(status.workspace_id.as_deref());
+            if let Ok((status, Some(verified))) = self.verify_workspace_with_identity().await {
+                // Only the exact credential whose own publication won can
+                // authorize migration; a current-status fallback is no proof.
+                if status.verification == Verification::Verified {
+                    self.resolve_pending_key_migration(&verified, status.workspace_id.as_deref());
+                }
             }
             if displaced.is_none() {
                 // Signed in: the tools found here are connected now.
                 self.connect_detected_tools_soon();
             }
-        } else if matches!(self.status().workspace.verification, Verification::Verified) {
-            // An unchanged, already-verified refresh still resolves a
-            // recorded migration whose earlier rewrite could not be saved.
-            let verified_id = self.status().workspace.workspace_id;
-            self.resolve_pending_key_migration(verified_id.as_deref());
+        } else {
+            // Capture the unchanged credential and its status together. The
+            // resolver rechecks both under the publication lock through save.
+            let verified = {
+                let current = self.workspace.lock().unwrap();
+                let status = self.status().workspace;
+                current
+                    .clone()
+                    .filter(|workspace| {
+                        status.verification == Verification::Verified
+                            && status.base_url.as_deref() == Some(workspace.base_url.as_str())
+                    })
+                    .map(|workspace| (workspace, status.workspace_id))
+            };
+            if let Some((workspace, id)) = verified {
+                self.resolve_pending_key_migration(&workspace, id.as_deref());
+            }
         }
         self.status().workspace
     }
@@ -114,9 +132,14 @@ impl Core {
     /// origin is current again, as does a record whose workspace id the
     /// current key has not verified to. A record whose displaced key is
     /// current again is dropped: the copies it would have rewritten are
-    /// correct already. The rewrite and the clears are one update, so a
-    /// failed save rolls everything back for the next refresh.
-    pub(super) fn resolve_pending_key_migration(&self, verified_workspace_id: Option<&str>) {
+    /// correct already. Exact credential and current Verified identity remain
+    /// fenced through the joint rewrite/clear. A prewrite failure keeps debt
+    /// retryable; a late I/O error does not prove rollback.
+    pub(super) fn resolve_pending_key_migration(
+        &self,
+        verified_workspace: &Workspace,
+        verified_workspace_id: Option<&str>,
+    ) {
         let owed = self
             .store
             .read(|store| store.pending_key_migrations.clone())
@@ -124,11 +147,20 @@ impl Core {
         if owed.is_empty() {
             return;
         }
-        let current = self.workspace.lock().ok().and_then(|w| w.clone());
-        let Some(current) = current else {
-            // Signed out mid-rotation: the records stay until a sign-in.
+        let publication = self.workspace.lock().unwrap();
+        if publication.as_ref() != Some(verified_workspace) {
+            // A verified result for another credential cannot rewrite or clear.
             return;
-        };
+        }
+        let current = verified_workspace;
+        let status = self.status().workspace;
+        if status.verification != Verification::Verified
+            || status.base_url.as_deref() != Some(current.base_url.as_str())
+            || verified_workspace_id.is_none()
+            || status.workspace_id.as_deref() != verified_workspace_id
+        {
+            return;
+        }
 
         let mut resolvable = Vec::new();
         let mut re_adopted = Vec::new();
@@ -149,7 +181,7 @@ impl Core {
 
         let new_key = current.key.clone();
         let control_url = current.control_url.clone();
-        match self.store.update(|store| {
+        let result = self.store.update(|store| {
             let mut migrated = 0;
             for entry in &resolvable {
                 migrated += store.rotate_workspace_key(
@@ -161,7 +193,11 @@ impl Core {
             }
             store.clear_pending_key_migrations(&settled);
             migrated
-        }) {
+        });
+        // Publication cannot replace the exact key until the Store decision
+        // and its save have completed. No network/account callback runs here.
+        drop(publication);
+        match result {
             Ok(0) => {}
             Ok(count) => self.hub.activity(
                 Level::Info,

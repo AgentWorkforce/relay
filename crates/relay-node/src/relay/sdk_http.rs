@@ -38,6 +38,16 @@ pub fn client(options: ClientOptions) -> relaycast::Result<HttpClient> {
 pub(crate) fn guarded_transport(options: &ClientOptions) -> relaycast::Result<reqwest::Client> {
     super::node_credential::check_destination(options)?;
     environment_is_safe()?;
+    // Tests only: a local HTTPS fake's own CA, for its origin alone; the
+    // shared platform configuration is never changed.
+    #[cfg(test)]
+    if let Some(config) = options
+        .base_url
+        .as_deref()
+        .and_then(super::test_tls::for_origin)
+    {
+        return transport(config);
+    }
     transport(super::websocket_tls::client_config())
 }
 

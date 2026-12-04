@@ -256,25 +256,82 @@ async fn sessions_list_deadline_and_other_rpcs_survive_blocked_filesystem() {
     assert_eq!(calls.load(Ordering::SeqCst), WORKERS);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
-    let names = names(|_, _| Some("repository".into()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mut names = names(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some("repository".into())
+    });
+    let completed = Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        tokio::sync::Notify::new(),
+        Mutex::new(None),
+    ));
+    names.lookup_completed = Some(completed.clone());
+    let waiting = Arc::new((AtomicUsize::new(0), tokio::sync::Notify::new()));
+    names.lookup_waiting = Some(waiting.clone());
     let permits = names
         .workers
         .clone()
         .acquire_many_owned(WORKERS as u32)
         .await
         .unwrap();
-    // Queued behind the busy workers, then abandoned by its only caller.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), names.get("/abandoned"))
-            .await
-            .is_err()
-    );
-    tokio::time::sleep(names.deadline * 2).await;
+    // Keep the caller alive until its independent worker actually polls the
+    // unavailable semaphore to Pending. A caller watchdog firing first is not
+    // evidence that any lookup was queued before cancellation.
+    let expected_deadline = Instant::now() + names.deadline;
+    let mut lookup = Box::pin(names.get("/abandoned"));
+    let caller_pending = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(std::future::Future::poll(lookup.as_mut(), context).is_pending())
+    })
+    .await;
+    let actual_waiting = tokio::time::timeout(Duration::from_secs(1), waiting.1.notified())
+        .await
+        .is_ok();
+    let cancelled_while_live = caller_pending
+        && actual_waiting
+        && waiting.0.load(Ordering::Acquire) > 0
+        && !completed.0.load(Ordering::Acquire)
+        && names.workers.available_permits() == 0;
+    // This current-thread test has no await between the live observation and
+    // actual caller drop; only then do we await the independent deadline.
+    drop(lookup);
+    tokio::time::advance(names.deadline).await;
+    // The independent task must actually time out WHILE no worker slot can
+    // be acquired, not merely decline stale work after slots are released.
+    let completed_while_held = tokio::time::timeout(Duration::from_secs(1), completed.1.notified())
+        .await
+        .is_ok();
+    let timed_out = completed.0.load(Ordering::Acquire);
+    let completed_when = *completed.2.lock().unwrap();
+    let all_held = names.workers.available_permits() == 0;
     drop(permits);
-    // The abandoned lookup timed out on its own, so every slot is free again
-    // without anyone polling "/abandoned".
-    assert_eq!(names.workers.available_permits(), WORKERS);
-    assert_eq!(names.get("/other").await.as_deref(), Some("repository"));
+    let free = names.workers.clone().try_acquire_many_owned(WORKERS as u32);
+    let owns_all_immediately = free
+        .as_ref()
+        .is_ok_and(|free| free.num_permits() == WORKERS);
+    let resolver_calls = calls.load(Ordering::SeqCst);
+    drop(free);
+    assert!(
+        cancelled_while_live,
+        "actual acquire Pending must precede caller cancellation"
+    );
+    assert!(
+        owns_all_immediately,
+        "the first acquisition owns all released slots without yielding"
+    );
+    assert_eq!(
+        resolver_calls, 0,
+        "expired abandoned work never starts a resolver"
+    );
+    assert!(
+        completed_while_held && timed_out && all_held,
+        "abandoned waiter itself must exit at its deadline before any worker permit is freed"
+    );
+    assert!(completed_when.is_some_and(|when| {
+        when >= expected_deadline
+            && when <= expected_deadline + Duration::from_millis(5)
+    }), "actual task completed at the original100ms deadline (5ms timer tolerance), not merely before a later watchdog: {completed_when:?} vs {expected_deadline:?}");
 }

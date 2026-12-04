@@ -30,6 +30,9 @@ pub const SPAWN_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(
 #[derive(Default)]
 pub(crate) struct Ledger {
     pub(super) state: Mutex<LedgerState>,
+    /// Orders a local carryover's real save and all evidence/memo transfers.
+    /// Distinct from state: alias work must never run under the state mutex.
+    pub(super) carryovers: Mutex<()>,
     pub(super) changed: Arc<Notify>,
     observer: Mutex<Option<Arc<dyn Observe>>>,
     pub(super) actions: super::actions::ActionLocks,
@@ -48,6 +51,26 @@ pub(super) struct Releasing {
     pub(super) since: Instant,
 }
 
+/// One actual observation's identity, invalidated by a later observation,
+/// owned retirement or an explicit same-invocation node carryover.
+#[derive(Clone)]
+pub(super) struct ObservationTicket {
+    pub(super) scope: super::SpawnStopScope,
+    marker: Arc<()>,
+    // A process followed and actually saved by this observation, but whose
+    // replacement sample has not yet published. Evidence only, never authority.
+    predecessor: Option<super::SpawnStopScope>,
+}
+
+/// A positively observed end kept only while its existing reclaimed entry is
+/// retained. This is projection/notice progress, never a new cleanup authority.
+#[derive(Clone)]
+pub(super) struct RetainedExit {
+    scope: super::SpawnStopScope,
+    record: AgentRecord,
+    pending: Option<bool>,
+}
+
 #[derive(Default)]
 pub(super) struct LedgerState {
     /// Invocations holding a place while they start.
@@ -63,6 +86,12 @@ pub(super) struct LedgerState {
     /// for sending (`RESULT_KEEP`).
     pub(super) releasing: BTreeMap<String, Releasing>,
     pub(super) failed: BTreeMap<String, super::failed::Cleanup>,
+    /// Confirmed-absent owners whose exact local teardown still needs a
+    /// fresh Store/launch decision. Never serialized or restored on restart;
+    /// unreadable/reattached owners may retain these tuples for this Core's life.
+    pub(super) absent_cleanups: Vec<Registration>,
+    /// One tracked absent-teardown producer; queue polling never waits for it.
+    pub(super) cleaning_absent: bool,
     /// Running agents a restart found whose registration the store could
     /// not take yet, by invocation: listed and holding their place until
     /// saved (`recover`).
@@ -83,6 +112,21 @@ pub(super) struct LedgerState {
     /// later one for the agent is confirmed.
     pub(super) deregister_lost: BTreeSet<String>,
     pub(super) agents: HashMap<String, AgentRecord>,
+    /// Actual observation scopes recorded with AgentRecord under this mutex.
+    /// Competing observations accumulate until owned retirement; an older
+    /// in-flight observation cannot erase evidence of a newer invocation.
+    pub(super) observed_spawn_scopes: HashMap<String, Vec<super::SpawnStopScope>>,
+    /// Generation of the name-keyed lifecycle record and reclaimed entry.
+    /// Missing bindings are unknown, never permission to delete by name.
+    pub(super) record_spawn_scopes: HashMap<String, super::SpawnStopScope>,
+    pub(super) reclaimed_spawn_scopes: HashMap<String, super::SpawnStopScope>,
+    // Bounded by the same exact entries as reclaimed (RECLAIMED_KEPT), not
+    // historical scope count. Restart/eviction conservatively loses this cache.
+    retained_exits: HashMap<String, RetainedExit>,
+    /// Exited was recorded, but its asynchronous end bookkeeping has not
+    /// settled. Bound to the full spawn, not the short observation ticket.
+    pub(super) unfinished_ends: HashMap<String, (super::SpawnStopScope, bool)>,
+    observation_tickets: Vec<ObservationTicket>,
     pub(super) node: Option<NodeSeen>,
     pub(super) observing: bool,
     pub(super) observed: Option<Instant>,
@@ -107,6 +151,442 @@ pub(super) struct LedgerState {
 }
 
 impl LedgerState {
+    pub(super) fn trim_retained_exits(&mut self) {
+        self.retained_exits.retain(|name, saved| {
+            self.reclaimed_spawn_scopes.get(name) == Some(&saved.scope)
+                && self.reclaimed.iter().any(|entry| entry.name == *name)
+        });
+    }
+
+    pub(super) fn retain_pruned_exit(&mut self, scope: &super::SpawnStopScope) {
+        if self.record_spawn_scopes.get(&scope.name) != Some(scope)
+            || self.reclaimed_spawn_scopes.get(&scope.name) != Some(scope)
+            || !self.reclaimed.iter().any(|entry| entry.name == scope.name)
+        {
+            return;
+        }
+        let Some(record) = self
+            .agents
+            .get(&scope.name)
+            .filter(|record| !record.holds_slot())
+        else {
+            return;
+        };
+        let pending = self
+            .unfinished_ends
+            .get(&scope.name)
+            .filter(|(held, _)| held == scope)
+            .map(|(_, turn)| *turn);
+        self.retained_exits.insert(
+            scope.name.clone(),
+            RetainedExit {
+                scope: scope.clone(),
+                record: record.clone(),
+                pending,
+            },
+        );
+        self.trim_retained_exits();
+    }
+
+    pub(super) fn begin_observation(&mut self, scope: super::SpawnStopScope) -> ObservationTicket {
+        // The canonical record is keyed by name. A newer observation of
+        // any generation for that name supersedes publication authority;
+        // historical competing scopes remain in observed_spawn_scopes.
+        // Preserve exact pending follow evidence across a fresh pass for the
+        // same saved scope. The new marker still invalidates old publication.
+        let predecessor = self
+            .observation_tickets
+            .iter()
+            .find(|held| held.scope == scope)
+            .and_then(|held| held.predecessor.clone());
+        self.observation_tickets
+            .retain(|old| old.scope.name != scope.name);
+        let ticket = ObservationTicket {
+            scope,
+            marker: Arc::new(()),
+            predecessor,
+        };
+        self.observation_tickets.push(ticket.clone());
+        ticket
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_observation_for_test(
+        &self,
+        scope: &super::SpawnStopScope,
+    ) -> Option<ObservationTicket> {
+        // Read the actual in-flight identity. Unlike record_tickets, this
+        // accessor never mints/replaces publication authority.
+        self.observation_tickets
+            .iter()
+            .find(|ticket| &ticket.scope == scope)
+            .cloned()
+    }
+
+    pub(super) fn observation_current(&self, ticket: &ObservationTicket) -> bool {
+        self.observation_tickets
+            .iter()
+            .any(|held| held.scope == ticket.scope && Arc::ptr_eq(&held.marker, &ticket.marker))
+    }
+
+    // Pruning retires publication authority only. Historical observed scopes
+    // and reclaimed cleanup evidence deliberately remain separate.
+    pub(super) fn retire_observation_ticket(&mut self, ticket: &ObservationTicket) {
+        self.observation_tickets.retain(|held| {
+            held.scope != ticket.scope || !Arc::ptr_eq(&held.marker, &ticket.marker)
+        });
+    }
+
+    /// A process found by this exact observation is its own verified progress.
+    /// Never relabel another observation or a competing lifecycle record.
+    pub(super) fn advance_observation(
+        &mut self,
+        ticket: &ObservationTicket,
+        scope: super::SpawnStopScope,
+    ) -> Option<ObservationTicket> {
+        if !self.observation_current(ticket)
+            || self
+                .observation_tickets
+                .iter()
+                .any(|held| held.scope == scope && !Arc::ptr_eq(&held.marker, &ticket.marker))
+        {
+            return None;
+        }
+        let held = self
+            .observation_tickets
+            .iter_mut()
+            .find(|held| held.scope == ticket.scope && Arc::ptr_eq(&held.marker, &ticket.marker))?;
+        if held.predecessor.is_none() {
+            held.predecessor = Some(ticket.scope.clone());
+        }
+        held.scope = scope.clone();
+        let next = held.clone();
+        // Advancing the in-flight ticket is not publication of a new
+        // process sample. Keep lifecycle, reclaimed and pending-end bindings
+        // on the old process until bind_observation publishes the new one.
+        Some(next)
+    }
+
+    pub(super) fn record_tickets(&mut self) -> Vec<ObservationTicket> {
+        let scopes: Vec<_> = self.record_spawn_scopes.values().cloned().collect();
+        scopes
+            .into_iter()
+            .filter_map(|scope| {
+                // A pruning snapshot must not invalidate a newer generation's
+                // in-flight observation just to reconstruct an old record ticket.
+                match self
+                    .observation_tickets
+                    .iter()
+                    .find(|held| held.scope.name == scope.name)
+                {
+                    Some(held) => (held.scope == scope).then(|| held.clone()),
+                    None => Some(self.begin_observation(scope)),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn bind_observation(
+        &mut self,
+        ticket: &ObservationTicket,
+        process: crate::relay::state::ProcessLiveness,
+    ) -> bool {
+        if !self.observation_current(ticket) {
+            return false;
+        }
+        if self.record_spawn_scopes.get(&ticket.scope.name) != Some(&ticket.scope) {
+            // Absence pruning can remove the record while retaining its
+            // reclaimed entry. Publication still needs that exact predecessor.
+            let record = self.record_spawn_scopes.get(&ticket.scope.name).cloned();
+            let reclaimed_only = record.is_none();
+            let old =
+                record.or_else(|| self.reclaimed_spawn_scopes.get(&ticket.scope.name).cloned());
+            if let Some(old) = old {
+                if old.same_invocation(&ticket.scope)
+                    && self.reclaimed_spawn_scopes.get(&ticket.scope.name) == Some(&old)
+                {
+                    // No record remains to preserve its known exit. Unknown
+                    // cannot replace that sole evidence with a fresh record;
+                    // a later Running or Exited sample may publish normally.
+                    if reclaimed_only && process == crate::relay::state::ProcessLiveness::Unknown {
+                        return false;
+                    }
+                    let resumes_exact_exit = process
+                        == crate::relay::state::ProcessLiveness::Exited
+                        && old == ticket.scope
+                        && self
+                            .retained_exits
+                            .get(&ticket.scope.name)
+                            .is_some_and(|saved| saved.scope == ticket.scope);
+                    if !resumes_exact_exit {
+                        self.reclaimed.retain(|r| r.name != ticket.scope.name);
+                        self.reclaimed_spawn_scopes.remove(&ticket.scope.name);
+                    }
+                }
+            }
+            // A same-full-scope known sample resumes the actual end episode,
+            // including notice and pending cleanup progress. Unknown never
+            // publishes a synthetic record: record_for may only project its
+            // retained exact positive end. Different scopes cannot borrow it.
+            let retained = self
+                .retained_exits
+                .get(&ticket.scope.name)
+                .filter(|saved| saved.scope == ticket.scope)
+                .cloned();
+            self.unfinished_ends.remove(&ticket.scope.name);
+            if let Some(saved) = retained {
+                if let Some(turn) = saved.pending {
+                    self.unfinished_ends
+                        .insert(ticket.scope.name.clone(), (ticket.scope.clone(), turn));
+                }
+                self.agents.insert(ticket.scope.name.clone(), saved.record);
+            } else {
+                self.agents
+                    .insert(ticket.scope.name.clone(), AgentRecord::default());
+            }
+            self.retained_exits.remove(&ticket.scope.name);
+            self.record_spawn_scopes
+                .insert(ticket.scope.name.clone(), ticket.scope.clone());
+        }
+        let scopes = self
+            .observed_spawn_scopes
+            .entry(ticket.scope.name.clone())
+            .or_default();
+        if let Some(old) = ticket
+            .predecessor
+            .as_ref()
+            .filter(|old| **old != ticket.scope && old.same_invocation(&ticket.scope))
+        {
+            // Only this exact, verified follow predecessor is superseded by
+            // successful publication. Keep genuine competing observations.
+            scopes.retain(|scope| scope != old);
+        }
+        if !scopes.contains(&ticket.scope) {
+            scopes.push(ticket.scope.clone());
+        }
+        if let Some(held) = self
+            .observation_tickets
+            .iter_mut()
+            .find(|held| held.scope == ticket.scope && Arc::ptr_eq(&held.marker, &ticket.marker))
+        {
+            held.predecessor = None;
+        }
+        true
+    }
+
+    pub(super) fn record_for(&self, registration: &Registration) -> Option<&AgentRecord> {
+        let scope = super::SpawnStopScope::of(registration)?;
+        if self.record_spawn_scopes.get(&registration.name) == Some(&scope) {
+            return self.agents.get(&registration.name);
+        }
+        // No active/newer name-keyed binding may be shadowed by retained exit.
+        if self.record_spawn_scopes.contains_key(&registration.name)
+            || self.agents.contains_key(&registration.name)
+        {
+            return None;
+        }
+        self.retained_exits
+            .get(&registration.name)
+            .filter(|saved| {
+                saved.scope == scope
+                    && self.reclaimed_spawn_scopes.get(&registration.name) == Some(&scope)
+            })
+            .map(|saved| &saved.record)
+    }
+
+    pub(super) fn retire_observed_scope(&mut self, scope: &super::SpawnStopScope) {
+        // Actual name-keyed records and active observations require the
+        // complete scope, including process and takeover. An old teardown
+        // cannot erase a newer binding of even the same immutable invocation.
+        let record = self.record_spawn_scopes.get(&scope.name);
+        let reclaimed = self.reclaimed_spawn_scopes.get(&scope.name);
+        let exact_binding = record == Some(scope) || reclaimed == Some(scope);
+        let no_newer_binding = record.is_none_or(|held| held == scope)
+            && reclaimed.is_none_or(|held| held == scope)
+            && (!self.agents.contains_key(&scope.name) || record == Some(scope))
+            && (!self.reclaimed.iter().any(|held| held.name == scope.name)
+                || reclaimed == Some(scope));
+        let no_competing_active = !self
+            .observation_tickets
+            .iter()
+            .any(|held| held.scope.same_invocation(scope) && held.scope != *scope);
+        // Only retirement of the exact currently bound invocation may retire
+        // its historical pre-takeover memos. Otherwise remove the exact old
+        // tuple only; unknown or newer evidence keeps its veto.
+        let retire_history = exact_binding && no_newer_binding && no_competing_active;
+        self.observation_tickets.retain(|held| held.scope != *scope);
+        if self
+            .unfinished_ends
+            .get(&scope.name)
+            .is_some_and(|(held, _)| held == scope)
+        {
+            self.unfinished_ends.remove(&scope.name);
+        }
+        if self.record_spawn_scopes.get(&scope.name) == Some(scope) {
+            self.agents.remove(&scope.name);
+            self.record_spawn_scopes.remove(&scope.name);
+        }
+        if self.reclaimed_spawn_scopes.get(&scope.name) == Some(scope) {
+            self.reclaimed.retain(|held| held.name != scope.name);
+            self.reclaimed_spawn_scopes.remove(&scope.name);
+        }
+        if let Some(scopes) = self.observed_spawn_scopes.get_mut(&scope.name) {
+            scopes.retain(|held| held != scope && !(retire_history && held.same_invocation(scope)));
+            if scopes.is_empty() {
+                self.observed_spawn_scopes.remove(&scope.name);
+            }
+        }
+        self.absent_cleanups.retain(|held| {
+            super::SpawnStopScope::of(held).is_none_or(|held| {
+                held != *scope && !(retire_history && held.same_invocation(scope))
+            })
+        });
+        self.trim_retained_exits();
+    }
+
+    /// The actual saved takeover retires only the precise binding it
+    /// superseded. Equal invocation alone cannot erase another process or
+    /// historical scope, and this never publishes a new process sample.
+    pub(super) fn note_saved_takeover(&mut self, before: &Registration, after: &Registration) {
+        let (Some(old), Some(new)) = (
+            super::SpawnStopScope::of(before),
+            super::SpawnStopScope::of(after),
+        ) else {
+            return;
+        };
+        let mut expected = old.clone();
+        expected.process = None;
+        expected.taken_over_at = new.taken_over_at.clone();
+        if old.taken_over_at.is_some() || new.taken_over_at.is_none() || expected != new {
+            return;
+        }
+        self.observation_tickets
+            .retain(|ticket| ticket.scope != old);
+        if let Some(scopes) = self.observed_spawn_scopes.get_mut(&old.name) {
+            scopes.retain(|scope| scope != &old);
+            if scopes.is_empty() {
+                self.observed_spawn_scopes.remove(&old.name);
+            }
+        }
+        if self.record_spawn_scopes.get(&old.name) == Some(&old) {
+            self.agents.remove(&old.name);
+            self.record_spawn_scopes.remove(&old.name);
+        }
+        if self.reclaimed_spawn_scopes.get(&old.name) == Some(&old) {
+            self.reclaimed.retain(|r| r.name != old.name);
+            self.reclaimed_spawn_scopes.remove(&old.name);
+        }
+        if self
+            .unfinished_ends
+            .get(&old.name)
+            .is_some_and(|(scope, _)| scope == &old)
+        {
+            self.unfinished_ends.remove(&old.name);
+        }
+        self.absent_cleanups
+            .retain(|held| super::SpawnStopScope::of(held).as_ref() != Some(&old));
+        self.trim_retained_exits();
+    }
+
+    /// Only a successful fresh Store carryover can supersede a node label.
+    /// Keep every other identity/process/takeover distinction and alias memo.
+    pub(super) fn carry_observed_scope(&mut self, before: &Registration, after: &Registration) {
+        let (Some(old), Some(new)) = (
+            super::SpawnStopScope::of(before),
+            super::SpawnStopScope::of(after),
+        ) else {
+            return;
+        };
+        let mut translated = old.clone();
+        translated.node = new.node.clone();
+        if translated != new {
+            return;
+        }
+        self.observation_tickets
+            .retain(|held| !held.scope.same_invocation(&old));
+        if let Some(scopes) = self.observed_spawn_scopes.get_mut(&old.name) {
+            for scope in scopes.iter_mut().filter(|held| held.same_invocation(&old)) {
+                scope.node = new.node.clone();
+            }
+            let mut unique = Vec::new();
+            for scope in scopes.drain(..) {
+                if !unique.contains(&scope) {
+                    unique.push(scope);
+                }
+            }
+            *scopes = unique;
+        }
+        for binding in [
+            &mut self.record_spawn_scopes,
+            &mut self.reclaimed_spawn_scopes,
+        ] {
+            if let Some(scope) = binding
+                .get_mut(&old.name)
+                .filter(|held| held.same_invocation(&old))
+            {
+                scope.node = new.node.clone();
+            }
+        }
+        if let Some(saved) = self.retained_exits.get_mut(&old.name) {
+            if saved.scope.same_invocation(&old) {
+                saved.scope.node = new.node.clone();
+            }
+        }
+        if let Some((scope, _)) = self.unfinished_ends.get_mut(&old.name) {
+            if scope.same_invocation(&old) {
+                scope.node = new.node.clone();
+            }
+        }
+        for memo in &mut self.absent_cleanups {
+            if super::SpawnStopScope::of(memo).is_some_and(|held| held.same_invocation(&old)) {
+                if let (Some(held), Some(carried)) = (memo.spawn.as_mut(), after.spawn.as_ref()) {
+                    held.node_id = carried.node_id.clone();
+                    held.node_name = carried.node_name.clone();
+                }
+            }
+        }
+    }
+
+    pub(super) fn captured_absent_spawn_matches(&self, captured: &Registration) -> bool {
+        let Some(scope) = super::SpawnStopScope::of(captured) else {
+            return false;
+        };
+        let observed = self.observed_spawn_scopes.get(&captured.name);
+        if observed.is_some_and(|scopes| scopes.iter().any(|held| held != &scope)) {
+            return false;
+        }
+        // A record without its generation cannot prove that a deferred old
+        // cleanup owns it. Do not infer identity from equal lifecycle values.
+        let has_agent = self.agents.contains_key(&captured.name);
+        let has_reclaimed = self.reclaimed.iter().any(|r| r.name == captured.name);
+        if (has_agent && self.record_spawn_scopes.get(&captured.name) != Some(&scope))
+            || (has_reclaimed && self.reclaimed_spawn_scopes.get(&captured.name) != Some(&scope))
+        {
+            return false;
+        }
+        let has_record = has_agent || has_reclaimed;
+        if has_record && observed.is_none_or(|scopes| scopes.is_empty()) {
+            return false;
+        }
+        if self
+            .reclaimed
+            .iter()
+            .any(|r| r.name == captured.name && r.agent_id != captured.agent_id)
+        {
+            return false;
+        }
+        !self
+            .starting
+            .values()
+            .any(|(_, a)| a.name == captured.name && a.invocation_id != scope.invocation)
+            && !self.unsaved.values().any(|e| {
+                e.listed.1.name == captured.name && e.listed.1.invocation_id != scope.invocation
+            })
+            && !self.releasing.values().any(|e| {
+                e.listed.1.name == captured.name && e.listed.1.invocation_id != scope.invocation
+            })
+    }
+
     /// Claims `agent_id` for one more `agent.deregister`.
     pub(super) fn claim_deregistering(&mut self, agent_id: &str) {
         *self.deregistering.entry(agent_id.to_string()).or_default() += 1;
@@ -129,8 +609,9 @@ impl LedgerState {
 
     /// Whether the agent holds a place. One never observed does, as any
     /// agent not seen to have ended.
-    pub(super) fn holds_slot(&self, name: &str) -> bool {
-        self.agents.get(name).is_none_or(AgentRecord::holds_slot)
+    pub(super) fn holds_slot(&self, registration: &Registration) -> bool {
+        self.record_for(registration)
+            .is_none_or(AgentRecord::holds_slot)
     }
 }
 
@@ -139,6 +620,16 @@ impl Ledger {
     /// gives it, as every change to it is complete when made.
     pub(super) fn lock(&self) -> MutexGuard<'_, LedgerState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publication already holds the Store file lock. Never wait here:
+    /// another ledger owner may be waiting on that Store's cached mutex.
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, LedgerState>> {
+        match self.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// The claim, as `lock` gives the state.
@@ -235,10 +726,8 @@ impl Core {
             .clone()
     }
 
-    pub(super) fn slots_in(&self, state: &LedgerState) -> SpawnSlots {
-        let spawned = self.spawned_registrations();
-        let held =
-            spawned.iter().filter(|r| state.holds_slot(&r.name)).count() + state.unsaved.len();
+    pub(super) fn slots_in(&self, state: &LedgerState, spawned: &[Registration]) -> SpawnSlots {
+        let held = spawned.iter().filter(|r| state.holds_slot(r)).count() + state.unsaved.len();
         let held = held as u32;
         // A spawn already saved holds its place as a registration until its
         // reservation is dropped: counted once.
@@ -261,7 +750,7 @@ impl Core {
     pub(crate) fn spawn_slots(&self) -> SpawnSlots {
         let ledger = self.ledger();
         let state = ledger.lock();
-        self.slots_in(&state)
+        self.slots_in(&state, &self.spawned_registrations())
     }
 
     /// Shows the places in the status.
@@ -298,7 +787,7 @@ impl Core {
             )
             .into());
         }
-        let slots = self.slots_in(&state);
+        let slots = self.slots_in(&state, &self.spawned_registrations());
         if let Err(refusal) = lifecycle::admit(slots, state.advertised_free) {
             return Err(SpawnError::Failure(Box::new(SpawnFailure {
                 code: refusal.code(),
@@ -328,11 +817,7 @@ impl Core {
         let spawn = registration.spawn.as_ref()?;
         let ledger = self.ledger();
         let state = ledger.lock();
-        let record = state
-            .agents
-            .get(&registration.name)
-            .cloned()
-            .unwrap_or_default();
+        let record = state.record_for(registration).cloned().unwrap_or_default();
         let now = Utc::now();
         Some(SpawnedAgentState {
             harness: spawn.harness.clone(),
@@ -356,7 +841,7 @@ impl Core {
         let mut agents: Vec<InventoryAgent> = self
             .spawned_registrations()
             .into_iter()
-            .filter(|r| r.missing_since.is_none() && state.holds_slot(&r.name))
+            .filter(|r| r.missing_since.is_none() && state.holds_slot(r))
             .filter_map(|r| inventory_entry(&r).filter(|(id, _)| *id == node.node_id))
             .map(|(_, agent)| agent)
             .collect();
@@ -376,23 +861,39 @@ impl Core {
     }
 
     /// Gives back a released agent's place: nothing of it is kept.
-    pub(super) fn forget_spawned(&self, name: &str) {
-        self.forget_record(name);
+    pub(super) fn forget_spawned(&self, captured: &Registration) {
+        self.forget_record(captured);
         self.spawn_places_changed();
     }
 
-    fn forget_record(&self, name: &str) {
-        let ledger = self.ledger();
-        let mut state = ledger.lock();
-        state.agents.remove(name);
-        state.reclaimed.retain(|r| r.name != name);
+    fn forget_record(&self, captured: &Registration) {
+        if let Some(scope) = super::SpawnStopScope::of(captured) {
+            self.ledger().lock().retire_observed_scope(&scope);
+        }
+    }
+
+    /// The captured absent owner may be forgotten only while all actual
+    /// ledger generations still name it. Recheck AFTER the harness call.
+    pub(super) fn forget_absent_spawned(&self, captured: &Registration) -> bool {
+        {
+            let ledger = self.ledger();
+            let mut state = ledger.lock();
+            if !state.captured_absent_spawn_matches(captured) {
+                return false;
+            }
+            state.retire_observed_scope(
+                &super::SpawnStopScope::of(captured).expect("captured spawn"),
+            );
+        }
+        self.spawn_places_changed();
+        true
     }
 
     /// Gives back the place of an agent being released. The node is not
     /// told yet: the agent stays listed until its release result is sent
     /// (`release_result_sent`).
-    pub(super) fn forget_releasing(&self, name: &str) {
-        self.forget_record(name);
+    pub(super) fn forget_releasing(&self, captured: &Registration) {
+        self.forget_record(captured);
         self.show_spawn_places();
     }
 

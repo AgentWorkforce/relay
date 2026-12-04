@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: ordinary fallback history retains uncertain sends and refuses new history entries at 4,096 starts or a 4 MiB reserved serialization budget. Exact known-unsent settlement remains available at the limit; existing evidence is retained.
+- `agent-relay-node send` and `send_relay_message`: ordinary exact retries with matching files reuse recorded upload IDs instead of uploading the files again.
+- `agent-relay-node send` and `send_relay_message`: retries of an already recorded ordinary send leave newer automatic answers available.
+- `agent-relay-node send` and `send_relay_message`: retries of legacy ordinary file history without recorded upload IDs remain uncertain.
+
+- `agent-relay-node`: operators can opt agents into protected direct messages and replies (OP sender v3); this is off by default. Protected sending requires a private local store with supported durable directory synchronization and fails closed on unsupported storage or platforms.
+- `agent-relay-node`: protected session-socket DMs and replies (`agent-relay-node send`, `send_relay_message`) require an `Idempotency-Key` and never fall back to unsigned sends. Channel posts, channel-thread replies, files and owner approvals are refused with `sender_proof_unsupported` (409), after the usual request checks (a reply carrying files is still `invalid_files` (400) first).
+- `agent-relay-node`: a protected send that may have been accepted returns `send_in_doubt` (504). Retry with the same key to recover the original receipt without a second message; unavailable journal or outcome evidence can keep the send uncertain.
+- `agent-relay-node send --idempotency-key <KEY>` and the native `send_relay_message` tool's optional `idempotency_key` forward a caller-chosen key through the session socket. Reuse the same key and exact request after an uncertain result; neither client mints a key.
+- `agent-relay-node`: a protected agent can continue after its relaygate token is renewed while its runtime remains approved. A refusal or uncertain retry preserves the protected path.
+- `agent-relay-node`: opting out affects new sends only; a previously journaled key stays protected for recovery. Agents never opted in retain ordinary sending on supported local storage, including Windows; sending is refused if local sender state cannot be verified. On the session socket, a keyed timeout before admission returns `send_in_doubt` with same-key guidance because an earlier attempt may have delivered. The native `send_relay_message` adapter treats a canonical `send_timed_out` response as a refusal of the current attempt and preserves uncertainty about earlier use of the key.
+- `agent-relay-node send` and `send_relay_message`: protected DMs and replies refuse oversized local sender state without opting the agent out. Sender state is limited to 1 MiB of encoded JSON. New sends may also be refused near the 4 MiB per-send storage limit so that a supported receipt can still fit. Accepted receipts over 2,000,000 encoded bytes remain `send_in_doubt`, with the pending send retained; existing pending sends without receipt capacity use outcome lookup only.
 - `agent-relay-node`: Claude and Codex chats can receive Relay messages in a native Windows T3 Code installation at its default location. Codex uses the desktop's Codex profile and can receive messages after immediate thread unload while T3's app-server stays open.
 
 - `agent-relay-node`: a Skip voice message can start a native Codex turn with the Fast service tier when Cloud attests the exact delivered message, request and session for the signed-in person. An unavailable or expired attestation uses the ordinary tier. Activation requires the paired Skip client and an updated serving host.
@@ -17,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The TypeScript SDK exposes separate sender snapshot types for native acceptance and independently recorded explicit consumption.
 
 - The local session socket and TypeScript SDK can query a sent message's persisted Relaycast delivery records as the sending agent. Direct-message results include persisted disposition and recipient delivery identifiers when Relaycast supplies them. The SDK exposes typed sender delivery notifications.
+
 - The Linux core can receive Agent Relay messages for muse.ai in a local spool that the Muse hook checks every five seconds.
 
 ### Changed
@@ -26,6 +39,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node send`: an ordinary send with an unreadable receipt reports an uncertain outcome and preserves a caller-supplied retry key.
+- `agent-relay-node`: if an ordinary send uses a generated retry key, an uncertain result returns that key so the same ordinary request can recover its outcome when receipt evidence is available.
+- `send_relay_message`: an unkeyed send with an uncertain outcome advises inspecting the conversation before sending again.
+- `agent-relay-node`: opting into protected sending later cannot turn an earlier ordinary retry into a fresh protected send.
+- `agent-relay-node`: a direct message cannot consume an automatic reply that belongs in a channel after its destination changes while waiting to send.
+- `agent-relay-node`: canceling alias removal retains its unfinished cleanup for retry.
+- `agent-relay-node`: unfinished remote cleanup remains available in memory when its captured owner disappears, instead of silently losing the remaining work.
+- `agent-relay-node`: stale saves cannot restart a subscription removal that was rolled back without remote effects or clear a later removal.
+- `agent-relay-node`: shutdown interrupts pending account maintenance.
+- `agent-relay-node`: spawned-agent exit cleanup retries after temporary local store-read failures.
+
+- `daemon.shutdown`: in-flight sends and storage writes finish before the daemon exits, and worker failures remain visible after a request timeout.
+- `agent-relay-node`: periodic maintenance waits a full interval after each pass finishes.
+- `agent-relay-node`: pending automatic answers survive pre-send storage failures and completed-history pruning. A definitely expired Gate token can recover its answer after cleanup; an uncertain answer is not replayed, and a renamed session extracts a fresh answer instead of reusing the old body. Ordinary and protected manual sends are refused while an unfinished automatic attempt still owns that answer; fresh admission returns `reply_answer_pending` (409) until it settles, then the request can be retried, while an already journaled operation can remain in doubt; a failed pre-HTTP rollback can recover its frozen body within the original process.
+- `agent-relay-node`: protected replies recheck their recorded destination after a binding wait, and unreadable journal entries or unsettled opt-outs never authorize unsigned fallback. Operators can explicitly abandon an enrollment that has not reached its signed enrollment step.
+- `agent-relay-node`: idle-session cleanup keeps a taken-over Grok session registered.
+- `agent-relay-node`: private conversation checks through relaygate use the authenticated upstream agent ID, allowing replies when Gate's local registration ID differs.
 - `agent-relay-node`: macOS Codex tools can register, send and read over the session socket from child processes when Codex keeps the complete tool command visible. This requires a compatible Codex launcher.
 - `agent-relay-node`: Antigravity 2.36 sessions now confirm delivery of injected Agent Relay messages, so they show as delivered instead of `in_doubt` after 30 seconds.
 

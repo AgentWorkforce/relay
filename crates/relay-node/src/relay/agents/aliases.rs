@@ -6,6 +6,42 @@ use crate::relay::contract::agents::Renamed;
 use crate::relay::store::RetiredAlias;
 use std::sync::PoisonError;
 
+/// A fresh name is excluded until its holder is saved. The local claim also
+/// settles on enrollment failure/cancellation; no remote outcome is inferred.
+struct AliasNameClaim<'a> {
+    core: &'a Core,
+    name: &'a str,
+}
+impl Drop for AliasNameClaim<'_> {
+    fn drop(&mut self) {
+        self.core
+            .claiming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.name);
+    }
+}
+
+// Enrollment may outlive a title/discovery refresh. Only the captured owner,
+// credential route, active mode and alias roles fence this save; fresh unrelated
+// metadata is preserved from the current row rather than copied from capture.
+fn same_alias_save_scope(current: &Registration, captured: &Registration) -> bool {
+    current.name == captured.name
+        && current.agent_id == captured.agent_id
+        && current.target == captured.target
+        && current.base_url == captured.base_url
+        && current.control_url == captured.control_url
+        && current.workspace_key == captured.workspace_key
+        && current.machine_prefix == captured.machine_prefix
+        && current.route_binding == captured.route_binding
+        && current.archived_at == captured.archived_at
+        && current.spawn.is_some() == captured.spawn.is_some()
+        && current.gate.as_ref().map(|gate| &gate.recovery)
+            == captured.gate.as_ref().map(|gate| &gate.recovery)
+        && current.alias == captured.alias
+        && current.retired_aliases == captured.retired_aliases
+}
+
 /// A bounded native title is presentation metadata, never the agent's objective.
 pub(super) fn published_title(title: &str) -> String {
     title
@@ -161,7 +197,7 @@ impl Core {
         // Another change may have finished between the read and the lock.
         let snapshot = registration;
         let registration = self.registration_named(&snapshot.name)?;
-        if registration != snapshot {
+        if !same_alias_save_scope(&registration, &snapshot) {
             return Err(busy());
         }
         // A gate agent has no workspace key: its alias enrols at relaygate
@@ -175,14 +211,21 @@ impl Core {
         };
         let retired = registration.retired().find(|a| a.name == new_name).cloned();
         let fresh = retired.is_none() && new_name != registration.name;
-        let alias = if fresh {
+        let claim = if fresh {
             self.claim_name(&new_name)?;
+            Some(AliasNameClaim {
+                core: self,
+                name: &new_name,
+            })
+        } else {
+            None
+        };
+        let alias = if fresh {
             let result = if gate {
                 self.enrol_gate_alias(&registration, &new_name).await
             } else {
                 self.register_alias(&registration, &new_name, &key).await
             };
-            self.release_name(&new_name);
             Some(result?)
         } else {
             retired
@@ -199,13 +242,20 @@ impl Core {
                 }
             }
         };
+        #[cfg(test)]
+        rename_save_probe::run(&self.store.path(), &new_name).await;
         if expected.is_some_and(|expected| !expected.current(self)) {
+            drop(claim);
             if let Some(alias) = alias.clone().filter(|_| fresh) {
                 undo(alias).await;
             }
             return Err(busy());
         }
-        if let Err(error) = self.save_alias(&registration, alias.as_ref()) {
+        let saved = self.save_alias(&registration, alias.as_ref());
+        // Cleanup can claim this name only after its new holder is durable,
+        // or before the existing exact-credential undo of a known failed save.
+        drop(claim);
+        if let Err(error) = saved {
             if let Some(alias) = alias.clone().filter(|_| fresh) {
                 undo(alias).await;
             }
@@ -245,22 +295,57 @@ impl Core {
 
     /// Drops an alias Relaycast has removed from the agent `name`, so a later
     /// failure removing the agent itself never leaves a stale alias.
-    pub(super) fn forget_removed_alias(&self, name: &str, alias: &str) {
-        let _ = self.store.update(|store| {
-            let Some(mut current) = store.registration_named(name).cloned() else {
-                return;
-            };
-            if current.alias_name() == Some(alias) {
-                current.alias = None;
-            }
-            if let Some(retired) = current.retired_aliases.as_mut() {
-                retired.retain(|r| r.alias.name != alias);
-            }
-            if current.retired_aliases.as_ref().is_some_and(Vec::is_empty) {
-                current.retired_aliases = None;
-            }
-            store.update(current);
-        });
+    pub(super) fn forget_removed_alias(
+        &self,
+        expected: &Registration,
+        alias: &str,
+        agent_id: &str,
+    ) -> Result<(), RpcError> {
+        // A remote await can admit another handle's new owner or same-name
+        // alias ID. Decide against the current file, not a stale merge side.
+        self.store
+            .update_current(|store| {
+                let Some(mut current) = store.registration_named(&expected.name).cloned() else {
+                    return;
+                };
+                if !super::removal::same_archived_removal_owner_scope(&current, expected) {
+                    return;
+                }
+                // Preserve an independent active/retired role move as evidence
+                // for the final local fence; forget only our expected role.
+                let was_active = expected
+                    .alias
+                    .as_ref()
+                    .is_some_and(|a| a.name == alias && a.agent_id == agent_id);
+                let was_retired = expected
+                    .retired()
+                    .any(|a| a.name == alias && a.agent_id == agent_id);
+                if was_active
+                    && current
+                        .alias
+                        .as_ref()
+                        .is_some_and(|a| a.name == alias && a.agent_id == agent_id)
+                {
+                    current.alias = None;
+                }
+                if was_retired {
+                    if let Some(retired) = current.retired_aliases.as_mut() {
+                        retired.retain(|r| r.alias.name != alias || r.alias.agent_id != agent_id);
+                    }
+                }
+                if current.retired_aliases.as_ref().is_some_and(Vec::is_empty) {
+                    current.retired_aliases = None;
+                }
+                store.update(current);
+            })
+            .map_err(|error| {
+                let mut mapped = RpcError::store(&error);
+                mapped.message = format!(
+                    "Relaycast removed alias @{alias}, but saving the local registration failed. {}",
+                    mapped.message,
+                );
+                mapped
+            })
     }
 
     /// Registers `alias` on Relaycast as an agent of its own for the
@@ -594,12 +679,24 @@ impl Core {
         registration: &Registration,
         alias: Option<&AgentAlias>,
     ) -> Result<(), RpcError> {
-        let saved = self.store.update(|store| {
+        let saved = self.store.update_current(|store| {
             let Some(mut current) = store.registration_named(&registration.name).cloned() else {
-                return false;
+                return Err(not_registered(&registration.name));
             };
-            if current.agent_id != registration.agent_id {
-                return false;
+            // Enrollment awaited: use fresh ownership/route/alias roles, not
+            // title or discovery freshness, to accept the issued credential.
+            if !same_alias_save_scope(&current, registration) {
+                return Err(busy());
+            }
+            // A different Store handle may have acquired this name while
+            // enrollment awaited. The local in-flight name claim alone does
+            // not exclude that writer; decide before altering either role.
+            let next_name = alias.map_or(current.name.as_str(), |a| a.name.as_str());
+            if store.name_holder(next_name, &current.target).is_some() {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    format!("@{next_name} is already used by another session here. Turn that one off first, or choose another name."),
+                ));
             }
             let taken_up = alias.map(|a| a.name.as_str());
             let mut retired = current.retired_aliases.take().unwrap_or_default();
@@ -613,11 +710,10 @@ impl Core {
             current.retired_aliases = (!retired.is_empty()).then_some(retired);
             current.alias = alias.cloned();
             store.update(current);
-            true
+            Ok(())
         });
         match saved {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(not_registered(&registration.name)),
+            Ok(result) => result,
             Err(error) => Err(RpcError::store(&error)),
         }
     }
@@ -709,5 +805,104 @@ mod title_tests {
     fn published_titles_are_bounded_single_line_metadata() {
         assert_eq!(published_title("  Fix\n  delivery \t"), "Fix delivery");
         assert_eq!(published_title(&"é".repeat(210)).chars().count(), 200);
+    }
+}
+
+/// Exact private test hook after real enrollment, before holder persistence.
+#[cfg(test)]
+pub(super) mod rename_save_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    type Callback = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
+    static NEXT: Mutex<Vec<(PathBuf, String, Arc<()>, Callback)>> = Mutex::new(Vec::new());
+    pub(in crate::relay::agents) struct Guard {
+        path: PathBuf,
+        name: String,
+        identity: Arc<()>,
+    }
+    pub(in crate::relay::agents) fn arm(path: &Path, name: &str, callback: Callback) -> Guard {
+        let identity = Arc::new(());
+        let mut next = NEXT.lock().unwrap();
+        if next.iter().any(|entry| entry.0 == path && entry.1 == name) {
+            drop(next);
+            panic!("duplicate exact rename-save probe");
+        }
+        next.push((path.into(), name.into(), identity.clone(), callback));
+        Guard {
+            path: path.into(),
+            name: name.into(),
+            identity,
+        }
+    }
+    pub(super) async fn run(path: &Path, name: &str) {
+        let callback = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|entry| entry.0 == path && entry.1 == name)
+                .map(|index| next.remove(index).3)
+        };
+        if let Some(callback) = callback {
+            callback().await;
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NEXT.lock().unwrap().retain(|entry| {
+                !(entry.0 == self.path
+                    && entry.1 == self.name
+                    && Arc::ptr_eq(&entry.2, &self.identity))
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_rename_save_probe_preserves_the_original_without_poisoning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("state");
+        let called = Arc::new(AtomicBool::new(false));
+        let observed = called.clone();
+        let first = arm(
+            &path,
+            "alias",
+            Box::new(move || {
+                Box::pin(async move {
+                    observed.store(true, Ordering::SeqCst);
+                })
+            }),
+        );
+        let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            arm(&path, "alias", Box::new(|| Box::pin(async {})))
+        }));
+        assert!(duplicate.is_err());
+        run(&path, "alias").await;
+        assert!(
+            called.load(Ordering::SeqCst),
+            "original callback remains installed"
+        );
+        let replacement_called = Arc::new(AtomicBool::new(false));
+        let replacement_observed = replacement_called.clone();
+        let replacement = arm(
+            &path,
+            "alias",
+            Box::new(move || {
+                Box::pin(async move {
+                    replacement_observed.store(true, Ordering::SeqCst);
+                })
+            }),
+        );
+        drop(first);
+        run(&path, "alias").await;
+        assert!(
+            replacement_called.load(Ordering::SeqCst),
+            "dropping the consumed first guard cannot remove its replacement"
+        );
+        drop(replacement);
+        assert!(
+            !NEXT.is_poisoned(),
+            "guard cleanup remains usable after rejection"
+        );
     }
 }

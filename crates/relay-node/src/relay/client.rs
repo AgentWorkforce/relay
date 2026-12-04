@@ -1,6 +1,7 @@
-//! The daemon's Relaycast calls, all on the published `relaycast` SDK.
-//! Nothing here speaks HTTP itself; the endpoints the SDK lacks are in
-//! `sdk_gaps`, still over the SDK's `HttpClient`.
+//! The daemon's Relaycast calls and exact-fenced deletion transport.
+//! Most calls use the SDK; the exact-fenced one-shot DELETE below preserves
+//! its confirmation schema without hidden retries. Endpoints the SDK lacks
+//! are in `sdk_gaps`, still over the SDK's `HttpClient`.
 //!
 //! Workspace-key calls register and remove agents and own webhooks and
 //! subscriptions; agent-token calls read and settle an agent's delivery
@@ -647,10 +648,594 @@ pub async fn send_channel(
     .await
 }
 
+/// One ordinary direct/reply attempt owned with its fresh answer claim.
+/// Unlike the SDK's keyed POST loop this cannot introduce a hidden retry
+/// after the original /send has ended. The caller's live request alone owns
+/// token renewal and explicit retries. Same guarded TLS/node destination,
+/// bounded transport/envelope, original key/body and standard receipt shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_ordinary_once(
+    base: &str,
+    token: &Secret,
+    endpoint: &Endpoint,
+    parent: Option<&str>,
+    text: &str,
+    attachments: &[String],
+    owner_approval: Option<&serde_json::Map<String, Value>>,
+    idempotency_key: Option<String>,
+    retry_server_error: bool,
+) -> relaycast::Result<Sent> {
+    let mut body = serde_json::json!({"text": text});
+    let path = if let Some(parent) = parent {
+        format!("/v1/messages/{}/replies", sdk_gaps::segment(parent))
+    } else {
+        match endpoint {
+            Endpoint::Name(name) => {
+                body["to"] = serde_json::json!(name);
+                // Match the existing plain Name DM's DmOptions::default.
+                // Address/files/approval use their existing raw-gap body.
+                if attachments.is_empty() && owner_approval.is_none() {
+                    body["mode"] = serde_json::json!("wait");
+                }
+            }
+            Endpoint::Address(address) => body["address"] = serde_json::json!(address),
+        }
+        if !attachments.is_empty() {
+            body["attachments"] = serde_json::json!(attachments);
+        }
+        if let Some(approval) = owner_approval {
+            body["owner_approval"] = serde_json::json!(approval);
+        }
+        "/v1/dm".to_string()
+    };
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    // Do not add message text to diagnostics where typed send_dm/reply only
+    // recorded empty/parent metadata before this ownership change.
+    let diagnostic = parent.map_or_else(
+        || serde_json::json!({}),
+        |parent| serde_json::json!({"parent":parent}),
+    );
+    crate::relay::request_log::observe("POST", &url, diagnostic, token.expose(), async {
+        let options = relaycast::ClientOptions::new(token.expose())
+            .with_base_url(base)
+            .with_origin("relay-desktop", crate::VERSION);
+        let transport = crate::relay::sdk_http::guarded_transport(&options)?;
+        let mut request = transport
+            .post(&url)
+            .bearer_auth(token.expose())
+            .header("X-Relaycast-Origin-Client", "relay-desktop")
+            .header("X-Relaycast-Origin-Version", crate::VERSION)
+            .json(&body);
+        if let Some(key) = &idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let mut response = request.send().await?;
+        let status = response.status().as_u16();
+        let retry_after_ms = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|v| v.saturating_mul(1000));
+        let request_id = ["x-request-id", "x-correlation-id"]
+            .iter()
+            .find_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        v.chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect::<String>()
+                    })
+            });
+        let failure =
+            |code: &str, message: &str, details: Option<Value>| relaycast::RelayError::Api {
+                code: code.into(),
+                message: message.into(),
+                status,
+                request_id: request_id.clone(),
+                attempts: 1,
+                retry_after_ms,
+                details,
+            };
+        // The SDK retries an eligible 5xx at HEADERS, before reading its
+        // possibly malformed, oversized or stalled body. Return that evidence
+        // to the live caller; this retained owner never follows it with HTTP.
+        if retry_server_error && idempotency_key.is_some() && (500..=599).contains(&status) {
+            return Err(failure(
+                "retryable_server_error",
+                "Server error; initial attempt was not confirmed",
+                None,
+            ));
+        }
+        // Match the protected OP receipt bound: successful receipts repeat
+        // escaped message text. Keep hostile/refused error bodies at 64 KiB.
+        let response_limit = if (200..300).contains(&status) {
+            1_000_000
+        } else {
+            65_536
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            failure(
+                "invalid_response_body",
+                "Send response body could not be read",
+                None,
+            )
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > response_limit {
+                return Err(failure(
+                    "response_too_large",
+                    "Send response exceeds bounded envelope",
+                    None,
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        // Decode known envelope fields from the original bytes: Value alone
+        // would discard duplicate ok/data/error evidence before classification.
+        let received_ok = if (200..300).contains(&status) {
+            #[derive(serde::Deserialize)]
+            struct SendEnvelopeShape {
+                ok: bool,
+                #[serde(default, rename = "data")]
+                _data: Option<serde::de::IgnoredAny>,
+                #[serde(default, rename = "error")]
+                _error: Option<serde::de::IgnoredAny>,
+            }
+            Some(
+                serde_json::from_slice::<SendEnvelopeShape>(&bytes)
+                    .map_err(|_| {
+                        failure(
+                            "invalid_response_body",
+                            "Send endpoint returned an unreadable success envelope",
+                            None,
+                        )
+                    })?
+                    .ok,
+            )
+        } else {
+            None
+        };
+        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            failure(
+                "invalid_response_body",
+                "Send endpoint returned an unreadable response",
+                None,
+            )
+        })?;
+        if received_ok
+            .is_some_and(|ok| !envelope.is_object() || (ok && envelope.get("error").is_some()))
+        {
+            // Structs can also decode sequences; the wire envelope is an
+            // object. A true success plus any error field is contradictory.
+            // Both remain uncertain after POST, even with a plausible data.id.
+            return Err(failure(
+                "invalid_response_body",
+                "Send endpoint returned an unreadable success envelope",
+                None,
+            ));
+        }
+        if (200..300).contains(&status) && envelope.get("ok") == Some(&Value::Bool(true)) {
+            let data = envelope
+                .get("data")
+                .filter(|data| !data.is_null())
+                .ok_or_else(|| {
+                    relaycast::RelayError::InvalidResponse(
+                        "Send response requires a data field".into(),
+                    )
+                })?;
+            if parent.is_some() {
+                // Match pinned AgentClient::reply's MessageWithMeta contract.
+                let message: relaycast::types::MessageWithMeta =
+                    serde_json::from_value(data.clone())?;
+                return Ok(Sent {
+                    message_id: Some(message.id),
+                    conversation_id: None,
+                    to: None,
+                    recipients: None,
+                    delivery: None,
+                });
+            }
+            return Ok(Sent::from_value(data));
+        }
+        Err(failure(
+            envelope["error"]["code"].as_str().unwrap_or("send_refused"),
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap_or("Send was not confirmed"),
+            Some(envelope.clone()),
+        ))
+    })
+    .await
+}
+
+// Exact local pre-effect fences cannot surround retries hidden inside the SDK.
+// Shared by canonical removal and checked integration cleanup only. Same
+// guarded TLS/node policy and strict delete::<()> confirmation, ONE attempt.
+pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relaycast::Result<()> {
+    use serde_json::Value;
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    crate::relay::request_log::observe("DELETE", &url, Value::Null, key.expose(), async {
+        let options = relaycast::ClientOptions::new(key.expose())
+            .with_base_url(base)
+            .with_origin("relay-desktop", crate::VERSION);
+        let transport = crate::relay::sdk_http::guarded_transport(&options)?;
+        let mut response = transport
+            .delete(&url)
+            .bearer_auth(key.expose())
+            .header("X-Relaycast-Origin-Client", "relay-desktop")
+            .header("X-Relaycast-Origin-Version", crate::VERSION)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if status == 204 {
+            return Ok(());
+        }
+        let retry_after_ms = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.saturating_mul(1000));
+        let request_id = ["x-request-id", "x-correlation-id"]
+            .iter()
+            .find_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        let id: String = v
+                            .trim()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect();
+                        (!id.is_empty()).then_some(id)
+                    })
+            });
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > 65536 {
+                if !(200..300).contains(&status) && status != 404 {
+                    return Err(relaycast::RelayError::Api {
+                        code: "response_too_large".into(),
+                        message: "Deletion error body exceeds bounded envelope".into(),
+                        status,
+                        request_id,
+                        attempts: 1,
+                        retry_after_ms,
+                        details: None,
+                    });
+                }
+                return Err(relaycast::RelayError::InvalidResponse(
+                    "Deletion response exceeds bounded envelope".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        // A 404 confirms absence only after its advertised response completed.
+        // A broken/truncated body above preserves the local recovery record.
+        if status == 404 {
+            return Ok(());
+        }
+        let data: Value =
+            serde_json::from_slice(&bytes).map_err(|_| relaycast::RelayError::Api {
+                code: "invalid_response_body".into(),
+                message: "Deletion endpoint returned an unreadable response".into(),
+                status,
+                request_id: request_id.clone(),
+                attempts: 1,
+                retry_after_ms,
+                details: None,
+            })?;
+        if (200..300).contains(&status) && data.get("ok") == Some(&Value::Bool(true)) {
+            // Match pinned SDK delete::<()>: exactly one true ok and one
+            // explicit null data field confirm deletion. Value established
+            // object shape above, but cannot preserve duplicate field evidence.
+            #[derive(serde::Deserialize)]
+            struct DeletionConfirmation {
+                ok: bool,
+                data: (),
+            }
+            if data.get("error").is_some()
+                || !matches!(
+                    serde_json::from_slice::<DeletionConfirmation>(&bytes),
+                    Ok(DeletionConfirmation { ok: true, data: () })
+                )
+            {
+                return Err(relaycast::RelayError::InvalidResponse(
+                    "Deletion response requires one true ok, one explicit null data and no error field"
+                        .into(),
+                ));
+            }
+            return Ok(());
+        }
+        Err(relaycast::RelayError::Api {
+            code: data["error"]["code"]
+                .as_str()
+                .unwrap_or("delete_refused")
+                .to_string(),
+            message: data["error"]["message"]
+                .as_str()
+                .unwrap_or("Deletion was not confirmed")
+                .to_string(),
+            status,
+            request_id,
+            attempts: 1,
+            retry_after_ms,
+            details: Some(data),
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[tokio::test]
+    async fn n10_delete_once_requires_complete_absence_and_preserves_bounded_error_metadata() {
+        let Some(home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n10_delete_once_requires_complete_absence_and_preserves_bounded_error_metadata"
+            ),
+            std::time::Duration::from_secs(60),
+        ) else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&home);
+        for (status, body, advertised, kind) in [
+            (404, "x".to_string(), 9, "truncated"),
+            (404, "not-json".to_string(), 8, "absent"),
+            (204, String::new(), 0, "absent"),
+            (429, "x".repeat(65537), 65537, "large-error"),
+            (429, "not-json".into(), 8, "malformed-error"),
+            (200, "x".repeat(65537), 65537, "large-success"),
+            (200, r#"{"ok":true,"data":null}"#.into(), 0, "confirmed"),
+            (200, r#"{"ok":true,"data":null,"future_metadata":{"preserved":true}}"#.into(), 0, "confirmed"),
+            (200, r#"{"ok":true,"data":null,"error":{"code":"delete_failed","message":"controlled"}}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"error":null}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"error":false}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"error":{},"error":null}"#.into(), 0, "contradictory"),
+            (200, r#"{"ok":true,"data":null,"future_metadata":{"error":"benign nested metadata"}}"#.into(), 0, "confirmed"),
+            (200, r#"{"ok":false,"ok":true,"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"ok":true,"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":{"id":"test"},"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":null,"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":null,"data":{"id":"test"}}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":false}"#.into(), 0, "unconfirmed"),
+            (200, r#"[true,null]"#.into(), 0, "unconfirmed"),
+            (429, r#"{"ok":false,"error":{"code":"plan_limit_exceeded","message":"quota"},"limit":2,"usage":3}"#.to_string(), 0, "quota"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}",listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let end = std::time::Instant::now()+std::time::Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s,_)) => break s,
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now()<end,"delete connection never arrived");
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        },
+                        Err(e)=>panic!("delete fixture accept: {e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut request=Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len()<16384);
+                    let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+                }
+                let length=if matches!(kind,"quota"|"confirmed"|"unconfirmed"|"contradictory") {body.len()} else {advertised};
+                let response=format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nRetry-After: 120\r\nX-Request-Id: quota-request\r\nConnection: close\r\n\r\n{body}");
+                let _=stream.write_all(response.as_bytes());
+                String::from_utf8(request).unwrap()
+            });
+            let result=delete_once(&base,&Secret::new("at_fixture"),"/v1/agents/test").await;
+            let request=worker.join().unwrap();
+            assert!(request.starts_with("DELETE /v1/agents/test HTTP/1.1\r\n"));
+            match kind {
+                "absent"|"confirmed"=>assert!(result.is_ok(),"{result:?}"),
+                "unconfirmed"=>assert!(result.is_err(),"duplicate/missing/non-unit confirmation must remain unfinished: {result:?}"),
+                "contradictory"=>assert!(matches!(result,Err(relaycast::RelayError::InvalidResponse(_))),"an error field cannot confirm deletion: {result:?}"),
+                "truncated"=>assert!(matches!(result,Err(relaycast::RelayError::Http(_))),"{result:?}"),
+                "large-success"=>assert!(matches!(result,Err(relaycast::RelayError::InvalidResponse(_))),"{result:?}"),
+                "quota"|"large-error"|"malformed-error"=>match result {
+                    Err(relaycast::RelayError::Api {status,code,attempts,retry_after_ms,request_id,details,..})=>{
+                        assert_eq!(status,429);assert_eq!(attempts,1);assert_eq!(retry_after_ms,Some(120000));
+                        assert_eq!(request_id.as_deref(),Some("quota-request"));
+                        if kind=="quota" {assert_eq!(code,"plan_limit_exceeded");let d=details.unwrap();assert_eq!(d["limit"],2);assert_eq!(d["usage"],3);}
+                        else {assert_eq!(code,if kind=="large-error" {"response_too_large"} else {"invalid_response_body"});assert!(details.is_none());}
+                    }, other=>panic!("lost deletion error metadata: {other:?}"),
+                }, _=>unreachable!(),
+            }
+        }
+        crate::relay::op_sender::fifo_test_child::complete(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn n47_one_attempt_send_keeps_malformed_success_envelopes_uncertain() {
+        use crate::relay::op_sender::{fifo_test_child, http::tests::fake_engine};
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_one_attempt_send_keeps_malformed_success_envelopes_uncertain"
+            ),
+            std::time::Duration::from_secs(60),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        const KEY: &str = "ordinary-wire-envelope-key";
+        for parent in [None, Some("500000000000009771")] {
+            for (status, body, kind) in [
+                (200, r#"{"data":{"id":"500000000000009772"}}"#, "unknown"),
+                (
+                    200,
+                    r#"{"ok":null,"data":{"id":"500000000000009772"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":1,"data":{"id":"500000000000009772"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":"true","data":{"id":"500000000000009772"}}"#,
+                    "unknown",
+                ),
+                (200, r#"[true,{"id":"500000000000009772"}]"#, "unknown"),
+                (
+                    200,
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "refused",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "success",
+                ),
+                (
+                    200,
+                    r#"{"ok":false,"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"ok":false,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":false,"ok":false,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":null,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":null}"#,
+                    "unknown",
+                ),
+                (
+                    200,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "unknown",
+                ),
+                (
+                    201,
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"},"future_metadata":{"error":"benign"},"future_metadata":null}"#,
+                    "success",
+                ),
+                (
+                    200,
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"},"future_metadata":true}"#,
+                    "refused",
+                ),
+                (
+                    401,
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "refused",
+                ),
+            ] {
+                let (base, seen) = fake_engine(Box::new(move |_| Some((status, body.into()))));
+                let result = send_ordinary_once(
+                    &base,
+                    &Secret::new("at_wire_envelope"),
+                    &Endpoint::Name("peer".into()),
+                    parent,
+                    "wire body",
+                    &[],
+                    None,
+                    Some(KEY.into()),
+                    false,
+                )
+                .await;
+                let log = std::sync::Arc::clone(&*seen);
+                drop(seen); // Stop/join actual HTTP worker before assertions.
+                let requests = log.lock().unwrap().clone();
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "exactly one initial POST, never a hidden retry"
+                );
+                let request = &requests[0];
+                assert_eq!(request.method, "POST");
+                assert_eq!(
+                    request.path,
+                    if parent.is_some() {
+                        "/v1/messages/500000000000009771/replies"
+                    } else {
+                        "/v1/dm"
+                    }
+                );
+                assert_eq!(request.header("Idempotency-Key"), Some(KEY));
+                assert_eq!(
+                    request.header("Authorization"),
+                    Some("Bearer at_wire_envelope")
+                );
+                assert!(request.header("Relay-Sender-Proof").is_none());
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                    if parent.is_some() {
+                        serde_json::json!({"text":"wire body"})
+                    } else {
+                        serde_json::json!({"to":"peer","text":"wire body","mode":"wait"})
+                    }
+                );
+                match kind {
+                    "unknown" => assert!(
+                        matches!(result,Err(relaycast::RelayError::Api{status:actual,code,attempts:1,details:None,..}) if actual==status && code=="invalid_response_body"),
+                        "unreadable2xx must use the existing post-response uncertainty class"
+                    ),
+                    "refused" => assert!(
+                        matches!(result,Err(relaycast::RelayError::Api{status:actual,code,attempts:1,..}) if actual==status && code=="test_refused")
+                    ),
+                    _ => assert_eq!(
+                        result.unwrap().message_id.as_deref(),
+                        Some("500000000000009772")
+                    ),
+                }
+            }
+        }
+        fifo_test_child::complete(&home);
+    }
 
     /// Answers one request with `body` and status 200.
     fn relaycast_answering(body: &'static str) -> String {

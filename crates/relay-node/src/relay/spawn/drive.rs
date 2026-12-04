@@ -111,6 +111,164 @@ pub(crate) enum PairConversation {
 /// How long the conversation lookup may take.
 const PAIR_LOOKUP_WAIT: Duration = Duration::from_secs(3);
 
+/// The second authenticated read uses the first read's remaining budget.
+async fn pair_reads<A, B, E, F, G, H>(
+    first: F,
+    second: G,
+) -> Result<Result<(A, B), E>, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = Result<A, E>>,
+    G: FnOnce() -> H,
+    H: std::future::Future<Output = Result<B, E>>,
+{
+    let deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
+    tokio::time::timeout_at(deadline, async {
+        let a = first.await;
+        // Timeout polls its inner future first. Refuse same-poll progress
+        // at the boundary before constructing the second authenticated read.
+        if tokio::time::Instant::now() >= deadline {
+            std::future::pending::<()>().await;
+        }
+        let a = a?;
+        let b = second().await;
+        if tokio::time::Instant::now() >= deadline {
+            std::future::pending::<()>().await;
+        }
+        Ok((a, b?))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod pair_budget_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    async fn controlled_reads(expire: bool) {
+        let (first_entered, first_seen) = oneshot::channel();
+        let (release_first, first_ready) = oneshot::channel();
+        let (second_entered, second_seen) = oneshot::channel();
+        let (release_second, second_ready) = oneshot::channel();
+        let original_deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
+        let mut task = tokio::spawn(pair_reads(
+            async move {
+                first_entered.send(()).unwrap();
+                first_ready.await.unwrap();
+                Ok::<_, ()>("self")
+            },
+            move || async move {
+                second_entered.send(()).unwrap();
+                second_ready.await.unwrap();
+                Ok::<_, ()>("conversations")
+            },
+        ));
+        first_seen.await.unwrap();
+        tokio::time::advance(Duration::from_secs(if expire { 2 } else { 1 })).await;
+        release_first.send(()).unwrap();
+        second_seen.await.unwrap();
+        tokio::time::advance(Duration::from_millis(if expire { 1100 } else { 1000 })).await;
+        if expire {
+            // Allow the timer driver to process its expired deadline, but
+            // stop BEFORE a buggy restarted second-read budget could expire.
+            let result =
+                tokio::time::timeout_at(original_deadline + Duration::from_secs(1), &mut task)
+                    .await;
+            if result.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+            assert!(
+                matches!(result, Ok(Ok(Err(_)))),
+                "both reads must expire before a reset deadline: {result:?}"
+            );
+        } else {
+            release_second.send(()).unwrap();
+            assert_eq!(
+                task.await.unwrap().unwrap().unwrap(),
+                ("self", "conversations")
+            );
+        }
+    }
+
+    // Poll explicitly so the deadline and a newly ready read are both ready
+    // in the same poll; spawning a timer task would hide inner-first polling.
+    #[tokio::test(start_paused = true)]
+    async fn ready_first_at_deadline_never_constructs_the_second_read() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let (release, ready) = oneshot::channel();
+        let constructed = std::cell::Cell::new(false);
+        let original_deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
+        let mut reads = Box::pin(pair_reads(
+            async {
+                ready.await.unwrap();
+                Ok::<_, ()>(1)
+            },
+            || {
+                constructed.set(true);
+                async { Ok::<_, ()>(2) }
+            },
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(reads.as_mut().poll(&mut context), Poll::Pending));
+        tokio::time::advance(PAIR_LOOKUP_WAIT).await;
+        release.send(()).unwrap();
+        // A timer may still be Pending in this first boundary poll. Never
+        // accept a late pair, and finish under a deadline after the original.
+        let result = match reads.as_mut().poll(&mut context) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => {
+                assert!(
+                    !constructed.get(),
+                    "first read at deadline cannot construct read two"
+                );
+                tokio::time::timeout_at(original_deadline + Duration::from_millis(1), &mut reads)
+                    .await
+                    .ok()
+            }
+        };
+        assert!(matches!(result, Some(Err(_))), "no late pair: {result:?}");
+        assert!(!constructed.get());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_second_at_deadline_cannot_return_a_late_pair() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let (release, ready) = oneshot::channel();
+        let original_deadline = tokio::time::Instant::now() + PAIR_LOOKUP_WAIT;
+        let mut reads = Box::pin(pair_reads(async { Ok::<_, ()>(1) }, || async {
+            ready.await.unwrap();
+            Ok::<_, ()>(2)
+        }));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(reads.as_mut().poll(&mut context), Poll::Pending));
+        tokio::time::advance(PAIR_LOOKUP_WAIT).await;
+        release.send(()).unwrap();
+        // A timer may still be Pending in this first boundary poll. Never
+        // accept a late pair, and finish under a deadline after the original.
+        let result = match reads.as_mut().poll(&mut context) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => {
+                tokio::time::timeout_at(original_deadline + Duration::from_millis(1), &mut reads)
+                    .await
+                    .ok()
+            }
+        };
+        assert!(matches!(result, Some(Err(_))), "no late pair: {result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_read_cannot_restart_the_budget() {
+        controlled_reads(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_reads_complete_within_the_shared_budget() {
+        controlled_reads(false).await;
+    }
+}
+
 pub(crate) enum ReplyDecision {
     Approve,
     Deny,
@@ -728,9 +886,14 @@ impl Core {
         let Ok(http) = sdk_gaps::http(&registration.base_url, token) else {
             return (PairConversation::Unknown, false);
         };
-        let list = tokio::time::timeout(PAIR_LOOKUP_WAIT, sdk_gaps::dm_conversations(&http)).await;
-        let list = match list {
-            Ok(Ok(list)) => list,
+        // Gate's local registration id is not the upstream participant id.
+        // Both authenticated reads share this one bounded lookup budget.
+        let list = pair_reads(sdk_gaps::conversation_self_id(&http), || {
+            sdk_gaps::dm_conversations(&http)
+        })
+        .await;
+        let (me, list) = match list {
+            Ok(Ok(pair)) => pair,
             Ok(Err(error)) => {
                 return (
                     PairConversation::Unknown,
@@ -739,7 +902,7 @@ impl Core {
             }
             Err(_) => return (PairConversation::Unknown, false),
         };
-        let pair: HashSet<&str> = [registration.agent_id.as_str(), peer_id].into();
+        let pair: HashSet<&str> = [me.as_str(), peer_id].into();
         let mut found = false;
         for conversation in list.iter().filter(|c| {
             c["type"].as_str() == Some("1:1")
@@ -759,7 +922,7 @@ impl Core {
             let others = conversation["participants"]
                 .as_array()
                 .map_or(0, |p| p.len());
-            if ids != pair || others != 2 {
+            if ids != pair || ids.len() != 2 || others != 2 {
                 return (PairConversation::Shared, false);
             }
             found = true;

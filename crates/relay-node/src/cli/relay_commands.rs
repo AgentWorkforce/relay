@@ -171,6 +171,10 @@ pub enum RelayCommands {
         /// The session's send token, as its reply command names it.
         #[arg(long)]
         session_token: Option<String>,
+        /// Caller-chosen key for this logical send; reuse unchanged on an exact retry.
+        #[arg(long, value_name = "KEY", allow_hyphen_values = true,
+            value_parser = relay::session_cli::parse_idempotency_key)]
+        idempotency_key: Option<String>,
         /// The message; read from standard input when omitted. It may start
         /// with a hyphen (`- first item`).
         #[arg(long, allow_hyphen_values = true)]
@@ -499,6 +503,7 @@ pub fn session_command(
             thread,
             owner_approval,
             session_token,
+            idempotency_key: _,
             body,
         } => {
             let recipient = match (to, address, channel) {
@@ -603,7 +608,18 @@ pub fn run(command: RelayCommands) -> Result<()> {
     // `read` prints the message and its note itself.
     if !matches!(command, RelayCommands::Read { .. }) {
         if let Some((target, session, body)) = session_command(&command) {
-            return relay::session_cli::run(&target.resolve()?, &session, body);
+            let key = match &command {
+                RelayCommands::Send {
+                    idempotency_key, ..
+                } => idempotency_key.as_deref(),
+                _ => None,
+            };
+            return relay::session_cli::run_with_idempotency_key(
+                &target.resolve()?,
+                &session,
+                body,
+                key,
+            );
         }
     }
     match command {
@@ -916,5 +932,97 @@ mod tests {
             }
             _ => panic!("subscribe-channel"),
         }
+    }
+
+    #[test]
+    fn send_accepts_only_an_explicit_bounded_idempotency_key() {
+        for key in ["!", "retry-key-42", "-leading", &"~".repeat(255)] {
+            let parsed = parse(&["send", "--to", "alice", "--idempotency-key", key]).unwrap();
+            assert!(
+                matches!(parsed, RelayCommands::Send { idempotency_key: Some(ref value), .. } if value == key)
+            );
+        }
+        assert!(matches!(
+            parse(&["send", "--to", "alice"]).unwrap(),
+            RelayCommands::Send {
+                idempotency_key: None,
+                ..
+            }
+        ));
+        for key in [
+            "",
+            "bad\r\nX-Actor:other",
+            "bad key",
+            "é",
+            "\u{7f}",
+            &"x".repeat(256),
+        ] {
+            assert!(
+                parse(&["send", "--to", "alice", "--idempotency-key", key]).is_err(),
+                "{key:?}"
+            );
+        }
+        assert!(parse(&["connect-send", "--idempotency-key", "retry-1"]).is_err());
+        assert!(parse(&["send", "--to", "alice", "--headers", "X-Actor:other"]).is_err());
+        assert!(parse(&["send", "--to", "alice", "--actor", "other"]).is_err());
+    }
+
+    #[test]
+    fn top_level_send_forwards_the_same_explicit_key_on_a_504_retry() {
+        let captured = crate::relay::cli::capture_test_send_requests(2, true, |socket| {
+            let args = [
+                "send",
+                "--socket",
+                socket.to_str().unwrap(),
+                "--address",
+                "alice@laptop",
+                "--reply-to",
+                "42",
+                "--body",
+                "hello",
+                "--idempotency-key",
+                "manual-retry-42",
+            ];
+            assert!(super::run(parse(&args).unwrap()).is_err());
+            assert!(super::run(parse(&args).unwrap()).is_ok());
+        });
+        assert_eq!(captured.len(), 2);
+        for request in &captured {
+            assert!(request.starts_with("POST /send?address=alice@laptop&reply_to=42 HTTP/1.1\r\n"));
+            assert_eq!(
+                request
+                    .matches("\r\nIdempotency-Key: manual-retry-42\r\n")
+                    .count(),
+                1
+            );
+            assert!(request.ends_with("\r\n\r\nhello"));
+        }
+        assert_eq!(
+            captured[0], captured[1],
+            "caller retries exact bytes and key; no key is minted"
+        );
+    }
+
+    #[test]
+    fn ordinary_top_level_send_keeps_its_keyless_wire() {
+        let captured = crate::relay::cli::capture_test_send_requests(1, false, |socket| {
+            assert!(super::run(
+                parse(&[
+                    "send",
+                    "--socket",
+                    socket.to_str().unwrap(),
+                    "--address",
+                    "alice@laptop",
+                    "--body",
+                    "hello"
+                ])
+                .unwrap()
+            )
+            .is_ok());
+        });
+        assert!(!captured[0]
+            .to_ascii_lowercase()
+            .contains("idempotency-key:"));
+        assert!(captured[0].ends_with("\r\n\r\nhello"));
     }
 }
