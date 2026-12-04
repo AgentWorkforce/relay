@@ -371,7 +371,7 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod fifo_test_child;
 
 /// Tests only: directory sync reported Unsupported (as on Windows) under a

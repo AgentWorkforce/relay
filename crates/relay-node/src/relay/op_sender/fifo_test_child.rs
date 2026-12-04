@@ -96,6 +96,10 @@ fn home_owned(full_name: &str, scenario_budget: Duration, clean_tls: bool) -> Op
         .env("TMPDIR", &home)
         .stdout(std::process::Stdio::from(output.try_clone().unwrap()))
         .stderr(std::process::Stdio::from(output.try_clone().unwrap()));
+    // Windows temp_dir reads TMP/TEMP rather than TMPDIR. Keep nested
+    // fixture homes inside this exact child-owned containment directory.
+    #[cfg(windows)]
+    command.env("TMP", &home).env("TEMP", &home);
     if clean_tls {
         command
             .env_remove("SSL_CERT_FILE")
@@ -343,6 +347,28 @@ mod phase_budget_tests {
         );
         assert!(!budget.completed_on_time(epoch + Duration::from_secs(7)));
     }
+    #[cfg(windows)]
+    #[test]
+    fn owned_child_tempfiles_stay_inside_its_physical_home_on_windows() {
+        let Some(home) = home(concat!(
+            module_path!(),
+            "::",
+            "owned_child_tempfiles_stay_inside_its_physical_home_on_windows"
+        )) else {
+            return;
+        };
+        loading(&home);
+        let nested = tempfile::tempdir().unwrap();
+        assert!(
+            std::fs::canonicalize(nested.path())
+                .unwrap()
+                .starts_with(std::fs::canonicalize(&home).unwrap()),
+            "an actual tempfile home stays under the supervised child's physical home"
+        );
+        drop(nested);
+        complete(&home);
+    }
+
     #[test]
     fn n39_owned_fifo_home_is_removed_after_actual_child_reap_on_ack_failure_or_unwind() {
         const CONTROL: &str = "RELAY_FIFO_REAP_CLEANUP_CONTROL_CHILD";
