@@ -1,0 +1,22 @@
+{
+  "name": "relay-demo-nabis-intake",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "scripts": {
+    "test": "node --test intake.test.mjs"
+  },
+  "dependencies": {
+    "@agent-relay/sdk": "18.18.0",
+    "@hono/node-server": "2.1.11",
+    "@relaycast/engine": "12.16.0"
+  },
+  "overrides": {
+    "@relaycast/engine": {
+      "@hono/node-server": "$@hono/node-server",
+      "undici": "7.30.2"
+    }
+  }
+}

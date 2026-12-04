@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Replay a synthetic intake from the checkout with `node demos/nabis-intake/run.mjs` after the [demo setup](demos/nabis-intake/README.md). It shows CRM deduplication, independent draft review, and two viewers responding to one review thread.
+
 - `agent-relay-node`: Claude and Codex chats can receive Relay messages in a native Windows T3 Code installation at its default location. Codex uses the desktop's Codex profile and can receive messages after immediate thread unload while T3's app-server stays open.
 
 - `agent-relay-node`: a Skip voice message can start a native Codex turn with the Fast service tier when Cloud attests the exact delivered message, request and session for the signed-in person. An unavailable or expired attestation uses the ordinary tier. Activation requires the paired Skip client and an updated serving host.
