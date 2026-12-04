@@ -194,6 +194,18 @@ impl Core {
     /// of this computer, or on this one under the name it had before it was
     /// renamed (`node::enroll_named`), to `node`.
     pub(super) fn carry_over_spawned(&self, node: &NodeInfo) {
+        let ledger = self.ledger();
+        #[cfg(test)]
+        if matches!(
+            ledger.carryovers.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            carryover_probe::contended(&self.store.path(), &node.node_id);
+        }
+        // A second local save must not overtake the first save's lifecycle
+        // and alias translations. No network work or ledger-state lock is
+        // retained by this separate synchronous ownership guard.
+        let _carryover = ledger.carryovers.lock().unwrap();
         let Some(workspace) = self.workspace() else {
             return;
         };
@@ -223,6 +235,10 @@ impl Core {
             carried
         });
         if let Ok(carried) = carried {
+            #[cfg(test)]
+            if !carried.is_empty() {
+                carryover_probe::saved(&self.store.path(), &node.node_id);
+            }
             {
                 let ledger = self.ledger();
                 let mut state = ledger.lock();
@@ -545,5 +561,93 @@ impl Core {
         );
         self.request_drain(name);
         self.spawn_places_changed();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod carryover_probe {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    struct State {
+        first: String,
+        second: String,
+        pause: Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+        contended: AtomicBool,
+    }
+    fn entries() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
+        ENTRIES.get_or_init(Default::default)
+    }
+    pub(crate) struct Guard(PathBuf, Arc<State>, Option<mpsc::Sender<()>>);
+    impl Guard {
+        pub(crate) fn release(&mut self) {
+            if let Some(sender) = self.2.take() {
+                let _ = sender.send(());
+            }
+        }
+        pub(crate) fn contended(&self) -> bool {
+            self.1.contended.load(Ordering::Acquire)
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.release();
+            let mut held = entries().lock().unwrap();
+            if held
+                .get(&self.0)
+                .is_some_and(|old| Arc::ptr_eq(old, &self.1))
+            {
+                held.remove(&self.0);
+            }
+        }
+    }
+    pub(crate) fn arm(
+        path: &Path,
+        first: &str,
+        second: &str,
+    ) -> (Guard, tokio::sync::oneshot::Receiver<()>) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (release, resume) = mpsc::channel();
+        let state = Arc::new(State {
+            first: first.into(),
+            second: second.into(),
+            pause: Mutex::new(Some((sender, resume))),
+            contended: AtomicBool::new(false),
+        });
+        let inserted = {
+            let mut held = entries().lock().unwrap();
+            match held.entry(path.into()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(state.clone());
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
+        };
+        assert!(inserted, "duplicate exact carryover probe");
+        (Guard(path.into(), state, Some(release)), receiver)
+    }
+    pub(super) fn contended(path: &Path, node: &str) {
+        let state = entries().lock().unwrap().get(path).cloned();
+        if let Some(state) = state.filter(|state| state.second == node) {
+            state.contended.store(true, Ordering::Release);
+        }
+    }
+    pub(super) fn saved(path: &Path, node: &str) {
+        let state = entries().lock().unwrap().get(path).cloned();
+        if let Some(state) = state.filter(|state| state.first == node) {
+            let pause = state.pause.lock().unwrap().take();
+            if let Some((entered, resume)) = pause {
+                let _ = entered.send(());
+                assert!(
+                    resume
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .is_ok(),
+                    "actual saved carryover safety expiry is failure"
+                );
+            }
+        }
     }
 }

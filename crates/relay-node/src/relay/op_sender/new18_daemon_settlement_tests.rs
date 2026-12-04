@@ -85,6 +85,11 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
     use crate::relay::protocol::Topic;
     let expected = Arc::new(Mutex::new(None::<String>));
     let exit_saved = Arc::new(AtomicBool::new(false));
+    let exit_acked = Arc::new(AtomicBool::new(false));
+    type AckProbe = Box<dyn Fn() -> bool + Send + Sync>;
+    let ack_probe: Arc<Mutex<Option<AckProbe>>> = Arc::default();
+    let ack_probe_for_runner = ack_probe.clone();
+    let acked_for_runner = exit_acked.clone();
     let expected_for_runner = expected.clone();
     let saved_for_runner = exit_saved.clone();
     let mut h = Harness::start_inner_using(
@@ -96,6 +101,8 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
         move |core, bound, signals| {
             let expected = expected_for_runner.clone();
             let saved = saved_for_runner.clone();
+            let ack_probe = ack_probe_for_runner.clone();
+            let acked = acked_for_runner.clone();
             async move {
                 // Explicit run-level outer lock composition, not serve_with.
                 let outer = daemon::InstanceLock::acquire(&core.config.paths).unwrap();
@@ -108,6 +115,14 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
                         )
                         .read(|s| s.injected_delivery_ids.contains(id))
                     }),
+                    Ordering::SeqCst,
+                );
+                acked.store(
+                    ack_probe
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|read| read()),
                     Ordering::SeqCst,
                 );
                 drop(outer);
@@ -130,6 +145,10 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
         .fake
         .send_dm("alice", "codex-api", "hold actual settlement");
     *expected.lock().unwrap() = Some(delivery.clone());
+    let delivery_state = h.fake.delivery_state_observer(&delivery);
+    *ack_probe.lock().unwrap() = Some(Box::new(move || {
+        delivery_state().is_some_and(|row| row.state == "acked")
+    }));
     core.request_drain("codex-api");
     let entered = wait_actual_injection(&h.injector).await;
     let settlement = daemon::settlement_probe::SettlementProbe::new(&core.store.path());
@@ -230,13 +249,18 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
         "missed grace remains Err AFTER real work completes: {result:?}"
     );
     assert!(
-        exit_saved.load(Ordering::SeqCst),
-        "injection recorded before explicit outer lock release"
+        exit_saved.load(Ordering::SeqCst) && exit_acked.load(Ordering::SeqCst),
+        "same delivery injection and actual Relaycast ACK observed before explicit outer lock release"
     );
     assert_eq!(h.fake.delivery_state(&delivery).unwrap().state, "acked");
     assert!(daemon::InstanceLock::acquire(&core.config.paths).is_ok());
     drop(h);
-    drop(retained_home.0.take().unwrap());
+    retained_home
+        .0
+        .take()
+        .unwrap()
+        .close()
+        .expect("settled original fixture home closes");
 }
 
 #[tokio::test]
@@ -268,6 +292,8 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
         crate::relay::delivery::drain_probe::DeliveryDrainProbe::new(&old_core.store.path());
     let stage_injector = h.injector.clone();
     h.core.request_shutdown();
+    let edit_entered = Arc::new(AtomicBool::new(false));
+    let edit_entered_witness = edit_entered.clone();
     let edit_saw_completed = Arc::new(AtomicBool::new(false));
     let edit_witness = edit_saw_completed.clone();
     let edit_saw_ack = Arc::new(AtomicBool::new(false));
@@ -277,6 +303,7 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
     let expected_delivery = delivery.clone();
     let (restarted, saw_pending_drain, held_at_drain, unedited_at_drain, runner_waiting_at_drain) = {
         let attempted = std::panic::AssertUnwindSafe(h.restart_after(move |_| {
+            edit_entered_witness.store(true, Ordering::SeqCst);
             edit_witness.store(
                 crate::relay::store::StoreHandle::open(
                     edit_core.store.path(),
@@ -306,8 +333,7 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
         .await
         .unwrap_or(false);
         let held = stage_injector.holding.load(Ordering::SeqCst);
-        let unedited =
-            !edit_saw_completed.load(Ordering::SeqCst) && !edit_saw_ack.load(Ordering::SeqCst);
+        let unedited = !edit_entered.load(Ordering::SeqCst);
         let waiting = exits.lock().unwrap().is_empty();
         // Only now release the actual blocking injection. No assertion is
         // permitted before release/drain cleanup, even for a missing witness.
@@ -393,7 +419,12 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
         "no second injection across the actual healthy restart"
     );
     drop(h);
-    drop(retained_home.0.take().unwrap());
+    retained_home
+        .0
+        .take()
+        .unwrap()
+        .close()
+        .expect("settled original fixture home closes");
 }
 
 struct StartupSyncRelease(tokio::sync::watch::Sender<bool>);
@@ -544,7 +575,12 @@ async fn shutdown_during_real_startup_sync_waits_for_already_running_injection()
         .read(|s| s.injected_delivery_ids.contains(&delivery)));
     assert_eq!(h.fake.delivery_state(&delivery).unwrap().state, "acked");
     drop(h);
-    drop(retained.0.take().unwrap());
+    retained
+        .0
+        .take()
+        .unwrap()
+        .close()
+        .expect("settled original fixture home closes");
 }
 
 // Only a fully inspected queue ending in Empty proves absence. A lost or

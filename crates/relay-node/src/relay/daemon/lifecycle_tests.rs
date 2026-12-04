@@ -380,7 +380,26 @@ async fn n38_startup_defaults_refuse_retained_stop_but_drain_prior_admission() {
         let activated = core.store.read(|s| s.auto_activates());
         let changed = marker.exists();
         let socket_stopped = match socket {
-            Some(socket) => socket.stop().await,
+            Some(socket) => {
+                let mut stopping = tokio::spawn(socket.stop());
+                let (on_time, mut stopped) =
+                    super::lifecycle_probe::joined_within(Duration::from_secs(5), &mut stopping)
+                        .await;
+                if stopped.is_err() {
+                    let (_, cleanup) = super::lifecycle_probe::joined_within(
+                        Duration::from_secs(5),
+                        &mut stopping,
+                    )
+                    .await;
+                    stopped = cleanup;
+                }
+                // RetainedHome has failure retention; never call finish()
+                // until the actual service and all writers settled.
+                if stopped.is_err() {
+                    panic!("socket cleanup did not settle after writer watchdog");
+                }
+                on_time && matches!(stopped, Ok(Ok(true)))
+            }
             None => false,
         };
         core.stop().await;

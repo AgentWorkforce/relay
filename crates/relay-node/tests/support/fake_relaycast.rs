@@ -164,6 +164,8 @@ pub struct StoredMessage {
     /// An explicit null-channel fixture override, distinct from an as-yet
     /// unqueued message whose default conversation channel is not known.
     pub null_channel: bool,
+    /// Recorded when the fixture creates a channel post; retained after channel deletion.
+    pub is_channel_message: bool,
     pub sender: String,
     pub recipient: String,
     pub text: String,
@@ -1054,7 +1056,21 @@ fn add_participant(shared: &Arc<Mutex<Shared>>, a: &str, b: &str, third: &str) {
 fn conversation_id(a: &str, b: &str) -> String {
     let mut pair = [a, b];
     pair.sort();
-    format!("dm_{}_{}", pair[0], pair[1])
+    if pair.iter().all(|name| !name.contains('_')) {
+        // Retain historical fixture IDs for ordinary names.
+        format!("dm_{}_{}", pair[0], pair[1])
+    } else {
+        // Three separators cannot arise from the old underscore-free pair
+        // form (even with empty names). Hex parts contain no separators.
+        // Keep dm_ so delivery/history classification remains unchanged.
+        let encoded = pair.map(|name| {
+            name.as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        });
+        format!("dm___{}_{}", encoded[0], encoded[1])
+    }
 }
 
 fn store_message(
@@ -1070,6 +1086,7 @@ fn store_message(
         conversation: conversation_id(sender, recipient),
         channel_id: None,
         null_channel: false,
+        is_channel_message: false,
         sender: sender.into(),
         recipient: recipient.into(),
         text: text.into(),
@@ -1224,6 +1241,9 @@ fn queue(
         world.messages.iter_mut().find(|m| m.id == message.id)
     };
     if let Some(stored) = stored {
+        if matches!(reason, "message" | "channel-message") {
+            stored.is_channel_message = true;
+        }
         if stored.channel_id.is_none() && !stored.null_channel {
             stored.channel_id = channel_id.map(str::to_string);
         }
@@ -1799,9 +1819,13 @@ fn route(
             let mut message = store_message(world, &sender.name, name, &text, None);
             message.attachments = attachments;
             message.channel_id = Some(channel_id.clone());
+            message.conversation = channel_id.clone();
+            message.is_channel_message = true;
             let stored = world.messages.last_mut().unwrap();
             stored.attachments = message.attachments.clone();
             stored.channel_id = message.channel_id.clone();
+            stored.conversation = message.conversation.clone();
+            stored.is_channel_message = true;
             for member in members.iter().filter(|member| **member != sender.name) {
                 queue(
                     world,
@@ -1943,11 +1967,13 @@ fn route(
             message.conversation = root.conversation.clone();
             message.channel_id = root.channel_id.clone();
             message.null_channel = root.null_channel;
+            message.is_channel_message = root.is_channel_message;
             let stored = world.messages.last_mut().unwrap();
             stored.attachments = message.attachments.clone();
             stored.conversation = message.conversation.clone();
             stored.channel_id = message.channel_id.clone();
             stored.null_channel = message.null_channel;
+            stored.is_channel_message = message.is_channel_message;
             queue(world, &recipient, &message, "thread-reply", root.channel_id.as_deref());
             ok(
                 json!({"id": message.id, "agent_name": sender.name, "agent_id": sender.id,
@@ -1963,10 +1989,7 @@ fn route(
             // that reply's sender/recipient pair.
             let mut roots = std::collections::BTreeMap::new();
             for message in &world.messages {
-                let known_channel = message.channel_id.as_ref().is_some_and(|id| {
-                    world.channels.values().any(|(channel_id, _)| channel_id == id)
-                });
-                if !known_channel && !world.channels.contains_key(&message.recipient) {
+                if !message.is_channel_message {
                     roots.entry(message.conversation.clone())
                         .or_insert((message.sender.clone(), message.recipient.clone()));
                 }
@@ -2322,6 +2345,125 @@ mod fixture_identity_tests {
                 "neither the channel root nor its inherited-channel reply is a DM conversation"
             );
         }
+    }
+
+    #[test]
+    fn n44_deleted_channel_retains_provenance_without_hiding_real_direct_messages() {
+        let mut shared = Shared::default();
+        let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+        let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+        let same_named_agent =
+            create_agent(&mut shared.world, "swarm", "fixture", json!({}), "agent");
+        shared.world.channels.insert(
+            "swarm".into(),
+            (
+                "ch_original".into(),
+                vec![alice.name.clone(), bob.name.clone()],
+            ),
+        );
+        let (status, posted) = route(
+            &mut shared,
+            "POST",
+            "/v1/channels/swarm/messages",
+            "",
+            &alice.token,
+            &json!({"text":"channel root"}),
+        );
+        assert_eq!(status, 200);
+        let parent = posted["data"]["id"].as_str().unwrap().to_owned();
+        for after_delete in [false, true] {
+            if after_delete {
+                let (status, _) = route(
+                    &mut shared,
+                    "DELETE",
+                    "/v1/channels/swarm",
+                    "",
+                    WORKSPACE_KEY,
+                    &Value::Null,
+                );
+                assert_eq!(status, 204);
+            }
+            let (status, _) = route(
+                &mut shared,
+                "POST",
+                &format!("/v1/messages/{parent}/replies"),
+                "",
+                &bob.token,
+                &json!({"text":"channel reply"}),
+            );
+            assert_eq!(status, 200);
+            for actor in [&alice, &bob] {
+                let (status, listed) = route(
+                    &mut shared,
+                    "GET",
+                    "/v1/dm/conversations",
+                    "",
+                    &actor.token,
+                    &Value::Null,
+                );
+                assert_eq!(status, 200);
+                assert!(
+                    listed["data"].as_array().unwrap().is_empty(),
+                    "channel history stays non-private before and after deletion"
+                );
+            }
+        }
+        assert!(shared
+            .world
+            .messages
+            .iter()
+            .all(|m| m.is_channel_message && m.conversation == "ch_original"));
+        // A new registry entry cannot rewrite retained provenance or turn an
+        // agent with the same name as a channel into a channel recipient.
+        shared.world.channels.insert(
+            "swarm".into(),
+            ("ch_replacement".into(), vec![alice.name.clone()]),
+        );
+        for recipient in [&bob, &same_named_agent] {
+            let (status, _) = route(
+                &mut shared,
+                "POST",
+                "/v1/dm",
+                "",
+                &alice.token,
+                &json!({"to":recipient.name,"text":"actual direct message"}),
+            );
+            assert_eq!(status, 200);
+        }
+        for (actor, expected) in [(&alice, 2), (&bob, 1), (&same_named_agent, 1)] {
+            let (status, listed) = route(
+                &mut shared,
+                "GET",
+                "/v1/dm/conversations",
+                "",
+                &actor.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            let rows = listed["data"].as_array().unwrap();
+            assert_eq!(rows.len(), expected);
+            assert!(rows.iter().all(|r| r["id"] != "ch_original"));
+        }
+        // The explicit channel-delivery helper records the same provenance,
+        // even when no channel registry row was ever seeded for that route.
+        let queued = store_message(&mut shared.world, "alice", "bob", "queued channel", None);
+        queue(
+            &mut shared.world,
+            "bob",
+            &queued,
+            "message",
+            Some("ch_unlisted"),
+        );
+        assert!(shared.world.messages.last().unwrap().is_channel_message);
+        let (_, listed) = route(
+            &mut shared,
+            "GET",
+            "/v1/dm/conversations",
+            "",
+            &bob.token,
+            &Value::Null,
+        );
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -2715,5 +2857,155 @@ mod retry_source_tests {
                 assert!(configured_retry_after(&shared, request, &body).is_none());
             }
         }
+    }
+
+    #[test]
+    fn distinct_underscore_dm_pairs_keep_listing_history_participants_and_reply_routes_separate() {
+        assert_eq!(conversation_id("alice", "bob"), "dm_alice_bob");
+        assert_eq!(conversation_id("bob", "alice"), "dm_alice_bob");
+        assert_eq!(conversation_id("", ""), "dm__");
+        assert_ne!(conversation_id("", "_"), conversation_id("_", "_"));
+        assert_ne!(conversation_id("a", "b_c"), conversation_id("a_b", "c"));
+        assert_eq!(conversation_id("a", "b_c"), conversation_id("b_c", "a"));
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (a, bc, ab, c, third) = {
+            let mut held = shared.lock().unwrap();
+            let mut agent =
+                |name: &str| create_agent(&mut held.world, name, "fixture", json!({}), "agent");
+            (
+                agent("a"),
+                agent("b_c"),
+                agent("a_b"),
+                agent("c"),
+                agent("third_pair"),
+            )
+        };
+        let (first_root, first_id) = {
+            let (status, answer) = route(
+                &mut shared.lock().unwrap(),
+                "POST",
+                "/v1/dm",
+                "",
+                &a.token,
+                &json!({"to":bc.name,"text":"first pair root"}),
+            );
+            assert_eq!(status, 200);
+            (
+                answer["data"]["message"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                answer["data"]["conversation_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+        let (second_root, second_id) = {
+            let (status, answer) = route(
+                &mut shared.lock().unwrap(),
+                "POST",
+                "/v1/dm",
+                "",
+                &ab.token,
+                &json!({"to":c.name,"text":"second pair root"}),
+            );
+            assert_eq!(status, 200);
+            (
+                answer["data"]["message"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                answer["data"]["conversation_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+        assert_ne!(first_id, second_id);
+        assert!(first_id.starts_with("dm___") && second_id.starts_with("dm___"));
+        add_participant(&shared, &a.name, &bc.name, &third.name);
+        let (status, replied) = route(
+            &mut shared.lock().unwrap(),
+            "POST",
+            &format!("/v1/messages/{first_root}/replies"),
+            "",
+            &third.token,
+            &json!({"text":"third participant reply"}),
+        );
+        assert_eq!(status, 200);
+        let reply_id = replied["data"]["id"].as_str().unwrap().to_string();
+        for (actor, expected_id, expected_count) in [
+            (&a, &first_id, 3),
+            (&bc, &first_id, 3),
+            (&third, &first_id, 3),
+            (&ab, &second_id, 2),
+            (&c, &second_id, 2),
+        ] {
+            let (status, listed) = route(
+                &mut shared.lock().unwrap(),
+                "GET",
+                "/v1/dm/conversations",
+                "",
+                &actor.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            let listed = listed["data"].as_array().unwrap();
+            assert_eq!(
+                listed.len(),
+                1,
+                "each participant discovers only its own canonical pair"
+            );
+            assert_eq!(listed[0]["id"], expected_id.as_str());
+            assert_eq!(
+                listed[0]["participants"].as_array().unwrap().len(),
+                expected_count
+            );
+            let (status, history) = route(
+                &mut shared.lock().unwrap(),
+                "GET",
+                &format!("/v1/dm/{expected_id}/messages"),
+                "",
+                &actor.token,
+                &Value::Null,
+            );
+            assert_eq!(status, 200);
+            let ids: Vec<&str> = history["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["id"].as_str().unwrap())
+                .collect();
+            if expected_id == &first_id {
+                assert_eq!(ids, vec![reply_id.as_str(), first_root.as_str()]);
+            } else {
+                assert_eq!(ids, vec![second_root.as_str()]);
+            }
+        }
+        let held = shared.lock().unwrap();
+        let root = held
+            .world
+            .messages
+            .iter()
+            .find(|m| m.id == first_root)
+            .unwrap();
+        let reply = held
+            .world
+            .messages
+            .iter()
+            .find(|m| m.id == reply_id)
+            .unwrap();
+        assert_eq!(reply.conversation, first_id);
+        assert_eq!(reply.channel_id, root.channel_id);
+        assert_ne!(reply.conversation, conversation_id(&third.name, &a.name));
+        assert_eq!(
+            held.world.deliveries[&a.name][0].item["channel_id"],
+            held.world.deliveries[&bc.name][0].item["channel_id"]
+        );
+        assert_ne!(
+            held.world.deliveries[&bc.name][0].item["channel_id"],
+            held.world.deliveries[&c.name][0].item["channel_id"]
+        );
     }
 }

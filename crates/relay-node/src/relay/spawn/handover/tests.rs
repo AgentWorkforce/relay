@@ -1318,7 +1318,12 @@ async fn n37_followed_process_keeps_previous_exit_bound_until_actual_publication
         .ledger()
         .lock()
         .record_for(&followed)
-        .is_some_and(|record| record.holds_slot());
+        .is_some_and(|record| {
+            record.holds_slot()
+                && record
+                    .process
+                    .is_some_and(|process| process.state == ProcessLiveness::Running)
+        });
     core.stop().await;
     if on_time && matches!(result, Ok(Ok(()))) {
         home.disable_cleanup(false);

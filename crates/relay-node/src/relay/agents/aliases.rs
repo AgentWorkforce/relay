@@ -688,6 +688,16 @@ impl Core {
             if !same_alias_save_scope(&current, registration) {
                 return Err(busy());
             }
+            // A different Store handle may have acquired this name while
+            // enrollment awaited. The local in-flight name claim alone does
+            // not exclude that writer; decide before altering either role.
+            let next_name = alias.map_or(current.name.as_str(), |a| a.name.as_str());
+            if store.name_holder(next_name, &current.target).is_some() {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    format!("@{next_name} is already used by another session here. Turn that one off first, or choose another name."),
+                ));
+            }
             let taken_up = alias.map(|a| a.name.as_str());
             let mut retired = current.retired_aliases.take().unwrap_or_default();
             retired.retain(|r| Some(r.alias.name.as_str()) != taken_up);

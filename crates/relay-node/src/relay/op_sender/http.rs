@@ -335,6 +335,29 @@ pub struct Receipt {
     pub receipt: serde_json::Map<String, Value>,
 }
 
+// Explicit supported encoded Receipt bound, independent of raw HTTP body
+// size: JSON number normalization and repeated id fields can expand encoding.
+// An accepted larger response remains InDoubt; never a NoWrite/refusal proof.
+pub(super) const MAX_ENCODED_RECEIPT_BYTES: usize = 2_000_000;
+fn checked_receipt(receipt: Receipt) -> Result<Receipt, SendError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .filter(|n| *n <= MAX_ENCODED_RECEIPT_BYTES)
+                .ok_or_else(|| std::io::Error::other("protected receipt exceeds encoded bound"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(&mut Count(0), &receipt).map_err(|_| SendError::InDoubt)?;
+    Ok(receipt)
+}
+
 /// A protected send, built once and frozen: the exact body bytes, the
 /// incarnation it was signed under, its Idempotency-Key and both proof
 /// headers. Every attempt sends exactly these; nothing is ever re-signed
@@ -490,7 +513,7 @@ impl ProtectedSend {
         ];
         match client.post(&self.path, &self.body, &headers, &[200, 201]) {
             Ok(data) => match receipt_id(&data) {
-                Some(message_id) => Ok(Receipt {
+                Some(message_id) => checked_receipt(Receipt {
                     message_id,
                     receipt: data,
                 }),
@@ -523,7 +546,7 @@ impl ProtectedSend {
                     if receipt_id(receipt).as_deref() != Some(message_id.as_str()) {
                         return Err(SendError::InDoubt);
                     }
-                    Ok(Receipt {
+                    checked_receipt(Receipt {
                         message_id,
                         receipt: receipt.clone(),
                     })
@@ -752,6 +775,13 @@ pub(crate) mod tests {
         {
             return Err(invalid());
         }
+        let hosts: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .collect();
+        if version == "HTTP/1.1" && (hosts.len() != 1 || hosts[0].1.is_empty()) {
+            return Err(invalid());
+        }
         let mut lengths = headers
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
@@ -865,7 +895,10 @@ pub(crate) mod tests {
         for partial in [
             None,
             Some(b"POST /partial HTTP/1.1\r\nX-Held: ".as_slice()),
-            Some(b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx".as_slice()),
+            Some(
+                b"POST /partial HTTP/1.1\r\nHost: localhost\r\nContent-Length:9\r\n\r\nx"
+                    .as_slice(),
+            ),
         ] {
             let (url, seen) = fake_engine_with_incoming_deadline(
                 Box::new(|_| ok(serde_json::json!({"owned":true}))),
@@ -981,6 +1014,87 @@ pub(crate) mod tests {
             assert!(response.contains("\"complete\":true"));
             assert_eq!(seen.lock().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn n47_fake_http11_requires_one_nonempty_host_before_log_and_responder() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        for headers in [
+            "",
+            "Host: localhost\r\nhOsT: duplicate\r\n",
+            "Host: \r\n",
+            "Host: localhost\r\n",
+        ] {
+            let responses = Arc::new(AtomicUsize::new(0));
+            let invoked = responses.clone();
+            let (url, seen) = fake_engine(Box::new(move |_| {
+                invoked.fetch_add(1, SeqCst);
+                ok(serde_json::json!({"healthy":true}))
+            }));
+            let log = seen.log.clone();
+            let error = seen.server.last_exchange_error.clone();
+            let done = seen.server.finished.clone();
+            let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+            let mut stream =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let sent = write!(
+                stream,
+                "POST /strict HTTP/1.1\r\n{headers}Content-Length: 2\r\n\r\n{{}}"
+            );
+            let mut response = String::new();
+            let read = stream.read_to_string(&mut response);
+            drop(stream);
+            drop(seen); // stop+join actual worker before assertions
+            let valid = headers == "Host: localhost\r\n";
+            assert!(sent.is_ok());
+            assert!(done.load(SeqCst));
+            assert!(
+                read.is_ok()
+                    || read
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+            assert_eq!(responses.load(SeqCst), usize::from(valid));
+            assert_eq!(log.lock().unwrap().len(), usize::from(valid));
+            if valid {
+                assert!(response.starts_with("HTTP/1.1 200 "));
+                assert!(error.lock().unwrap().is_none());
+            } else {
+                assert!(response.is_empty());
+                assert_eq!(
+                    *error.lock().unwrap(),
+                    Some(std::io::ErrorKind::InvalidData)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n47_supported_receipt_bound_is_measured_after_serialization() {
+        let mut receipt = Receipt {
+            message_id: "101".into(),
+            receipt: serde_json::json!({"id":"101","text":""})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        let empty = serde_json::to_vec(&receipt).unwrap().len();
+        receipt.receipt.insert(
+            "text".into(),
+            Value::String("x".repeat(MAX_ENCODED_RECEIPT_BYTES - empty)),
+        );
+        assert_eq!(
+            serde_json::to_vec(&receipt).unwrap().len(),
+            MAX_ENCODED_RECEIPT_BYTES
+        );
+        assert!(checked_receipt(receipt.clone()).is_ok());
+        if let Some(Value::String(text)) = receipt.receipt.get_mut("text") {
+            text.push('x');
+        }
+        assert!(matches!(checked_receipt(receipt), Err(SendError::InDoubt)));
     }
 
     pub(crate) fn ok(data: Value) -> Option<(u16, String)> {

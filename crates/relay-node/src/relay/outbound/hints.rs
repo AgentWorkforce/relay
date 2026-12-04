@@ -83,7 +83,7 @@ pub fn reply_hint_with_token(
         "--unix-socket",
         path,
         &url,
-        "--data-binary",
+        "--data-raw",
         "your reply",
     ];
     let agents = ["curl", "-s", "--unix-socket", path, "http://relay/agents"];
@@ -97,7 +97,7 @@ pub fn reply_hint_with_token(
         &url,
         "--header",
         "Idempotency-Key: <stable-key>",
-        "--data-binary",
+        "--data-raw",
         "your reply",
     ];
     Some(format!(
@@ -348,11 +348,17 @@ mod keyed_eval_tests {
         assert!(crate::relay::op_sender::bounded("reply'42", "idempotency key").is_ok());
         // The fixture supplies its stable example key. curl is a local
         // shell function: this executes the real eval quoting, never HTTP.
-        for key in ["reply-42", "Reply_42.v1", "AZaz09._-"] {
+        for (key, body) in [
+            ("reply-42", "your reply"),
+            ("Reply_42.v1", "@/not-a-reply-file"),
+            ("AZaz09._-", "@literal-reply"),
+        ] {
             assert!(crate::relay::op_sender::bounded(key, "idempotency key").is_ok());
             let script = format!(
                 "curl() {{ printf '%s\\0' \"$@\"; }}; {}",
-                command.replace("<stable-key>", key)
+                command
+                    .replace("<stable-key>", key)
+                    .replace("your reply", body)
             );
             struct Owned(Option<std::process::Child>);
             impl Drop for Owned {
@@ -396,8 +402,8 @@ mod keyed_eval_tests {
                     "http://relay/send?to=alice&reply_to=42",
                     "--header",
                     &format!("Idempotency-Key: {key}"),
-                    "--data-binary",
-                    "your reply"
+                    "--data-raw",
+                    body
                 ]
             );
         }

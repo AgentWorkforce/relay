@@ -7371,13 +7371,14 @@ fn gate_identity_clean_roots(full_name: &str) -> bool {
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
+        let observed = child.0.try_wait().unwrap();
         assert!(
             std::time::Instant::now() < deadline,
             "Gate identity child exceeded bound"
         );
+        if let Some(status) = observed {
+            break status;
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     use std::io::{Read as _, Seek as _};
@@ -7474,8 +7475,11 @@ async fn default_fake_dm_keeps_its_private_parent_when_a_plain_send_answers_it()
     assert_eq!(item["channel_id"], "dmch_alice_codex-api");
     assert_eq!(item["message"]["channel_id"], item["channel_id"]);
     assert!(
-        before.is_some_and(|r| r.claimed != Some(true)),
-        "default DM is a real open reply opportunity"
+        before
+            .as_ref()
+            .is_some_and(|r| r.claimed != Some(true)
+                && r.channel_id.as_deref() == Some("dmch_alice_codex-api")),
+        "default DM is a real open reply opportunity on its stored private route"
     );
     assert!(
         matches!(response, Some(Ok(_))),
@@ -7566,4 +7570,73 @@ async fn n32_ordinary_keyed_retry_keeps_earlier_uncertainty_and_healthy_recovery
             }
         }
     }
+}
+
+#[tokio::test]
+async fn actual_daemon_caller_lookup_consumes_the_installed_gate_and_reports_explicit_release() {
+    use std::sync::mpsc::{channel, Sender};
+    use support::bridge::CallerGate;
+    struct Resume(Option<Sender<()>>);
+    impl Resume {
+        fn release(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+    let h = Harness::start().await;
+    h.sessions.call_from(
+        std::process::id() as i32,
+        session(SessionKind::Codex, CODEX, "/fixture/caller-gate"),
+    );
+    let (entered, entered_rx) = channel();
+    let (resume_tx, resume) = channel();
+    let (outcome, outcome_rx) = channel();
+    let mut release = Resume(Some(resume_tx));
+    *h.sessions.16.lock().unwrap() = Some(CallerGate {
+        entered,
+        resume,
+        outcome,
+    });
+    let socket = h.relay_socket.clone();
+    let mut request = tokio::spawn(async move { http(&socket, &get("/whoami")).await });
+    let entered =
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(3))).await;
+    let pending_before_release = !request.is_finished();
+    let consumed_by_caller = h.sessions.16.lock().unwrap().is_none();
+    release.release(); // always before any request settlement or assertions
+    let outcome =
+        tokio::task::spawn_blocking(move || outcome_rx.recv_timeout(Duration::from_secs(3))).await;
+    let (on_time, result) = match tokio::time::timeout(Duration::from_secs(10), &mut request).await
+    {
+        Ok(result) => (true, Some(result)),
+        Err(_) => {
+            request.abort();
+            let _ = request.await;
+            (false, None)
+        }
+    };
+    h.stop().await; // consumes and settles the actual daemon before assertions
+    assert!(
+        matches!(entered, Ok(Ok(()))),
+        "actual installed caller gate was entered"
+    );
+    assert!(
+        pending_before_release && consumed_by_caller,
+        "the real daemon lookup consumed the installed one-shot gate and waited for its owner"
+    );
+    assert!(
+        matches!(outcome, Ok(Ok(Ok(())))),
+        "actual CallerGate completed through explicit release, not disconnect or timeout"
+    );
+    assert!(on_time, "actual caller request settled after release");
+    let (status, body) = result.unwrap().unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["data"]["session_id"], CODEX);
+    assert_eq!(body["data"]["registered"], false);
 }

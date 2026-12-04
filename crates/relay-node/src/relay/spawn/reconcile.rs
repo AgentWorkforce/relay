@@ -265,15 +265,6 @@ impl Core {
             let Some(mut state) = ledger.try_lock() else {
                 return false;
             };
-            // This is a successful locked disk read: only positive current
-            // absence/replacement/archival retires an old unfinished end.
-            state.unfinished_ends.retain(|name, (scope, _)| {
-                current.iter().any(|r| {
-                    r.name == *name
-                        && r.archived_at.is_none()
-                        && super::SpawnStopScope::of(r).as_ref() == Some(scope)
-                })
-            });
             state.observed = Some(Instant::now());
             if observed.len() == registrations.len() {
                 for (((registration, observation), sample), ticket) in registrations
@@ -368,6 +359,7 @@ impl Core {
                             state
                                 .reclaimed_spawn_scopes
                                 .retain(|name, _| retained.contains(name));
+                            state.trim_retained_exits();
                             state.unfinished_ends.insert(
                                 registration.name.clone(),
                                 (ticket.scope.clone(), turn_in_progress),
@@ -383,6 +375,7 @@ impl Core {
                                 state.reclaimed.retain(|r| r.name != registration.name);
                                 state.reclaimed_spawn_scopes.remove(&registration.name);
                             }
+                            state.trim_retained_exits();
                             places = true;
                         }
                         Transition::Unchanged => {
@@ -417,11 +410,25 @@ impl Core {
                     && state.observation_current(&ticket)
                     && state.record_spawn_scopes.get(&ticket.scope.name) == Some(&ticket.scope)
                 {
+                    // Save only positively observed exact end progress before
+                    // dropping publication authority. Historical competing
+                    // scopes remain conservative cleanup vetoes.
+                    state.retain_pruned_exit(&ticket.scope);
                     state.agents.remove(&ticket.scope.name);
                     state.record_spawn_scopes.remove(&ticket.scope.name);
                     state.retire_observation_ticket(&ticket);
                 }
             }
+            // This is a successful locked disk read: only positive current
+            // absence/replacement/archival retires an old unfinished end.
+            state.unfinished_ends.retain(|name, (scope, _)| {
+                current.iter().any(|r| {
+                    r.name == *name
+                        && r.archived_at.is_none()
+                        && super::SpawnStopScope::of(r).as_ref() == Some(scope)
+                })
+            });
+            state.trim_retained_exits();
             true
         });
         if !matches!(published, Ok(true)) {
@@ -454,10 +461,35 @@ impl Core {
                 continue;
             }
             let gate_retry = if let Some(spawn) = &registration.spawn {
-                self.release_ended_launch_gate(
+                let expected = &registration;
+                let bound = &ticket;
+                let gate_ledger = &ledger;
+                self.release_ended_launch_gate_if(
                     &registration.name,
                     &spawn.invocation_id,
                     &registration.agent_id,
+                    move |store| {
+                        if !store.registrations.iter().any(|current| {
+                            current.name == expected.name
+                                && current.archived_at.is_none()
+                                && super::same_observed_spawn_scope(current, expected)
+                        }) {
+                            return None;
+                        }
+                        // Never wait for ledger while retaining Store. This
+                        // guard spans the finite launch-map decision/removal.
+                        let state = gate_ledger.try_lock()?;
+                        if !state.observation_current(bound)
+                            || state.record_spawn_scopes.get(&expected.name) != Some(&bound.scope)
+                            || !state
+                                .agents
+                                .get(&expected.name)
+                                .is_some_and(|record| !record.holds_slot())
+                        {
+                            return None;
+                        }
+                        Some(state)
+                    },
                 )
                 .await
                 .needs_retry()

@@ -421,6 +421,12 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                 true,
             ),
             (504, "gateway timed out", true),
+            (503, "", true),
+            (502, "private unreadable failure", true),
+            (409, r#"{"ok":true,"data":{"from":"devin-worker","to":"alice@laptop","message_id":"contradictory-receipt-id"}}"#, true),
+            (503, r#"[false,["sender_proof_invalid","proof refused"]]"#, true),
+            (500, r#"{"ok":false,"error":{"code":"unknown","code":"sender_proof_invalid","message":"proof refused"}}"#, true),
+            (503, r#"{"ok":false,"error":{"code":"sender_proof_invalid","message":"proof refused"},"data":{"message_id":"contradictory-receipt-id"}}"#, true),
             (504, r#"[false,["send_timed_out","nothing was sent"]]"#, true),
             (504, r#"{"ok":false,"error":["send_timed_out","nothing was sent"]}"#, true),
             (200, r#"{"ok":false,"ok":true,"data":{"from":"devin-worker","to":"alice@laptop","message_id":"123456"}}"#, true),
@@ -527,6 +533,7 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                 assert!(
                     !reason.contains("could not send this message")
                         && !reason.contains("private backend detail")
+                        && !reason.contains("private unreadable failure")
                         && !reason.contains("contradictory-receipt-id")
                 );
                 if !keyed && response.contains("generated-fixture-key") {

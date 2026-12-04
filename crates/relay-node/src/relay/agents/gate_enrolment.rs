@@ -621,10 +621,10 @@ impl Core {
         recovery: &Secret,
         absent_owner: Option<&Registration>,
     ) -> Result<Result<Option<Secret>, GateError>, RpcError> {
-        let device = match self.device_token().await {
-            Ok(device) => device,
-            Err(_) => return Ok(Err(GateError::Unauthenticated)),
-        };
+        // Missing local sign-in is not a refusal by Gate. Propagate it
+        // through the existing owned attempt so Drop retains the exact token,
+        // proof and absence condition for a later maintenance pass.
+        let device = self.device_token().await?;
         self.check_absent_gate_cleanup_owner(absent_owner)?;
         // Device-token lookup awaited after the caller's holder preflight.
         // A newly saved holder must veto recovery itself, not just DELETE.

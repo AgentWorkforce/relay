@@ -22,6 +22,7 @@ enum Phase {
 struct Request {
     phase: Mutex<Phase>,
     trace: Option<send_trace::Trace>,
+    deadline: send_trace::AdmissionDeadline,
 }
 impl Request {
     fn waiting(&self) -> bool {
@@ -30,6 +31,7 @@ impl Request {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             == Phase::Waiting
+            && self.deadline.live()
     }
     fn admit(&self) -> bool {
         // Never hold this short lock over Store I/O or an await. Request drop
@@ -38,7 +40,7 @@ impl Request {
             .phase
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *phase != Phase::Waiting {
+        if *phase != Phase::Waiting || !self.deadline.live() {
             return false;
         }
         if let Some(trace) = &self.trace {
@@ -133,6 +135,7 @@ pub(super) fn start(
     let request = Arc::new(Request {
         phase: Mutex::new(Phase::Waiting),
         trace: send_trace::Trace::capture(),
+        deadline: send_trace::admission_deadline(),
     });
     let request_guard = RequestGuard(request.clone());
     let owned_request = request.clone();
@@ -184,12 +187,35 @@ pub(super) fn start(
                 if matches!(&claimed, Ok((true, _))) {
                     super::ordinary_claim_probe::observe_after_claim(&claim_core.store.path());
                 }
+                let claimed = claimed.and_then(|(admitted, history)| {
+                    if let Some(attempt) = &history {
+                        if !claim_core
+                            .store
+                            .settle_ordinary_history_start(attempt)
+                            .map_err(|_| {
+                                RpcError::new(
+                                    ErrorKind::StoreFailed,
+                                    "Ordinary retry history could not be durably settled.",
+                                )
+                            })?
+                        {
+                            return Err(RpcError::new(
+                                ErrorKind::StoreFailed,
+                                "Ordinary retry history is no longer current.",
+                            ));
+                        }
+                    }
+                    Ok((admitted, history))
+                });
                 (claimed, admission, endpoint, parent)
             })
             .await
             .map_err(|_| owner_failed())?;
         let (claimed, history) = claimed.map_err(|error| claim_error(error, key.clone()))?;
         if !claimed {
+            if !owned_request.deadline.live() {
+                return Err(owned_request.deadline.expired_error(key.is_some()));
+            }
             // The request is already gone. No dispatch and no claim occurred.
             return Err(OutboundError::new(
                 409,
@@ -201,9 +227,11 @@ pub(super) fn start(
         // the /send deadline. Admission is not proof that HTTP already began.
         // It performs ONE bounded HTTP attempt; outer live-request logic alone
         // may renew/retry. Never invoke SDK-hidden retries after cancellation.
-        // Fresh answer claims or a retry's passive Start are already saved.
-        // A recorded retry never claims a newer automatic answer. There is no
-        // second fallible Store operation before this initial HTTP attempt.
+        // Fresh answer claims or a retry's passive Start are already saved;
+        // a returned Start is also strictly settled before this initial HTTP.
+        // A recorded retry never claims a newer automatic answer. A late
+        // settlement failure retains visible uncertainty and never rolls back
+        // an admitted claim or infers that an earlier send did not happen.
         if let Some(trace) = &owned_request.trace {
             trace.writing();
         }
@@ -230,11 +258,209 @@ pub(super) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n47_real_store_wait_cannot_admit_after_deadline_while_caller_remains_unpolled() {
+        use crate::relay::{
+            op_sender::{
+                fifo_test_child,
+                http::tests::{fake_engine, ok},
+            },
+            store::{Destination, Registration, Reply, SessionKind, Target},
+        };
+        use fs2::FileExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_real_store_wait_cannot_admit_after_deadline_while_caller_remains_unpolled"
+            ),
+            std::time::Duration::from_secs(30),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        for keyed in [false, true] {
+            let phase = home.join(if keyed { "keyed" } else { "unkeyed" });
+            std::fs::create_dir_all(&phase).unwrap();
+            let (core, _signals) = crate::relay::daemon::lifecycle_probe::core(
+                &phase,
+                crate::relay::daemon::Plugins::default(),
+            );
+            let (base, seen) = fake_engine(Box::new(|r| {
+                if r.method == "POST" && r.path == "/v1/dm" {
+                    ok(serde_json::json!({"id":"101"}))
+                } else {
+                    None
+                }
+            }));
+            let registration:Registration=serde_json::from_value(serde_json::json!({"name":"deadline-owner","agentID":"deadline-actor",
+                "target":Target::new(SessionKind::Codex,"deadline-session"),"baseURL":base,"registeredAt":"2026-12-04T00:00:00Z",
+                "replyWithFinalAnswer":true})).unwrap();
+            let token = Secret::new("at_deadline_fixture");
+            core.store
+                .update_current(|s| {
+                    s.add(registration.clone(), token.clone());
+                    s.record_reply_route(&registration.agent_id, "deadline-parent");
+                    s.replies = Some(vec![Reply {
+                        agent_id: registration.agent_id.clone(),
+                        message_id: "deadline-parent".into(),
+                        destination: Destination::thread("deadline-parent"),
+                        claimed: None,
+                        sender_name: Some("alice".into()),
+                        sender_address: None,
+                        channel_id: None,
+                        routing_version: Some(1),
+                    }]);
+                })
+                .unwrap();
+            let baseline = core.store.snapshot();
+            let raw_before = std::fs::read(core.store.path()).unwrap();
+            let mut lock_path = core.store.path().into_os_string();
+            lock_path.push(".lock");
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let held = Arc::new(AtomicBool::new(false));
+            let holding = held.clone();
+            let locker = std::thread::spawn(move || {
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(std::path::PathBuf::from(lock_path))
+                    .unwrap();
+                file.lock_exclusive().unwrap();
+                holding.store(true, Ordering::Release);
+                let _ = locked_tx.send(());
+                let released = release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok();
+                fs2::FileExt::unlock(&file).unwrap();
+                holding.store(false, Ordering::Release);
+                released
+            });
+            let locked = locked_rx.await.is_ok();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let probe = super::super::ordinary_claim_probe::arm(&core.store.path(), move || {
+                let _ = entered_tx.send(());
+            });
+            let key = keyed.then(|| "deadline-caller-key".to_owned());
+            let trace = send_trace::Trace::start(key.as_deref());
+            let clock = trace.clone();
+            let operation = serde_json::json!({"to":"alice","text":"deadline body","mode":"wait"});
+            let start_core = core.clone();
+            let start_registration = registration.clone();
+            let start_base = base.clone();
+            let start_token = token.clone();
+            let start_key = key.clone();
+            let mut sent = Box::pin(trace.run(std::time::Duration::from_millis(40), async move {
+                start(
+                    start_core,
+                    start_registration,
+                    Endpoint::Name("alice".into()),
+                    None,
+                    start_base,
+                    start_token,
+                    "deadline body".into(),
+                    Vec::new(),
+                    None,
+                    start_key,
+                    operation,
+                    false,
+                    Arc::new(None),
+                    None,
+                )
+                .finish()
+                .await
+                .map(|(r, _, _)| serde_json::json!({"id":r.unwrap().message_id}))
+            }));
+            let first_pending = futures_util::poll!(sent.as_mut()).is_pending();
+            let entered = tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+                .await
+                .is_ok();
+            let deadline = clock.admission_deadline();
+            // Keep the actual caller future alive and deliberately UNPOLLED:
+            // only the copied absolute boundary can stop its retained worker.
+            while deadline.live() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let drained_before_unlock = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                core.blocking_writes_stopped(),
+            )
+            .await;
+            let still_held = held.load(Ordering::Acquire);
+            let _ = release_tx.send(());
+            let lock_released = locker.join();
+            let result = sent.await;
+            drop(probe);
+            let drained = core.blocking_writes_stopped().await;
+            let after = core.store.snapshot();
+            let raw_after = std::fs::read(core.store.path()).unwrap();
+            let negative_posts = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count();
+            let positive = start(
+                core.clone(),
+                registration,
+                Endpoint::Name("alice".into()),
+                None,
+                base,
+                token,
+                "deadline body".into(),
+                Vec::new(),
+                None,
+                None,
+                serde_json::json!({"to":"alice","text":"deadline body","mode":"wait"}),
+                false,
+                Arc::new(None),
+                None,
+            )
+            .finish()
+            .await;
+            let positive_state = core.store.snapshot();
+            core.stop().await;
+            drop(seen);
+            assert!(
+                locked
+                    && first_pending
+                    && entered
+                    && still_held
+                    && matches!(drained_before_unlock, Ok(true))
+            );
+            assert!(matches!(lock_released, Ok(true)) && drained);
+            assert!(
+                matches!(result,Err(ref e) if e.status==504&&e.code==if keyed {"send_in_doubt"}else{"send_timed_out"})
+            );
+            assert!(
+                after == baseline && raw_after == raw_before,
+                "no late answer/history claim or file rewrite"
+            );
+            assert_eq!(negative_posts, 0);
+            assert!(
+                matches!(positive, Ok((Ok(_), _, _))),
+                "fresh live owner can send after real lock release"
+            );
+            assert!(positive_state
+                .replies
+                .iter()
+                .flatten()
+                .any(|r| r.message_id == "deadline-parent" && r.claimed == Some(true)));
+        }
+        fifo_test_child::complete(&home);
+    }
+
     #[test]
     fn dropped_request_cannot_admit_and_admitted_owner_never_reopens_waiting() {
         let waiting = Arc::new(Request {
             phase: Mutex::new(Phase::Waiting),
             trace: None,
+            deadline: send_trace::admission_deadline(),
         });
         drop(RequestGuard(waiting.clone()));
         assert!(!waiting.admit());
@@ -242,6 +468,7 @@ mod tests {
         let admitted = Arc::new(Request {
             phase: Mutex::new(Phase::Waiting),
             trace: None,
+            deadline: send_trace::admission_deadline(),
         });
         let guard = RequestGuard(admitted.clone());
         assert!(admitted.admit());
@@ -292,6 +519,7 @@ mod tests {
         let request = Arc::new(Request {
             phase: Mutex::new(Phase::Waiting),
             trace: None,
+            deadline: send_trace::admission_deadline(),
         });
         let guard = RequestGuard(request.clone());
         let queued_request = request.clone();

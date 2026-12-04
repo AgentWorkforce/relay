@@ -295,17 +295,50 @@ impl Core {
         harnesses: &[HarnessId],
         repositories: &[String],
     ) -> Advertisement {
-        let registrations = self.spawned_registrations();
-        self.spawn_advertisement_from(harnesses, repositories, &registrations)
+        self.spawn_advertisement_with_snapshot(
+            harnesses,
+            repositories,
+            || self.spawned_registrations(),
+            || {},
+        )
     }
 
-    /// One captured registration view supplies BOTH advertised agents and
-    /// slot counts. A later reconciliation may update the next frame only.
+    /// An explicit old snapshot is only a test input to the shared renderer;
+    /// production always captures current registrations under the ledger lock.
+    #[cfg(test)]
     pub(super) fn spawn_advertisement_from(
         &self,
         harnesses: &[HarnessId],
         repositories: &[String],
         registrations: &[crate::relay::store::Registration],
+    ) -> Advertisement {
+        self.spawn_advertisement_with_snapshot(
+            harnesses,
+            repositories,
+            || registrations.to_vec(),
+            || {},
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn_advertisement_after_for_test(
+        &self,
+        before_lock: impl FnOnce(),
+    ) -> Advertisement {
+        self.spawn_advertisement_with_snapshot(
+            &[],
+            &[],
+            || self.spawned_registrations(),
+            before_lock,
+        )
+    }
+
+    fn spawn_advertisement_with_snapshot(
+        &self,
+        harnesses: &[HarnessId],
+        repositories: &[String],
+        snapshot: impl FnOnce() -> Vec<crate::relay::store::Registration>,
+        before_lock: impl FnOnce(),
     ) -> Advertisement {
         let settings = self.spawn_settings();
         let recent_folders = settings
@@ -319,11 +352,17 @@ impl Core {
         };
         let now = Utc::now();
         let ledger = self.ledger();
+        // The production hook is empty. Tests can complete a real save and
+        // reservation drop at this exact pre-lock boundary, never under it.
+        before_lock();
         let mut state = ledger.lock();
-        let slots = self.slots_in(&state, registrations);
+        // Same order as spawn_slots: a reservation cannot disappear between
+        // this registration snapshot and the corresponding held/reserved count.
+        let registrations = snapshot();
+        let slots = self.slots_in(&state, &registrations);
         let mut work = WorkCounts::default();
         let mut agents = Vec::new();
-        for registration in registrations {
+        for registration in &registrations {
             let record = state.record_for(registration).cloned().unwrap_or_default();
             let (process, evidence) = (record.process_evidence(now), record.work_evidence(now));
             if record.holds_slot() {

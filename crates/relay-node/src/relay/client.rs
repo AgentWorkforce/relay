@@ -784,6 +784,16 @@ pub(crate) async fn send_ordinary_once(
                 None,
             )
         })?;
+        if (200..300).contains(&status) && !matches!(envelope.get("ok"), Some(Value::Bool(_))) {
+            // A completed POST with an unreadable success discriminator is
+            // not a definite rejection. Keep the existing uncertainty code,
+            // including when a visible response contains a plausible data.id.
+            return Err(failure(
+                "invalid_response_body",
+                "Send endpoint returned an unreadable success envelope",
+                None,
+            ));
+        }
         if (200..300).contains(&status) && envelope.get("ok") == Some(&Value::Bool(true)) {
             let data = envelope
                 .get("data")
@@ -899,11 +909,21 @@ pub(crate) async fn delete_once(base: &str, key: &Secret, path: &str) -> relayca
                 details: None,
             })?;
         if (200..300).contains(&status) && data.get("ok") == Some(&Value::Bool(true)) {
-            // Match pinned SDK delete::<()>: a present null is the unit
-            // confirmation; absent or non-unit data is not deletion evidence.
-            if data.get("data") != Some(&Value::Null) {
+            // Match pinned SDK delete::<()>: exactly one true ok and one
+            // explicit null data field confirm deletion. Value established
+            // object shape above, but cannot preserve duplicate field evidence.
+            #[derive(serde::Deserialize)]
+            struct DeletionConfirmation {
+                ok: bool,
+                data: (),
+            }
+            if !matches!(
+                serde_json::from_slice::<DeletionConfirmation>(&bytes),
+                Ok(DeletionConfirmation { ok: true, data: () })
+            ) {
                 return Err(relaycast::RelayError::InvalidResponse(
-                    "Deletion response requires an explicit null data field".into(),
+                    "Deletion response requires one true ok and one explicit null data field"
+                        .into(),
                 ));
             }
             return Ok(());
@@ -934,6 +954,17 @@ mod tests {
 
     #[tokio::test]
     async fn n10_delete_once_requires_complete_absence_and_preserves_bounded_error_metadata() {
+        let Some(home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n10_delete_once_requires_complete_absence_and_preserves_bounded_error_metadata"
+            ),
+            std::time::Duration::from_secs(60),
+        ) else {
+            return;
+        };
+        crate::relay::op_sender::fifo_test_child::loading(&home);
         for (status, body, advertised, kind) in [
             (404, "x".to_string(), 9, "truncated"),
             (404, "not-json".to_string(), 8, "absent"),
@@ -941,6 +972,16 @@ mod tests {
             (429, "x".repeat(65537), 65537, "large-error"),
             (429, "not-json".into(), 8, "malformed-error"),
             (200, "x".repeat(65537), 65537, "large-success"),
+            (200, r#"{"ok":true,"data":null}"#.into(), 0, "confirmed"),
+            (200, r#"{"ok":true,"data":null,"future_metadata":{"preserved":true}}"#.into(), 0, "confirmed"),
+            (200, r#"{"ok":false,"ok":true,"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"ok":true,"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":{"id":"test"},"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":null,"data":null}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":null,"data":{"id":"test"}}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true}"#.into(), 0, "unconfirmed"),
+            (200, r#"{"ok":true,"data":false}"#.into(), 0, "unconfirmed"),
+            (200, r#"[true,null]"#.into(), 0, "unconfirmed"),
             (429, r#"{"ok":false,"error":{"code":"plan_limit_exceeded","message":"quota"},"limit":2,"usage":3}"#.to_string(), 0, "quota"),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -966,7 +1007,7 @@ mod tests {
                     assert!(request.len()<16384);
                     let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
                 }
-                let length=if kind=="quota" {body.len()} else {advertised};
+                let length=if matches!(kind,"quota"|"confirmed"|"unconfirmed") {body.len()} else {advertised};
                 let response=format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nRetry-After: 120\r\nX-Request-Id: quota-request\r\nConnection: close\r\n\r\n{body}");
                 let _=stream.write_all(response.as_bytes());
                 String::from_utf8(request).unwrap()
@@ -975,7 +1016,8 @@ mod tests {
             let request=worker.join().unwrap();
             assert!(request.starts_with("DELETE /v1/agents/test HTTP/1.1\r\n"));
             match kind {
-                "absent"=>assert!(result.is_ok(),"{result:?}"),
+                "absent"|"confirmed"=>assert!(result.is_ok(),"{result:?}"),
+                "unconfirmed"=>assert!(result.is_err(),"duplicate/missing/non-unit confirmation must remain unfinished: {result:?}"),
                 "truncated"=>assert!(matches!(result,Err(relaycast::RelayError::Http(_))),"{result:?}"),
                 "large-success"=>assert!(matches!(result,Err(relaycast::RelayError::InvalidResponse(_))),"{result:?}"),
                 "quota"|"large-error"|"malformed-error"=>match result {
@@ -988,6 +1030,108 @@ mod tests {
                 }, _=>unreachable!(),
             }
         }
+        crate::relay::op_sender::fifo_test_child::complete(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn n47_one_attempt_send_keeps_malformed_success_envelopes_uncertain() {
+        use crate::relay::op_sender::{fifo_test_child, http::tests::fake_engine};
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_one_attempt_send_keeps_malformed_success_envelopes_uncertain"
+            ),
+            std::time::Duration::from_secs(60),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        const KEY: &str = "ordinary-wire-envelope-key";
+        for parent in [None, Some("500000000000009771")] {
+            for (body, kind) in [
+                (r#"{"data":{"id":"500000000000009772"}}"#, "unknown"),
+                (
+                    r#"{"ok":null,"data":{"id":"500000000000009772"}}"#,
+                    "unknown",
+                ),
+                (r#"{"ok":1,"data":{"id":"500000000000009772"}}"#, "unknown"),
+                (
+                    r#"{"ok":"true","data":{"id":"500000000000009772"}}"#,
+                    "unknown",
+                ),
+                (r#"[true,{"id":"500000000000009772"}]"#, "unknown"),
+                (
+                    r#"{"ok":false,"error":{"code":"test_refused","message":"controlled refusal"}}"#,
+                    "refused",
+                ),
+                (
+                    r#"{"ok":true,"data":{"id":"500000000000009772","agent_name":"fixture","agent_id":"fixture-actor","text":"wire body","blocks":null,"created_at":"2026-12-04T00:00:00Z"}}"#,
+                    "success",
+                ),
+            ] {
+                let (base, seen) = fake_engine(Box::new(move |_| Some((200, body.into()))));
+                let result = send_ordinary_once(
+                    &base,
+                    &Secret::new("at_wire_envelope"),
+                    &Endpoint::Name("peer".into()),
+                    parent,
+                    "wire body",
+                    &[],
+                    None,
+                    Some(KEY.into()),
+                    false,
+                )
+                .await;
+                let log = std::sync::Arc::clone(&*seen);
+                drop(seen); // Stop/join actual HTTP worker before assertions.
+                let requests = log.lock().unwrap().clone();
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "exactly one initial POST, never a hidden retry"
+                );
+                let request = &requests[0];
+                assert_eq!(request.method, "POST");
+                assert_eq!(
+                    request.path,
+                    if parent.is_some() {
+                        "/v1/messages/500000000000009771/replies"
+                    } else {
+                        "/v1/dm"
+                    }
+                );
+                assert_eq!(request.header("Idempotency-Key"), Some(KEY));
+                assert_eq!(
+                    request.header("Authorization"),
+                    Some("Bearer at_wire_envelope")
+                );
+                assert!(request.header("Relay-Sender-Proof").is_none());
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                    if parent.is_some() {
+                        serde_json::json!({"text":"wire body"})
+                    } else {
+                        serde_json::json!({"to":"peer","text":"wire body","mode":"wait"})
+                    }
+                );
+                match kind {
+                    "unknown" => assert!(
+                        matches!(result,Err(relaycast::RelayError::Api{status:200,code,attempts:1,details:None,..}) if code=="invalid_response_body"),
+                        "unreadable2xx must use the existing post-response uncertainty class"
+                    ),
+                    "refused" => assert!(
+                        matches!(result,Err(relaycast::RelayError::Api{status:200,code,attempts:1,..}) if code=="test_refused")
+                    ),
+                    _ => assert_eq!(
+                        result.unwrap().message_id.as_deref(),
+                        Some("500000000000009772")
+                    ),
+                }
+            }
+        }
+        fifo_test_child::complete(&home);
     }
 
     /// Answers one request with `body` and status 200.

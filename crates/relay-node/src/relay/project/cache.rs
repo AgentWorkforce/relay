@@ -28,7 +28,13 @@ pub struct Names {
     ttl: Duration,
     capacity: usize,
     #[cfg(test)]
-    lookup_completed: Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>,
+    lookup_completed: Option<
+        Arc<(
+            std::sync::atomic::AtomicBool,
+            tokio::sync::Notify,
+            Mutex<Option<Instant>>,
+        )>,
+    >,
     #[cfg(test)]
     lookup_waiting: Option<Arc<(std::sync::atomic::AtomicUsize, tokio::sync::Notify)>>,
 }
@@ -165,6 +171,9 @@ impl Names {
             let task = tokio::spawn(async move {
                 let result = tokio::time::timeout_at(deadline, work).await;
                 if let Some(completed) = completed {
+                    // Actual task completion instant, before publishing its
+                    // flag/notification to a possibly delayed test waiter.
+                    *completed.2.lock().unwrap() = Some(Instant::now());
                     completed
                         .0
                         .store(result.is_err(), std::sync::atomic::Ordering::Release);

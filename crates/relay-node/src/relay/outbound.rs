@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! curl -s --unix-socket "$XDG_RUNTIME_DIR/agent-relay/relay.sock" \
-//!   'http://relay/send?address=alice@laptop' --data-binary 'On it.'
+//!   'http://relay/send?address=alice@laptop' --data-raw 'On it.'
 //! ```
 //!
 //! On Windows the same HTTP/1.1 is served on the named pipe
@@ -421,9 +421,9 @@ fn ordinary_history_error(key: &str, existing_key: bool, conflicting: bool) -> O
     }
 }
 
-// Only passive evidence is recorded here. Initial ordinary direct-send callers
-// invoke this AFTER their cancellable claim admits, in the retained owner.
-// The fresh generated fallback is already past its initial admitted attempt.
+// Only passive evidence is recorded here. Each returned Start is strictly
+// settled in the current file before any applicable fallback HTTP. Direct
+// ordinary claims settle their co-saved Start in their own retained owner.
 #[allow(clippy::too_many_arguments)]
 async fn begin_ordinary_fallback_history(
     core: &Arc<Core>,
@@ -441,6 +441,32 @@ async fn begin_ordinary_fallback_history(
         operation,
         only_if_tracked,
         None,
+        None,
+    )
+    .await
+}
+
+// Channel prewrite work remains owned until a cancelled/refused exact Start
+// can close. Only lock acquisition is cancellable; no caller-key history is
+// created when this request was not already generated/tracked.
+async fn begin_ordinary_fallback_history_waiting(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    waiting: Arc<std::sync::atomic::AtomicBool>,
+    deadline: send_trace::AdmissionDeadline,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    begin_ordinary_fallback_history_with_uploaded(
+        core,
+        actor,
+        origin,
+        key,
+        operation,
+        true,
+        None,
+        Some((waiting, deadline)),
     )
     .await
 }
@@ -453,6 +479,10 @@ async fn begin_ordinary_fallback_history_with_uploaded(
     operation: &Value,
     only_if_tracked: bool,
     uploaded: Option<crate::relay::store::ordinary_fallbacks::Uploaded>,
+    waiting: Option<(
+        Arc<std::sync::atomic::AtomicBool>,
+        send_trace::AdmissionDeadline,
+    )>,
 ) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
     use crate::relay::store::ordinary_fallbacks::{BeginError, History, Prior, Scope};
     let scope = Scope::for_send(actor, origin, key, operation)
@@ -460,7 +490,7 @@ async fn begin_ordinary_fallback_history_with_uploaded(
     let writer = core.clone();
     let joined = core
         .spawn_blocking_write(move || {
-            writer.store.update_current(|store| {
+            let change = |store: &mut crate::relay::store::Store| {
                 if only_if_tracked && store.ordinary_fallback_history.is_none() {
                     return Ok(None);
                 }
@@ -473,7 +503,53 @@ async fn begin_ordinary_fallback_history_with_uploaded(
                     store.ordinary_fallback_history = Some(staged);
                 }
                 Ok(attempt)
-            })
+            };
+            let saved = match &waiting {
+                Some((waiting, deadline)) => writer
+                    .store
+                    .update_current_while(
+                        || waiting.load(std::sync::atomic::Ordering::Acquire) && deadline.live(),
+                        change,
+                    )
+                    .map(|result| result.unwrap_or(Ok(None))),
+                None => writer.store.update_current(change),
+            }?;
+            if let Ok(Some(attempt)) = &saved {
+                // The ordinary save may have published a visible rename while
+                // tolerating failed parent sync. Never send on that alone.
+                let settled = match &waiting {
+                    Some((waiting, deadline)) => writer
+                        .store
+                        .settle_ordinary_history_start_while(attempt, || {
+                            waiting.load(std::sync::atomic::Ordering::Acquire) && deadline.live()
+                        })?
+                        .unwrap_or(false),
+                    None => writer.store.settle_ordinary_history_start(attempt)?,
+                };
+                if !settled {
+                    // Only this retained channel prewrite owner passes a
+                    // cancellation flag. HTTP cannot have started. If its
+                    // exact Start saved before cancellation won settlement
+                    // acquisition, close ONLY that generation. Failed closure
+                    // retains conservative uncertainty and the original error.
+                    if waiting.as_ref().is_some_and(|(flag, deadline)| {
+                        !flag.load(std::sync::atomic::Ordering::Acquire) || !deadline.live()
+                    }) {
+                        let _ = writer.store.update_current(|store| {
+                            store
+                                .ordinary_fallback_history
+                                .as_mut()
+                                .ok_or(())
+                                .and_then(|history| history.not_written(attempt))
+                        });
+                    }
+                    return Err(crate::relay::store::StoreError::Write {
+                        path: writer.store.path(),
+                        reason: "ordinary history Start no longer confirmed".into(),
+                    });
+                }
+            }
+            Ok(saved)
         })
         .await;
     match joined {
@@ -517,7 +593,7 @@ async fn begin_generated_ordinary_fallback_history_with_uploaded(
 ) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
     send_trace::retry_key(key);
     let result = begin_ordinary_fallback_history_with_uploaded(
-        core, actor, origin, key, operation, false, uploaded,
+        core, actor, origin, key, operation, false, uploaded, None,
     )
     .await;
     if let Err(error) = &result {
@@ -551,7 +627,7 @@ async fn finish_unwritten_fallback_history(
 }
 fn generated_ordinary_uncertain(key: &str) -> OutboundError {
     OutboundError::new(504, "send_in_doubt", format!(
-        "The recorded ordinary keyed operation may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
+        "The recorded ordinary keyed operation may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send. Preserve the complete original request, including the same files/attachments."
     ))
 }
 
@@ -3009,7 +3085,7 @@ impl Outbound {
             .is_some_and(|attempt| attempt.prior_possible());
         if prior_ordinary_possible {
             if let Some(key) = idempotency_key.as_deref() {
-                send_trace::retry_key(key);
+                send_trace::ordinary_retry_key(key);
             }
         }
         let mut earlier_ordinary_uncertain = false;
@@ -3404,22 +3480,7 @@ impl Outbound {
         // caller itself. Discovering every session here instead waited on
         // the Codex app's owner discovery, tens of seconds on a busy
         // computer, on every request.
-        let local: HashMap<String, bool> = self.core.store.read(|store| {
-            store
-                .registrations
-                .iter()
-                .filter(|r| {
-                    (r.missing_since.is_none() || r.name == registration.name)
-                        && r.base_url == base
-                        && if gate {
-                            r.gate.is_some()
-                        } else {
-                            self.core.key_for(r).as_ref() == Some(&key)
-                        }
-                })
-                .flat_map(|r| r.names().into_iter().map(|name| (name, true)))
-                .collect()
-        });
+        let local = local_roster_membership(&self.core, &registration.name, &base, &key, gate);
         let mut agents = roster_rows(&self.core, &items, &local, None);
         if !agents.iter().any(|a| a.name == registration.display_name()) {
             agents.push(self.core.own_roster_row(&registration));
@@ -4074,7 +4135,8 @@ impl RelaySocket {
         drop(lock);
         serving.start(path, pointer, pointer_identity);
         let (stopping, stop) = tokio::sync::watch::channel(false);
-        let task = Some(tokio::spawn(accept_loop(listener, outbound, stop)));
+        let writes = crate::relay::daemon::SocketWrites::default();
+        let task = Some(tokio::spawn(accept_loop(listener, outbound, stop, writes)));
         Ok(RelaySocket {
             path: path.to_path_buf(),
             pointer: pointer.to_path_buf(),
@@ -4122,6 +4184,7 @@ async fn accept_loop(
     mut listener: CoreListener,
     outbound: Arc<Outbound>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    writes: crate::relay::daemon::SocketWrites,
 ) -> bool {
     let mut connections = tokio::task::JoinSet::new();
     let mut calls_finished = true;
@@ -4129,7 +4192,9 @@ async fn accept_loop(
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
-                    connections.spawn(connection(outbound.clone(), stream, stop.clone()));
+                    let writes = writes.clone();
+                    let request = connection(outbound.clone(), stream, stop.clone());
+                    connections.spawn(async move { writes.scope(request).await });
                 }
                 // Out of descriptors, typically: pause rather than spin.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -4157,17 +4222,325 @@ async fn accept_loop(
             drain.await;
         }
     }
-    // A request deadline may have dropped a protected closure's await.
-    // Standalone socket.stop owns that write too, not just daemon shutdown.
+    // A request deadline may have dropped its writer's await. Drain this
+    // socket's admitted writes, including inherited nested helper work.
+    // The daemon's separate Core-global fence still owns unrelated writers.
     #[cfg(test)]
     crate::relay::daemon::lifecycle_probe::outbound_writers_draining(&outbound.core.store.path());
-    let writers_finished = outbound.core.blocking_writes_stopped().await;
+    let writers_finished = writes.stopped().await;
     calls_finished && writers_finished
+}
+
+// Workspace publication/migration holds workspace before Store. Capture its
+// legacy fallback before taking Store, preserving that same lock order.
+fn local_roster_membership(
+    core: &Core,
+    caller: &str,
+    base: &str,
+    key: &Secret,
+    gate: bool,
+) -> HashMap<String, bool> {
+    let workspace = if gate { None } else { core.workspace() };
+    #[cfg(test)]
+    local_roster_probe::before_store();
+    core.store.read(|store| {
+        #[cfg(test)]
+        local_roster_probe::inside_store();
+        store
+            .registrations
+            .iter()
+            .filter(|r| {
+                (r.missing_since.is_none() || r.name == caller)
+                    && r.base_url == base
+                    && if gate {
+                        r.gate.is_some()
+                    } else {
+                        r.gate.is_none()
+                            && r.workspace_key.as_ref().or_else(|| {
+                                workspace
+                                    .as_ref()
+                                    .filter(|w| !w.is_gate_only() && w.base_url == r.base_url)
+                                    .map(|w| &w.key)
+                            }) == Some(key)
+                    }
+            })
+            .flat_map(|r| r.names().into_iter().map(|name| (name, true)))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod local_roster_probe {
+    thread_local! {
+        pub(super) static BEFORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static INSIDE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn before_store() {
+        if let Some(f) = BEFORE.with(|s| s.borrow_mut().take()) {
+            f();
+        }
+    }
+    pub(super) fn inside_store() {
+        if let Some(f) = INSIDE.with(|s| s.borrow_mut().take()) {
+            f();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n47_standalone_sockets_ignore_unrelated_core_writer_wait_and_failure() {
+        use crate::relay::{daemon::lifecycle_probe, op_sender::fifo_test_child};
+        struct Direct;
+        impl DirectDelivery for Direct {
+            fn delivers_directly(&self) -> bool {
+                false
+            }
+            fn managed_value(&self) -> Option<String> {
+                None
+            }
+            fn user_choice(&self) -> Option<String> {
+                None
+            }
+            fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_standalone_sockets_ignore_unrelated_core_writer_wait_and_failure"
+            ),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        let (core, _push) = lifecycle_probe::core(&home, crate::relay::daemon::Plugins::default());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let unrelated = core.spawn_blocking_write(move || {
+            let _ = entered_tx.send(());
+            release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        });
+        let entered = entered_rx.await.is_ok();
+        let outbound = Arc::new(Outbound::new(core.clone(), Arc::new(Direct)));
+        let mut stops = Vec::new();
+        for id in ["first", "second"] {
+            let socket = RelaySocket::start(
+                outbound.clone(),
+                &home.join(format!("{id}.sock")),
+                &home.join(format!("{id}.pointer")),
+                ServingPath::default(),
+            )
+            .unwrap();
+            stops.push(tokio::spawn(socket.stop()));
+        }
+        let mut results = Vec::new();
+        for stop in &mut stops {
+            // Keep and consume the original result exactly once. Cleanup
+            // after an initial timeout cannot turn its timeliness flag green.
+            results.push(lifecycle_probe::joined_within(Duration::from_secs(2), stop).await);
+        }
+        let global_pending =
+            tokio::time::timeout(Duration::from_millis(50), core.blocking_writes_stopped())
+                .await
+                .is_err();
+        let _ = release_tx.send(());
+        let unrelated_done = unrelated.await;
+        for (stop, (_, result)) in stops.iter_mut().zip(results.iter()) {
+            if result.is_err() {
+                let _ = lifecycle_probe::joined_within(Duration::from_secs(2), stop).await;
+            }
+        }
+        let global_healthy = core.blocking_writes_stopped().await;
+        let panic_result = core
+            .spawn_blocking_write(|| panic!("unrelated periodic fixture panic"))
+            .await;
+        if let Err(error) = panic_result {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+        }
+        let socket = RelaySocket::start(
+            outbound,
+            &home.join("after-panic.sock"),
+            &home.join("after-panic.pointer"),
+            ServingPath::default(),
+        )
+        .unwrap();
+        let after_panic = socket.stop().await;
+        let global_failed = !core.blocking_writes_stopped().await;
+        core.stop().await;
+        assert!(entered && global_pending && matches!(unrelated_done, Ok(true)) && global_healthy);
+        assert!(
+            results
+                .iter()
+                .all(|(timely, result)| *timely && matches!(result, Ok(Ok(true)))),
+            "both actual empty sockets stop while unrelated Core work is still held"
+        );
+        assert!(
+            after_panic && global_failed,
+            "unrelated failure stays global and cannot poison a fresh socket"
+        );
+        fifo_test_child::complete(&home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n47_roster_legacy_snapshot_does_not_wait_for_workspace_while_holding_store() {
+        use crate::relay::{
+            op_sender::fifo_test_child,
+            store::{GateEnrolment, Target},
+            workspace::{Workspace, WorkspaceSource},
+        };
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_roster_legacy_snapshot_does_not_wait_for_workspace_while_holding_store"
+            ),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+            &home,
+            crate::relay::daemon::Plugins::default(),
+        );
+        let key = Secret::new("rk_live_roster_snapshot");
+        let newer = Secret::new("rk_live_roster_newer");
+        let base = "https://roster.invalid";
+        let workspace = Workspace {
+            key: key.clone(),
+            base_url: base.into(),
+            workspace_id: Some("rw_roster".into()),
+            source: WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        *core.workspace.lock().unwrap() = Some(workspace);
+        let template: Registration =
+            serde_json::from_value(json!({"name":"legacy","agentID":"roster-legacy",
+            "target":Target::new(SessionKind::Codex,"roster-session"),"baseURL":base,
+            "registeredAt":"2026-12-04T00:00:00Z"}))
+            .unwrap();
+        core.store
+            .update_current(|store| {
+                let mut saved = template.clone();
+                saved.name = "saved".into();
+                saved.agent_id = "saved-actor".into();
+                saved.target = Target::new(SessionKind::Codex, "roster-saved-session");
+                saved.workspace_key = Some(key.clone());
+                let mut different = saved.clone();
+                different.name = "different-key".into();
+                different.agent_id = "different-actor".into();
+                different.target = Target::new(SessionKind::Codex, "roster-different-session");
+                different.workspace_key = Some(newer.clone());
+                let mut foreign = template.clone();
+                foreign.name = "foreign-origin".into();
+                foreign.agent_id = "foreign-actor".into();
+                foreign.target = Target::new(SessionKind::Codex, "roster-foreign-session");
+                foreign.base_url = "https://other.invalid".into();
+                let mut gate = template.clone();
+                gate.name = "gate".into();
+                gate.agent_id = "gate-actor".into();
+                gate.target = Target::new(SessionKind::Codex, "roster-gate-session");
+                // Gate registrations have an agent token and no workspace key.
+                gate.workspace_key = None;
+                gate.gate = Some(GateEnrolment {
+                    recovery: None,
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    renew_at: "2099-01-01T00:00:00Z".into(),
+                });
+                store.registrations = vec![template, saved, different, foreign, gate];
+                store
+                    .tokens
+                    .insert("gate".into(), Secret::new("rg_roster_gate_fixture"));
+            })
+            .unwrap();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        let worker_core = core.clone();
+        let publisher = std::thread::spawn(move || {
+            start_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| ())?;
+            let mut publication = worker_core.workspace.lock().unwrap();
+            held_tx.send(()).map_err(|_| ())?;
+            inside_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| ())?;
+            // Same actual workspace->Store ordering retained by verified key
+            // migration. The roster must release Store without needing workspace.
+            worker_core
+                .store
+                .update(|s| s.auto_activate = Some(false))
+                .map_err(|_| ())?;
+            publication.as_mut().unwrap().key = newer;
+            Ok::<_, ()>(())
+        });
+        local_roster_probe::BEFORE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                start_tx.send(()).unwrap();
+                held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }));
+        });
+        local_roster_probe::INSIDE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                inside_tx.send(()).unwrap();
+            }));
+        });
+        let local = local_roster_membership(&core, "legacy", base, &key, false);
+        let publisher_result = publisher.join();
+        let gate_local = local_roster_membership(&core, "gate", base, &key, true);
+        let after = local_roster_membership(&core, "saved", base, &key, false);
+        let retained = core.store.read(|s| {
+            s.registrations.len() == 5
+                && s.registrations
+                    .iter()
+                    .map(|r| &r.target)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == 5
+                && s.registrations
+                    .iter()
+                    .map(|r| &r.agent_id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == 5
+                && s.registrations
+                    .iter()
+                    .any(|r| r.name == "gate" && r.gate.is_some() && r.workspace_key.is_none())
+                && s.tokens
+                    .get("gate")
+                    .is_some_and(|token| token == &Secret::new("rg_roster_gate_fixture"))
+        });
+        assert!(
+            retained,
+            "all distinct session registrations survive the actual publisher Store save"
+        );
+        assert!(
+            matches!(publisher_result, Ok(Ok(()))),
+            "actual workspace/Store owner settled within owned child"
+        );
+        assert_eq!(local.len(), 2);
+        assert!(local.contains_key("legacy") && local.contains_key("saved"));
+        assert_eq!(gate_local.len(), 1);
+        assert!(gate_local.contains_key("gate"));
+        assert_eq!(after.len(), 1);
+        assert!(
+            after.contains_key("saved"),
+            "saved keys remain authoritative over changed legacy fallback"
+        );
+        assert_eq!(core.store.read(|s| s.auto_activate), Some(false));
+        fifo_test_child::complete(&home);
+    }
 
     #[tokio::test]
     async fn a_nonreading_peer_cannot_hold_a_completed_response_writer_forever() {
@@ -4743,7 +5116,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let send = "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-binary 'your reply'";
+        let send = "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-raw 'your reply'";
         let agents =
             "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock http://relay/agents";
         let (send, agents) = if cfg!(target_os = "linux") {
@@ -5586,5 +5959,108 @@ mod generated_upload_start_tests {
             Ok(Prior::PossiblySent),
             "saved Start is uncertainty, not acceptance"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ordinary_history_settlement_tests {
+    use super::*;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n45_generated_history_strict_settlement_refuses_http_but_retains_visible_start() {
+        use crate::relay::op_sender::{
+            fifo_test_child,
+            http::tests::{fake_engine, ok},
+        };
+        use crate::relay::store::{ordinary_fallbacks::Prior, StoreHandle};
+        let Some(home) =
+            fifo_test_child::home_with_clean_tls_budget(
+                concat!(module_path!(),"::",
+            "n45_generated_history_strict_settlement_refuses_http_but_retains_visible_start"),
+                Duration::from_secs(30),
+            )
+        else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        for fail in [true, false] {
+            let phase = home.join(if fail { "unconfirmed" } else { "settled" });
+            std::fs::create_dir_all(&phase).unwrap();
+            let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+                &phase,
+                crate::relay::daemon::Plugins::default(),
+            );
+            let (base, seen) = fake_engine(Box::new(|r| {
+                if r.path == "/v1/dm" {
+                    ok(json!({"id":"500000000000009752"}))
+                } else {
+                    None
+                }
+            }));
+            core.store.fail_ordinary_history_settlement(fail);
+            let key = "probe-send-v1-strict-start";
+            let operation = json!({"to":"peer","text":"strict history"});
+            let result = async {
+                let _attempt = begin_generated_ordinary_fallback_history(
+                    &core, "actor", &base, key, &operation,
+                )
+                .await?;
+                let sent = client::send_ordinary_once(
+                    &base,
+                    &Secret::new("fixture-agent-token"),
+                    &Endpoint::Name("peer".into()),
+                    None,
+                    "strict history",
+                    &[],
+                    None,
+                    Some(key.into()),
+                    false,
+                )
+                .await
+                .map_err(|e| OutboundError::relaycast(&e))?;
+                Ok::<_, OutboundError>(sent)
+            }
+            .await;
+            core.store.fail_ordinary_history_settlement(false);
+            let bytes = std::fs::read(core.store.path()).unwrap();
+            let history = StoreHandle::open(core.store.path(), &core.machine_prefix)
+                .read(|s| s.ordinary_fallback_history.clone());
+            let drained = crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(3),
+                core.blocking_writes_stopped(),
+            )
+            .await;
+            core.stop().await;
+            let posts: Vec<_> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/v1/dm")
+                .cloned()
+                .collect();
+            drop(seen);
+            assert!(matches!(drained, Ok(true)));
+            assert!(!bytes.is_empty());
+            assert_eq!(
+                history.unwrap().prior("actor", key),
+                Ok(Prior::PossiblySent)
+            );
+            if fail {
+                assert!(matches!(result,Err(ref e) if e.status==503&&e.code=="save_failed"));
+                assert!(posts.is_empty());
+            } else {
+                assert_eq!(
+                    result.unwrap().message_id.as_deref(),
+                    Some("500000000000009752")
+                );
+                assert_eq!(posts.len(), 1);
+                assert_eq!(posts[0].header("Idempotency-Key"), Some(key));
+                assert!(posts[0].header("Relay-Sender-Proof").is_none());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+                    json!({"to":"peer","text":"strict history","mode":"wait"})
+                );
+            }
+        }
+        fifo_test_child::complete(&home);
     }
 }

@@ -644,7 +644,7 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
             if phase == "custom-sync-denied" {
                 std::fs::write(&sync_marker, b"deny").unwrap();
             }
-            let posts_before = requests(&seen, "/v1/dm", Some("b609-split-key")).len();
+            let posts_before = requests(&seen, "/v1/dm", None).len();
             let outcomes_before =
                 requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
             let mut callbacks = 0;
@@ -661,10 +661,7 @@ async fn b609_split_ready_rechecks_same_guard_retirement_and_never_upgrades_a_de
                     callbacks, 0,
                     "late retirement/earlier denial cannot reach local claim callback"
                 );
-                assert_eq!(
-                    requests(&seen, "/v1/dm", Some("b609-split-key")).len(),
-                    posts_before
-                );
+                assert_eq!(requests(&seen, "/v1/dm", None).len(), posts_before);
                 assert_eq!(
                     requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
                     outcomes_before + 1

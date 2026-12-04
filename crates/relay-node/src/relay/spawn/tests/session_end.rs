@@ -1151,10 +1151,35 @@ async fn cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_aw
         );
         let b_reads = Arc::new(AtomicUsize::new(0));
         let b_count = b_reads.clone();
+        let b_guarded = Arc::new(AtomicUsize::new(0));
+        let b_unguarded = Arc::new(AtomicUsize::new(0));
+        let guarded = b_guarded.clone();
+        let unguarded = b_unguarded.clone();
+        let b_access = holder.clone();
         let (base_b, deleted_b) = relaycast_with_queue_hook(
             r#"{"ok":true,"data":[]}"#.into(),
             Some(Arc::new(move || {
                 b_count.fetch_add(1, Ordering::SeqCst);
+                // The holder is installed only for the measured observation,
+                // so warmup/drain/repair traffic cannot satisfy either phase.
+                if let Some(core) = b_access
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|(weak, _)| weak.upgrade())
+                {
+                    let owner = named(&core, "leader-b");
+                    let held = core
+                        .target_locks
+                        .get(&owner.target.key())
+                        .try_lock()
+                        .is_err();
+                    if held {
+                        guarded.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        unguarded.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
             })),
         );
         let spawner = Arc::new(FakeSpawner::default());
@@ -1244,9 +1269,19 @@ async fn cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_aw
         // fixture repair/shutdown. Any initial spawn drain that overlaps this
         // window still counts; neither negative phase tolerates an extra read.
         let b_before_target = b_reads.load(Ordering::SeqCst);
+        let guarded_before = b_guarded.load(Ordering::SeqCst);
+        let unguarded_before = b_unguarded.load(Ordering::SeqCst);
         core.observe_spawned().await;
         let b_after_target = b_reads.load(Ordering::SeqCst);
         let b_target_reads = b_after_target.checked_sub(b_before_target).unwrap();
+        let target_guarded = b_guarded
+            .load(Ordering::SeqCst)
+            .checked_sub(guarded_before)
+            .unwrap();
+        let target_unguarded = b_unguarded
+            .load(Ordering::SeqCst)
+            .checked_sub(unguarded_before)
+            .unwrap();
         let barrier_entered = entered.load(Ordering::SeqCst) > 0;
         let was_stale = stale_seen.load(Ordering::SeqCst);
         let b_kept = registered(&core, "leader-b");
@@ -1280,6 +1315,8 @@ async fn cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_aw
                 b_target_reads >= 2,
                 "phase={phase}: target observation must reach actual initial+final B queue checks; before={b_before_target}, after={b_after_target}"
             );
+            assert!(target_unguarded >= 1 && target_guarded >= 1,
+                "actual initial B queue GET and final target-lock-held GET must both execute, unguarded={target_unguarded} guarded={target_guarded}");
             assert_eq!(
                 deleted_b.lock().unwrap().as_slice(),
                 ["/v1/agents/leader-b"]
@@ -1295,6 +1332,11 @@ async fn cr4_later_idle_candidate_refreshes_cached_owed_after_the_first_queue_aw
             assert_eq!(
                 b_target_reads, 0,
                 "phase={phase}: no B queue GET during target observation; before={b_before_target}, after={b_after_target}, after_cleanup={b_after_cleanup}"
+            );
+            assert_eq!(
+                (target_unguarded, target_guarded),
+                (0, 0),
+                "no initial or target-guarded B queue read in a retained/unknown phase"
             );
             assert!(deleted_b.lock().unwrap().is_empty());
             assert!(spawner.stopped.lock().unwrap().is_empty());

@@ -829,8 +829,12 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
         .await
         .is_ok();
         let held = tasks.active() == (1, 1) && tasks.blocked();
-        let targeted_panic_entered = if panics {
-            send(&mut write, 3, PanicCall::NAME, json!({})).await;
+        let panic_write = if panics {
+            fixture_write_call(&mut write, 3, PanicCall::NAME, json!({})).await
+        } else {
+            Ok(())
+        };
+        let targeted_panic_entered = if panics && panic_write.is_ok() {
             within(Duration::from_secs(5), async {
                 while !served.probe.panic_entered.load(Ordering::SeqCst) {
                     tokio::task::yield_now().await;
@@ -847,7 +851,7 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
         let started = Instant::now();
         let (joined_on_time, result) =
             joined_within(Duration::from_secs(5), &mut served.server).await;
-        let active_at_return = tasks.active();
+        let active_at_return = tasks.returned_tasks();
         let elapsed = started.elapsed();
         // Begin reading only AFTER the owner reported settled; a stuck
         // writer cannot be rescued by this read and satisfy the ownership oracle.
@@ -876,6 +880,10 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
             joined_on_time && blocked && held,
             "real write_all was Pending with both tasks owned before failure/shutdown"
         );
+        assert!(
+            panic_write.is_ok(),
+            "panic request write failed after fixture cleanup: {panic_write:?}"
+        );
         assert_eq!(targeted_panic_entered,panics,"the requested admitted extension panic, not an unrelated child failure, must be observed before shutdown");
         assert!(
             matches!(result,Ok(Ok(healthy)) if healthy==!panics),
@@ -883,7 +891,7 @@ async fn an_actual_nonreading_bridge_client_keeps_io_owned_on_handler_panic_and_
         );
         assert_eq!(
             active_at_return,
-            (0, 0),
+            Some((0, 0)),
             "accept-loop return cannot precede actual writer/forwarder future destruction"
         );
         assert!(eof && elapsed < Duration::from_secs(3));
@@ -917,7 +925,7 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
             }
         }
         let release = Release(served.probe.clone());
-        send(&mut write, 4, Ping::NAME, json!({})).await;
+        let ping_write = fixture_write_call(&mut write, 4, Ping::NAME, json!({})).await;
         let ping_queued = within(Duration::from_secs(5), async {
             while !tasks.queued(4) {
                 tokio::task::yield_now().await;
@@ -980,6 +988,10 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
                 panic!("released child-failure fixture did not settle");
             }
         }
+        assert!(
+            ping_write.is_ok(),
+            "queued Ping write failed after fixture cleanup: {ping_write:?}"
+        );
         assert!(subscription.get("error").is_none());
         assert!(
             joined_on_time && admitted && ping_queued && observed && retained && closed,
@@ -1068,8 +1080,8 @@ async fn close_hook_panic_does_not_cancel_actual_admitted_effect() {
             }
         })
         .await;
-        let delivered = matches!(&answer, Ok(Ok(values)) if values.iter().filter(|v| v["id"] == 2 && v.get("error").is_none()).count() == 1
-            && values.iter().all(|v| v.get("id").is_none() || v["id"] == 2)
+        let delivered = matches!(&answer, Ok(Ok(values)) if values.iter().filter(|v| v.get("id").is_some()).count() == 1
+            && values.iter().any(|v| v["id"] == 2 && v.get("error").is_none())
             && (half_close || values.iter().any(|v| v["params"]["topic"] == "shutdown")));
         if half_close {
             // EOF proves the connection ended; the fixture accept loop still
@@ -1447,7 +1459,7 @@ async fn fixture_greeted(socket: &std::path::Path) -> Result<(Lines, Write), &'s
     }
     Ok((lines, write))
 }
-async fn fixture_server_settled(mut served: Served) -> (bool, Option<bool>) {
+async fn fixture_server_settled(mut served: Served) -> (bool, Option<Result<bool, ()>>) {
     served.core.request_shutdown();
     let _ = served.stop.send(true);
     let (on_time, first) = joined_within(Duration::from_secs(5), &mut served.server).await;
@@ -1461,12 +1473,12 @@ async fn fixture_server_settled(mut served: Served) -> (bool, Option<bool>) {
             .ok(),
     };
     let outcome = match joined {
-        Some(Ok(healthy)) => Some(healthy),
+        Some(Ok(healthy)) => Some(Ok(healthy)),
         Some(Err(error)) => {
             if error.is_panic() {
                 discard_panic_payload(error.into_panic());
             }
-            Some(false)
+            Some(Err(()))
         }
         None => {
             let _ = served._home.keep();
@@ -1514,8 +1526,8 @@ async fn an_extension_panic_payload_cannot_stop_the_bridge_accept_loop() {
     assert!(joined_on_time && matches!(first_ended, Ok(Ok(true))));
     assert_eq!(
         settled,
-        Some(false),
-        "actual failure remains sticky after safe JoinError disposal"
+        Some(Ok(false)),
+        "the normal supervisor reports child failure; supervisor JoinError remains distinct"
     );
     let next = next
         .expect("next actual connection observed in time")
@@ -1733,7 +1745,7 @@ async fn n41_a_new_actual_connection_gets_retained_shutdown_after_hello() {
     .await;
     let (timely, outcome) = fixture_server_settled(served).await;
     assert!(
-        timely && outcome == Some(true),
+        timely && outcome == Some(Ok(true)),
         "actual connection owner settles normally"
     );
     let notice = observed

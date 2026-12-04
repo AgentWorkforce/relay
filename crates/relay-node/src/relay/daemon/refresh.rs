@@ -15,12 +15,33 @@ async fn bounded_account_maintenance(
     maintenance: impl std::future::Future<Output = ()>,
 ) -> MaintenanceOutcome {
     let mut stopping = core.shutdown_requested();
+    let deadline = tokio::time::Instant::now() + ACCOUNT_MAINTENANCE_BUDGET;
+    tokio::pin!(maintenance);
+    // Tokio timeout polls its inner future first. Check both sides of that
+    // poll so a late-ready callback cannot pass the absolute deadline.
+    let observed = std::future::poll_fn(|cx| {
+        if tokio::time::Instant::now() >= deadline {
+            return std::task::Poll::Ready(Err(()));
+        }
+        match std::future::Future::poll(maintenance.as_mut(), cx) {
+            std::task::Poll::Ready(value) => {
+                std::task::Poll::Ready(if tokio::time::Instant::now() < deadline {
+                    Ok(value)
+                } else {
+                    Err(())
+                })
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    });
     tokio::select! {
         biased;
         _ = async { drop(stopping.wait_for(|stop| *stop).await); } => MaintenanceOutcome::Stopped,
-        result = tokio::time::timeout(ACCOUNT_MAINTENANCE_BUDGET, maintenance) => match result {
-            Ok(()) => MaintenanceOutcome::Completed,
-            Err(_) => MaintenanceOutcome::TimedOut,
+        result = tokio::time::timeout_at(deadline, observed) => match result {
+            // A callback may itself request shutdown during its final poll.
+            _ if core.stopping() => MaintenanceOutcome::Stopped,
+            Ok(Ok(())) => MaintenanceOutcome::Completed,
+            _ => MaintenanceOutcome::TimedOut,
         },
     }
 }
@@ -52,8 +73,12 @@ pub(super) async fn run(core: Arc<Core>) -> std::result::Result<(), ()> {
         }
         #[cfg(test)]
         lifecycle_probe::refresh_maintenance_started(&core.store.path());
+        #[cfg(test)]
+        maintenance_tests::stop_before_constructor_if_armed(&core);
         if let Some(account) = &core.plugins.account {
-            match bounded_account_maintenance(&core, account.maintain()).await {
+            // Construct the plugin future only when the stop-aware select
+            // actually polls this branch, after checking the stop signal.
+            match bounded_account_maintenance(&core, async { account.maintain().await }).await {
                 MaintenanceOutcome::Completed => (),
                 MaintenanceOutcome::Stopped => break,
                 MaintenanceOutcome::TimedOut => {
@@ -136,6 +161,68 @@ impl Core {
 
 #[cfg(test)]
 mod maintenance_tests {
+    #[tokio::test(start_paused = true)]
+    async fn n46_maintenance_rejects_ready_values_observed_after_the_absolute_deadline() {
+        use std::future::Future as _;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::task::Poll;
+        for phase in ["on-time", "expired-before-poll", "expires-in-poll"] {
+            let home = tempfile::tempdir().unwrap();
+            let (core, _signals) =
+                crate::relay::daemon::lifecycle_probe::core(home.path(), Plugins::default());
+            let polls = AtomicUsize::new(0);
+            let ready = std::cell::Cell::new(phase != "expired-before-poll");
+            let began = tokio::time::Instant::now();
+            let callback = std::future::poll_fn(|cx| {
+                polls.fetch_add(1, AtomicOrdering::SeqCst);
+                if phase == "expires-in-poll" {
+                    // advance changes the paused clock before yielding. Return
+                    // Ready from that same callback poll to exercise the
+                    // post-poll fence, independently of the timeout's timer.
+                    let advance = tokio::time::advance(std::time::Duration::from_secs(31));
+                    tokio::pin!(advance);
+                    let _ = advance.as_mut().poll(cx);
+                }
+                if ready.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            let (initial_pending, result) = {
+                let bounded = bounded_account_maintenance(&core, callback);
+                tokio::pin!(bounded);
+                if phase == "expired-before-poll" {
+                    let pending = futures_util::poll!(&mut bounded).is_pending();
+                    ready.set(true);
+                    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+                    (pending, bounded.await)
+                } else {
+                    (false, bounded.await)
+                }
+            };
+            let elapsed = tokio::time::Instant::now() - began;
+            core.request_shutdown();
+            assert_eq!(
+                polls.load(AtomicOrdering::SeqCst),
+                1,
+                "{phase}: never repoll an expired callback"
+            );
+            if phase == "on-time" {
+                assert_eq!(elapsed, std::time::Duration::ZERO);
+                assert_eq!(result, MaintenanceOutcome::Completed);
+            } else {
+                assert!(elapsed >= std::time::Duration::from_secs(30));
+                assert_eq!(
+                    result,
+                    MaintenanceOutcome::TimedOut,
+                    "{phase}: a late Ready is not completion"
+                );
+                assert_eq!(initial_pending, phase == "expired-before-poll");
+            }
+        }
+    }
+
     use super::*;
     use crate::relay::outbound::{Outbound, OutboundError, Request};
     use crate::relay::test_account::TestAccount;
@@ -147,6 +234,7 @@ mod maintenance_tests {
     struct MaintainingAccount {
         inner: TestAccount,
         held: bool,
+        constructed: AtomicUsize,
         entered: tokio::sync::Notify,
         cancelled: AtomicBool,
         completed: AtomicBool,
@@ -166,6 +254,7 @@ mod maintenance_tests {
             self.inner.report()
         }
         fn maintain(&self) -> BoxFuture<'_, ()> {
+            self.constructed.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 struct Cancelled<'a>(&'a AtomicBool);
                 impl Drop for Cancelled<'_> {
@@ -298,6 +387,7 @@ mod maintenance_tests {
             let account = Arc::new(MaintainingAccount {
                 inner: TestAccount::new(),
                 held: phase != "complete",
+                constructed: AtomicUsize::new(0),
                 entered: tokio::sync::Notify::new(),
                 cancelled: AtomicBool::new(false),
                 completed: AtomicBool::new(false),
@@ -383,6 +473,101 @@ mod maintenance_tests {
             if phase == "stop" {
                 assert_eq!(tools, 0, "no next callback after stop");
             }
+        }
+    }
+    // This seam is reached only after the actual run loop's last stop check.
+    // Unique Store paths keep concurrent fixtures independent; removal is
+    // single-use, and Drop clears an unconsumed arm after any setup failure.
+    fn constructor_stops(
+    ) -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+        static PATHS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+        > = std::sync::OnceLock::new();
+        PATHS.get_or_init(Default::default)
+    }
+    pub(super) fn stop_before_constructor_if_armed(core: &Core) {
+        let stopped = constructor_stops()
+            .lock()
+            .unwrap()
+            .remove(&core.store.path());
+        if stopped {
+            core.request_shutdown();
+        }
+    }
+    struct ConstructorStop(std::path::PathBuf);
+    impl Drop for ConstructorStop {
+        fn drop(&mut self) {
+            constructor_stops().lock().unwrap().remove(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn n47_periodic_stop_after_final_check_never_constructs_account_maintenance() {
+        for stop_before_constructor in [true, false] {
+            let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+            let account = Arc::new(MaintainingAccount {
+                inner: TestAccount::new(),
+                held: false,
+                constructed: AtomicUsize::new(0),
+                entered: tokio::sync::Notify::new(),
+                cancelled: AtomicBool::new(false),
+                completed: AtomicBool::new(false),
+                tools: AtomicUsize::new(0),
+            });
+            let mut plugins = Plugins::default();
+            plugins.account = Some(account.clone());
+            let (core, _signals) = lifecycle_probe::core(home.0.as_ref().unwrap().path(), plugins);
+            let _stop = StopOnDrop(core.clone());
+            let _arm = if stop_before_constructor {
+                constructor_stops()
+                    .lock()
+                    .unwrap()
+                    .insert(core.store.path());
+                Some(ConstructorStop(core.store.path()))
+            } else {
+                None
+            };
+            let running = core.clone();
+            let mut runner = tokio::spawn(async move { run(running).await });
+            let observed = lifecycle_probe::within(Duration::from_secs(5), async {
+                if stop_before_constructor {
+                    while !core.stopping() {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    account.entered.notified().await;
+                }
+            })
+            .await
+            .is_ok();
+            core.request_shutdown();
+            let (timely, result) =
+                lifecycle_probe::joined_within(Duration::from_secs(5), &mut runner).await;
+            let normal = matches!(&result, Ok(Ok(Ok(()))));
+            let cleanup = if result.is_err() {
+                runner.abort();
+                Some(lifecycle_probe::joined_within(Duration::from_secs(2), &mut runner).await)
+            } else {
+                None
+            };
+            let constructed = account.constructed.load(Ordering::SeqCst);
+            let completed = account.completed.load(Ordering::SeqCst);
+            if normal {
+                drop(home.0.take());
+            }
+            assert!(
+                observed && timely && normal,
+                "actual refresh runner settlement: {result:?}; cleanup={cleanup:?}"
+            );
+            assert_eq!(
+                constructed,
+                usize::from(!stop_before_constructor),
+                "the eager method body itself must stay uncalled after stop"
+            );
+            assert_eq!(
+                completed, !stop_before_constructor,
+                "healthy construction still executes the actual future"
+            );
         }
     }
 }

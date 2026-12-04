@@ -792,8 +792,11 @@ impl Reply {
         if from_self {
             return None;
         }
-        if registration.integration_channel_id.is_some()
-            && delivery.channel_id == registration.integration_channel_id
+        if registration
+            .integration_channel_id
+            .as_deref()
+            .filter(|channel| !channel.is_empty())
+            .is_some_and(|channel| delivery.channel_id.as_deref() == Some(channel))
         {
             return None;
         }
@@ -2629,11 +2632,41 @@ impl Store {
                 attempt.destination == reply.destination
                     && !self.automatic_reply_releases.0.iter().any(|r| {
                         r.attempt == *attempt
-                            && matches!(
-                                r.recovery,
-                                AutomaticReplyRecovery::FinishTerminal
-                                    | AutomaticReplyRecovery::CancelRequester(_)
-                            )
+                            && match &r.recovery {
+                                AutomaticReplyRecovery::FinishTerminal => true,
+                                AutomaticReplyRecovery::CancelRequester(expected) => {
+                                    if reply != &expected.reply {
+                                        false
+                                    } else if let Some((mut effective, _)) =
+                                        self.credential_named(&owner.name)
+                                    {
+                                        let sender = effective
+                                            .alias
+                                            .as_ref()
+                                            .map(|alias| alias.agent_id.clone())
+                                            .or_else(|| {
+                                                self.launch_gate_of(owner)
+                                                    .map(|gate| gate.agent_id.clone())
+                                            })
+                                            .unwrap_or_else(|| effective.agent_id.clone());
+                                        let invocation = owner
+                                            .spawn
+                                            .as_ref()
+                                            .map(|spawn| spawn.invocation_id.clone());
+                                        // Match cancellation's existing settlement CAS: only
+                                        // reply policy is irrelevant to known-unsent cleanup.
+                                        effective.reply_with_final_answer =
+                                            expected.registration.reply_with_final_answer;
+                                        effective == expected.registration
+                                            && (sender, invocation) == expected.sender_identity
+                                    } else {
+                                        // Missing volatile credentials do not prove the
+                                        // requester rejection belongs to a new sender.
+                                        true
+                                    }
+                                }
+                                _ => false,
+                            }
                     })
                     && (!attempt.may_have_sent
                         || self.automatic_reply_releases.0.iter().any(|r| {
@@ -3600,6 +3633,8 @@ pub struct StoreHandle {
     inner: std::sync::Mutex<HandleState>,
     #[cfg(test)]
     automatic_lock_waits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    ordinary_history_settle_fault: std::sync::atomic::AtomicBool,
     /// The store file's path, fixed at open: read without `inner`, so an
     /// async caller never waits behind a save.
     path: PathBuf,
@@ -3668,6 +3703,93 @@ impl StoreHandle {
             file.write(true); // FlushFileBuffers requires write access; never truncate.
             file.open(&self.path)?.sync_all()?;
             crate::platform::fs::sync_dir(self.path.parent().unwrap_or(Path::new(".")))
+        })
+    }
+
+    // Exact-handle fault only after the real visible file has been synced.
+    // This injects a directory-settlement error, not a power-loss simulation.
+    #[cfg(test)]
+    pub(crate) fn fail_ordinary_history_settlement(&self, fail: bool) {
+        self.ordinary_history_settle_fault
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Strictly settle only the exact still-open Start in the current file.
+    /// The sibling writer lock spans validation, file fsync and directory
+    /// fsync. A false/error result never rolls back a visible Start or turns
+    /// it into KnownUnsent. No file lock is retained across later HTTP.
+    pub(crate) fn settle_ordinary_history_start(
+        &self,
+        expected: &ordinary_fallbacks::Attempt,
+    ) -> Result<bool, StoreError> {
+        self.settle_ordinary_history_start_while(expected, || true)
+            .map(|value| value == Some(true))
+    }
+
+    /// None means cancellation won acquisition of the handle/physical lock.
+    /// Once validation begins, finite sync work remains owned to completion.
+    pub(crate) fn settle_ordinary_history_start_while(
+        &self,
+        expected: &ordinary_fallbacks::Attempt,
+        waiting: impl Fn() -> bool,
+    ) -> Result<Option<bool>, StoreError> {
+        blocking(|| {
+            let mut state = loop {
+                if !waiting() {
+                    return Ok(None);
+                }
+                match self.inner.try_lock() {
+                    Ok(state) => break state,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::Unreadable {
+                            path: self.path.clone(),
+                            reason: "store mutex poisoned".into(),
+                        })
+                    }
+                }
+            };
+            if let Some(blocked) = &state.file.blocked {
+                return Err(blocked.clone());
+            }
+            state.file.with_lock_while(&waiting, |file| {
+                let pending = file.read_current_locked(|current| {
+                    current
+                        .ordinary_fallback_history
+                        .as_ref()
+                        .is_some_and(|history| history.pending_start(expected))
+                })?;
+                if !pending {
+                    return Ok(false);
+                }
+                let failed = |error: std::io::Error| StoreError::Write {
+                    path: file.path.clone(),
+                    reason: error.kind().to_string(),
+                };
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true); // FlushFileBuffers needs write access, never truncate.
+                options
+                    .open(&file.path)
+                    .map_err(&failed)?
+                    .sync_all()
+                    .map_err(&failed)?;
+                #[cfg(test)]
+                if self
+                    .ordinary_history_settle_fault
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(failed(std::io::Error::other(
+                        "injected ordinary history directory settlement failure",
+                    )));
+                }
+                crate::platform::fs::sync_dir(file.path.parent().unwrap_or(Path::new(".")))
+                    .map_err(failed)?;
+                Ok(true)
+            })
         })
     }
 
@@ -3859,6 +3981,8 @@ impl StoreHandle {
             path,
             #[cfg(test)]
             automatic_lock_waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            ordinary_history_settle_fault: std::sync::atomic::AtomicBool::new(false),
             inner: std::sync::Mutex::new(HandleState {
                 store,
                 file,

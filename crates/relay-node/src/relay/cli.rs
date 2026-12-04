@@ -1080,7 +1080,11 @@ fn socket_send_exchange_to(
         }
     }
     if !(200..300).contains(&status) {
-        let parsed = decode_socket_error(&response).unwrap_or_default();
+        let Some(parsed) = decode_socket_error(&response) else {
+            // A complete HTTP error without a canonical refusal does not
+            // establish whether the already-submitted send was accepted.
+            return Err(lost_receipt());
+        };
         let known_unsent = known_unsent_socket_timeout(status, &parsed);
         if parsed["error"]["code"].as_str() == Some("send_in_doubt") {
             if canonical_socket_error(&parsed).is_some() {
@@ -1640,6 +1644,28 @@ mod tests {
         for keyed in [false, true] {
             for (kind, status, response) in [
                 ("plain", 504, "private unreadable timeout"),
+                ("empty-unclassified", 503, ""),
+                ("plain-unclassified", 502, "private unreadable failure"),
+                (
+                    "receipt-on-error",
+                    409,
+                    r#"{"ok":true,"data":{"message_id":"private-receipt"}}"#,
+                ),
+                (
+                    "array-nontimeout",
+                    503,
+                    r#"[false,["sender_proof_invalid","proof refused"]]"#,
+                ),
+                (
+                    "duplicate-nontimeout",
+                    500,
+                    r#"{"ok":false,"error":{"code":"unknown","code":"sender_proof_invalid","message":"proof refused"}}"#,
+                ),
+                (
+                    "mixed-nontimeout",
+                    503,
+                    r#"{"ok":false,"error":{"code":"sender_proof_invalid","message":"proof refused"},"data":{"message_id":"private-receipt"}}"#,
+                ),
                 (
                     "array-error",
                     504,
@@ -1895,7 +1921,11 @@ mod tests {
                     // Valid success JSON isolates the Content-Length oracle:
                     // removing the length check must no longer be hidden by
                     // the separate malformed-JSON refusal.
-                    let body = "{\"ok\":true}";
+                    let body = if kind == "refused" {
+                        r#"{"ok":false,"error":{"code":"sender_proof_invalid","message":"proof refused"}}"#
+                    } else {
+                        "{\"ok\":true}"
+                    };
                     let length = if kind == "truncated" { 40 } else { body.len() };
                     let status = if kind == "refused" { 409 } else { 200 };
                     let response=format!("HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
@@ -2418,6 +2448,19 @@ pub(crate) fn capture_test_send_requests(
         }).await.expect("test send socket did not complete within 5 seconds")
     })
     });
+    struct CaptureWorker(Option<std::thread::JoinHandle<Vec<String>>>);
+    impl Drop for CaptureWorker {
+        fn drop(&mut self) {
+            if let Some(worker) = self.0.take() {
+                if let Err(payload) = worker.join() {
+                    crate::relay::server::discard_panic_payload(payload);
+                }
+            }
+        }
+    }
+    let mut server = CaptureWorker(Some(server));
     send(&socket);
-    server.join().unwrap()
+    // Keep successful worker failures visible; Drop owns the callback-unwind
+    // path and joins the existing bounded accept/read loop before home drops.
+    server.0.take().unwrap().join().unwrap()
 }

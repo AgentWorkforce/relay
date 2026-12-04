@@ -38,6 +38,8 @@
 
 mod activation;
 mod automatic;
+#[cfg(all(test, unix))]
+mod automatic_transport_tests;
 mod cadence;
 mod channel;
 pub mod channel_text;
@@ -49,6 +51,8 @@ mod lifecycle_tests;
 mod native_settlement;
 mod person_alert;
 pub mod policy;
+#[cfg(test)]
+mod protected_actor_tests;
 mod recheck;
 pub(crate) mod session_text;
 mod stuck;
@@ -344,14 +348,14 @@ fn clean_terminal(
     terminal: Option<TerminalIntegration>,
 ) {
     if let Some((_, provider, resource)) = terminal {
-        let core = core.clone();
+        let writer = core.clone();
         let name = registration.name.clone();
-        tokio::spawn(async move {
-            if let Err(error) = core
+        core.spawn_owned_write(async move {
+            if let Err(error) = writer
                 .unsubscribe_terminal_integration(&name, &provider, &resource)
                 .await
             {
-                core.hub.activity(
+                writer.hub.activity(
                     Level::Warning,
                     format!(
                         "Will retry cleanup of @{name}'s closed {provider} subscription: {}",
@@ -1773,11 +1777,23 @@ impl Core {
             claim_save_failures::protected_hit(&self.store.path());
             return Err(TargetClaimError::NotSaved);
         }
+        #[cfg(test)]
+        protected_actor_tests::before_claim(&self.store.path());
         // Decided against the store as it is on disk now, under its lock.
         let (claim, claim_agent) = self
             .store
             .update_current(|store| {
-                let agent = store.reply_owner(&registration).agent_id.clone();
+                // The captured credential was only an early refusal check.
+                // Re-select inside the SAME physical deciding transaction,
+                // before all outcomes including frozen None/Nothing. Outcome-
+                // only recovery never calls this before-POST boundary.
+                let Some((current, _)) = store.credential_named(agent) else {
+                    return Err(TargetClaimError::Gone);
+                };
+                if current.agent_id != journal_actor {
+                    return Err(TargetClaimError::Gone);
+                }
+                let agent = store.reply_owner(&current).agent_id.clone();
                 if let Some(expected) = verified_route {
                     if reply_to != Some(expected.message_id.as_str())
                         || store.reply_route(&agent, &expected.message_id).as_ref()
@@ -2187,7 +2203,12 @@ impl Core {
         let from =
             |channel: Option<&str>| channel.is_some() && delivery.channel_id.as_deref() == channel;
         let via_webhook = from(registration.webhook.as_ref().map(|w| w.channel_id.as_str()));
-        let via_integration = from(registration.integration_channel_id.as_deref());
+        let via_integration = from(
+            registration
+                .integration_channel_id
+                .as_deref()
+                .filter(|channel| !channel.is_empty()),
+        );
         let mut saved = self.with_saved_attachments(delivery, base, token).await;
         if let Some(saved) = saved.as_mut() {
             self.add_fetch_hints(&registration.target, &mut saved.attachments)
@@ -2996,6 +3017,7 @@ impl Core {
                 .filter_map(|r| {
                     r.integration_channel_id
                         .as_deref()
+                        .filter(|channel| !channel.is_empty())
                         .map(|c| (r.agent_id.as_str(), c))
                 })
                 .collect();
@@ -3227,34 +3249,33 @@ impl Core {
         let key = attempt.request_key.clone();
         let base = &attempt.base_url;
         let answer = &attempt.text;
-        let sent = match &attempt.destination {
+        let (endpoint, parent) = match &attempt.destination {
+            // Endpoint is ignored for an explicit thread parent.
             Destination::Thread(parent) => {
-                client::reply(base, &token, &parent.value, &answer, Some(key)).await
+                (Endpoint::Name(String::new()), Some(parent.value.as_str()))
             }
-            Destination::Dm(name) => {
-                client::send_dm(
-                    base,
-                    &token,
-                    &Endpoint::Name(name.value.clone()),
-                    &answer,
-                    Some(key),
-                )
-                .await
-            }
-            Destination::Address(address) => {
-                client::send_dm(
-                    base,
-                    &token,
-                    &Endpoint::Address(address.value.clone()),
-                    &answer,
-                    Some(key),
-                )
-                .await
-            }
+            Destination::Dm(name) => (Endpoint::Name(name.value.clone()), None),
+            Destination::Address(address) => (Endpoint::Address(address.value.clone()), None),
         };
-        // The gate refused a gate agent's token (it expired, and its renewal
-        // has not landed): the answer was not accepted, so its claim is
-        // released and a later pass sends it with the renewed token.
+        // ONE HTTP attempt for the already frozen automatic answer. A keyed
+        // SDK retry could hide an accepted503 behind a final401 and wrongly
+        // requeue this answer for extraction. Uncertain first results retain
+        // the existing terminal/no-replay contract; only a first exact401 may
+        // use the existing current-process refused-bearer cleanup.
+        let sent = client::send_ordinary_once(
+            base,
+            &token,
+            &endpoint,
+            parent,
+            &answer,
+            &[],
+            None,
+            Some(key),
+            false,
+        )
+        .await;
+        // This exact FIRST HTTP attempt refused the Gate bearer. No hidden
+        // earlier retry can have accepted it, so existing requeue is safe.
         if registration.gate.is_some() {
             if let Err(error) = &sent {
                 if crate::relay::sdk_gaps::is_gate_unauthenticated(error) {

@@ -24,6 +24,8 @@ struct State {
     notice_at_stop: Mutex<Option<bool>>,
     retained: AtomicUsize,
     producer_fence_pending: Mutex<Option<bool>>,
+    runner_writer_pending: Mutex<Option<bool>>,
+    refresh_join_pending: Mutex<Option<bool>>,
 }
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
     static VALUES: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
@@ -90,6 +92,12 @@ impl SyncProbe {
     pub(crate) fn retained_drains(&self) -> usize {
         self.1.retained.load(Ordering::Acquire)
     }
+    pub(crate) fn runner_writer_pending(&self) -> Option<bool> {
+        *self.1.runner_writer_pending.lock().unwrap()
+    }
+    pub(crate) fn refresh_join_pending(&self) -> Option<bool> {
+        *self.1.refresh_join_pending.lock().unwrap()
+    }
     pub(crate) fn producer_fence_pending(&self) -> Option<bool> {
         *self.1.producer_fence_pending.lock().unwrap()
     }
@@ -111,6 +119,22 @@ pub(crate) fn producer_fence(path: &Path, pending: bool) {
     let state = registry().lock().unwrap().get(path).cloned();
     if let Some(state) = state {
         let mut first = state.producer_fence_pending.lock().unwrap();
+        if first.is_none() {
+            *first = Some(pending);
+        }
+    }
+}
+pub(crate) fn runner_writer_fence(path: &Path, pending: bool) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        let mut first = state.runner_writer_pending.lock().unwrap();
+        if first.is_none() {
+            *first = Some(pending);
+        }
+    }
+}
+pub(crate) fn refresh_join(path: &Path, pending: bool) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        let mut first = state.refresh_join_pending.lock().unwrap();
         if first.is_none() {
             *first = Some(pending);
         }

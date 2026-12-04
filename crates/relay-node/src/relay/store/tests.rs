@@ -7795,12 +7795,16 @@ fn n35_cancellable_current_update_settles_before_actual_mutex_or_flock_unlock() 
             file
         });
         let cancelled = Arc::new(AtomicBool::new(false));
+        // First predicate exit wins: a late controller cannot relabel a
+        // failsafe completion as caller cancellation after the fact.
+        let exit_cause = Arc::new(AtomicUsize::new(0));
         let polls = Arc::new(AtomicUsize::new(0));
         let callbacks = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = {
             let handle = handle.clone();
             let cancelled = cancelled.clone();
+            let exit_cause = exit_cause.clone();
             let polls = polls.clone();
             let callbacks = callbacks.clone();
             std::thread::spawn(move || {
@@ -7808,7 +7812,22 @@ fn n35_cancellable_current_update_settles_before_actual_mutex_or_flock_unlock() 
                 let result = handle.update_current_while(
                     || {
                         polls.fetch_add(1, Ordering::SeqCst);
-                        !cancelled.load(Ordering::SeqCst) && Instant::now() < failsafe
+                        let cause = if cancelled.load(Ordering::SeqCst) {
+                            1
+                        } else if Instant::now() >= failsafe {
+                            2
+                        } else {
+                            0
+                        };
+                        if cause != 0 {
+                            let _ = exit_cause.compare_exchange(
+                                0,
+                                cause,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
+                        cause == 0
                     },
                     |s| {
                         callbacks.fetch_add(1, Ordering::SeqCst);
@@ -7843,6 +7862,8 @@ fn n35_cancellable_current_update_settles_before_actual_mutex_or_flock_unlock() 
             matches!(before_unlock, Ok(Ok(None))),
             "cancelled before unlock: memory={memory}"
         );
+        assert_eq!(exit_cause.load(Ordering::SeqCst), 1,
+            "only actual caller cancellation, never the safety timeout, satisfies this witness: memory={memory}");
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert!(unchanged_while_held);
         assert_eq!(fs::read(&dir.path).unwrap(), original_bytes);
@@ -8228,12 +8249,16 @@ fn n42_cancellable_readonly_history_settles_before_actual_mutex_or_flock_unlock(
             file
         });
         let cancelled = Arc::new(AtomicBool::new(false));
+        // First predicate exit wins: a late controller cannot relabel a
+        // failsafe completion as caller cancellation after the fact.
+        let exit_cause = Arc::new(AtomicUsize::new(0));
         let polls = Arc::new(AtomicUsize::new(0));
         let callbacks = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = {
             let handle = handle.clone();
             let cancelled = cancelled.clone();
+            let exit_cause = exit_cause.clone();
             let polls = polls.clone();
             let callbacks = callbacks.clone();
             std::thread::spawn(move || {
@@ -8241,7 +8266,22 @@ fn n42_cancellable_readonly_history_settles_before_actual_mutex_or_flock_unlock(
                 let result = handle.read_current_while(
                     || {
                         polls.fetch_add(1, Ordering::SeqCst);
-                        !cancelled.load(Ordering::SeqCst) && Instant::now() < failsafe
+                        let cause = if cancelled.load(Ordering::SeqCst) {
+                            1
+                        } else if Instant::now() >= failsafe {
+                            2
+                        } else {
+                            0
+                        };
+                        if cause != 0 {
+                            let _ = exit_cause.compare_exchange(
+                                0,
+                                cause,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
+                        cause == 0
                     },
                     |s| {
                         callbacks.fetch_add(1, Ordering::SeqCst);
@@ -8275,6 +8315,8 @@ fn n42_cancellable_readonly_history_settles_before_actual_mutex_or_flock_unlock(
             matches!(before_unlock, Ok(Ok(None))),
             "cancelled before unlock: memory={memory}"
         );
+        assert_eq!(exit_cause.load(Ordering::SeqCst), 1,
+            "only actual caller cancellation, never the safety timeout, satisfies this witness: memory={memory}");
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert!(unchanged_while_held);
         assert_eq!(fs::read(&dir.path).unwrap(), original_bytes);
@@ -8462,4 +8504,327 @@ async fn n43_known_upload_reuse_refuses_lost_history_without_claiming_a_new_answ
         final_state.ordinary_fallback_history != restored.ordinary_fallback_history,
         "actual retry Start persisted"
     );
+}
+
+#[test]
+fn n44_empty_integration_id_keeps_real_reply_opportunities_and_nonempty_vetoes() {
+    let mut owner = registration("worker", target(THREAD));
+    owner.integration_channel_id = Some(String::new());
+    let mut incoming = delivery("empty-channel-parent", "dm");
+    incoming.channel_id = Some(String::new());
+    assert!(Reply::for_delivery(&incoming, &owner, PREFIX).is_some());
+    incoming.sender = Some("__relay_webhook__".into());
+    assert!(Reply::for_delivery(&incoming, &owner, PREFIX).is_none());
+    incoming.sender = Some("alice".into());
+    owner.integration_channel_id = Some("provider-C".into());
+    incoming.channel_id = Some("provider-C".into());
+    assert!(Reply::for_delivery(&incoming, &owner, PREFIX).is_none());
+    incoming.channel_id = Some("private-D".into());
+    assert!(Reply::for_delivery(&incoming, &owner, PREFIX).is_some());
+}
+
+#[test]
+fn n45_history_settlement_requires_the_exact_open_event_and_retains_unknown_publication() {
+    use crate::relay::store::ordinary_fallbacks::{History, Prior, Scope};
+    const KEY: &str = "strict-history-start";
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("store.json");
+    let handle = StoreHandle::open(path.clone(), PREFIX);
+    let scope = Scope::for_send(
+        "actor",
+        "https://one.invalid",
+        KEY,
+        &json!({"text":"same operation"}),
+    )
+    .unwrap();
+    let attempt = handle
+        .update_current(|s| {
+            s.ordinary_fallback_history
+                .get_or_insert_with(History::default)
+                .begin(scope.clone(), false)
+                .unwrap()
+                .unwrap()
+        })
+        .unwrap();
+    let visible = fs::read(&path).unwrap();
+    let memory = handle.snapshot();
+    assert!(handle.settle_ordinary_history_start(&attempt).unwrap());
+    handle.fail_ordinary_history_settlement(true);
+    let failed = handle.settle_ordinary_history_start(&attempt);
+    handle.fail_ordinary_history_settlement(false);
+    let after_fault = fs::read(&path).unwrap();
+    let reopened = StoreHandle::open(path.clone(), PREFIX).snapshot();
+    assert!(matches!(failed, Err(StoreError::Write { .. })));
+    assert_eq!(
+        after_fault, visible,
+        "actual post-rename file survives strict directory-settlement error"
+    );
+    assert!(
+        handle.snapshot() == memory
+            && reopened.ordinary_fallback_history == memory.ordinary_fallback_history
+    );
+    assert_eq!(
+        reopened
+            .ordinary_fallback_history
+            .as_ref()
+            .unwrap()
+            .prior("actor", KEY),
+        Ok(Prior::PossiblySent)
+    );
+    assert!(
+        handle.settle_ordinary_history_start(&attempt).unwrap(),
+        "healthy strict settlement may retry"
+    );
+    for phase in [
+        "missing",
+        "omitted",
+        "closed",
+        "different-operation",
+        "same-generation-conflict",
+        "malformed",
+    ] {
+        fs::write(&path, &visible).unwrap();
+        let mut changed = memory.clone();
+        match phase {
+            "missing" => fs::remove_file(&path).unwrap(),
+            "malformed" => fs::write(&path, b"not JSON").unwrap(),
+            _ => {
+                match phase {
+                    "omitted" => changed.ordinary_fallback_history = None,
+                    "closed" => changed
+                        .ordinary_fallback_history
+                        .as_mut()
+                        .unwrap()
+                        .not_written(&attempt)
+                        .unwrap(),
+                    "different-operation" => {
+                        let mut history = History::default();
+                        history
+                            .begin(
+                                Scope::for_send(
+                                    "actor",
+                                    "https://one.invalid",
+                                    KEY,
+                                    &json!({"text":"replacement"}),
+                                )
+                                .unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                        changed.ordinary_fallback_history = Some(history);
+                    }
+                    _ => {
+                        let mut value = serde_json::to_value(
+                            changed.ordinary_fallback_history.as_ref().unwrap(),
+                        )
+                        .unwrap();
+                        let events = value["records"]
+                            .as_object_mut()
+                            .unwrap()
+                            .values_mut()
+                            .next()
+                            .unwrap()
+                            .as_array_mut()
+                            .unwrap();
+                        let mut conflict = events[0].clone();
+                        conflict["scope"]["operationSha256"] = json!("b".repeat(64));
+                        events.push(conflict);
+                        changed.ordinary_fallback_history =
+                            Some(serde_json::from_value(value).unwrap());
+                    }
+                }
+                fs::write(&path, changed.encode()).unwrap();
+            }
+        }
+        let before = fs::read(&path).ok();
+        let result = handle.settle_ordinary_history_start(&attempt);
+        assert!(
+            match phase {
+                "missing" => matches!(&result, Err(StoreError::Unreadable { path: actual, reason })
+                    if actual == &path && reason == "previously observed store is missing"),
+                "malformed" =>
+                    matches!(&result, Err(StoreError::ChangedUnreadable { path: actual }) if actual == &path),
+                _ => matches!(result, Ok(false)),
+            },
+            "{phase}: fresh file cannot confirm original Start"
+        );
+        assert!(
+            handle.snapshot() == memory,
+            "{phase}: no unknown/current-file authority adopted into memory"
+        );
+        assert_eq!(
+            fs::read(&path).ok(),
+            before,
+            "{phase}: no rollback, restoration or quarantine"
+        );
+    }
+    fs::write(&path, &visible).unwrap();
+    assert!(handle.settle_ordinary_history_start(&attempt).unwrap());
+}
+
+#[test]
+fn n45_history_settlement_cancellation_finishes_before_held_store_locks_release() {
+    use crate::relay::store::ordinary_fallbacks::{History, Scope};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+    for memory_lock in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("store.json");
+        let handle = Arc::new(StoreHandle::open(path.clone(), PREFIX));
+        let attempt = handle
+            .update_current(|s| {
+                s.ordinary_fallback_history
+                    .get_or_insert_with(History::default)
+                    .begin(
+                        Scope::for_send(
+                            "actor",
+                            "https://one.invalid",
+                            "cancelled-settlement",
+                            &json!({"text":"same"}),
+                        )
+                        .unwrap(),
+                        false,
+                    )
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let snapshot = handle.snapshot();
+        let held_memory = memory_lock.then(|| handle.inner.lock().unwrap());
+        let held_file = (!memory_lock).then(|| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("json.lock"))
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&file).unwrap();
+            file
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let handle = handle.clone();
+            let cancel = cancel.clone();
+            let polls = polls.clone();
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(3);
+                let result = handle.settle_ordinary_history_start_while(&attempt, || {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    !cancel.load(Ordering::SeqCst) && Instant::now() < end
+                });
+                let _ = tx.send(result);
+            })
+        };
+        let end = Instant::now() + Duration::from_secs(2);
+        while polls.load(Ordering::SeqCst) < 8 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let contended = polls.load(Ordering::SeqCst) >= 8;
+        cancel.store(true, Ordering::SeqCst);
+        let before_unlock = rx.recv_timeout(Duration::from_secs(1));
+        let held_unchanged = fs::read(&path).ok().as_ref() == Some(&bytes);
+        drop(held_memory);
+        drop(held_file);
+        let joined = worker.join();
+        assert!(joined.is_ok() && contended && held_unchanged);
+        assert!(
+            matches!(before_unlock, Ok(Ok(None))),
+            "actual contended acquisition cancels before unlock: memory={memory_lock}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(handle.snapshot() == snapshot);
+    }
+}
+
+#[test]
+fn n47_requester_cancellation_only_suppresses_its_current_registration_and_sender() {
+    let mut owner = fresh("cancelled-scope-worker");
+    owner.reply_with_final_answer = Some(true);
+    let row = automatic_row(&owner, "parent", true);
+    let attempt = frozen_automatic(&owner, "parent", false);
+    let mut baseline = Store::default();
+    baseline.add(owner.clone(), token("fixture"));
+    baseline.replies = Some(vec![row.clone()]);
+    baseline.automatic_reply_attempts = Some(vec![attempt.clone()]);
+    baseline
+        .automatic_reply_releases
+        .0
+        .push(AutomaticReplyRelease {
+            attempt: attempt.clone(),
+            visible: false,
+            recovery: AutomaticReplyRecovery::CancelRequester(Box::new(
+                AutomaticReplyCancellation {
+                    reply: row,
+                    registration: owner.clone(),
+                    sender_identity: (
+                        attempt.sender_agent_id.clone(),
+                        attempt.invocation_id.clone(),
+                    ),
+                },
+            )),
+        });
+    assert!(!baseline.owes_automatic_reply(&owner.agent_id));
+    for phase in [
+        "alias",
+        "metadata",
+        "possible",
+        "terminal",
+        "foreign-memo",
+        "policy",
+        "replacement",
+        "unknown-credentials",
+    ] {
+        let mut store = baseline.clone();
+        match phase {
+            "alias" | "possible" | "terminal" => {
+                store.registrations[0].alias = Some(AgentAlias {
+                    name: "renamed".into(),
+                    agent_id: "new-sender".into(),
+                    token: token("fixture-alias"),
+                    registered_at: owner.registered_at.clone(),
+                    gate: None,
+                });
+                if phase == "possible" {
+                    store.automatic_reply_attempts.as_mut().unwrap()[0].may_have_sent = true;
+                    store.automatic_reply_releases.0[0].attempt.may_have_sent = true;
+                }
+                if phase == "terminal" {
+                    store.automatic_reply_releases.0[0].recovery =
+                        AutomaticReplyRecovery::FinishTerminal;
+                }
+            }
+            "replacement" => store.registrations[0].target = target("replacement"),
+            "metadata" => store.registrations[0].title = "current metadata".into(),
+            "foreign-memo" => store.automatic_reply_releases.0[0]
+                .attempt
+                .request_key
+                .push_str("-other"),
+            "unknown-credentials" => {
+                store.tokens.remove(&owner.name);
+            }
+            "policy" => store.registrations[0].reply_with_final_answer = Some(false),
+            _ => unreachable!(),
+        }
+        let attempts = store.automatic_reply_attempts.clone();
+        let memos = store.automatic_reply_releases.0.clone();
+        assert_eq!(
+            store.owes_automatic_reply(&owner.agent_id),
+            matches!(phase, "alias" | "metadata" | "foreign-memo"),
+            "{phase}"
+        );
+        assert_eq!(store.automatic_reply_attempts, attempts);
+        assert_eq!(store.automatic_reply_releases.0.len(), memos.len());
+        for (actual, expected) in store.automatic_reply_releases.0.iter().zip(memos.iter()) {
+            assert_eq!(actual.attempt, expected.attempt);
+            assert_eq!(actual.recovery, expected.recovery);
+            assert_eq!(actual.visible, expected.visible);
+        }
+    }
 }

@@ -110,13 +110,16 @@ fn run_with_clean_tls_roots(full_test_name: &str) -> bool {
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
+        let observed = child.try_wait().unwrap();
+        // Fresh time AFTER the OS poll: a success first seen at/after the
+        // watchdog cannot qualify, even if the parent was descheduled.
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             panic!("controlled TLS fixture child exceeded its deadline: {test_name}");
+        }
+        if let Some(status) = observed {
+            break status;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -4666,7 +4669,7 @@ async fn actual_gate_engine_external_bridge() {
     .unwrap()
     .expect("a signed retirement");
     assert!(sender_state(&private, &agent).incarnation.is_none());
-    let before = op_events(&control.events().await).len();
+    let before = foreground_events(&control.events().await);
     assert_eq!(
         code(
             socket_send(
@@ -4679,9 +4682,9 @@ async fn actual_gate_engine_external_bridge() {
         (409, "sender_proof_unconfigured".into())
     );
     assert_eq!(
-        op_events(&control.events().await).len(),
+        foreground_events(&control.events().await),
         before,
-        "no request"
+        "no foreground request, including current-agent/privacy reads"
     );
 
     // 7. The device credential refused while the bearer is revoked: the
@@ -9561,3 +9564,6 @@ async fn n40_protected_reply_selection_refuses_a_replaced_actor_lock_before_any_
     assert!(restored);
     super::fifo_test_child::complete(&child_home);
 }
+
+#[path = "n44_reply_classification_tests.rs"]
+mod n44_reply_classification;

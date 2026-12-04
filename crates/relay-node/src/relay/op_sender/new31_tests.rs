@@ -730,11 +730,6 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
             "preserve the original no-Answered assertion for the503 branch"
         );
         let dispatched_posts = posts.load(Ordering::SeqCst);
-        assert_eq!(
-            dispatched_posts,
-            if status == 503 { 3 } else { 1 },
-            "actual HTTP: the SDK retries a 503 with the same frozen key before returning"
-        );
         assert_eq!(h.core.store.read(|s| s.automatic_reply_releases.0.len()), 1);
         assert_eq!(
             h.core
@@ -799,7 +794,24 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
             "no terminal replay or fresh extraction"
         );
         assert_eq!(h.injector.answer_reads.lock().unwrap().len(), reads);
+        let injector = h.injector.clone();
         h.stop().await;
+        drop(_fake); // actual TLS listener worker joins before changed assertions
+        assert_eq!(dispatched_posts, 1,
+            "{phase}/{status}: automatic frozen answers use one HTTP attempt; a503 must not hide behind a later refusal");
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "{phase}/{status}: later passes and owned cleanup never add another POST"
+        );
+        assert_eq!(
+            injector.answer_reads.lock().unwrap().len(),
+            reads,
+            "{phase}/{status}: cleanup never re-extracts terminal work"
+        );
+        let expected_key = format!("desktop-reply-{agent}-4824");
+        assert!(frozen_key.lock().unwrap().as_deref() == Some(expected_key.as_str()),
+            "{phase}/{status}: the sole actual request carries its exact frozen automatic-operation key");
     }
 }
 
@@ -1191,7 +1203,7 @@ async fn ordinary_claim_wait_cancels_admission_before_store_unlock() {
         }
     }
     let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let response_order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let response_order = Arc::new(Mutex::new(None::<(usize, std::time::Instant)>));
     let claim_wait_order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Serialize the observable release boundary with the response stamp;
     // neither side may be descheduled between the event and its ordinal.
@@ -1274,8 +1286,10 @@ async fn ordinary_claim_wait_cancels_admission_before_store_unlock() {
         }
         // Every observation occurs BEFORE releasing the real Store flock.
         // Expiry is only a failure/cleanup boundary, never an answer witness.
-        let answered_while_held = controller_answered.load(std::sync::atomic::Ordering::SeqCst);
-        let completed_order = controller_response_order.load(std::sync::atomic::Ordering::SeqCst);
+        let response = *controller_response_order.lock().unwrap();
+        let answered_while_held = controller_answered.load(std::sync::atomic::Ordering::SeqCst)
+            && response.is_some_and(|(_, observed)| observed < until);
+        let completed_order = response.map_or(0, |(ordinal, _)| ordinal);
         let actual_wait_order =
             controller_claim_wait_order.load(std::sync::atomic::Ordering::SeqCst);
         let ordered = acquired_order > 0
@@ -1314,10 +1328,10 @@ async fn ordinary_claim_wait_cancels_admission_before_store_unlock() {
     // not masquerade as the observed response under the held-lock boundary.
     if answer.is_ok() {
         let _stamp = release_stamp.lock().unwrap();
-        response_order.store(
+        *response_order.lock().unwrap() = Some((
             order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+            std::time::Instant::now(),
+        ));
     }
     answered.store(answer.is_ok(), std::sync::atomic::Ordering::SeqCst);
     let witness = controller.0.take().expect("owned controller").join();
@@ -1998,9 +2012,14 @@ async fn n10_live_ordinary_keyed_send_retains_three_attempt_server_error_budget(
         if eventually_succeeds {
             assert_eq!(result.unwrap()["message_id"], "500000000000009103");
         } else {
+            let error = result.unwrap_err();
+            assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
             assert!(
-                result.is_err(),
-                "continued503 remains a refusal after exactly3 attempts"
+                error.message.contains("same Idempotency-Key")
+                    && error.message.contains("recipient, parent and text")
+                    && error.message.contains("may have been accepted")
+                    && !error.message.contains("nothing was sent"),
+                "continued503 retains possible acceptance and exact-key retry guidance"
             );
         }
         assert_eq!(
@@ -2976,7 +2995,7 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
     // A request is classified before any DM retry ordinal or effect witness.
     // The last flag identifies only this control's separately seeded token;
     // no credential or raw header is retained in diagnostic output.
-    type FixtureRequest = (String, Option<String>, Value, bool, bool);
+    type FixtureRequest = (String, Option<String>, Value, bool, bool, Vec<u8>);
     async fn fixture_request(
         stream: &mut tokio::net::TcpStream,
         controlled_authorization: &str,
@@ -2993,11 +3012,19 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                     .next()
                     .and_then(|line| line.split_ascii_whitespace().next())
                     .unwrap_or("");
-                let declared = head.lines().skip(1).find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim())
-                });
+                let lengths: Vec<_> = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim())
+                    })
+                    .collect();
+                if lengths.len() > 1 {
+                    return Err("duplicate fixture Content-Length".into());
+                }
+                let declared = lengths.first().copied();
                 let transfer_encoded = head.lines().skip(1).any(|line| {
                     line.split_once(':')
                         .is_some_and(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
@@ -3065,7 +3092,14 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         } else {
             Value::Null
         };
-        Ok((method_path, key, body, proof, controlled))
+        Ok((
+            method_path,
+            key,
+            body,
+            proof,
+            controlled,
+            bytes[body_at..body_at + length].to_vec(),
+        ))
     }
     // None is the exact DM mutation. Some(false) is an already-supported
     // bodyless read; Some(true) is only the exact unkeyed/unproved heartbeat.
@@ -3114,6 +3148,42 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             .write_all(wire.as_bytes())
             .await
             .map_err(|e| e.to_string())
+    }
+
+    // Real loopback parser probes happen before any Core/server fixture is
+    // started. Both futures are directly owned and dropped on the finite bound.
+    for (fields, valid) in [
+        ("Content-Length: 2\r\n", true),
+        ("Content-Length: 2\r\ncontent-length: 3\r\n", false),
+        ("Content-Length: 2\r\nContent-Length: 2\r\n", false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let receive = async {
+            let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            fixture_request(&mut stream, "Bearer controlled-parser-fixture").await
+        };
+        let transmit = async {
+            let mut stream = tokio::net::TcpStream::connect(address).await?;
+            stream
+                .write_all(
+                    format!("POST /v1/dm HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n{{}}")
+                        .as_bytes(),
+                )
+                .await?;
+            stream.shutdown().await
+        };
+        let (sent, parsed) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(transmit, receive)
+        })
+        .await
+        .unwrap();
+        assert!(sent.is_ok());
+        assert_eq!(parsed.is_ok(), valid);
+        if let Ok(parsed) = parsed {
+            assert_eq!(parsed.2, json!({}));
+            assert!(parsed.5 == b"{}");
+        }
     }
 
     for mode in [
@@ -3256,6 +3326,8 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                 }
                 let _ = listening.send(socket.into());
             });
+        let received_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received = received_count.clone();
         let mut server = tokio::spawn(async move {
             let listener = tokio::select! {
                 _ = &mut stopping => return Ok::<_, String>((Vec::new(), Vec::<String>::new(), 0usize, 0usize, false)),
@@ -3280,7 +3352,7 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                         heartbeat_count += usize::from(heartbeat);
                         return Ok::<_, String>(());
                     }
-                    let (method_path, key, body, proof, _) = request;
+                    let (method_path, key, body, proof, _, raw_body) = request;
                     let attempt = seen.len();
                     let operation_key = key.as_ref().ok_or("DM requires its generated idempotency key")?;
                     let outcome = match committed.entry(operation_key.clone()) {
@@ -3294,12 +3366,13 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                             outcome
                         }
                         std::collections::hash_map::Entry::Occupied(entry) => {
-                            if entry.get().0 != body { return Err("same-key DM body conflict".into()); }
+                            if entry.get().0 != body { return Err("same-key DM semantic body conflict".into()); }
                             cache_hits += 1;
                             entry.get().1.clone()
                         }
                     };
-                    seen.push((method_path, key, body, proof));
+                    seen.push((method_path, key, body, proof, raw_body));
+                    received.store(seen.len(),Ordering::SeqCst);
                     if attempt == 0 {
                         heartbeat_go.take().ok_or("control was armed exactly once")?
                             .send(()).map_err(|_| "controlled heartbeat owner was dropped")?;
@@ -3398,6 +3471,7 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             }
         );
         eprintln!("[generated-fallback] mode={mode} stage=first-complete");
+        let initial_sdk_cohort = received_count.load(Ordering::SeqCst);
         // Restore the real per-Store failure seam before fixture settlement.
         // Keep the result until all owned server/Core work has stopped.
         let marker_reset = if fail_marker {
@@ -3618,7 +3692,7 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         let digest = |value: &[u8]| format!("{:x}", sha2::Sha256::digest(value));
         let safe_wire: Vec<Value> = seen.iter().enumerate().map(|(index, request)| {
             let fields: Vec<_> = request.0.split_ascii_whitespace().collect();
-            let body = serde_json::to_vec(&request.2).expect("fixture JSON serializes");
+            let body = &request.4;
             let version = match fields.get(2).copied() {
                 Some("HTTP/1.0") => "HTTP/1.0",
                 Some("HTTP/1.1") => "HTTP/1.1",
@@ -3660,7 +3734,22 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         );
         assert!(
             seen.windows(2).all(|rows| rows[0].2 == rows[1].2),
-            "{mode}: original and recovery body are identical"
+            "{mode}: original and recorded recovery preserve the complete semantic payload"
+        );
+        // Engine ordinary idempotency fingerprints typed fields after JSON
+        // parsing. Initial SDK and recorded Core retry have different JSON
+        // encoders; raw order/whitespace across them is not that contract.
+        assert!(initial_sdk_cohort <= seen.len());
+        assert!(
+            seen[..initial_sdk_cohort]
+                .windows(2)
+                .all(|rows| rows[0].4 == rows[1].4),
+            "{mode}: actual same-encoder SDK attempt bytes remain exact"
+        );
+        assert!(
+            seen.iter()
+                .all(|row| serde_json::from_slice::<Value>(&row.4).ok() == Some(row.2.clone())),
+            "raw received observations parse to each asserted semantic payload"
         );
         assert_eq!(
             seen[0].2,
@@ -4908,7 +4997,7 @@ async fn n43_recorded_attachment_retry_reuses_original_ids_and_exact_backend_bod
     // effect and eventually return the original receipt. Different wire bodies
     // under that key are refused, never silently accepted as a cached send.
     let cache = Arc::new(Mutex::new(
-        std::collections::BTreeMap::<String, Value>::new(),
+        std::collections::BTreeMap::<String, Vec<u8>>::new(),
     ));
     let effects = cache.clone();
     let (h, _private, seen, actor, fake) = n10_ordinary_fixture(Box::new(move |r| {
@@ -4923,14 +5012,14 @@ async fn n43_recorded_attachment_retry_reuses_original_ids_and_exact_backend_bod
         }
         if r.method == "POST" && r.path == "/v1/dm" {
             let key = r.header("Idempotency-Key").unwrap_or_default().to_owned();
-            let body = serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null);
+            let body = &r.body;
             let mut cache = effects.lock().unwrap();
             if let Some(original) = cache.get(&key) {
-                if original != &body {
+                if original != body {
                     return Some((409, json!({"error":"idempotency_key_reused"}).to_string()));
                 }
             } else {
-                cache.insert(key.clone(), body);
+                cache.insert(key.clone(), body.clone());
             }
             if key == KEY && !recovery.load(std::sync::atomic::Ordering::SeqCst) {
                 return Some((503, json!({"error":"unavailable"}).to_string()));
@@ -4965,6 +5054,7 @@ async fn n43_recorded_attachment_retry_reuses_original_ids_and_exact_backend_bod
     let first_wire = first_posts
         .first()
         .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
+    let first_raw = first_posts.first().map(|r| r.body.clone());
     let ids = first_wire
         .as_ref()
         .and_then(|wire| wire["attachments"].as_array())
@@ -5065,7 +5155,8 @@ async fn n43_recorded_attachment_retry_reuses_original_ids_and_exact_backend_bod
             .iter()
             .all(|r| r.header("Idempotency-Key") == Some(KEY)
                 && r.header("Relay-Sender-Proof").is_none()
-                && serde_json::from_slice::<Value>(&r.body).ok() == first_wire),
+                && serde_json::from_slice::<Value>(&r.body).ok() == first_wire
+                && Some(&r.body) == first_raw.as_ref()),
         "full backend wire body/key/mode stays identical"
     );
     assert_eq!(
@@ -5124,4 +5215,992 @@ async fn n43_recorded_attachment_retry_reuses_original_ids_and_exact_backend_bod
         Ok(Some(ids))
     );
     crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n45_ordinary_dispatch_keeps_the_captured_agent_bearer_in_both_registration_modes() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n45_ordinary_dispatch_keeps_the_captured_agent_bearer_in_both_registration_modes"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    use crate::relay::outbound::ordinary_claim_probe;
+    use crate::relay::store::{GateEnrolment, StoreHandle};
+    use crate::relay::workspace::Secret;
+    for gate in [false, true] {
+        for rotated in [false, true] {
+            let (h, _private, seen, actor, fake) = n10_ordinary_fixture(Box::new(|r| {
+                if r.method == "POST" && r.path == "/v1/dm" {
+                    return support::op_sender_tls::ok(json!({"id":"500000000000009751"}));
+                }
+                None
+            }))
+            .await;
+            let bearer = Secret::new(if gate {
+                "rg_fixture_captured_sender"
+            } else {
+                "at_fixture_captured_sender"
+            });
+            let workspace = Secret::new("rk_live_distinct_workspace_credential");
+            h.core
+                .store
+                .update_current(|s| {
+                    let owner = s
+                        .registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap();
+                    owner.workspace_key = (!gate).then_some(workspace.clone());
+                    owner.gate = gate.then_some(GateEnrolment {
+                        recovery: Some(Secret::new("captured-gate-recovery")),
+                        expires_at: "2099-01-01T00:00:00Z".into(),
+                        renew_at: "2099-01-01T00:00:00Z".into(),
+                    });
+                    s.tokens.insert(owner.name.clone(), bearer.clone());
+                })
+                .unwrap();
+            const PARENT: &str = "new-captured-credential-parent";
+            seed_unclaimed(&h, &actor, PARENT);
+            h.core
+                .store
+                .update_current(|s| {
+                    record_private_dm_route(s, &actor, PARENT);
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap()
+                        .reply_with_final_answer = Some(true);
+                })
+                .unwrap();
+            let initial = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+            let path = h.core.store.path();
+            let prefix = h.core.machine_prefix.clone();
+            let captured_actor = actor.clone();
+            let boundary = Arc::new(Mutex::new(None));
+            let observed = boundary.clone();
+            let preclaim = ordinary_claim_probe::arm(&path.clone(), move || {
+                let other = StoreHandle::open(path, &prefix);
+                let result = other.update_current(|s| {
+                    if rotated {
+                        s.tokens.insert(
+                            "codex-api".into(),
+                            Secret::new(if gate {
+                                "rg_fixture_replaced_sender"
+                            } else {
+                                "at_fixture_replaced_sender"
+                            }),
+                        );
+                    }
+                });
+                *observed.lock().unwrap() =
+                    Some((result.is_ok(), other.snapshot(), captured_actor));
+            });
+            let result = socket_send(
+                &h,
+                json!({"to":"alice","text":"agent credential remains exact"}),
+                "agent-credential-identity",
+            )
+            .await;
+            let after = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+            let recorded = boundary.lock().unwrap().clone();
+            let recorder = h.fake.call_recorder();
+            drop(preclaim);
+            h.stop().await;
+            drop(fake);
+            let posts = requests(&seen, "/v1/dm", None);
+            let (saved, baseline, observed_actor) =
+                recorded.expect("actual retained ordinary preclaim callback");
+            assert!(saved);
+            assert_eq!(observed_actor, actor);
+            assert!(initial.owes_automatic_reply(&actor));
+            if !gate {
+                assert!(
+                    initial
+                        .registrations
+                        .iter()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap()
+                        .workspace_key
+                        .as_ref()
+                        == Some(&workspace)
+                );
+                assert!(
+                    bearer != workspace,
+                    "agent bearer is deliberately distinct from saved workspace key"
+                );
+            }
+            if rotated {
+                assert!(matches!(result,Err(ref e) if e.status==504&&e.code=="send_in_doubt"));
+                assert!(
+                    posts.is_empty(),
+                    "both Gate and nonGate stale bearer refuse actual dispatch"
+                );
+                assert_eq!(after.replies, baseline.replies);
+                assert_eq!(after.reply_routes, baseline.reply_routes);
+                assert_eq!(after.reply_claims, baseline.reply_claims);
+                assert_eq!(
+                    after.automatic_reply_attempts,
+                    baseline.automatic_reply_attempts
+                );
+                assert!(after.ordinary_fallback_history == baseline.ordinary_fallback_history);
+                assert_eq!(after.registrations, baseline.registrations);
+                assert!(after.tokens == baseline.tokens);
+                assert!(after.owes_automatic_reply(&actor));
+            } else {
+                assert_eq!(result.unwrap()["message_id"], "500000000000009751");
+                assert_eq!(posts.len(), 1);
+                assert!(
+                    posts[0].header("Authorization")
+                        == Some(format!("Bearer {}", bearer.expose()).as_str())
+                );
+                assert!(
+                    posts[0].header("Authorization")
+                        != Some(format!("Bearer {}", workspace.expose()).as_str())
+                );
+                assert_eq!(
+                    posts[0].header("Idempotency-Key"),
+                    Some("agent-credential-identity")
+                );
+                assert!(posts[0].header("Relay-Sender-Proof").is_none());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+                    json!({"to":"alice","text":"agent credential remains exact","mode":"wait"})
+                );
+                assert!(after
+                    .replies
+                    .iter()
+                    .flatten()
+                    .find(|r| r.agent_id == actor && r.message_id == PARENT)
+                    .is_some_and(|r| r.claimed == Some(true)));
+                assert!(
+                    after.ordinary_fallback_history.is_none(),
+                    "unknown caller key never receives generated-key history"
+                );
+            }
+            assert!(
+                recorder("POST", "/v1/dm").is_empty(),
+                "no old-origin message escape after owned cleanup"
+            );
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n45_protected_files_stay_unsupported_and_plain_cached_receipts_need_no_upload() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n45_protected_files_stay_unsupported_and_plain_cached_receipts_need_no_upload"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    let (h, model, private, seen, actor, fake) = gate_over_https_with_reply_driver(true).await;
+    const KEY: &str = "protected-cached-without-files";
+    let body = json!({"to":"alice","text":"the exact protected original"});
+    let first = socket_send(&h, body.clone(), KEY).await;
+    seed_unclaimed(&h, &actor, "newer-protected-opportunity");
+    h.core
+        .store
+        .update_current(|s| {
+            record_private_dm_route(s, &actor, "newer-protected-opportunity");
+            s.registrations
+                .iter_mut()
+                .find(|r| r.agent_id == actor)
+                .unwrap()
+                .reply_with_final_answer = Some(true);
+        })
+        .unwrap();
+    let snapshot = || {
+        std::fs::read_dir(private.join("op-sender-outbox"))
+            .unwrap()
+            .map(|entry| {
+                let p = entry.unwrap().path();
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    std::fs::read(p).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let journal_before = snapshot();
+    let before = h.core.store.snapshot();
+    let relevant = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.path == "/v1/dm"
+                    || r.path.starts_with("/v1/messages/")
+                    || r.path.starts_with("/v1/files/")
+                    || r.path.contains("sender-incarnation")
+                    || r.path == "/v1/register"
+            })
+            .map(|r| (r.method.clone(), r.path.clone()))
+            .collect::<Vec<_>>()
+    };
+    let before_http = relevant();
+    let files = sendable_dir();
+    let existing = files.path().join("exists.txt");
+    std::fs::write(&existing, b"must never upload").unwrap();
+    let missing = files.path().join("missing.txt");
+    let mut refused = Vec::new();
+    for (key, path) in [
+        (KEY, missing.clone()),
+        (KEY, existing),
+        ("new-unsupported-files", missing),
+    ] {
+        refused.push(socket_send(&h,json!({"to":"alice","text":"the exact protected original","files":[path.to_str().unwrap()]}),key).await);
+    }
+    let cached = socket_send(&h, body, KEY).await;
+    let journal_after = snapshot();
+    let after = h.core.store.snapshot();
+    let accepted = model.state.lock().unwrap().accepted.len();
+    let recorder = h.fake.call_recorder();
+    h.stop().await;
+    drop(fake);
+    for result in refused {
+        assert!(
+            matches!(result,Err(ref e) if e.status==409&&e.code=="sender_proof_unsupported"),
+            "unsupported files are rejected before local file reading, including cached keys"
+        );
+    }
+    assert_eq!(cached.unwrap()["message_id"], first.unwrap()["message_id"]);
+    assert_eq!(journal_after,journal_before,"unsupported additions never alter original text-only journal; cached plain recovery writes no new operation");
+    assert_eq!(relevant(),before_http,"no added send/file/enrollment/outcome HTTP for unsupported requests or exact cached recovery");
+    assert_eq!(
+        accepted, 2,
+        "one warmup and one original protected effect only"
+    );
+    assert_eq!(after.replies, before.replies);
+    assert_eq!(after.reply_routes, before.reply_routes);
+    assert_eq!(after.reply_claims, before.reply_claims);
+    assert_eq!(
+        after.automatic_reply_attempts,
+        before.automatic_reply_attempts
+    );
+    assert!(after.owes_automatic_reply(&actor));
+    assert!(
+        recorder("POST", "/v1/files/upload").is_empty() && recorder("POST", "/v1/dm").is_empty()
+    );
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n45_channel_history_waits_for_authorized_route_and_closes_only_its_own_prewrite() {
+    use crate::relay::outbound::{
+        channels::{prewrite_test_hold, thread_route},
+        send_trace::control_test_expiry,
+    };
+    use crate::relay::store::{
+        ordinary_fallbacks::{History, Prior, Scope},
+        StoreHandle,
+    };
+    let Some(home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n45_channel_history_waits_for_authorized_route_and_closes_only_its_own_prewrite"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&home);
+    const KEY: &str = "channel-exact-history";
+    const PARENT: &str = "500000000000009753";
+    const TEXT: &str = "owned channel prewrite";
+    for phase in [
+        "initial-denied",
+        "pruned-closed",
+        "pruned-older-possible",
+        "cancelled-closed",
+        "cancelled-older-possible",
+        "healthy",
+        "unknown-caller-key",
+    ] {
+        let (h, _private, seen, actor, fake) = n10_ordinary_fixture(Box::new(|r| {
+            if r.method == "POST" && r.path == "/v1/messages/500000000000009753/replies" {
+                return support::op_sender_tls::ok(json!({"id":"500000000000009754",
+                    "agent_name":"codex-api","agent_id":"typed-channel-fixture","text":TEXT,
+                    "blocks":null,"created_at":"2026-12-04T00:00:00Z"}));
+            }
+            None
+        }))
+        .await;
+        let base = h.core.store.read(|s| {
+            s.registrations
+                .iter()
+                .find(|r| r.agent_id == actor)
+                .unwrap()
+                .base_url
+                .clone()
+        });
+        let route = thread_route("swarm", PARENT);
+        let operation =
+            json!({"channel_thread_reply":{"channel":"swarm","thread":PARENT,"text":TEXT}});
+        let older_possible = phase.contains("older-possible");
+        let tracked = phase != "unknown-caller-key";
+        seed_unclaimed(&h, &actor, "new-live-answer-during-channel-retry");
+        h.core
+            .store
+            .update_current(|s| {
+                record_private_dm_route(s, &actor, "new-live-answer-during-channel-retry");
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+                if phase != "initial-denied" {
+                    s.record_reply_route(&actor, &route);
+                }
+                if tracked {
+                    let history = s
+                        .ordinary_fallback_history
+                        .get_or_insert_with(History::default);
+                    let older = history
+                        .begin(
+                            Scope::for_send(&actor, &base, KEY, &operation).unwrap(),
+                            false,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    if !older_possible {
+                        history.not_written(&older).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+        let baseline = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+        let expiry = control_test_expiry(KEY);
+        let mut reached = false;
+        let mut during = None;
+        let mut error_before_release = None;
+        let mut timely_cancel = false;
+        let result = if phase == "initial-denied" {
+            socket_send(
+                &h,
+                json!({"channel":"swarm","thread_id":PARENT,"text":TEXT}),
+                KEY,
+            )
+            .await
+        } else {
+            let (hold, entered) = prewrite_test_hold::arm(&h.core.store.path());
+            let mut hold = Some(hold);
+            let mut sent = Box::pin(socket_send(
+                &h,
+                json!({"channel":"swarm","thread_id":PARENT,"text":TEXT}),
+                KEY,
+            ));
+            let mut early = None;
+            reached=crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5),async {
+                tokio::select! {entered=entered=>entered.is_ok(),result=&mut sent=>{early=Some(result);false}}
+            }).await.unwrap_or(false);
+            if reached {
+                during =
+                    Some(StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot());
+                if phase.starts_with("pruned") {
+                    let other = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+                    other
+                        .update_current(|s| {
+                            if let Some(routes) = s.reply_routes.as_mut() {
+                                routes.retain(|r| !(r.agent_id == actor && r.message_id == route));
+                            }
+                        })
+                        .unwrap();
+                }
+                if phase.starts_with("cancelled") {
+                    expiry.expire();
+                    error_before_release = Some(
+                        crate::relay::daemon::lifecycle_probe::within(
+                            Duration::from_secs(5),
+                            &mut sent,
+                        )
+                        .await,
+                    );
+                    timely_cancel =
+                        matches!(&error_before_release,Some(Ok(Err(error))) if error.status==504);
+                }
+            }
+            drop(hold.take());
+            if let Some(early) = early {
+                early
+            } else if let Some(Ok(result)) = error_before_release.take() {
+                result
+            } else {
+                crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), &mut sent)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(OutboundError::new(
+                            500,
+                            "fixture_pending",
+                            "channel owner did not answer",
+                        ))
+                    })
+            }
+        };
+        drop(expiry);
+        let settled = crate::relay::daemon::lifecycle_probe::within(
+            Duration::from_secs(5),
+            h.core.blocking_writes_stopped(),
+        )
+        .await;
+        let after = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+        let original = h.fake.call_recorder();
+        h.stop().await;
+        drop(fake);
+        let posts = requests(&seen, "/v1/messages/500000000000009753/replies", None);
+        assert!(
+            matches!(settled, Ok(true)),
+            "{phase}: retained owner settled before fixture teardown"
+        );
+        assert!(original("POST", "/v1/messages/500000000000009753/replies").is_empty());
+        assert_eq!(after.replies, baseline.replies);
+        assert_eq!(after.reply_claims, baseline.reply_claims);
+        assert_eq!(
+            after.automatic_reply_attempts,
+            baseline.automatic_reply_attempts
+        );
+        assert!(
+            after.owes_automatic_reply(&actor),
+            "{phase}: channel retry cannot consume a newer automatic answer"
+        );
+        if phase == "initial-denied" {
+            assert!(
+                matches!(result,Err(ref e) if e.status==403&&e.code=="reply_target_not_allowed"&&e.message.contains("Earlier delivery"))
+            );
+            assert!(after.ordinary_fallback_history == baseline.ordinary_fallback_history);
+            assert_eq!(after.reply_routes, baseline.reply_routes);
+            assert!(posts.is_empty());
+        } else {
+            assert!(
+                reached,
+                "{phase}: actual post-Start prewrite boundary reached"
+            );
+            let during = during.unwrap();
+            if tracked {
+                assert!(during.ordinary_fallback_history != baseline.ordinary_fallback_history);
+                assert_eq!(
+                    during
+                        .ordinary_fallback_history
+                        .as_ref()
+                        .unwrap()
+                        .prior(&actor, KEY),
+                    Ok(Prior::PossiblySent)
+                );
+                let old =
+                    serde_json::to_value(baseline.ordinary_fallback_history.as_ref().unwrap())
+                        .unwrap();
+                let final_value =
+                    serde_json::to_value(after.ordinary_fallback_history.as_ref().unwrap())
+                        .unwrap();
+                for (key, events) in old["records"].as_object().unwrap() {
+                    for event in events.as_array().unwrap() {
+                        assert!(
+                            final_value["records"][key]
+                                .as_array()
+                                .unwrap()
+                                .contains(event),
+                            "{phase}: every earlier immutable observation retained"
+                        );
+                    }
+                }
+            } else {
+                assert!(
+                    during.ordinary_fallback_history.is_none()
+                        && after.ordinary_fallback_history.is_none()
+                );
+            }
+            if phase.starts_with("pruned") || phase.starts_with("cancelled") {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.status,
+                    if phase.starts_with("pruned") {
+                        403
+                    } else {
+                        504
+                    }
+                );
+                assert!(
+                    posts.is_empty(),
+                    "{phase}: zero POSTs including after owned drain"
+                );
+                assert_eq!(
+                    after
+                        .ordinary_fallback_history
+                        .as_ref()
+                        .unwrap()
+                        .prior(&actor, KEY),
+                    Ok(if older_possible {
+                        Prior::PossiblySent
+                    } else {
+                        Prior::KnownUnsent
+                    })
+                );
+                if phase.starts_with("pruned") {
+                    assert!(!after.reply_routes_for(&actor).contains(&route));
+                }
+                if phase.starts_with("cancelled") {
+                    assert!(
+                        timely_cancel,
+                        "caller answered while its saved-Start owner remained held"
+                    );
+                }
+            } else {
+                assert_eq!(result.unwrap()["message_id"], "500000000000009754");
+                assert_eq!(posts.len(), 1);
+                assert_eq!(posts[0].header("Idempotency-Key"), Some(KEY));
+                assert!(posts[0].header("Relay-Sender-Proof").is_none());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+                    json!({"text":TEXT})
+                );
+                if tracked {
+                    assert_eq!(
+                        after
+                            .ordinary_fallback_history
+                            .as_ref()
+                            .unwrap()
+                            .prior(&actor, KEY),
+                        Ok(Prior::PossiblySent)
+                    );
+                }
+            }
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n45_direct_ordinary_retry_refuses_unconfirmed_or_replaced_history_before_http() {
+    use crate::relay::outbound::ordinary_claim_probe;
+    use crate::relay::store::{
+        ordinary_fallbacks::{History, Prior, Scope},
+        StoreHandle,
+    };
+    let Some(home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n45_direct_ordinary_retry_refuses_unconfirmed_or_replaced_history_before_http"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&home);
+    const KEY: &str = "recorded-strict-ordinary-retry";
+    const TEXT: &str = "strict original operation";
+    const PARENT: &str = "new-answer-during-strict-retry";
+    for phase in [
+        "directory-sync-failed",
+        "missing",
+        "omitted",
+        "closed",
+        "different-scope",
+        "healthy",
+    ] {
+        let (h, _private, seen, actor, fake) = n10_ordinary_fixture(Box::new(|r| {
+            if r.method == "POST" && r.path == "/v1/dm" {
+                support::op_sender_tls::ok(json!({"id":"500000000000009755"}))
+            } else {
+                None
+            }
+        }))
+        .await;
+        seed_unclaimed(&h, &actor, PARENT);
+        let owner = h.core.store.read(|s| {
+            s.registrations
+                .iter()
+                .find(|r| r.agent_id == actor)
+                .unwrap()
+                .clone()
+        });
+        let operation = json!({"sender_target":owner.target,"channel":null,"endpoint":{"name":"alice"},"parent":null,
+            "verified_reply_route":null,"text":TEXT,"attachments":[],"owner_approval":null});
+        h.core
+            .store
+            .update_current(|s| {
+                record_private_dm_route(s, &actor, PARENT);
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+                s.ordinary_fallback_history
+                    .get_or_insert_with(History::default)
+                    .begin(
+                        Scope::for_send(&actor, &owner.base_url, KEY, &operation).unwrap(),
+                        false,
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+        let baseline = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+        let path = h.core.store.path();
+        let actor_saved = actor.clone();
+        let base = owner.base_url.clone();
+        let changed = Arc::new(Mutex::new(None));
+        let observed = changed.clone();
+        let marker_core = h.core.clone();
+        let prefix = h.core.machine_prefix.clone();
+        let hold = ordinary_claim_probe::arm_after_claim(&path.clone(), move || {
+            let original = std::fs::read(&path).unwrap();
+            let mut value: Value = serde_json::from_slice(&original).unwrap();
+            match phase {
+                "directory-sync-failed" => marker_core.store.fail_ordinary_history_settlement(true),
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                "omitted" => {
+                    value
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("ordinaryFallbackHistory");
+                    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                }
+                "closed" => {
+                    let arrays = value["ordinaryFallbackHistory"]["records"]
+                        .as_object_mut()
+                        .unwrap();
+                    for events in arrays.values_mut() {
+                        let events = events.as_array_mut().unwrap();
+                        let mut terminal = events.last().unwrap().clone();
+                        terminal["notWritten"] = json!(true);
+                        events.push(terminal);
+                    }
+                    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                }
+                "different-scope" => {
+                    let mut history = History::default();
+                    history
+                        .begin(
+                            Scope::for_send(&actor_saved, &base, KEY, &json!({"text":"other"}))
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    value["ordinaryFallbackHistory"] = serde_json::to_value(history).unwrap();
+                    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                }
+                _ => {}
+            }
+            *observed.lock().unwrap() = Some((
+                original,
+                std::fs::read(&path).ok(),
+                StoreHandle::open(path, &prefix).snapshot(),
+            ));
+        });
+        let result = socket_send(&h, json!({"to":"alice","text":TEXT}), KEY).await;
+        h.core.store.fail_ordinary_history_settlement(false);
+        drop(hold);
+        let observed = changed.lock().unwrap().take();
+        let unchanged = observed
+            .as_ref()
+            .is_some_and(|(_, bytes, _)| std::fs::read(h.core.store.path()).ok() == *bytes);
+        let cached = h.core.store.snapshot();
+        // Restore only the conditional external-file fault before normal owned
+        // teardown. No production path restores/undoes an admitted operation.
+        if let Some((original, _, _)) = &observed {
+            if phase != "healthy" && phase != "directory-sync-failed" {
+                std::fs::write(h.core.store.path(), original).unwrap();
+            }
+        }
+        let drained = crate::relay::daemon::lifecycle_probe::within(
+            Duration::from_secs(5),
+            h.core.blocking_writes_stopped(),
+        )
+        .await;
+        let old_origin = h.fake.call_recorder();
+        h.stop().await;
+        drop(fake);
+        let posts = requests(&seen, "/v1/dm", None);
+        assert!(
+            matches!(drained, Ok(true)) && unchanged,
+            "{phase}: settled without restoring or changing unknown publication"
+        );
+        let (_original, _bytes, current) =
+            observed.expect("actual saved direct-admission boundary");
+        assert!(old_origin("POST", "/v1/dm").is_empty());
+        if phase == "missing" {
+            assert!(
+                current.registrations.is_empty()
+                    && current.replies.is_none()
+                    && current.ordinary_fallback_history.is_none(),
+                "actual missing file remains absent, no cached reconstruction"
+            );
+        } else {
+            assert_eq!(current.replies, baseline.replies);
+            assert_eq!(current.reply_claims, baseline.reply_claims);
+            assert_eq!(current.reply_routes, baseline.reply_routes);
+            assert_eq!(
+                current.automatic_reply_attempts,
+                baseline.automatic_reply_attempts
+            );
+        }
+        assert_eq!(cached.replies, baseline.replies);
+        assert_eq!(cached.reply_claims, baseline.reply_claims);
+        assert_eq!(cached.reply_routes, baseline.reply_routes);
+        assert_eq!(
+            cached.automatic_reply_attempts,
+            baseline.automatic_reply_attempts
+        );
+        assert!(cached.owes_automatic_reply(&actor));
+        if phase == "healthy" {
+            assert_eq!(result.unwrap()["message_id"], "500000000000009755");
+            assert_eq!(posts.len(), 1);
+        } else {
+            assert!(
+                matches!(result,Err(ref e) if e.status==500&&e.code=="save_failed"&&e.message.contains("Earlier delivery remains uncertain"))
+            );
+            assert!(posts.is_empty());
+        }
+        if phase == "directory-sync-failed" {
+            assert_eq!(
+                current
+                    .ordinary_fallback_history
+                    .as_ref()
+                    .unwrap()
+                    .prior(&actor, KEY),
+                Ok(Prior::PossiblySent)
+            );
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n47_channel_expiry_without_caller_poll_closes_only_owned_start_and_never_posts_late() {
+    use crate::relay::{
+        outbound::{
+            channels::{prewrite_test_hold, thread_route},
+            send_trace::control_test_expiry,
+        },
+        store::{
+            ordinary_fallbacks::{History, Prior, Scope},
+            StoreHandle,
+        },
+    };
+    use fs2::FileExt as _;
+    let Some(home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n47_channel_expiry_without_caller_poll_closes_only_owned_start_and_never_posts_late"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&home);
+    for blocked in [false, true] {
+        for older_possible in [false, true] {
+            const KEY: &str = "channel-absolute-expiry-fixture";
+            const PARENT: &str = "500000000000009801";
+            const TEXT: &str = "exact expired channel reply";
+            let (h,_private,seen,actor,fake)=n10_ordinary_fixture(Box::new(|r| {
+            if r.method=="POST"&&r.path=="/v1/messages/500000000000009801/replies" {
+                return support::op_sender_tls::ok(json!({"id":"500000000000009802","agent_name":"codex-api",
+                    "agent_id":"channel-deadline-fixture","text":TEXT,"created_at":"2026-12-04T00:00:00Z","blocks":null}));
+            } None
+        })).await;
+            let owner = h.core.store.read(|s| {
+                s.registrations
+                    .iter()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .clone()
+            });
+            let route = thread_route("swarm", PARENT);
+            let operation =
+                json!({"channel_thread_reply":{"channel":"swarm","thread":PARENT,"text":TEXT}});
+            seed_unclaimed(&h, &actor, "fresh-answer-during-expired-channel");
+            h.core
+                .store
+                .update_current(|s| {
+                    s.record_reply_route(&actor, &route);
+                    record_private_dm_route(s, &actor, "fresh-answer-during-expired-channel");
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.agent_id == actor)
+                        .unwrap()
+                        .reply_with_final_answer = Some(true);
+                    let history = s
+                        .ordinary_fallback_history
+                        .get_or_insert_with(History::default);
+                    let old = history
+                        .begin(
+                            Scope::for_send(&actor, &owner.base_url, KEY, &operation).unwrap(),
+                            false,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    if !older_possible {
+                        history.not_written(&old).unwrap();
+                    }
+                })
+                .unwrap();
+            let baseline =
+                StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+            let old_events =
+                serde_json::to_value(baseline.ordinary_fallback_history.as_ref().unwrap()).unwrap();
+            let expiry = control_test_expiry(KEY);
+            let (hold, entered) = prewrite_test_hold::arm(&h.core.store.path());
+            let payload = json!({"channel":"swarm","thread_id":PARENT,"text":TEXT});
+            // Direct actual Outbound.handle caller, with the same authenticated
+            // Harness session mapping. Unlike socket client polling, leaving this
+            // future unpolled also leaves its Trace/ChannelPrewrite guard alive.
+            let mut sent =
+                Box::pin(h.call_with_key(IN_CODEX, "POST", "/send", payload.clone(), KEY));
+            let mut early = None;
+            let reached = tokio::select! {
+                answer=&mut sent=>{early=Some(answer);false},
+                entered=tokio::time::timeout(Duration::from_secs(5),entered)=>matches!(entered,Ok(Ok(()))),
+            };
+            let mut locker = None;
+            let mut release = None;
+            let held = Arc::new(AtomicBool::new(false));
+            if blocked {
+                let mut lock_path = h.core.store.path().into_os_string();
+                lock_path.push(".lock");
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let active = held.clone();
+                release = Some(release_tx);
+                locker = Some(std::thread::spawn(move || {
+                    let file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(std::path::PathBuf::from(lock_path))
+                        .unwrap();
+                    file.lock_exclusive().unwrap();
+                    active.store(true, Ordering::Release);
+                    let _ = ready_tx.send(());
+                    let released = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+                    fs2::FileExt::unlock(&file).unwrap();
+                    active.store(false, Ordering::Release);
+                    released
+                }));
+                let _ = tokio::time::timeout(Duration::from_secs(2), ready_rx).await;
+            }
+            expiry.expire();
+            drop(hold);
+            // Deliberately DO NOT poll sent again while its independently owned
+            // prewrite owner sees expiry and either closes now or waits to close
+            // its exact Start under the still-held Store lock.
+            let first_drain = tokio::time::timeout(
+                if blocked {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(2)
+                },
+                h.core.blocking_writes_stopped(),
+            )
+            .await;
+            let held_before_release = held.load(Ordering::Acquire);
+            if let Some(release) = release {
+                let _ = release.send(());
+            }
+            let locker_done = locker.map(|thread| thread.join());
+            let drained =
+                tokio::time::timeout(Duration::from_secs(5), h.core.blocking_writes_stopped())
+                    .await;
+            let result = if let Some(answer) = early {
+                drop(sent);
+                answer
+            } else {
+                sent.await
+            };
+            drop(expiry);
+            let after = StoreHandle::open(h.core.store.path(), &h.core.machine_prefix).snapshot();
+            let expired_posts =
+                requests(&seen, &format!("/v1/messages/{PARENT}/replies"), Some(KEY));
+            let after_events =
+                serde_json::to_value(after.ordinary_fallback_history.as_ref().unwrap()).unwrap();
+            let older_kept =
+                old_events["records"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(key, events)| {
+                        events.as_array().unwrap().iter().all(|event| {
+                            after_events["records"][key]
+                                .as_array()
+                                .unwrap()
+                                .contains(event)
+                        })
+                    });
+            let retry = h
+                .call_with_key(IN_CODEX, "POST", "/send", payload, KEY)
+                .await;
+            let recorder = h.fake.call_recorder();
+            h.stop().await;
+            drop(fake);
+            let all_posts = requests(&seen, &format!("/v1/messages/{PARENT}/replies"), Some(KEY));
+            assert!(
+                reached,
+                "actual authorized own Start reached held prewrite boundary"
+            );
+            assert!(matches!(result,Err(ref e)if e.status==504&&e.code=="send_in_doubt"));
+            assert!(
+                expired_posts.is_empty(),
+                "unpolled caller cannot permit a late channel POST"
+            );
+            assert!(matches!(drained, Ok(true)));
+            if blocked {
+                assert!(
+                    held_before_release
+                        && first_drain.is_err()
+                        && matches!(locker_done, Some(Ok(true))),
+                    "exact NoWrite save remains owned until actual lock release"
+                );
+            } else {
+                assert!(
+                    matches!(first_drain, Ok(true)),
+                    "free Store prewrite owner settles before caller is repolled"
+                );
+            }
+            assert!(older_kept);
+            assert_eq!(
+                after
+                    .ordinary_fallback_history
+                    .as_ref()
+                    .unwrap()
+                    .prior(&actor, KEY),
+                Ok(if older_possible {
+                    Prior::PossiblySent
+                } else {
+                    Prior::KnownUnsent
+                })
+            );
+            assert_eq!(after.replies, baseline.replies);
+            assert_eq!(after.reply_claims, baseline.reply_claims);
+            assert_eq!(
+                after.automatic_reply_attempts,
+                baseline.automatic_reply_attempts
+            );
+            assert_eq!(after.reply_routes, baseline.reply_routes);
+            assert_eq!(after.registrations, baseline.registrations);
+            assert!(after.tokens == baseline.tokens);
+            assert_eq!(retry.unwrap()["message_id"], "500000000000009802");
+            assert_eq!(all_posts.len(), 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&all_posts[0].body).unwrap(),
+                json!({"text":TEXT})
+            );
+            assert!(all_posts[0].header("Relay-Sender-Proof").is_none());
+            assert!(recorder("POST", &format!("/v1/messages/{PARENT}/replies")).is_empty());
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&home);
 }

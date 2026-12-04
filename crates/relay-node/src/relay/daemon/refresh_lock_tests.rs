@@ -390,12 +390,50 @@ async fn actual_refresh_write_keeps_outer_instance_lock_past_grace_until_complet
 fn settled_listener_absent(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        !path.exists()
+        match fs::symlink_metadata(path) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => panic!(
+                "could not inspect settled listener {}: {error}",
+                path.display()
+            ),
+        }
     }
     #[cfg(windows)]
     {
         !crate::relay::transport::is_served(path)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn n44_settled_listener_absence_requires_confirmed_missing_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("missing.sock");
+    let absent = settled_listener_absent(&missing);
+    let present = home.path().join("present");
+    fs::write(&present, b"present").unwrap();
+    let file_present = !settled_listener_absent(&present);
+    let socket = home.path().join("live.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let socket_present = !settled_listener_absent(&socket);
+    drop(listener);
+    fs::remove_file(&socket).unwrap();
+    let socket_removed = settled_listener_absent(&socket);
+    let dangling = home.path().join("dangling.sock");
+    std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+    let dangling_present = !settled_listener_absent(&dangling);
+    // A regular-file ancestor gives a deterministic real metadata error;
+    // no permission changes or assumptions about the test user's UID.
+    let invalid = present.join("child.sock");
+    let error = fs::symlink_metadata(&invalid).unwrap_err();
+    let not_absence = error.kind() != std::io::ErrorKind::NotFound;
+    let rejected = std::panic::catch_unwind(|| settled_listener_absent(&invalid)).is_err();
+    assert!(absent && file_present && socket_present && socket_removed && dangling_present);
+    assert!(
+        not_absence && rejected,
+        "metadata inspection failure must fail the cleanup proof"
+    );
 }
 
 #[tokio::test]
@@ -432,7 +470,20 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
     let settlement = super::settlement_probe::SettlementProbe::new(&core.store.path());
     let service_probe = super::lifecycle_probe::SyncProbe::new(&core.store.path());
     let running = core.clone();
-    let mut runner = tokio::spawn(async move { run_with(running, bound, signals, None).await });
+    let exit_snapshot = Arc::new(std::sync::Mutex::new(None));
+    let observed_exit = exit_snapshot.clone();
+    let exit_gate = gate.clone();
+    let exit_marker = marker.clone();
+    let mut runner = tokio::spawn(async move {
+        let result = run_with(running, bound, signals, None).await;
+        // Observe at the actual runner return, before another task can
+        // complete a missing drain and make a later marker check pass.
+        *observed_exit.lock().unwrap() = Some((
+            exit_gate.finished.load(Ordering::SeqCst),
+            exit_marker.exists(),
+        ));
+        result
+    });
     let refresh_entered = tokio::time::timeout(Duration::from_secs(5), async {
         while !gate.entered.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -463,8 +514,20 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
     })
     .await
     .is_ok();
+    let refresh_pending = super::lifecycle_probe::within(Duration::from_secs(5), async {
+        while service_probe.refresh_join_pending().is_none() {
+            if runner.is_finished() {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+        service_probe.refresh_join_pending() == Some(true)
+    })
+    .await
+    .unwrap_or(false);
     let early = tokio::time::timeout(Duration::from_millis(50), &mut runner).await;
-    let waited_for_refresh = early.is_err() && !gate.finished.load(Ordering::SeqCst);
+    let waited_for_refresh =
+        refresh_pending && early.is_err() && !gate.finished.load(Ordering::SeqCst);
     drop(release);
     let result = match early {
         Ok(result) => Some(result),
@@ -493,6 +556,11 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
             && serving.get().is_none()
             && !crate::relay::transport::is_served(&outbound_path),
         "stop after sync must not announce/start later services"
+    );
+    assert_eq!(
+        *exit_snapshot.lock().unwrap(),
+        Some((true, true)),
+        "actual startup runner return observed both callback completion and marker"
     );
     assert!(gate.finished.load(Ordering::SeqCst) && marker.exists());
     #[cfg(windows)]

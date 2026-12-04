@@ -158,6 +158,9 @@ fn session_ref(invocation_id: &str) -> String {
     format!("spawn:{invocation_id}")
 }
 
+#[cfg(test)]
+pub(crate) use recover::carryover_probe;
+
 impl Core {
     /// Exact production save/ledger/carryover path for the sibling alias
     /// regression. No test can mutate memo identity or bypass its proof.
@@ -167,6 +170,26 @@ impl Core {
             node_id: node_id.into(),
             node_name: node_name.into(),
         });
+    }
+
+    /// Read-only exact observed binding for the archived carryover fixture.
+    /// The public work projection intentionally hides archived rows.
+    #[cfg(test)]
+    pub(crate) fn exact_observed_spawn_binding_for_test(
+        &self,
+        registration: &Registration,
+    ) -> bool {
+        let Some(scope) = SpawnStopScope::of(registration) else {
+            return false;
+        };
+        let ledger = self.ledger();
+        let state = ledger.lock();
+        state.record_spawn_scopes.get(&registration.name) == Some(&scope)
+            && state.record_for(registration).is_some()
+            && state
+                .observed_spawn_scopes
+                .get(&registration.name)
+                .is_some_and(|observed| observed.contains(&scope))
     }
 
     pub(crate) fn spawn_settings(&self) -> SpawnSettings {
@@ -3157,10 +3180,12 @@ mod tests {
         // This manual fixture has no background observer. A spawn saves its
         // registration, but creates AgentRecord only on observation. Inspect
         // BEFORE that real creation; do not call it retained old history.
-        let current_before_observation = named(&core, "w1");
+        let current_before_observation = core.store.read(|s| s.registration_named("w1").cloned());
         let absent_before_observation = !core.ledger().lock().agents.contains_key("w1");
-        core.observe_spawned().await;
-        let current = named(&core, "w1");
+        if current_before_observation.is_some() {
+            core.observe_spawned().await;
+        }
+        let current = core.store.read(|s| s.registration_named("w1").cloned());
         let observed_new_record = core.ledger().lock().agents.contains_key("w1");
         let stopped = spawner.stopped.lock().unwrap().clone();
         core.stop().await;
@@ -3191,8 +3216,13 @@ mod tests {
         assert_eq!(stopped, vec![old.target.clone()]);
         assert!(
             matches!(replacement,Ok(ref result) if result.get("error").is_none()),
-            "new spawn resumes after exact old teardown"
+            "new spawn resumes after exact old teardown: {replacement:?}"
         );
+        // Absence or failed replacement is reported only after Core stop;
+        // retain the actual replacement result instead of masking it in named().
+        let current_before_observation = current_before_observation
+            .expect("successful replacement saved a row before observation");
+        let current = current.expect("successful replacement retains its row after observation");
         assert_eq!(
             current.spawn.as_ref().unwrap().invocation_id,
             "inv_replacement_after_old_stop"

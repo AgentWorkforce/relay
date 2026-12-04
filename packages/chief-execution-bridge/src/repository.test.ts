@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import { execGit, GitError, gitEnvironment, refreshRepository } from './repository.js';
 import { reportReason } from './store.js';
@@ -272,10 +273,17 @@ describe('the bridge with refreshRepositories', () => {
         .poll(() => h.git.commands().filter((c) => c.startsWith('fetch')).length, { timeout: 3_000 })
         .toBe(1);
       expect(h.relay.spawns).toHaveLength(0);
+      const secondStarted = performance.now();
       const second = h.bridge.tick();
-      secondSettled = Promise.allSettled([second]);
-      await Promise.race([
-        second,
+      secondSettled = Promise.allSettled([
+        second.then(() => {
+          // Timestamp at fulfillment; timer callback ordering cannot turn
+          // an actually late pass into a timely overlap witness.
+          expect(performance.now() - secondStarted).toBeLessThan(1_000);
+        }),
+      ]);
+      const observed = await Promise.race([
+        secondSettled,
         new Promise<never>((_, reject) => {
           overlapTimer = setTimeout(
             () => reject(new Error('overlapping tick waited for the held fetch')),
@@ -283,7 +291,11 @@ describe('the bridge with refreshRepositories', () => {
           );
         }),
       ]);
-      expect(h.relay.spawns).toHaveLength(0);
+      // A tick rejection is collected once in the owned drain below. The
+      // watchdog remains a separate failure if it won before late rejection.
+      if (observed[0]?.status === 'fulfilled') {
+        expect(h.relay.spawns).toHaveLength(0);
+      }
     } catch (error) {
       failures.push(error);
     } finally {

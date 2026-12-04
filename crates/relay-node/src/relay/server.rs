@@ -84,6 +84,8 @@ pub async fn accept_loop(
     while let Some(result) = connections.join_next().await {
         healthy &= connection_finished(result);
     }
+    #[cfg(test)]
+    task_probe::returned(&core.store.path());
     healthy
 }
 

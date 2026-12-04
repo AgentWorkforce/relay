@@ -37,10 +37,12 @@ struct HeldObservation {
     old_target: String,
     held: AtomicBool,
     wait_exit: AtomicUsize,
+    finished: AtomicBool,
 }
 impl Observe for HeldObservation {
     fn observe(&self, watched: &[Watched]) -> Vec<Observation> {
         let pause = self.pause.lock().unwrap().take();
+        let held_call = pause.is_some();
         if let Some((entered, release)) = pause {
             self.held.store(true, Ordering::Release);
             let _ = entered.send(());
@@ -53,7 +55,7 @@ impl Observe for HeldObservation {
                 "fixture safety expiry is failure, not an observation result"
             );
         }
-        watched
+        let observed = watched
             .iter()
             .map(|agent| Observation {
                 process: if agent.target.id == self.old_target {
@@ -64,7 +66,11 @@ impl Observe for HeldObservation {
                 work: WorkState::Working,
                 turn_in_progress: true,
             })
-            .collect()
+            .collect();
+        if held_call {
+            self.finished.store(true, Ordering::Release);
+        }
+        observed
     }
 }
 fn held_observer(
@@ -82,6 +88,7 @@ fn held_observer(
         old_target: old.target.id.clone(),
         held: AtomicBool::new(false),
         wait_exit: AtomicUsize::new(0),
+        finished: AtomicBool::new(false),
     });
     core.ledger().set_observer(observer.clone());
     (observer, waiting, OpenObservation(Some(release)))
@@ -204,6 +211,24 @@ async fn a_late_observation_cannot_apply_old_exit_to_a_same_name_replacement() {
         let was_held = observer.held.load(Ordering::Acquire);
         release.release();
         let completed = tokio::time::timeout(Duration::from_secs(15), &mut pending).await;
+        // Preserve a missed deadline, but never detach a still-pending
+        // observation supervisor before ledger reads or Core shutdown.
+        let timeout_cleanup = if completed.is_err() {
+            pending.abort();
+            Some(pending.await)
+        } else {
+            None // Ready consumed the handle; never poll a late-ready result again
+        };
+        // Aborting the async supervisor cannot cancel its already-running
+        // blocking observer. Release it above, and observe its actual return
+        // separately before fixture shutdown. KeptHome survives any failure.
+        let observer_finished = tokio::time::timeout(Duration::from_secs(5), async {
+            while !observer.finished.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
         let actual = core.ledger().lock().record_for(&current).cloned();
         let ended = core.spawned_seen_ended();
         let slots = core.spawn_slots();
@@ -211,6 +236,19 @@ async fn a_late_observation_cannot_apply_old_exit_to_a_same_name_replacement() {
         core.stop().await;
         assert!(started && was_held);
         assert_eq!(observer.wait_exit.load(Ordering::Acquire), 1);
+        assert!(
+            timeout_cleanup
+                .as_ref()
+                .is_none_or(|settled| match settled {
+                    Ok(()) => true, // completion may win the race immediately before abort
+                    Err(error) => error.is_cancelled(),
+                }),
+            "a timed-out async supervisor is settled before fixture shutdown"
+        );
+        assert!(
+            observer_finished,
+            "released blocking observation returned before Core shutdown"
+        );
         assert!(matches!(completed, Ok(Ok(()))));
         assert!(expected.as_ref().is_some_and(|r| r
             .process
@@ -548,6 +586,14 @@ async fn a_post_store_snapshot_observation_cannot_overwrite_a_newer_published_ge
         let held_after_new_publication = release.exited.load(Ordering::Acquire) == 0;
         release.release();
         let completed = tokio::time::timeout(Duration::from_secs(15), &mut pending).await;
+        // Preserve a missed deadline, but never detach a still-pending
+        // observation supervisor before ledger reads or Core shutdown.
+        let timeout_cleanup = if completed.is_err() {
+            pending.abort();
+            Some(pending.await)
+        } else {
+            None // Ready consumed the handle; never poll a late-ready result again
+        };
         let actual = {
             let ledger = core.ledger();
             let state = ledger.lock();
@@ -562,6 +608,15 @@ async fn a_post_store_snapshot_observation_cannot_overwrite_a_newer_published_ge
         core.stop().await;
         assert!(captured_old_store && held_after_new_publication);
         assert_eq!(release.exited.load(Ordering::Acquire), 1);
+        assert!(
+            timeout_cleanup
+                .as_ref()
+                .is_none_or(|settled| match settled {
+                    Ok(()) => true, // completion may win the race immediately before abort
+                    Err(error) => error.is_cancelled(),
+                }),
+            "a timed-out async supervisor is settled before fixture shutdown"
+        );
         assert!(matches!(completed, Ok(Ok(()))));
         assert!(expected.0.as_ref().is_some_and(|record| record
             .process
@@ -1692,6 +1747,21 @@ async fn n37_cancelled_idle_waiter_retains_action_until_release_and_final_bookke
     let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
     observed(&core);
     spawn(&core, "w1").await;
+    // The real spawn may queue initial delivery work. Settle that owner
+    // before redirecting the registration to the measured HTTP responder.
+    let setup_drained = matches!(
+        within(Duration::from_secs(5), core.deliveries_stopped()).await,
+        Ok(true)
+    );
+    if !setup_drained {
+        let stopped = within(Duration::from_secs(10), core.stop()).await.is_ok();
+        drop(seen); // actual responder worker is joined before hard failure
+        assert!(
+            setup_drained,
+            "initial spawn delivery did not settle; stop completed={stopped}"
+        );
+        unreachable!();
+    }
     core.store
         .update_current(|s| {
             s.registrations
@@ -2034,8 +2104,32 @@ async fn n38_reclaimed_only_predecessor_follows_same_invocation_publication_and_
                     && state.reclaimed_spawn_scopes.get("w1") == Some(&old_scope)
                     && state.reclaimed.iter().cloned().collect::<Vec<_>>() == reclaimed_before
             };
-            let advertised = core.spawn_advertisement(&[codex::ID], &[]).live.reclaimed;
-            Some(retained && advertised == reclaimed_before)
+            let advertisement = core.spawn_advertisement(&[codex::ID], &[]);
+            let exact_exit_projection = if phase == "unknown-same-scope" {
+                core.spawn_slots().held == 0
+                    && !core.spawned_live().contains(&current.target)
+                    && core.spawned_seen_ended().contains("w1")
+                    && core.spawned_inventory(&node()).is_empty()
+                    && core
+                        .spawned_agent_state(&current)
+                        .is_some_and(|state| !state.holds_slot)
+                    && advertisement
+                        .live
+                        .agents
+                        .iter()
+                        .any(|agent| agent.name == "w1" && !agent.holds_slot)
+            } else {
+                // Unknown on another process never inherits old process exit.
+                core.spawn_slots().held == 1
+                    && core
+                        .spawned_agent_state(&current)
+                        .is_some_and(|state| state.holds_slot)
+            };
+            Some(
+                retained
+                    && advertisement.live.reclaimed == reclaimed_before
+                    && exact_exit_projection,
+            )
         } else {
             None
         };
@@ -2325,7 +2419,15 @@ async fn n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queu
             let _ = self.restore();
         }
     }
-    for phase in ["same", "replacement", "archived", "absent", "unreadable"] {
+    for phase in [
+        "same",
+        "replacement",
+        "new-process",
+        "taken-over",
+        "archived",
+        "absent",
+        "unreadable",
+    ] {
         let (base, seen) = fake_engine(Box::new(|request| {
             assert_eq!(
                 request.header("Authorization"),
@@ -2380,6 +2482,7 @@ async fn n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queu
                 },
             );
         });
+        let held_launch_before = core.store.read(|s| s.launch_gates.0.clone());
         let probe = SyncProbe::new(&core.store.path());
         let held = core.gate_locks.get("w1").lock_owned().await;
         let mut events = core.hub.subscribe();
@@ -2408,6 +2511,28 @@ async fn n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queu
                         .update_current(|s| {
                             s.remove("w1");
                             s.add(next, Secret::new("at_new_ended_owner_fixture"));
+                        })
+                        .unwrap();
+                }
+                "new-process" | "taken-over" => {
+                    other
+                        .update_current(|s| {
+                            let spawn = s
+                                .registrations
+                                .iter_mut()
+                                .find(|r| r.name == "w1")
+                                .unwrap()
+                                .spawn
+                                .as_mut()
+                                .unwrap();
+                            if phase == "new-process" {
+                                spawn.process = Some(SpawnedProcess {
+                                    pid: 49001,
+                                    start: 2,
+                                });
+                            } else {
+                                spawn.taken_over_at = Some("2026-12-04T01:00:00Z".into());
+                            }
                         })
                         .unwrap();
                 }
@@ -2463,6 +2588,8 @@ async fn n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queu
             )
         };
         let first_notices = n39_ended_notices(&mut events);
+        let first_calls = seen.lock().unwrap().clone();
+        let first_launch = core.store.read(|s| s.launch_gates.0.clone());
         let restored = restore.restore().is_ok();
         if normal && restored && matches!(phase, "same" | "unreadable") {
             core.observe_spawned().await;
@@ -2481,6 +2608,24 @@ async fn n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queu
             "actual Gate wait and owned observation must settle"
         );
         assert_eq!(first_bound, Some(scope.clone()));
+        assert!(
+            !held_launch_before.is_empty(),
+            "actual launch credential makes this a nonvacuous release boundary"
+        );
+        let first_deletes = first_calls.iter().filter(|r| r.method == "DELETE").count();
+        if phase == "same" {
+            assert_eq!(first_deletes, 1);
+            assert!(first_launch.is_empty());
+        } else {
+            assert_eq!(
+                first_deletes, 0,
+                "post-wait changed/unknown owner cannot delete the old Gate credential"
+            );
+            assert_eq!(
+                first_launch, held_launch_before,
+                "retain the exact complete volatile credential map"
+            );
+        }
         assert!(first_record.as_ref().is_some_and(|record| record
             .process
             .is_some_and(|p| p.state == ProcessLiveness::Exited)));
@@ -2518,6 +2663,9 @@ async fn n39_ended_bookkeeping_rechecks_actual_store_after_gate_wait_before_queu
         if let Some(expected) = expected {
             assert_eq!(saved.unwrap(), expected);
         }
+        assert_eq!(calls.iter().filter(|request| request.method == "DELETE").count(),
+            usize::from(matches!(phase, "same" | "unreadable")),
+            "exact same scope deletes once; restored unreadable scope retries once; changed scopes never delete");
         assert!(calls.iter().any(|request| request.method == "GET"));
         assert!(calls.iter().all(|request| request.method != "POST"));
         assert!(stopped.is_empty());
@@ -2641,6 +2789,543 @@ async fn n39_scope_reset_updates_status_slots_even_when_actual_apply_is_unchange
         }
         assert_eq!(saved.unwrap(), expected);
         assert!(stopped.is_empty());
+        drop(core);
+        drop(home.0.take());
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test]
+async fn n46_advertisement_captures_the_saved_spawn_after_its_real_reservation_drops() {
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+    let observer = observed(&core);
+    spawn(&core, "w1").await;
+    observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+    core.observe_spawned().await;
+    let drained = crate::relay::daemon::lifecycle_probe::within(
+        Duration::from_secs(5),
+        core.deliveries_stopped(),
+    )
+    .await;
+    if !matches!(drained, Ok(true)) {
+        core.stop().await;
+        assert!(
+            matches!(drained, Ok(true)),
+            "actual setup delivery work must settle"
+        );
+        return;
+    }
+    let saved = named(&core, "w1");
+    let token = core.store.read(|s| s.tokens["w1"].clone());
+    core.store
+        .update_current(|s| {
+            s.remove("w1");
+            s.spawn_max_agents = Some(1);
+        })
+        .unwrap();
+    let (link, _) = NodeLink::detached(node());
+    let reservation = core.reserve_place(&link, &request("w1")).unwrap();
+    let reserved_before = core.spawn_slots();
+    let published = Arc::new(AtomicBool::new(false));
+    let witness = published.clone();
+    let publishing = core.clone();
+    let frame = core.spawn_advertisement_after_for_test(move || {
+        // Actual Store save plus actual Reservation::drop at the production
+        // snapshot/ledger handoff. No fabricated slot or reservation mutation.
+        let added = publishing
+            .store
+            .update_current(|s| s.add(saved, token))
+            .unwrap();
+        drop(reservation);
+        witness.store(added, Ordering::SeqCst);
+    });
+    let inventory = core.spawned_inventory(&node());
+    let saved_after = StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
+        (
+            s.registration_named("w1").cloned(),
+            s.tokens.get("w1").cloned(),
+        )
+    });
+    let stopped = spawner.stopped.lock().unwrap().clone();
+    core.stop().await;
+    assert_eq!((reserved_before.held, reserved_before.reserved), (0, 1));
+    assert!(
+        published.load(Ordering::SeqCst),
+        "the real saved row replaced a real reserved place"
+    );
+    assert_eq!((frame.live.slots.held, frame.live.slots.reserved), (1, 0));
+    assert_eq!(frame.live.slots.free(), Some(0));
+    assert_eq!(frame.live.agents.len(), 1);
+    assert!(frame.live.agents[0].holds_slot && frame.live.agents[0].name == "w1");
+    assert_eq!(inventory.len(), 1);
+    assert!(saved_after.0.is_some() && saved_after.1.is_some());
+    assert!(
+        stopped.is_empty(),
+        "advertisement never stops or reactivates the observed spawn"
+    );
+    drop(core);
+    drop(home.0.take());
+}
+
+#[tokio::test]
+async fn n46_pruned_exact_exit_keeps_notice_progress_and_unknown_projections_until_real_revival() {
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within};
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(module_path!(), "::", "n46_pruned_exact_exit_keeps_notice_progress_and_unknown_projections_until_real_revival"),
+        Duration::from_secs(90),
+    ) else { return; };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    for deferred in [false, true] {
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        let drained = within(Duration::from_secs(5), core.deliveries_stopped()).await;
+        if !matches!(drained, Ok(true)) {
+            core.stop().await;
+            assert!(matches!(drained, Ok(true)));
+            return;
+        }
+        let saved = named(&core, "w1");
+        let token = core.store.read(|s| s.tokens["w1"].clone());
+        let scope = SpawnStopScope::of(&saved).unwrap();
+        let mut events = core.hub.subscribe();
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Working, true);
+        let mut boundary_ok = true;
+        if deferred {
+            // Pause actual end bookkeeping after the harness observation; a
+            // physical unreadable Store prevents final owner proof and notice.
+            let path = core.store.path();
+            let backup = path.with_extension("n46-before-end");
+            struct Restore {
+                path: std::path::PathBuf,
+                backup: std::path::PathBuf,
+                moved: bool,
+                created: bool,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    if self.created {
+                        let _ = std::fs::remove_dir(&self.path);
+                    }
+                    if self.moved {
+                        let _ = std::fs::rename(&self.backup, &self.path);
+                    }
+                }
+            }
+            let (mut release, entered) = super::super::reconcile::end_bookkeeping_probe::arm(&path);
+            let watching = core.clone();
+            let mut pending = tokio::spawn(async move {
+                watching.observe_spawned().await;
+            });
+            let reached = within(Duration::from_secs(5), entered)
+                .await
+                .is_ok_and(|r| r.is_ok());
+            let mut restore = Restore {
+                path: path.clone(),
+                backup,
+                moved: false,
+                created: false,
+            };
+            if reached {
+                restore.moved = std::fs::rename(&restore.path, &restore.backup).is_ok();
+                if restore.moved {
+                    restore.created = std::fs::create_dir(&restore.path).is_ok();
+                }
+            }
+            release.release();
+            let (on_time, outcome) = joined_within(Duration::from_secs(5), &mut pending).await;
+            let normal = on_time && matches!(&outcome, Ok(Ok(())));
+            if outcome.is_err() {
+                pending.abort();
+                let _ = pending.await;
+            }
+            boundary_ok = reached && restore.moved && restore.created && normal;
+            drop(restore);
+        } else {
+            core.observe_spawned().await;
+        }
+        let first = n39_ended_notices(&mut events);
+        let initial_record = core.ledger().lock().record_for(&saved).cloned();
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        other.update_current(|s| s.remove("w1")).unwrap();
+        core.store.update_current(|_| ()).unwrap();
+        core.observe_spawned().await; // real absent-row prune
+        let pruned = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            !state.agents.contains_key("w1")
+                && !state.record_spawn_scopes.contains_key("w1")
+                && state.reclaimed_spawn_scopes.get("w1") == Some(&scope)
+        };
+        other
+            .update_current(|s| s.add(saved.clone(), token.clone()))
+            .unwrap();
+        core.store.update_current(|_| ()).unwrap();
+        observer.set("w1", ProcessLiveness::Unknown, WorkState::Unknown, false);
+        core.observe_spawned().await;
+        let unknown_record = core.ledger().lock().record_for(&saved).cloned();
+        let unknown_ad = core.spawn_advertisement(&[codex::ID], &[]);
+        let unknown_projection = core.spawn_slots().held == 0
+            && !core.spawned_live().contains(&saved.target)
+            && core.spawned_seen_ended().contains("w1")
+            && core.spawned_inventory(&node()).is_empty()
+            && unknown_ad
+                .live
+                .agents
+                .iter()
+                .any(|r| r.name == "w1" && !r.holds_slot);
+        let unknown_notices = n39_ended_notices(&mut events);
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Working, true);
+        core.observe_spawned().await;
+        core.observe_spawned().await;
+        let resumed = core.ledger().lock().record_for(&saved).cloned();
+        let resumed_notices = n39_ended_notices(&mut events);
+        observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+        core.observe_spawned().await;
+        let revived = core.ledger().lock().record_for(&saved).cloned();
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Working, true);
+        core.observe_spawned().await;
+        core.observe_spawned().await;
+        let later_notices = n39_ended_notices(&mut events);
+        let current = StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
+            (
+                s.registration_named("w1").cloned(),
+                s.tokens.get("w1").cloned(),
+            )
+        });
+        let stopped = spawner.stopped.lock().unwrap().clone();
+        core.stop().await;
+        assert!(boundary_ok && pruned);
+        assert!(initial_record.as_ref().is_some_and(|r| !r.holds_slot()));
+        assert_eq!(first, Some(if deferred { 0 } else { 1 }));
+        assert_eq!(
+            unknown_record, initial_record,
+            "unknown uses the actual retained end episode"
+        );
+        assert!(unknown_projection);
+        assert_eq!(unknown_notices, Some(0));
+        assert_eq!(resumed_notices, Some(if deferred { 1 } else { 0 }));
+        assert!(resumed
+            .as_ref()
+            .is_some_and(|r| !r.holds_slot() && r.ended_notice_sent));
+        assert!(revived
+            .as_ref()
+            .is_some_and(|r| r.holds_slot() && !r.ended_notice_sent));
+        assert_eq!(
+            later_notices,
+            Some(1),
+            "a real revival permits one new end episode"
+        );
+        assert_eq!(current, (Some(saved), Some(token)));
+        assert!(stopped.is_empty());
+        drop(core);
+        drop(home.0.take());
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test]
+async fn n46_absent_competing_observed_scopes_keep_their_cleanup_veto_without_exit_evidence() {
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+    let observer = observed(&core);
+    spawn(&core, "w1").await;
+    let drained = crate::relay::daemon::lifecycle_probe::within(
+        Duration::from_secs(5),
+        core.deliveries_stopped(),
+    )
+    .await;
+    if !matches!(drained, Ok(true)) {
+        core.stop().await;
+        assert!(matches!(drained, Ok(true)));
+        return;
+    }
+    observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+    core.observe_spawned().await;
+    let first = named(&core, "w1");
+    let token = core.store.read(|s| s.tokens["w1"].clone());
+    let mut second = first.clone();
+    second.spawn.as_mut().unwrap().invocation_id = "inv_competing_unknown_owner".into();
+    let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+    other
+        .update_current(|s| {
+            s.remove("w1");
+            s.add(second.clone(), token);
+        })
+        .unwrap();
+    core.store.update_current(|_| ()).unwrap();
+    core.observe_spawned().await;
+    other.update_current(|s| s.remove("w1")).unwrap();
+    core.store.update_current(|_| ()).unwrap();
+    core.observe_spawned().await;
+    let absent = other
+        .try_read_current(|s| s.registrations.iter().all(|r| r.name != "w1"))
+        .unwrap();
+    let (veto_a, veto_b, history, pruned) = {
+        let ledger = core.ledger();
+        let state = ledger.lock();
+        (
+            !state.captured_absent_spawn_matches(&first),
+            !state.captured_absent_spawn_matches(&second),
+            state
+                .observed_spawn_scopes
+                .get("w1")
+                .cloned()
+                .unwrap_or_default(),
+            !state.agents.contains_key("w1") && !state.record_spawn_scopes.contains_key("w1"),
+        )
+    };
+    let stopped = spawner.stopped.lock().unwrap().clone();
+    core.stop().await;
+    assert!(absent && pruned && veto_a && veto_b);
+    assert!(
+        history.contains(&SpawnStopScope::of(&first).unwrap())
+            && history.contains(&SpawnStopScope::of(&second).unwrap())
+    );
+    assert!(
+        stopped.is_empty(),
+        "registry absence never proves a competing process ended"
+    );
+    drop(core);
+    drop(home.0.take());
+}
+
+#[tokio::test]
+async fn n47_followed_process_retains_old_observed_work_until_exact_new_publication() {
+    use crate::relay::daemon::lifecycle_probe::{core as fixture_core, within};
+    use crate::relay::daemon::Plugins;
+    use crate::relay::harness::RunningSession;
+    const OLD: SpawnedProcess = SpawnedProcess {
+        pid: 479001,
+        start: 1,
+    };
+    const NEXT: SpawnedProcess = SpawnedProcess {
+        pid: 479002,
+        start: 2,
+    };
+    const COMPETING: SpawnedProcess = SpawnedProcess {
+        pid: 479003,
+        start: 3,
+    };
+    struct Following {
+        inner: Arc<FakeSpawner>,
+        follow: AtomicBool,
+    }
+    impl Spawner for Following {
+        fn available(&self) -> Vec<HarnessId> {
+            self.inner.available()
+        }
+        fn launch(
+            &self,
+            launch: &Launch,
+            started: super::super::launch::Started,
+        ) -> Result<Launched, LaunchError> {
+            self.inner.launch(launch, started)
+        }
+        fn alive(&self, _: &Target, process: Option<&SpawnedProcess>) -> bool {
+            !self.follow.load(Ordering::SeqCst) || process == Some(&NEXT)
+        }
+        fn session(&self, _: &Target) -> Option<RunningSession> {
+            self.follow
+                .load(Ordering::SeqCst)
+                .then_some(RunningSession {
+                    process: NEXT,
+                    directory: None,
+                })
+        }
+        fn stop(&self, target: &Target, process: Option<&SpawnedProcess>) {
+            self.inner.stop(target, process);
+        }
+    }
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n47_followed_process_retains_old_observed_work_until_exact_new_publication"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    for with_competing in [false, true] {
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let inner = Arc::new(FakeSpawner::default());
+        let following = Arc::new(Following {
+            inner: inner.clone(),
+            follow: AtomicBool::new(false),
+        });
+        let (core, _signals) = fixture_core(
+            home.0.as_ref().unwrap().path(),
+            Plugins {
+                spawner: following.clone(),
+                ..Plugins::default()
+            },
+        );
+        core.store
+            .update_current(|store| {
+                store.cloud = Some(crate::relay::store::CloudWorkspace {
+                    key: Secret::new("rk_live_test0000"),
+                    base_url: "http://localhost:9".into(),
+                    ..Default::default()
+                });
+                store.accept_spawns = Some(true);
+            })
+            .unwrap();
+        core.rediscover_workspace();
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        let setup_drained = matches!(
+            within(Duration::from_secs(5), core.deliveries_stopped()).await,
+            Ok(true)
+        );
+        if !setup_drained {
+            core.stop().await;
+            assert!(setup_drained);
+            return;
+        }
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let set_process = |process| {
+            other
+                .update_current(|store| {
+                    let spawn = store
+                        .registrations
+                        .iter_mut()
+                        .find(|r| r.name == "w1")
+                        .unwrap()
+                        .spawn
+                        .as_mut()
+                        .unwrap();
+                    spawn.process = Some(process);
+                    spawn.taken_over_at = Some("2026-12-01T00:00:00Z".into());
+                })
+                .unwrap();
+            core.store.update_current(|_| ()).unwrap();
+        };
+        observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+        if with_competing {
+            set_process(COMPETING);
+            core.observe_spawned().await;
+        }
+        set_process(OLD);
+        core.observe_spawned().await;
+        let old = named(&core, "w1");
+        let old_scope = SpawnStopScope::of(&old).unwrap();
+        let token = core.store.read(|store| store.tokens["w1"].clone());
+        let history_before = core.ledger().lock().observed_spawn_scopes["w1"].clone();
+        let record_before = core.ledger().lock().agents["w1"].clone();
+        observer.set("w1", ProcessLiveness::Running, WorkState::Idle, false);
+        following.follow.store(true, Ordering::SeqCst);
+        let (mut publication, entered) =
+            super::super::reconcile::publication_probe::arm(&core.store.path());
+        let observing = core.clone();
+        let mut pending = tokio::spawn(async move { observing.observe_spawned().await });
+        let reached = matches!(within(Duration::from_secs(5), entered).await, Ok(Ok(())));
+        let followed = StoreHandle::open(core.store.path(), &core.machine_prefix)
+            .try_read_current(|store| store.registration_named("w1").cloned())
+            .ok()
+            .flatten();
+        let history_deferred = core
+            .ledger()
+            .lock()
+            .observed_spawn_scopes
+            .get("w1")
+            .cloned();
+        let record_deferred = core.ledger().lock().agents.get("w1").cloned();
+        let removed = reached && other.update_current(|store| store.remove("w1")).is_ok();
+        let absent = removed
+            && core.store.update_current(|_| ()).is_ok()
+            && StoreHandle::open(core.store.path(), &core.machine_prefix)
+                .try_read_current(|store| store.registration_named("w1").is_none())
+                .unwrap_or(false);
+        let work_while_absent = core.spawned_work().get("w1").copied();
+        publication.release();
+        let (joined_on_time, joined) = crate::relay::daemon::lifecycle_probe::joined_within(
+            Duration::from_secs(5),
+            &mut pending,
+        )
+        .await;
+        let settled = joined_on_time && matches!(&joined, Ok(Ok(())));
+        let cleanup = if joined.is_err() {
+            pending.abort();
+            Some(
+                crate::relay::daemon::lifecycle_probe::joined_within(
+                    Duration::from_secs(5),
+                    &mut pending,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let work_after_denial = core.spawned_work().get("w1").copied();
+        let fresh = if reached && settled && absent {
+            followed
+                .as_ref()
+                .filter(|row| row.spawn.as_ref().and_then(|spawn| spawn.process) == Some(NEXT))
+                .and_then(|row| {
+                    other
+                        .update_current(|store| store.add(row.clone(), token.clone()))
+                        .ok()
+                        .map(|_| row.clone())
+                })
+        } else {
+            None
+        };
+        if fresh.is_some() {
+            core.store.update_current(|_| ()).unwrap();
+            core.observe_spawned().await;
+        }
+        let history_after = core
+            .ledger()
+            .lock()
+            .observed_spawn_scopes
+            .get("w1")
+            .cloned();
+        let fresh_binding = core.ledger().lock().record_spawn_scopes.get("w1").cloned();
+        let fresh_work = core.spawned_work().get("w1").copied();
+        let stops = inner.stopped.lock().unwrap().clone();
+        core.stop().await;
+        assert!(
+            reached && settled && absent,
+            "actual saved-follow/publication/absence boundaries: cleanup={cleanup:?}"
+        );
+        assert!(history_before.contains(&old_scope));
+        assert_eq!(
+            history_deferred,
+            Some(history_before.clone()),
+            "advancing a saved follow is not sample publication"
+        );
+        assert_eq!(record_deferred, Some(record_before));
+        assert_eq!(work_while_absent, Some(WorkState::Working));
+        assert_eq!(
+            work_after_denial,
+            Some(WorkState::Working),
+            "denied publication cannot erase known old work"
+        );
+        let fresh = fresh.expect("exact saved followed scope restored for fresh positive");
+        let next_scope = SpawnStopScope::of(&fresh).unwrap();
+        let mut expected_history = history_before;
+        expected_history.retain(|scope| scope != &old_scope);
+        if !expected_history.contains(&next_scope) {
+            expected_history.push(next_scope.clone());
+        }
+        assert_eq!(
+            history_after,
+            Some(expected_history),
+            "only verified predecessor retires; actual competing observed scope remains"
+        );
+        assert_eq!(fresh_binding, Some(next_scope));
+        assert_eq!(fresh_work, Some(WorkState::Idle));
+        assert!(
+            stops.is_empty(),
+            "following/publication never stop a session"
+        );
         drop(core);
         drop(home.0.take());
     }

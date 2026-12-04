@@ -421,6 +421,33 @@ impl SharedActorLock {
     }
 }
 
+// Supported sender state contains a bounded enrollment/incarnation tuple.
+// This encoded availability bound also applies to restored/custom transport
+// state; oversized state is unreadable, never implicit ordinary/opt-out mode.
+const MAX_SENDER_STATE_BYTES: usize = 1024 * 1024;
+
+fn encoded_sender_state(state: &SenderState) -> Result<Vec<u8>, EnrollError> {
+    struct Bounded(Vec<u8>);
+    impl std::io::Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_SENDER_STATE_BYTES.saturating_sub(self.0.len()) {
+                return Err(std::io::Error::other(
+                    "OP sender state exceeds encoded bound",
+                ));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Bounded(Vec::new());
+    serde_json::to_writer(&mut bytes, state)
+        .map_err(|_| EnrollError::State("OP sender state could not be saved"))?;
+    Ok(bytes.0)
+}
+
 // A pre-open stat cannot exclude replacement with a writerless FIFO. The
 // actual opened descriptor must be nonblocking and regular before reading.
 fn open_regular_state(path: &Path) -> std::io::Result<std::fs::File> {
@@ -584,9 +611,18 @@ impl SenderStates {
         if !metadata.is_file() {
             return Err(unreadable());
         }
-        let mut file = open_regular_state(&path).map_err(|_| unreadable())?;
+        let file = open_regular_state(&path).map_err(|_| unreadable())?;
+        if file.metadata().map_err(|_| unreadable())?.len() > MAX_SENDER_STATE_BYTES as u64 {
+            return Err(unreadable());
+        }
+        // The opened descriptor may grow after metadata. Never read or
+        // allocate the entire damaged file before deciding it is oversized.
+        let mut limited = std::io::Read::take(file, MAX_SENDER_STATE_BYTES as u64 + 1);
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| unreadable())?;
+        std::io::Read::read_to_end(&mut limited, &mut bytes).map_err(|_| unreadable())?;
+        if bytes.len() > MAX_SENDER_STATE_BYTES {
+            return Err(unreadable());
+        }
         serde_json::from_slice(&bytes).map_err(|_| unreadable())
     }
 
@@ -601,7 +637,7 @@ impl SenderStates {
         if !owner.owns(self, agent) {
             return Err(EnrollError::Unconfigured);
         }
-        match std::fs::symlink_metadata(self.path(agent)?) {
+        let state = match std::fs::symlink_metadata(self.path(agent)?) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(SenderState::default())
             }
@@ -610,7 +646,13 @@ impl SenderStates {
                 self.settle()?;
                 self.load(agent)
             }
+        };
+        // Settlement can run caller-supplied sync callbacks. Only the same
+        // physical namespace protected by the held lock may supply status.
+        if !owner.owns(self, agent) {
+            return Err(EnrollError::Unconfigured);
         }
+        state
     }
 
     /// Durably replaces the actor's state: write and fsync a temporary file,
@@ -621,7 +663,7 @@ impl SenderStates {
             return Err(EnrollError::Unconfigured);
         }
         let path = self.path(agent)?;
-        let bytes = serde_json::to_vec(state).expect("state always serializes");
+        let bytes = encoded_sender_state(state)?;
         let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
         super::write_private(&self.dir, &temp, &bytes, self.sync).map_err(|_| {
             let _ = std::fs::remove_file(&temp);
@@ -894,6 +936,11 @@ fn run_steps(
         expected_current_id: pending.expected_current_id.clone(),
     };
     if pending.challenge.is_none() {
+        // Settlement/key callbacks may displace the actual flock namespace
+        // without changing the saved lifecycle request or runtime key.
+        if !owner.owns(states, agent) {
+            return Err(EnrollError::Unconfigured);
+        }
         let challenge = transport
             .challenge(&request)
             .map_err(EnrollError::Transport)?;
@@ -932,6 +979,11 @@ fn run_steps(
         pending.signature = Some(signature);
         state.pending = Some(pending.clone());
         states.save(agent, &state, owner)?;
+    }
+    // Signed retries skip both saves above, so those saves' ownership
+    // checks cannot serve as the final transport fence.
+    if !owner.owns(states, agent) {
+        return Err(EnrollError::Unconfigured);
     }
     let issued = transport
         .enroll(&EnrollRequest {
@@ -2528,6 +2580,131 @@ mod tests {
         );
         assert_eq!(std::fs::read(&key_path).unwrap(), key_bytes);
     }
+    #[test]
+    fn n47_lifecycle_transport_refuses_a_displaced_lock_and_resumes_the_exact_pending_request() {
+        type Swap = (PathBuf, PathBuf, PathBuf);
+        thread_local! { static SWAP: RefCell<Option<Swap>> = const { RefCell::new(None) }; }
+        fn callback(dir: &Path) -> std::io::Result<()> {
+            sync_dir(dir)?;
+            let swap = SWAP.with(|slot| {
+                let mut held = slot.borrow_mut();
+                if held
+                    .as_ref()
+                    .is_some_and(|(expected, _, _)| expected == dir)
+                {
+                    held.take()
+                } else {
+                    None
+                }
+            });
+            if let Some((_, lock, backup)) = swap {
+                std::fs::rename(&lock, &backup)?;
+                std::fs::write(lock, b"replacement unlocked file")?;
+            }
+            Ok(())
+        }
+        struct Restore {
+            lock: PathBuf,
+            backup: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SWAP.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+                if self.backup.exists() {
+                    let _ = std::fs::remove_file(&self.lock);
+                    let _ = std::fs::rename(&self.backup, &self.lock);
+                }
+            }
+        }
+        for signed in [false, true] {
+            for phase in ["state", "key"] {
+                let (folder, plain, keys) = setup();
+                plain
+                    .set_approved_ref(AGENT, Some("lifecycle-owner-fixture"))
+                    .unwrap();
+                let engine = FakeEngine::default();
+                run(&plain, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+                if signed {
+                    *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+                } else {
+                    *engine.fail_challenge.borrow_mut() = Some(TransportError::Unavailable);
+                }
+                assert!(run(&plain, &keys, AGENT, Operation::Renew, &engine).is_err());
+                let pending = plain.load(AGENT).unwrap().pending.unwrap();
+                assert_eq!(pending.signature.is_some(), signed);
+                let state_path = plain.path(AGENT).unwrap();
+                let original = std::fs::read(&state_path).unwrap();
+                let states = SenderStates::with_sync(folder.path(), callback);
+                let keys = KeyStore::with_sync(folder.path(), callback);
+                let lock = states
+                    .dir
+                    .join(format!("{}.lock", local_id(AGENT).unwrap()));
+                let backup = lock.with_extension("held-backup");
+                let owner = states.lock(AGENT).unwrap();
+                let restore = Restore {
+                    lock: lock.clone(),
+                    backup: backup.clone(),
+                };
+                let before = (
+                    engine.challenges.borrow().len(),
+                    engine.enrolls.borrow().len(),
+                );
+                SWAP.with(|slot| {
+                    *slot.borrow_mut() = Some((
+                        folder.path().join(if phase == "state" {
+                            "op-sender-state"
+                        } else {
+                            "op-sender-keys"
+                        }),
+                        lock,
+                        backup,
+                    ));
+                });
+                let refused = run_locked(&states, &keys, AGENT, Operation::Renew, &engine, &owner);
+                let after = (
+                    engine.challenges.borrow().len(),
+                    engine.enrolls.borrow().len(),
+                );
+                let unchanged = std::fs::read(&state_path).unwrap() == original;
+                let displaced = !owner.owns(&states, AGENT);
+                drop(owner);
+                drop(restore);
+                let resumed = run(&states, &keys, AGENT, Operation::Renew, &engine);
+                let enrolled = engine.enrolls.borrow().last().unwrap().clone();
+                assert_eq!(refused, Err(EnrollError::Unconfigured), "{phase}/{signed}");
+                assert!(displaced);
+                assert!(unchanged);
+                assert_eq!(after, before, "no transport under displaced guard");
+                assert!(resumed.is_ok());
+                assert_eq!(
+                    enrolled.request.enrollment_request_id,
+                    pending.enrollment_request_id
+                );
+                assert_eq!(
+                    enrolled.request.runtime_public_key,
+                    pending.runtime_public_key
+                );
+                assert_eq!(
+                    enrolled.request.approved_enrollment_ref,
+                    pending.approved_enrollment_ref
+                );
+                assert_eq!(
+                    enrolled.request.expected_current_id,
+                    pending.expected_current_id
+                );
+                if signed {
+                    assert_eq!(
+                        enrolled.challenge_id,
+                        pending.challenge.unwrap().challenge_id
+                    );
+                    assert_eq!(Some(enrolled.signature), pending.signature);
+                    assert_eq!(engine.challenges.borrow().len(), before.0);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2619,6 +2796,60 @@ mod state_fifo_boundary_tests {
 #[cfg(test)]
 mod physical_namespace_tests {
     use super::*;
+    thread_local! {
+        static STATUS_SWAP: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+    }
+    fn swap_during_status(dir: &Path) -> std::io::Result<()> {
+        let swap = STATUS_SWAP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(from, _)| from == dir) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some((from, backup)) = swap {
+            std::fs::rename(&from, &backup)?;
+            std::fs::create_dir(&from)?;
+            // A new physical lock namespace is independently usable, but the
+            // original owner must never report its absent/foreign state.
+            let replacement = SenderStates::with_sync(from.parent().unwrap(), |_| Ok(()));
+            replacement
+                .set_approved_ref("actor", Some("replacement"))
+                .map_err(|_| std::io::Error::other("fixture replacement state"))?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn n46_status_rechecks_its_physical_owner_after_settlement_callbacks() {
+        let home = tempfile::tempdir().unwrap();
+        let private = home.path().join("private");
+        let original = states(&private);
+        original
+            .set_approved_ref("actor", Some("original"))
+            .unwrap();
+        let before = original.load("actor").unwrap();
+        let states = SenderStates::with_sync(&private, swap_during_status);
+        let owner = states.lock("actor").unwrap();
+        let backup = private.join("original-state");
+        STATUS_SWAP.with(|slot| *slot.borrow_mut() = Some((states.dir.clone(), backup.clone())));
+        let result = states.status_locked("actor", &owner);
+        let triggered = STATUS_SWAP.with(|slot| slot.borrow().is_none());
+        let foreign = states.load("actor").unwrap();
+        std::fs::remove_dir_all(&states.dir).unwrap();
+        std::fs::rename(&backup, &states.dir).unwrap();
+        let restored = states.load("actor").unwrap();
+        let owns_restored = owner.owns(&states, "actor");
+        drop(owner);
+        assert!(triggered && owns_restored);
+        assert_ne!(
+            foreign, before,
+            "the settlement callback actually replaced the physical namespace and state"
+        );
+        assert_eq!(restored, before);
+        assert_eq!(result, Err(EnrollError::Unconfigured));
+    }
+
     enum Guard {
         Exclusive(ActorLock),
         Shared(SharedActorLock),
@@ -2990,5 +3221,80 @@ mod state_publication_owner_tests {
                 assert_eq!(loaded, next);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod state_size_tests {
+    use super::*;
+    #[test]
+    fn n47_sender_state_read_and_save_bounds_never_turn_oversize_into_opt_out() {
+        let home = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(home.path(), |_| Ok(()));
+        let agent = "state-size-fixture";
+        assert_eq!(
+            states.load(agent),
+            Ok(SenderState::default()),
+            "confirmed initial absence"
+        );
+        states
+            .set_approved_ref(agent, Some("operator-approved-fixture"))
+            .unwrap();
+        let owner = states.lock(agent).unwrap();
+        let approved = states.load(agent).unwrap();
+        let path = states.path(agent).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut oversized = approved.clone();
+        oversized.approved_enrollment_ref = Some("x".repeat(MAX_SENDER_STATE_BYTES));
+        assert!(matches!(
+            states.save(agent, &oversized, &owner),
+            Err(EnrollError::State(_))
+        ));
+        assert!(
+            std::fs::read(&path).unwrap() == original,
+            "refused publication leaves full original bytes"
+        );
+        assert_eq!(states.load(agent), Ok(approved));
+        let explicit_null = serde_json::to_vec(&SenderState::default()).unwrap();
+        let mut at_limit = explicit_null.clone();
+        at_limit.resize(MAX_SENDER_STATE_BYTES, b' ');
+        std::fs::write(&path, &at_limit).unwrap();
+        assert_eq!(
+            states.load(agent),
+            Ok(SenderState::default()),
+            "valid exact-bound explicit null stays opt-out"
+        );
+        at_limit.push(b' ');
+        std::fs::write(&path, &at_limit).unwrap();
+        assert!(matches!(
+            states.load(agent),
+            Err(EnrollError::State("OP sender state is unreadable"))
+        ));
+        assert!(matches!(
+            states.status_locked(agent, &owner),
+            Err(EnrollError::State("OP sender state is unreadable"))
+        ));
+        assert!(
+            std::fs::read(&path).unwrap() == at_limit,
+            "oversized history retained byte-identically"
+        );
+        std::fs::write(&path, &original).unwrap();
+        assert!(states
+            .load(agent)
+            .unwrap()
+            .approved_enrollment_ref
+            .is_some());
+        drop(owner);
+        states.set_approved_ref(agent, None).unwrap();
+        assert_eq!(
+            states.load(agent),
+            Ok(SenderState::default()),
+            "normal explicit opt-out still saves and loads"
+        );
+        assert!(std::fs::read_dir(&states.dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .path()
+            .to_string_lossy()
+            .contains("tmp-")));
     }
 }

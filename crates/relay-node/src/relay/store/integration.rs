@@ -510,13 +510,25 @@ pub(super) fn reconcile_removal_cleanup(
                         entry.ready = source.ready;
                     } else if let Some(unsubscribed) =
                         side_entries.into_iter().flatten().find(|side| {
-                            side.removal_cleanup_revision.is_none()
+                            original.is_some_and(|before| before.ready != Some(false))
+                                && side.removal_cleanup_revision.is_none()
                                 && side.removal_cleanup == Some(false)
                                 && side.ready == Some(false)
                         })
                     {
                         entry.removal_cleanup = unsubscribed.removal_cleanup;
                         entry.ready = unsubscribed.ready;
+                    } else if original.is_some_and(|before| before.ready == Some(false)) {
+                        // The receipt is unchanged lineage. A legacy writer's
+                        // omitted revision and unchanged pending fields cannot
+                        // beat the other side's observed setup completion,
+                        // even if whole-row conflict selection picked it.
+                        if let Some(completed) = side_entries.into_iter().flatten().find(|side| {
+                            side.ready == Some(true)
+                                && side.removal_cleanup == source.removal_cleanup
+                        }) {
+                            entry.ready = completed.ready;
+                        }
                     }
                     entry.removal_cleanup_revision = source.removal_cleanup_revision.clone();
                     // Pending readiness under the same observed receipt is a
@@ -542,6 +554,21 @@ pub(super) fn reconcile_removal_cleanup(
                     }
                 } else {
                     entry.removal_cleanup_revision = None;
+                }
+                // Explicit unsubscribe can clear an active hold without a
+                // rollback receipt. Preserve its observed ready-to-pending
+                // transition independently of whole-row selection, including
+                // a handle whose baseline predates that hold. An already
+                // pending baseline cannot replay old false over later ready;
+                // a newly selected positive hold remains authoritative.
+                if entry.removal_cleanup != Some(true)
+                    && original.is_some_and(|before| before.ready != Some(false))
+                    && side_entries.into_iter().flatten().any(|side| {
+                        side.removal_cleanup == Some(false) && side.ready == Some(false)
+                    })
+                {
+                    entry.removal_cleanup = Some(false);
+                    entry.ready = Some(false);
                 }
                 // A delivered terminal event remains evidence for this same
                 // live owner/entry when a hold starts or persists too. Legacy
@@ -1208,6 +1235,182 @@ mod n35_rollback_receipt_merge_tests {
                     assert_eq!(entry(&merged), entry(&next), "genuinely newer hold wins");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn n45_active_hold_unsubscribe_survives_a_pre_hold_metadata_save() {
+        for marker in [None, Some(false)] {
+            for rollback_first in [false, true] {
+                let initial = original(marker);
+                let mut held = initial.clone();
+                entry_mut(&mut held).hold_for_removal();
+                let mut pending = held.clone();
+                if rollback_first {
+                    *entry_mut(&mut pending) = entry(&held).rolled_back_to(entry(&initial));
+                }
+                entry_mut(&mut pending).begin_unsubscribe();
+                assert_eq!(entry(&pending).ready, Some(false));
+                assert_eq!(entry(&pending).removal_cleanup, Some(false));
+                assert_eq!(
+                    entry(&pending).removal_cleanup_revision.is_some(),
+                    rollback_first
+                );
+                for full in [false, true] {
+                    for reverse in [false, true] {
+                        let mut stale = initial.clone();
+                        let mut current = pending.clone();
+                        if full {
+                            stale.registrations[0].title = "pre-hold stale title".into();
+                            current.show_relay_messages = Some(false);
+                        }
+                        let saved = if reverse {
+                            Store::merged(&initial, &current, &stale)
+                        } else {
+                            Store::merged(&initial, &stale, &current)
+                        };
+                        assert_eq!(entry(&saved), entry(&pending), "{marker:?}/{rollback_first}/{full}/{reverse}: explicit pending transition wins old whole-row readiness");
+                        assert_eq!(saved.tokens, initial.tokens);
+                        let mut next = saved.clone();
+                        entry_mut(&mut next).hold_for_removal();
+                        let later = if reverse {
+                            Store::merged(&saved, &next, &saved)
+                        } else {
+                            Store::merged(&saved, &saved, &next)
+                        };
+                        assert_eq!(
+                            entry(&later),
+                            entry(&next),
+                            "a distinct later positive hold remains authoritative"
+                        );
+                        let mut ready = saved.clone();
+                        entry_mut(&mut ready).ready = Some(true);
+                        let completed = if reverse {
+                            Store::merged(&saved, &ready, &saved)
+                        } else {
+                            Store::merged(&saved, &saved, &ready)
+                        };
+                        assert_eq!(
+                            entry(&completed),
+                            entry(&ready),
+                            "an unchanged pending baseline is not a new unsubscribe"
+                        );
+                    }
+                }
+                let home = tempfile::tempdir().unwrap();
+                let path = home.path().join("store.json");
+                let current = StoreHandle::open(path.clone(), "fixture");
+                current.update_current(|s| *s = initial.clone()).unwrap();
+                let stale = StoreHandle::open(path.clone(), "fixture");
+                let actual_hold = current
+                    .update_current(|s| {
+                        entry_mut(s).hold_for_removal();
+                        s.clone()
+                    })
+                    .unwrap();
+                current
+                    .update_current(|s| {
+                        if rollback_first {
+                            *entry_mut(s) = entry(&actual_hold).rolled_back_to(entry(&initial));
+                        }
+                        entry_mut(s).begin_unsubscribe();
+                    })
+                    .unwrap();
+                let expected = current.read(Clone::clone);
+                stale
+                    .update(|s| s.registrations[0].title = "actual pre-hold metadata save".into())
+                    .unwrap();
+                let reopened = StoreHandle::open(path, "fixture").read(Clone::clone);
+                assert_eq!(entry(&reopened), entry(&expected), "{marker:?}/{rollback_first}: actual two-handle save/reopen preserves pending resources and exact lineage");
+                assert_eq!(reopened.tokens, expected.tokens);
+                assert_eq!(
+                    reopened.registrations[0].title,
+                    "actual pre-hold metadata save"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n47_omitted_rollback_lineage_does_not_replay_unchanged_pending_readiness() {
+        for marker in [None, Some(false)] {
+            let initial = original(marker);
+            let mut held = initial.clone();
+            entry_mut(&mut held).hold_for_removal();
+            let mut rolled = held.clone();
+            *entry_mut(&mut rolled) = entry(&held).rolled_back_to(entry(&initial));
+            for was_ready in [false, true] {
+                let mut baseline = rolled.clone();
+                entry_mut(&mut baseline).removal_cleanup = Some(false);
+                entry_mut(&mut baseline).ready = Some(was_ready);
+                for full in [false, true] {
+                    for reverse in [false, true] {
+                        let mut changed = baseline.clone();
+                        entry_mut(&mut changed).ready = Some(!was_ready);
+                        if was_ready {
+                            // Explicit unsubscribe can come from a writer
+                            // that did not preserve the rollback receipt.
+                            entry_mut(&mut changed).removal_cleanup_revision = None;
+                        }
+                        let mut stale = baseline.clone();
+                        if !was_ready {
+                            entry_mut(&mut stale).removal_cleanup_revision = None;
+                        }
+                        if full {
+                            stale.registrations[0].title = "stale metadata without receipt".into();
+                            changed.show_relay_messages = Some(false);
+                        }
+                        let saved = if reverse {
+                            Store::merged(&baseline, &changed, &stale)
+                        } else {
+                            Store::merged(&baseline, &stale, &changed)
+                        };
+                        let mut expected = entry(&changed).clone();
+                        expected.removal_cleanup_revision =
+                            entry(&baseline).removal_cleanup_revision.clone();
+                        assert_eq!(entry(&saved), &expected,
+                            "{marker:?}/{was_ready}/{full}/{reverse}: only a changed pending transition may suppress setup completion");
+                        assert_eq!(saved.tokens, baseline.tokens);
+                        let mut next = saved.clone();
+                        entry_mut(&mut next).hold_for_removal();
+                        let later = if reverse {
+                            Store::merged(&saved, &next, &stale)
+                        } else {
+                            Store::merged(&saved, &stale, &next)
+                        };
+                        assert_eq!(
+                            entry(&later),
+                            entry(&next),
+                            "a distinct later hold remains authoritative"
+                        );
+                    }
+                }
+            }
+            let mut pending = rolled.clone();
+            entry_mut(&mut pending).removal_cleanup = Some(false);
+            entry_mut(&mut pending).ready = Some(false);
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("store.json");
+            let current = StoreHandle::open(path.clone(), "fixture");
+            current.update_current(|s| *s = pending.clone()).unwrap();
+            let stale = StoreHandle::open(path.clone(), "fixture");
+            current
+                .update_current(|s| entry_mut(s).ready = Some(true))
+                .unwrap();
+            let completed = current.read(Clone::clone);
+            stale
+                .update(|s| {
+                    entry_mut(s).removal_cleanup_revision = None;
+                    s.registrations[0].title = "actual old writer omitted receipt".into();
+                })
+                .unwrap();
+            let reopened = StoreHandle::open(path, "fixture").read(Clone::clone);
+            assert_eq!(
+                entry(&reopened),
+                entry(&completed),
+                "actual stale handle omission cannot undo completed setup"
+            );
+            assert_eq!(reopened.tokens, completed.tokens);
         }
     }
 }

@@ -53,6 +53,29 @@ fn encoded_entry(entry: &Entry) -> Result<Vec<u8>, SendError> {
     Ok(bytes.0)
 }
 
+// Reserve the entire supported serialized Receipt, not a multiplier of raw
+// JSON bytes. Measure final journal framing and worst-width dispatch metadata;
+// all bounded terminal refusal names are smaller than this acceptance reserve.
+fn has_terminal_receipt_room(entry: &Entry) -> bool {
+    let empty = Receipt {
+        message_id: String::new(),
+        receipt: serde_json::Map::new(),
+    };
+    let empty_bytes = match serde_json::to_vec(&empty) {
+        Ok(bytes) => bytes.len(),
+        Err(_) => return false,
+    };
+    let mut terminal = entry.clone();
+    terminal.dispatch_revision = Some(u64::MAX);
+    terminal.may_have_sent = Some(true);
+    terminal.status = Status::Accepted { receipt: empty };
+    encoded_entry(&terminal)
+        .ok()
+        .and_then(|bytes| bytes.len().checked_sub(empty_bytes))
+        .and_then(|framing| framing.checked_add(super::http::MAX_ENCODED_RECEIPT_BYTES))
+        .is_some_and(|total| total <= MAX_ENTRY_BYTES)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum Status {
@@ -730,6 +753,11 @@ impl Outbox {
                     dispatch_revision: None,
                     status: Status::Pending,
                 };
+                // New public split operations must leave room for every
+                // supported terminal BEFORE any claim/POST is possible.
+                if !has_terminal_receipt_room(&entry) {
+                    return Err(SendError::Storage);
+                }
                 // Durable before the first network call.
                 if !physical_outbox.matches(&self.dir) {
                     return Err(SendError::Storage);
@@ -952,25 +980,49 @@ impl Outbox {
         // caller-held guard. Use the latest durable witness/status, never
         // overwrite a dispatch recorded after this snapshot was prepared.
         let prepared_revision = entry.dispatch_revision;
-        self.settle().map_err(|_| SendError::Storage)?;
+        // A separately admitted retry may already have a newer durable
+        // witness than this Ready. Only advancement DURING this invocation's
+        // callback-capable settlement forbids an outer resend.
+        let before_settlement = self
+            .load(&file)
+            .map_err(|_| SendError::InDoubt)?
+            .filter(|current| current.matches_frozen(&entry))
+            .ok_or(SendError::InDoubt)?;
+        let settlement_revision = before_settlement.dispatch_revision;
+        let settlement_error = || match self.load(&file) {
+            Ok(Some(current))
+                if current.matches_frozen(&before_settlement)
+                    && before_settlement.may_have_sent == Some(false)
+                    && current.may_have_sent == Some(false)
+                    && current.dispatch_revision == settlement_revision
+                    && matches!(current.status, Status::Pending) =>
+            {
+                SendError::Storage
+            }
+            _ => SendError::InDoubt,
+        };
+        self.settle().map_err(|_| settlement_error())?;
         // The frozen origin cannot change on a matching journal reload.
         if entry.origin != client.origin() {
             return Err(SendError::Unconfigured);
         }
-        states.settle().map_err(|_| SendError::Storage)?;
+        states.settle().map_err(|_| settlement_error())?;
         let mut revision_advanced = false;
         let mut key_settled = None;
         // At most two passes: key settlement may reenter once before final
         // reads; the second pass performs no user SyncDir callback. Cached
         // terminals still return without needing runtime-key settlement.
         let current_state = loop {
-            let current = self.load(&file)?.ok_or(SendError::Storage)?;
+            let current = self
+                .load(&file)
+                .map_err(|_| settlement_error())?
+                .ok_or_else(settlement_error)?;
             if !current.matches_frozen(&entry) {
-                return Err(SendError::Storage);
+                return Err(SendError::InDoubt);
             }
             entry = current;
             revision_advanced |= entry.dispatch_revision != prepared_revision;
-            let current_state = states.load(&entry.agent).map_err(|_| SendError::Storage)?;
+            let current_state = states.load(&entry.agent).map_err(|_| settlement_error())?;
             if current_state.incarnation.as_ref().is_some_and(|i| {
                 i.workspace_id != entry.intent.workspace_id || i.agent_id != entry.intent.agent_id
             }) {
@@ -1006,6 +1058,11 @@ impl Outbox {
         // Fresh evidence may narrow the captured resend permission, never
         // upgrade it. The key read here cannot invoke another SyncDir callback.
         let mut still_bound = still_bound
+            // Restored near-cap Pending evidence stays readable/tracked but
+            // cannot issue a POST without terminal headroom. Outcome-only
+            // recovery may still persist an actual smaller supported receipt.
+            && has_terminal_receipt_room(&entry)
+            && entry.dispatch_revision == settlement_revision
             && key_settled.unwrap_or(false)
             && resend_authorized_settled(&entry, &current_state, &keys);
         if !still_bound {
@@ -3612,6 +3669,15 @@ mod tests {
             let prepared = prepare();
             let file = original.path("local-1", "owner-dir").unwrap();
             let before = std::fs::read(&file).unwrap();
+            let recorded = original.load(&file).unwrap().unwrap();
+            assert!(
+                matches!(
+                    (&recorded.status, terminal),
+                    (Status::Pending, false) | (Status::Accepted { .. }, true)
+                ),
+                "terminal={terminal}: actual durable phase before the sync fault"
+            );
+            assert_eq!(recorded.may_have_sent, Some(terminal));
             let http_before = seen.lock().unwrap().len();
             let hits_before = ORIGIN_HITS.with(|v| v.get());
             FAIL_ORIGIN.with(|v| v.set(true));
@@ -3621,7 +3687,14 @@ mod tests {
                     claims += 1;
                     Ok(())
                 }),
-                Err(SendError::Storage)
+                Err(if terminal {
+                    // The earlier POST/Accepted entry cannot become a definite
+                    // unsent storage refusal when owner settlement fails.
+                    SendError::InDoubt
+                } else {
+                    SendError::Storage
+                }),
+                "terminal={terminal}: failed owner sync preserves the recorded dispatch history"
             );
             assert!(
                 ORIGIN_HITS.with(|v| v.get()) > hits_before,
@@ -6295,5 +6368,521 @@ mod tests {
                 assert_eq!(calls[0].path, "/v1/agent/sender-incarnation/outcome");
             }
         }
+    }
+    #[test]
+    fn n47_preclaim_sync_nested_unknown_stays_outcome_only_and_sync_failure_stays_uncertain() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        type Action = (PathBuf, bool, Box<dyn FnOnce()>);
+        thread_local! { static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) }; }
+        fn reentrant_sync(path: &Path) -> std::io::Result<()> {
+            sync_dir(path)?;
+            let action = ACTION.with(|slot| {
+                let mut held = slot.borrow_mut();
+                if held
+                    .as_ref()
+                    .is_some_and(|(expected, _, _)| expected == path)
+                {
+                    held.take()
+                } else {
+                    None
+                }
+            });
+            if let Some((_, fail, action)) = action {
+                action();
+                if fail {
+                    return Err(std::io::Error::other("post-callback settlement fixture"));
+                }
+            }
+            Ok(())
+        }
+        struct ClearAction;
+        impl Drop for ClearAction {
+            fn drop(&mut self) {
+                ACTION.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        let Some(child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+            concat!(module_path!(),"::","n47_preclaim_sync_nested_unknown_stays_outcome_only_and_sync_failure_stays_uncertain"),
+            std::time::Duration::from_secs(60)) else { return; };
+        super::super::fifo_test_child::loading(&child_home);
+        for phase in ["outbox", "state", "key"] {
+            for prior in [false, true] {
+                for mode in [
+                    "nested",
+                    "nested-failed-sync",
+                    "failed-sync-only",
+                    "unchanged",
+                ] {
+                    let healthy = Arc::new(AtomicBool::new(false));
+                    let serving = healthy.clone();
+                    let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+                        "/v1/dm" if serving.load(SeqCst) => Some((
+                            201,
+                            r#"{"ok":true,"data":{"id":"97","message":{"id":"97"}}}"#.into(),
+                        )),
+                        "/v1/dm" => fail(503, "unavailable"),
+                        "/v1/agent/sender-incarnation/outcome" => {
+                            Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into()))
+                        }
+                        _ => enrollment_answer(r),
+                    }));
+                    let (folder, _, _, client) = enrolled(&url);
+                    let states = SenderStates::with_sync(folder.path(), reentrant_sync);
+                    let keys = KeyStore::with_sync(folder.path(), reentrant_sync);
+                    let outbox = Outbox::with_sync(folder.path(), reentrant_sync);
+                    let owner = states.lock("local-1").unwrap();
+                    let key = format!("preclaim-unknown-{phase}-{mode}-{prior}");
+                    let prepare = || {
+                        outbox
+                            .prepare_locked_with(
+                                &states,
+                                &keys,
+                                "local-1",
+                                "/v1/dm",
+                                &dm(),
+                                &key,
+                                &client,
+                                &owner,
+                                Some(AnswerPlan {
+                                    target: Some("42".into()),
+                                    pre_queue: false,
+                                }),
+                            )
+                            .unwrap()
+                    };
+                    if prior {
+                        assert_eq!(
+                            outbox.dispatch_with(prepare(), &client, &mut || Ok(())),
+                            Err(SendError::NotAccepted)
+                        );
+                    }
+                    let outer = prepare();
+                    let inner = prepare();
+                    let file = outbox.path("local-1", &key).unwrap();
+                    let frozen = outbox.load(&file).unwrap().unwrap();
+                    let nested_result = Arc::new(Mutex::new(None));
+                    let nested_claims = Arc::new(AtomicUsize::new(0));
+                    let outer_claims = AtomicUsize::new(0);
+                    let _clear = ClearAction;
+                    if mode != "unchanged" {
+                        let directory = folder.path().join(match phase {
+                            "outbox" => "op-sender-outbox",
+                            "state" => "op-sender-state",
+                            _ => "op-sender-keys",
+                        });
+                        let nested_outbox = outbox.clone();
+                        let nested_client = Client::loopback_for_tests(&url, "at_test");
+                        let result = nested_result.clone();
+                        let claims = nested_claims.clone();
+                        let nested = mode.starts_with("nested");
+                        ACTION.with(|slot| {
+                            *slot.borrow_mut() = Some((
+                                directory,
+                                mode.contains("failed"),
+                                Box::new(move || {
+                                    if nested {
+                                        *result.lock().unwrap() =
+                                            Some(nested_outbox.dispatch_with(
+                                                inner,
+                                                &nested_client,
+                                                &mut || {
+                                                    claims.fetch_add(1, SeqCst);
+                                                    Ok(())
+                                                },
+                                            ));
+                                    }
+                                }),
+                            ));
+                        });
+                    } else {
+                        drop(inner);
+                    }
+                    let before = seen.lock().unwrap().len();
+                    let result = outbox.dispatch_with(outer, &client, &mut || {
+                        outer_claims.fetch_add(1, SeqCst);
+                        Ok(())
+                    });
+                    let nested = nested_result.lock().unwrap().take();
+                    let durable = outbox.load(&file).unwrap().unwrap();
+                    let calls = seen.lock().unwrap()[before..].to_vec();
+                    healthy.store(true, SeqCst);
+                    let retry = outbox.dispatch_with(prepare(), &client, &mut || Ok(()));
+                    let retried = outbox.load(&file).unwrap().unwrap();
+                    let after_retry = seen.lock().unwrap().len();
+                    let cached = outbox.dispatch(prepare(), &client);
+                    let cached_no_http = seen.lock().unwrap().len() == after_retry;
+                    drop(_clear);
+                    drop(owner);
+                    drop(seen);
+                    let is_nested = mode.starts_with("nested");
+                    let expected_error = if mode == "unchanged" {
+                        SendError::NotAccepted
+                    } else if phase == "key" && mode == "failed-sync-only" {
+                        // Key settlement narrows resend to exact outcome lookup.
+                        // Public dispatch keeps Unconfigured for missing here;
+                        // it does not erase a prior possible-dispatch witness.
+                        SendError::Unconfigured
+                    } else if mode == "failed-sync-only" && !prior {
+                        SendError::Storage
+                    } else {
+                        SendError::InDoubt
+                    };
+                    assert_eq!(result, Err(expected_error), "{phase}/{mode}/{prior}");
+                    assert_eq!(outer_claims.load(SeqCst), usize::from(mode == "unchanged"));
+                    assert_eq!(nested_claims.load(SeqCst), usize::from(is_nested));
+                    assert_eq!(
+                        nested,
+                        if is_nested {
+                            Some(Err(SendError::NotAccepted))
+                        } else {
+                            None
+                        }
+                    );
+                    assert!(matches!(durable.status, Status::Pending));
+                    let expected_revision =
+                        u64::from(prior) + u64::from(is_nested || mode == "unchanged");
+                    assert_eq!(
+                        durable.dispatch_revision,
+                        (expected_revision > 0).then_some(expected_revision)
+                    );
+                    assert!(durable.matches_frozen(&frozen));
+                    if phase == "key" && mode == "failed-sync-only" {
+                        assert_eq!(durable.may_have_sent, Some(prior));
+                        assert_eq!(calls.len(), 1, "key settlement failure is outcome-only");
+                        assert_eq!(calls[0].path, "/v1/agent/sender-incarnation/outcome");
+                    }
+                    let posts: Vec<_> = calls.iter().filter(|r| r.path == "/v1/dm").collect();
+                    assert_eq!(posts.len(), usize::from(is_nested || mode == "unchanged"));
+                    for post in posts {
+                        assert_eq!(post.header("Idempotency-Key"), Some(key.as_str()));
+                        assert_eq!(
+                            post.header("Relay-Sender-Proof"),
+                            Some(frozen.proof_header.as_str())
+                        );
+                        assert_eq!(serde_json::from_slice::<Value>(&post.body).unwrap(), dm());
+                    }
+                    assert!(calls.iter().all(|r| matches!(
+                        r.path.as_str(),
+                        "/v1/dm" | "/v1/agent/sender-incarnation/outcome"
+                    )));
+                    assert_eq!(
+                        retry.as_ref().unwrap().message_id,
+                        "97",
+                        "separately admitted exact retry remains eligible"
+                    );
+                    assert_eq!(cached, retry);
+                    assert!(cached_no_http);
+                    assert_eq!(
+                        retried.dispatch_revision,
+                        Some(durable.dispatch_revision.unwrap_or(0) + 1)
+                    );
+                }
+            }
+        }
+        super::super::fifo_test_child::complete(&child_home);
+    }
+
+    #[test]
+    fn n47_terminal_headroom_precedes_new_post_and_preserves_restored_near_cap_history() {
+        let Some(home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_terminal_headroom_precedes_new_post_and_preserves_restored_near_cap_history"
+            ),
+            std::time::Duration::from_secs(60),
+        ) else {
+            return;
+        };
+        super::super::fifo_test_child::loading(&home);
+        let (url, seen) = fake_engine(Box::new(|r| {
+            match r.path.as_str() {
+            "/v1/dm"=>Some((201,serde_json::json!({"ok":true,"data":{"id":"103","text":"r".repeat(900_000)}}).to_string())),
+            "/v1/agent/sender-incarnation/outcome"=>Some((200,r#"{"ok":true,"data":{"status":"accepted","message_id":"103","outcome":{"id":"103"}}}"#.into())),
+            _=>enrollment_answer(r),
+        }
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let valid = serde_json::json!({"to":"alice","text":"v".repeat(700_000)});
+        let prepared = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &valid,
+                "supported-large",
+                &client,
+                &owner,
+            )
+            .unwrap();
+        let accepted = outbox.dispatch(prepared, &client);
+        let cached = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &valid,
+                "supported-large",
+                &client,
+                &owner,
+            )
+            .and_then(|p| outbox.dispatch(p, &client));
+        let template = outbox
+            .load(&outbox.path("local-1", "supported-large").unwrap())
+            .unwrap()
+            .unwrap();
+        let near = serde_json::json!({"to":"alice","text":"n".repeat(2_700_000)});
+        let mut claims = 0usize;
+        let before = seen.lock().unwrap().len();
+        let refused = outbox
+            .prepare_locked_with(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &near,
+                "fresh-near-cap",
+                &client,
+                &owner,
+                Some(AnswerPlan {
+                    target: Some("42".into()),
+                    pre_queue: false,
+                }),
+            )
+            .and_then(|p| {
+                outbox.dispatch_with(p, &client, &mut || {
+                    claims += 1;
+                    Ok(())
+                })
+            });
+        let no_fresh_http = seen.lock().unwrap().len() == before;
+        let no_fresh_entry = outbox.has_entry("local-1", "fresh-near-cap") == Ok(false);
+        // Restore a real signed near-cap operation as old Pending history.
+        // This is a fixture restoration, never a new admission bypass.
+        let frozen = ProtectedSend::build_locked(
+            &states,
+            &keys,
+            "local-1",
+            "/v1/dm",
+            &near,
+            "legacy-near-cap",
+            &owner,
+        )
+        .unwrap();
+        let mut legacy = template.clone();
+        legacy.path = frozen.path;
+        legacy.body = STANDARD.encode(frozen.body);
+        legacy.intent = frozen.intent;
+        legacy.incarnation_header = frozen.incarnation_header;
+        legacy.proof_header = frozen.proof_header;
+        legacy.answer = None;
+        legacy.status = Status::Pending;
+        legacy.may_have_sent = None;
+        legacy.dispatch_revision = None;
+        let file = outbox.path("local-1", "legacy-near-cap").unwrap();
+        outbox.save(&file, &legacy).unwrap();
+        let retained = std::fs::read(&file).unwrap();
+        let legacy_has_room = has_terminal_receipt_room(&legacy);
+        let start = seen.lock().unwrap().len();
+        let recovered = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &near,
+                "legacy-near-cap",
+                &client,
+                &owner,
+            )
+            .and_then(|p| {
+                outbox.dispatch_with(p, &client, &mut || {
+                    claims += 1;
+                    Ok(())
+                })
+            });
+        let recovered_entry = outbox.load(&file).unwrap().unwrap();
+        let calls = seen.lock().unwrap()[start..].to_vec();
+        let after = seen.lock().unwrap().len();
+        let recovered_cached = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &near,
+                "legacy-near-cap",
+                &client,
+                &owner,
+            )
+            .and_then(|p| outbox.dispatch(p, &client));
+        let no_cached_http = seen.lock().unwrap().len() == after;
+        let total_posts = dm_requests(&seen).len();
+        let mut exact = legacy.clone();
+        let empty = Receipt {
+            message_id: String::new(),
+            receipt: serde_json::Map::new(),
+        };
+        exact.status = Status::Accepted {
+            receipt: empty.clone(),
+        };
+        exact.dispatch_revision = Some(u64::MAX);
+        exact.may_have_sent = Some(true);
+        // Synthetic encoding boundary only: pad origin to the exact admission
+        // ceiling, preserving all headroom/framing math without extra HTTP.
+        let frame =
+            encoded_entry(&exact).unwrap().len() - serde_json::to_vec(&empty).unwrap().len();
+        let desired = MAX_ENTRY_BYTES - crate::relay::op_sender::http::MAX_ENCODED_RECEIPT_BYTES;
+        // Use a small original rather than near-cap body for positive padding.
+        let mut boundary = template.clone();
+        boundary.status = Status::Pending;
+        boundary.dispatch_revision = None;
+        let mut shape = boundary.clone();
+        shape.status = Status::Accepted { receipt: empty };
+        shape.dispatch_revision = Some(u64::MAX);
+        shape.may_have_sent = Some(true);
+        let base_frame = encoded_entry(&shape).unwrap().len()
+            - serde_json::to_vec(&Receipt {
+                message_id: String::new(),
+                receipt: serde_json::Map::new(),
+            })
+            .unwrap()
+            .len();
+        boundary.origin.push_str(&"x".repeat(desired - base_frame));
+        let exact_room = has_terminal_receipt_room(&boundary);
+        boundary.origin.push('x');
+        let overflow_room = has_terminal_receipt_room(&boundary);
+        drop(owner);
+        drop(seen);
+        assert_eq!(accepted.as_ref().map(|r| r.message_id.as_str()), Ok("103"));
+        assert_eq!(cached, accepted);
+        assert_eq!(refused, Err(SendError::Storage));
+        assert!(no_fresh_http && no_fresh_entry && claims == 0);
+        assert!(!legacy_has_room && frame > desired);
+        assert!(retained.len() <= MAX_ENTRY_BYTES);
+        assert_eq!(recovered.as_ref().map(|r| r.message_id.as_str()), Ok("103"));
+        assert_eq!(recovered_cached, recovered);
+        assert!(recovered_entry.matches_frozen(&legacy));
+        assert_eq!(recovered_entry.dispatch_revision, None);
+        assert!(matches!(recovered_entry.status, Status::Accepted { .. }));
+        assert!(no_cached_http);
+        assert_eq!(total_posts, 1, "only the supported fresh operation POSTs");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].path, "/v1/agent/sender-incarnation/outcome");
+        assert!(
+            exact_room && !overflow_room,
+            "full serialized terminal framing is reserved exactly"
+        );
+        super::super::fifo_test_child::complete(&home);
+    }
+
+    #[test]
+    fn n47_unsupported_encoded_receipt_stays_uncertain_with_exact_pending_history() {
+        let Some(home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_unsupported_encoded_receipt_stays_uncertain_with_exact_pending_history"
+            ),
+            std::time::Duration::from_secs(60),
+        ) else {
+            return;
+        };
+        super::super::fifo_test_child::loading(&home);
+        // Select by actual decoded+serialized size, never assume that a raw
+        // HTTP byte multiplier bounds serde's normalized number spelling.
+        let mut unsupported = None;
+        for number in ["1e15", "1e14", "1e13"] {
+            let values = std::iter::repeat_n(number, 180_000)
+                .collect::<Vec<_>>()
+                .join(",");
+            let data = format!(r#"{{"id":"104","values":[{values}]}}"#);
+            let parsed: Value = serde_json::from_str(&data).unwrap();
+            let receipt = Receipt {
+                message_id: "104".into(),
+                receipt: parsed.as_object().unwrap().clone(),
+            };
+            if data.len() + 128 < 1_000_000
+                && serde_json::to_vec(&receipt).unwrap().len()
+                    > crate::relay::op_sender::http::MAX_ENCODED_RECEIPT_BYTES
+            {
+                unsupported = Some(data);
+                break;
+            }
+        }
+        let data = unsupported.expect(
+            "normalizing-number fixture must exceed encoded receipt bound within actual HTTP cap",
+        );
+        let response_data = data.clone();
+        let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" => Some((201, format!(r#"{{"ok":true,"data":{response_data}}}"#))),
+            "/v1/agent/sender-incarnation/outcome" => Some((
+                200,
+                format!(
+                    r#"{{"ok":true,"data":{{"status":"accepted","message_id":"104","outcome":{response_data}}}}}"#
+                ),
+            )),
+            _ => enrollment_answer(r),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let key = "unsupported-receipt-key";
+        let prepared = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                key,
+                &client,
+                &owner,
+            )
+            .unwrap();
+        let first = outbox.dispatch(prepared, &client);
+        let file = outbox.path("local-1", key).unwrap();
+        let retained = std::fs::read(&file).unwrap();
+        let pending = outbox.load(&file).unwrap().unwrap();
+        let first_posts = dm_requests(&seen).len();
+        drop(owner);
+        // Explicit operator opt-out selects exact outcome-only recovery; it
+        // grants no repeat POST and cannot erase the admitted original witness.
+        states.set_approved_ref("local-1", None).unwrap();
+        let owner = states.lock("local-1").unwrap();
+        let before = seen.lock().unwrap().len();
+        let recovery = outbox
+            .prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                key,
+                &client,
+                &owner,
+            )
+            .and_then(|p| outbox.dispatch(p, &client));
+        let calls = seen.lock().unwrap()[before..].to_vec();
+        let final_bytes = std::fs::read(&file).unwrap();
+        let still_tracked = outbox.has_entry("local-1", key);
+        drop(owner);
+        drop(seen);
+        assert_eq!(first, Err(SendError::InDoubt));
+        assert_eq!(recovery, Err(SendError::InDoubt));
+        assert!(matches!(pending.status, Status::Pending));
+        assert_eq!(pending.may_have_sent, Some(true));
+        assert_eq!(pending.dispatch_revision, Some(1));
+        assert!(still_tracked == Ok(true) && retained == final_bytes);
+        assert_eq!(first_posts, 1);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].path, "/v1/agent/sender-incarnation/outcome");
+        super::super::fifo_test_child::complete(&home);
     }
 }

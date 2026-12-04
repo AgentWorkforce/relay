@@ -145,7 +145,14 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         }
     })?;
     if !(200..300).contains(&status) {
-        let response = crate::relay::cli::decode_socket_error(&body).unwrap_or_default();
+        let Some(response) = crate::relay::cli::decode_socket_error(&body) else {
+            // Status alone is not refusal evidence for a submitted send.
+            return Err(UnknownDelivery {
+                keyed: arguments["idempotency_key"].as_str().is_some(),
+                generated_key: None,
+            }
+            .into());
+        };
         let code = response["error"]["code"].as_str();
         // Core emits send_timed_out when THIS attempt did not begin writing;
         // it does not establish the key's earlier ordinary/protected history.

@@ -178,15 +178,56 @@ fn owned_items(
     )
 }
 
-/// One absolute budget for selection, capture and DELETE/retry. The SQLite
-/// VM checks this clock during execution; no idle one-shot interrupt can be
-/// lost before a later statement starts. The caller retains all local work.
-fn cleanup_budget(connection: &Connection, deadline: std::time::Instant) -> bool {
+// One absolute budget for selection, capture and DELETE/retry. The SQLite
+// VM checks this clock during execution; no idle one-shot interrupt can be
+// lost before a later statement starts. The caller retains all local work.
+// rusqlite exposes a function-pointer busy handler. Cleanup is synchronous
+// on one thread and uses a private connection; scope its absolute deadline
+// to that thread, restoring an outer cleanup's deadline on nested calls.
+thread_local! {
+    static CLEANUP_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+struct CleanupClock(Option<std::time::Instant>);
+impl CleanupClock {
+    fn enter() -> Self {
+        Self(CLEANUP_DEADLINE.with(|clock| clock.replace(None)))
+    }
+}
+impl Drop for CleanupClock {
+    fn drop(&mut self) {
+        CLEANUP_DEADLINE.with(|clock| clock.set(self.0));
+    }
+}
+fn cleanup_busy_wait(_: i32) -> bool {
+    #[cfg(test)]
+    cleanup_busy_probe::absolute_busy_hit();
+    let Some(deadline) = CLEANUP_DEADLINE.with(std::cell::Cell::get) else {
+        return false;
+    };
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    !remaining.is_zero()
-        && connection
-            .busy_timeout(remaining.min(Duration::from_secs(2)))
-            .is_ok()
+    if remaining.is_zero() {
+        return false;
+    }
+    std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    // Observe the absolute clock again after sleeping; an overrun cannot
+    // authorize another SQLite retry. This is not an OS scheduling guarantee.
+    std::time::Instant::now() < deadline
+}
+fn cleanup_budget(deadline: std::time::Instant) -> bool {
+    if std::time::Instant::now() >= deadline {
+        return false;
+    }
+    CLEANUP_DEADLINE.with(|clock| clock.set(Some(deadline)));
+    true
+}
+fn cleanup_selection_sql(max_scan_rows: usize) -> String {
+    format!(
+        "SELECT id,thread_id,payload_json,created_at_ms,_rowid_ AS relay_scan_row,
+        CASE WHEN ?4 IS NULL THEN thread_id = ?2 COLLATE NOCASE AND instr(payload_json, ?3) > 0
+        ELSE created_at_ms < ?4 AND (instr(payload_json, '[via Agent Relay ') > 0
+            OR instr(payload_json, '[Relay Connect ') > 0) END
+        FROM queued_items WHERE _rowid_ >= ?1 ORDER BY _rowid_ LIMIT {max_scan_rows}"
+    )
 }
 /// The original SQL filters are evaluated for each bounded raw-row page.
 /// Paging raw rows (rather than only SQL matches) also advances past quoted,
@@ -199,25 +240,69 @@ enum RemovalScope<'a> {
 
 // Progress is an availability hint, never deletion authority. Bound the number
 // of remembered paths; eviction merely restarts scanning. No SQLite operation
-// runs under this mutex. On Unix also distinguish replaced physical files.
+// runs under this mutex. Reuse a cursor only with known physical file identity;
+// unsupported/unknown identity starts each pass at the beginning instead.
+#[cfg(unix)]
+type ExpiryQueueIdentity = (u64, u64);
+#[cfg(windows)]
+type ExpiryQueueIdentity = (u64, [u8; 16]);
+#[cfg(not(any(unix, windows)))]
+type ExpiryQueueIdentity = ();
+
 #[derive(Clone, PartialEq, Eq)]
 struct ExpiryQueueKey {
     path: PathBuf,
-    #[cfg(unix)]
-    physical: (u64, u64),
+    physical: ExpiryQueueIdentity,
 }
 fn expiry_queue_key(path: &Path) -> Option<ExpiryQueueKey> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt as _;
     Some(ExpiryQueueKey {
         path: path.to_path_buf(),
-        #[cfg(unix)]
-        physical: (metadata.dev(), metadata.ino()),
+        physical: expiry_queue_identity(path)?,
     })
+}
+#[cfg(unix)]
+fn expiry_queue_identity(path: &Path) -> Option<ExpiryQueueIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+}
+#[cfg(windows)]
+fn expiry_queue_identity(path: &Path) -> Option<ExpiryQueueIdentity> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // Query the opened file, retaining the full ID (the legacy 64-bit index
+    // does not uniquely identify all ReFS files). No path-only fallback.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    checked_expiry_windows_identity(info.VolumeSerialNumber, info.FileId.Identifier)
+}
+#[cfg(any(windows, test))]
+fn checked_expiry_windows_identity(volume: u64, file_id: [u8; 16]) -> Option<(u64, [u8; 16])> {
+    // Zero is unsupported; all ones is unknown. Neither is a reusable key.
+    (file_id != [0; 16] && file_id != [u8::MAX; 16]).then_some((volume, file_id))
+}
+#[cfg(not(any(unix, windows)))]
+fn expiry_queue_identity(_: &Path) -> Option<ExpiryQueueIdentity> {
+    None
 }
 fn expiry_cursors() -> &'static std::sync::Mutex<std::collections::VecDeque<(ExpiryQueueKey, i64)>>
 {
@@ -286,6 +371,8 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
     let budget = Duration::from_secs(if retry_busy { 4 } else { 2 });
     let deadline = std::time::Instant::now() + budget;
     let selection_deadline = deadline - budget / 4;
+    // Drop the private connection before restoring the enclosing clock.
+    let _cleanup_clock = CleanupClock::enter();
     let Ok(mut connection) = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -300,13 +387,22 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
     let mut next = Some(expiry_key.as_ref().map_or(i64::MIN, expiry_cursor));
     let selecting = Arc::new(AtomicBool::new(false));
     let at_step = selecting.clone();
-    if !cleanup_budget(&connection, deadline)
+    // Install once on this private connection. Later budget updates change
+    // only its thread-scoped deadline, including while a prepared statement
+    // borrows the connection. No other connection uses this handler.
+    if connection.busy_handler(Some(cleanup_busy_wait)).is_err()
+        || !cleanup_budget(deadline)
         || connection
             .progress_handler(
                 1000,
                 Some(move || {
                     #[cfg(test)]
-                    cleanup_busy_probe::during_delete(deadline);
+                    {
+                        cleanup_busy_probe::during_delete(deadline);
+                        if at_step.load(Ordering::Relaxed) {
+                            cleanup_busy_probe::during_selection(selection_deadline);
+                        }
+                    }
                     let cutoff = if at_step.load(Ordering::Relaxed) {
                         selection_deadline
                     } else {
@@ -335,15 +431,7 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
     {
         return;
     }
-    let sql = format!(
-        "SELECT id,thread_id,payload_json,created_at_ms,relay_scan_row,
-        CASE WHEN ?4 IS NULL THEN thread_id = ?2 COLLATE NOCASE AND instr(payload_json, ?3) > 0
-        ELSE created_at_ms < ?4 AND (instr(payload_json, '[via Agent Relay ') > 0
-            OR instr(payload_json, '[Relay Connect ') > 0) END
-        FROM (SELECT _rowid_ AS relay_scan_row,id,thread_id,payload_json,created_at_ms
-            FROM queued_items WHERE _rowid_ >= ?1 ORDER BY _rowid_ LIMIT {MAX_SCAN_ROWS})
-        ORDER BY relay_scan_row"
-    );
+    let sql = cleanup_selection_sql(MAX_SCAN_ROWS);
     let delete = "DELETE FROM queued_items AS q WHERE q.id IN (SELECT id FROM temp.relay_cleanup_selection) AND EXISTS (
         SELECT 1 FROM temp.relay_cleanup_selection AS s WHERE
         typeof(q.id)=typeof(s.id) AND q.id COLLATE BINARY IS s.id COLLATE BINARY AND
@@ -352,9 +440,7 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
         typeof(q.created_at_ms)=typeof(s.created) AND q.created_at_ms COLLATE BINARY IS s.created COLLATE BINARY)";
     let mut busy_retries = usize::from(retry_busy);
     while let Some(page_start) = next {
-        if std::time::Instant::now() >= selection_deadline
-            || !cleanup_budget(&connection, selection_deadline)
-        {
+        if std::time::Instant::now() >= selection_deadline || !cleanup_budget(selection_deadline) {
             return;
         }
         selecting.store(true, Ordering::Relaxed);
@@ -451,6 +537,8 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
                 };
                 captured_bytes += bytes;
                 captured.push(values);
+                #[cfg(test)]
+                cleanup_busy_probe::selection_captured(selection_deadline);
             }
         }
         drop(rows);
@@ -469,7 +557,7 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
         }
         #[cfg(test)]
         cleanup_busy_probe::page_captured(true, selection_deadline, deadline);
-        if !cleanup_budget(&connection, deadline)
+        if !cleanup_budget(deadline)
             || connection
                 .execute("DELETE FROM temp.relay_cleanup_selection", [])
                 .is_err()
@@ -482,7 +570,7 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
             return;
         };
         for values in &captured {
-            if !cleanup_budget(&connection, deadline)
+            if !cleanup_budget(deadline)
                 || insert
                     .execute(rusqlite::params_from_iter(values.iter()))
                     .is_err()
@@ -492,7 +580,7 @@ fn remove(path: &Path, scope: RemovalScope<'_>, keep: impl Fn(&str) -> bool) {
         }
         drop(insert);
         loop {
-            if !cleanup_budget(&connection, deadline) {
+            if !cleanup_budget(deadline) {
                 return;
             }
             #[cfg(test)]
@@ -546,6 +634,10 @@ mod cleanup_busy_probe {
     use std::cell::RefCell;
     thread_local! {
         static CALLBACK:RefCell<Option<Box<dyn FnOnce()>>>=RefCell::new(None);
+        static SELECTION_VM:RefCell<Option<Box<dyn FnOnce(std::time::Instant)>>>=RefCell::new(None);
+        static CAPTURED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+        static ABSOLUTE_BUSY:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+        static ABSOLUTE_RELEASE:RefCell<Option<std::sync::mpsc::Sender<()>>>=RefCell::new(None);
         static LIMIT_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
         static VM_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
         static BUSY_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
@@ -557,6 +649,44 @@ mod cleanup_busy_probe {
         static DELETE_STARTS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
         static PAGE_CALLBACK:RefCell<Option<Box<dyn FnOnce(bool,std::time::Instant,std::time::Instant)>>>=RefCell::new(None);
         static AFTER_DELETE:RefCell<Option<Box<dyn FnOnce()>>>=RefCell::new(None);
+    }
+    pub(super) fn absolute_busy_hit() {
+        ABSOLUTE_BUSY.with(|hits| hits.set(hits.get() + 1));
+        let release = ABSOLUTE_RELEASE.with(|slot| slot.borrow_mut().take());
+        if let Some(release) = release {
+            let _ = release.send(());
+        }
+    }
+    pub(super) fn arm_absolute_release(release: Option<std::sync::mpsc::Sender<()>>) -> Guard {
+        ABSOLUTE_RELEASE.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = release;
+        });
+        Guard
+    }
+    pub(super) fn absolute_busy_hits() -> usize {
+        ABSOLUTE_BUSY.with(std::cell::Cell::get)
+    }
+    pub(super) fn arm_selection_vm(callback: impl FnOnce(std::time::Instant) + 'static) -> Guard {
+        CAPTURED.with(|captured| captured.set(false));
+        SELECTION_VM.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(callback));
+        });
+        Guard
+    }
+    pub(super) fn during_selection(deadline: std::time::Instant) {
+        if !CAPTURED.with(std::cell::Cell::get) {
+            return;
+        }
+        let callback = SELECTION_VM.with(|slot| slot.borrow_mut().take());
+        if let Some(callback) = callback {
+            callback(deadline);
+        }
+    }
+    pub(super) fn selection_captured(deadline: std::time::Instant) {
+        CAPTURED.with(|captured| captured.set(true));
+        let _ = deadline;
     }
     pub(super) fn arm_page_captured(
         callback: impl FnOnce(bool, std::time::Instant, std::time::Instant) + 'static,
@@ -662,7 +792,7 @@ mod cleanup_busy_probe {
         connection: &mut rusqlite::Connection,
     ) -> rusqlite::Result<()> {
         if CONTROLLED_BUSY.with(std::cell::Cell::get) {
-            // cleanup_budget installs busy_timeout on each attempt. Override
+            // Production uses its absolute busy handler. Override
             // only this armed fixture, after that call, with SQLite's actual
             // BUSY callback; never synthesize an execute error or change time.
             connection.busy_handler(Some(|_| {
@@ -687,6 +817,13 @@ mod cleanup_busy_probe {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
+            ABSOLUTE_RELEASE.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            SELECTION_VM.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            CAPTURED.with(|captured| captured.set(false));
             CONTROLLED_BUSY.with(|armed| armed.set(false));
             DELETE_ACTIVE.with(|active| active.set(false));
             PAGE_CALLBACK.with(|slot| {
@@ -1801,7 +1938,7 @@ mod one_shot_cleanup_tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn n42_a_replaced_physical_queue_starts_with_its_own_low_rowids() {
         let home = tempfile::tempdir().unwrap();
@@ -1835,6 +1972,9 @@ mod one_shot_cleanup_tests {
         drop(hook);
         let original_key = expiry_queue_key(&path).unwrap();
         let next = expiry_cursor(&original_key);
+        let same_file_key = expiry_queue_key(&path).unwrap();
+        let stable_progress =
+            same_file_key == original_key && expiry_cursor(&same_file_key) == next;
         drop(db);
         let retained = home.path().join("previous.sqlite");
         std::fs::rename(&path, &retained).unwrap();
@@ -1847,10 +1987,11 @@ mod one_shot_cleanup_tests {
             .unwrap();
         let replacement_key = expiry_queue_key(&path).unwrap();
         let physically_different = original_key != replacement_key;
+        let replacement_start = expiry_cursor(&replacement_key);
         cleanup_expired_owned(&config, 2_000_000_000_000);
         assert!(
-            next > 1 && physically_different,
-            "real old-file continuation and independently replaced inode"
+            next > 1 && stable_progress && physically_different && replacement_start == i64::MIN,
+            "real stable-file continuation and independently replaced physical file"
         );
         assert_eq!(
             replacement
@@ -1867,6 +2008,31 @@ mod one_shot_cleanup_tests {
             4098,
             "new queue scan neither deletes nor overwrites the retained old physical queue"
         );
+    }
+
+    #[test]
+    fn n44_windows_expiry_identity_retains_full_values_and_rejects_unknown_sentinels() {
+        assert_eq!(checked_expiry_windows_identity(7, [0; 16]), None);
+        assert_eq!(checked_expiry_windows_identity(7, [u8::MAX; 16]), None);
+        let mut first = [0; 16];
+        first[0] = 3;
+        let mut high = first;
+        high[15] = 1;
+        assert_eq!(
+            checked_expiry_windows_identity(1 << 40, first),
+            Some((1 << 40, first))
+        );
+        assert_ne!(
+            checked_expiry_windows_identity(7, first),
+            checked_expiry_windows_identity(7, high)
+        );
+        assert_ne!(
+            checked_expiry_windows_identity(7, first),
+            checked_expiry_windows_identity(8, first)
+        );
+        let home = tempfile::tempdir().unwrap();
+        assert!(expiry_queue_key(&home.path().join("missing.sqlite")).is_none());
+        assert!(expiry_queue_key(home.path()).is_none());
     }
 
     #[test]
@@ -1938,6 +2104,199 @@ mod one_shot_cleanup_tests {
                 .get::<_, i64>(0))
                 .unwrap(),
             0
+        );
+    }
+    #[test]
+    fn n48_absolute_sqlite_busy_deadline_keeps_predeadline_commit_and_refuses_late_lock() {
+        for clears in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("absolute.sqlite");
+            let mut reader = setup(&path);
+            let transaction = reader.transaction().unwrap();
+            for i in 0..4096 {
+                transaction
+                    .execute(
+                        "insert into queued_items values (?1,?2,?3,1)",
+                        (i.to_string(), THREAD, "owned fixture bytes"),
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            // A real SHARED reader permits DELETE execution, then blocks its commit.
+            reader
+                .execute_batch("BEGIN; SELECT count(*) FROM queued_items;")
+                .unwrap();
+            let (release, released) = std::sync::mpsc::channel();
+            struct ReaderOwner {
+                release: std::sync::mpsc::Sender<()>,
+                task: Option<std::thread::JoinHandle<rusqlite::Result<()>>>,
+            }
+            impl Drop for ReaderOwner {
+                fn drop(&mut self) {
+                    let _ = self.release.send(());
+                    if let Some(task) = self.task.take() {
+                        let _ = task.join();
+                    }
+                }
+            }
+            let mut owner = ReaderOwner {
+                release: release.clone(),
+                task: Some(std::thread::spawn(move || {
+                    let _ = released.recv_timeout(Duration::from_secs(5));
+                    reader.execute_batch("ROLLBACK")
+                })),
+            };
+            // The healthy owner releases only after SQLite itself observes
+            // actual commit contention; scheduler delay cannot remove the witness.
+            let _busy_release =
+                cleanup_busy_probe::arm_absolute_release(clears.then(|| release.clone()));
+            let _clock = CleanupClock::enter();
+            let mut connection = Connection::open(&path).unwrap();
+            let started = std::time::Instant::now();
+            let deadline = started + Duration::from_millis(650);
+            connection.busy_handler(Some(cleanup_busy_wait)).unwrap();
+            assert!(cleanup_budget(deadline));
+            let executed = Arc::new(AtomicBool::new(false));
+            let witness = executed.clone();
+            connection
+                .progress_handler(
+                    1000,
+                    Some(move || {
+                        if !witness.swap(true, Ordering::SeqCst) {
+                            // Spend most of the remaining budget INSIDE actual DELETE,
+                            // before SQLite reaches the reader-blocked commit.
+                            std::thread::sleep(
+                                (deadline - Duration::from_millis(220))
+                                    .saturating_duration_since(std::time::Instant::now()),
+                            );
+                        }
+                        false
+                    }),
+                )
+                .unwrap();
+            let busy_before = cleanup_busy_probe::absolute_busy_hits();
+            // A bare DELETE may use SQLite's truncate optimization, which
+            // performs no row-by-row VM work. Production cleanup has a WHERE
+            // predicate; require real row execution here before commit waits.
+            let result = connection.execute("DELETE FROM queued_items WHERE id IS NOT NULL", []);
+            let elapsed = started.elapsed();
+            let callbacks = cleanup_busy_probe::absolute_busy_hits() - busy_before;
+            let _ = release.send(());
+            let released = owner.task.take().unwrap().join().unwrap();
+            // Remove the callback before the verification query and assert only
+            // after the actual lock owner has joined.
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            let left: i64 = connection
+                .query_row("SELECT count(*) FROM queued_items", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                released.is_ok() && executed.load(Ordering::SeqCst) && callbacks > 0,
+                "actual DELETE VM and SQLite commit contention were observed: clears={clears} executed={} callbacks={callbacks} released={released:?} result={result:?}", executed.load(Ordering::SeqCst)
+            );
+            assert!(
+                elapsed < Duration::from_millis(850),
+                "absolute budget cannot restart after VM processing: {elapsed:?}"
+            );
+            if clears {
+                assert_eq!(result.unwrap(), 4096);
+                assert_eq!(left, 0);
+            } else {
+                assert!(
+                    matches!(result,Err(rusqlite::Error::SqliteFailure(e,_)) if e.code==rusqlite::ErrorCode::DatabaseBusy)
+                );
+                assert_eq!(left, 4096);
+            }
+        }
+    }
+
+    #[test]
+    fn n48_streamed_expiry_select_keeps_prefix_when_actual_vm_crosses_cutoff() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::codex::threads::tests::config(home.path());
+        let mut db = setup(&queue_path(&config));
+        let owned = format!("[via Agent Relay — ref {REF}]\n\nowned");
+        let quoted = format!("personal quote of {owned}");
+        let transaction = db.transaction().unwrap();
+        transaction
+            .execute(
+                "insert into queued_items values ('early',?1,?2,1)",
+                (THREAD, &owned),
+            )
+            .unwrap();
+        for i in 0..4096 {
+            transaction
+                .execute(
+                    "insert into queued_items values (?1,?2,?3,1)",
+                    (format!("quote-{i}"), THREAD, &quoted),
+                )
+                .unwrap();
+        }
+        transaction
+            .execute(
+                "insert into queued_items values ('later',?1,?2,1)",
+                (THREAD, &owned),
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+        // The production query streams rowid order, without sorting payloads
+        // in a derived page before exposing its first row.
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                cleanup_selection_sql(4097)
+            ))
+            .unwrap()
+            .query_map(
+                rusqlite::params![
+                    i64::MIN,
+                    None::<String>,
+                    None::<String>,
+                    2_000_000_000_000i64
+                ],
+                |r| r.get(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let witness = entered.clone();
+        let hook = cleanup_busy_probe::arm_selection_vm(move |cutoff| {
+            witness.store(true, Ordering::SeqCst);
+            std::thread::sleep(
+                cutoff.saturating_duration_since(std::time::Instant::now())
+                    + Duration::from_millis(10),
+            );
+        });
+        let interrupted = cleanup_busy_probe::vm_hits();
+        cleanup_expired_owned(&config, 2_000_000_000_000);
+        drop(hook);
+        let first: Vec<String> = db
+            .prepare("SELECT id FROM queued_items ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            entered.load(Ordering::SeqCst) && cleanup_busy_probe::vm_hits() > interrupted,
+            "actual SELECT VM crossed its cutoff after capturing the prefix"
+        );
+        assert!(
+            !plan.iter().any(|detail| detail.contains("TEMP B-TREE")),
+            "streaming rowid plan: {plan:?}"
+        );
+        assert_eq!(first.len(), 4097);
+        assert!(!first.iter().any(|id| id == "early"));
+        assert!(first.iter().any(|id| id == "later"));
+        cleanup_expired_owned(&config, 2_000_000_000_000);
+        let left: i64 = db
+            .query_row("SELECT count(*) FROM queued_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            left, 4096,
+            "fresh pass progresses past every quoted row and removes later owned work"
         );
     }
 }

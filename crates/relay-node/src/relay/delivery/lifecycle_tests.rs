@@ -332,6 +332,19 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         let outer = InstanceLock::acquire(&core.config.paths).unwrap();
         let bound = BoundSocket::bind(&core.config.paths).unwrap();
         let socket = core.config.paths.socket.clone();
+        #[cfg(windows)]
+        let socket_was_live = match within(
+            Duration::from_secs(5),
+            crate::relay::transport::CoreStream::connect(&socket),
+        )
+        .await
+        {
+            Ok(Ok(probe)) => {
+                drop(probe);
+                true
+            }
+            _ => false,
+        };
         core.request_shutdown();
         let actual_exit = Arc::new(AtomicBool::new(false));
         let exit = actual_exit.clone();
@@ -422,12 +435,28 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         let lock_available = InstanceLock::acquire(&core.config.paths).is_ok();
         assert!(live&&entered&&push_closed_while_held&&held,
             "live={live} entered={entered} push_closed_while_held={push_closed_while_held} held={held}");
+        let expected_health = if writer_panics {
+            matches!(&result, Ok(Ok(Err(error))) if error.to_string() == "background work did not settle; daemon state cannot be reused safely")
+        } else {
+            matches!(&result, Ok(Ok(Ok(()))))
+        };
         assert!(
-            joined_on_time && matches!(result,Ok(Ok(ref answer)) if answer.is_ok()==!writer_panics),
+            joined_on_time && expected_health,
             "actual early-stop health: {result:?}"
         );
         let exit_observed = actual_exit.load(Ordering::Acquire);
+        #[cfg(unix)]
         let socket_gone = !socket.exists();
+        #[cfg(windows)]
+        let socket_gone = socket_was_live
+            && matches!(
+                within(
+                    Duration::from_secs(5),
+                    crate::relay::transport::CoreStream::connect(&socket)
+                )
+                .await,
+                Ok(Err(_))
+            );
         assert!(actual_finished && exit_observed && lock_available && socket_gone,
             "native_first={native_first} writer_panics={writer_panics} actual_finished={actual_finished} exit_observed={exit_observed} lock_available={lock_available} socket_gone={socket_gone}");
         assert_eq!(
@@ -440,4 +469,56 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         assert!(fake.client_closes() >= 1);
         home.finish();
     }
+}
+
+#[tokio::test]
+async fn n46_terminal_cleanup_transfers_its_writer_permit_before_spawning() {
+    let home = tempfile::tempdir().unwrap();
+    let (core, _signals) = fixture_core(home.path(), Plugins::default());
+    let registration: Registration = serde_json::from_value(json!({
+        "name":"unregistered-terminal", "agentID":"terminal-id",
+        "target":{"kind":"codex","id":"terminal-session"}, "title":"fixture",
+        "baseURL":"http://127.0.0.1:9", "registeredAt":"2026-12-01T00:00:00Z"
+    }))
+    .unwrap();
+    clean_terminal(&core, &registration, None);
+    let empty_ready = {
+        let empty = core.blocking_writes_stopped();
+        tokio::pin!(empty);
+        matches!(
+            futures_util::poll!(&mut empty),
+            std::task::Poll::Ready(true)
+        )
+    };
+    clean_terminal(
+        &core,
+        &registration,
+        Some(("subscription".into(), "slack".into(), "channel".into())),
+    );
+    let (owned_before_poll, settled) = {
+        let drain = core.blocking_writes_stopped();
+        tokio::pin!(drain);
+        match futures_util::poll!(&mut drain) {
+            std::task::Poll::Pending => {
+                (true, within(Duration::from_secs(5), &mut drain).await.ok())
+            }
+            std::task::Poll::Ready(result) => (false, Some(result)),
+        }
+    };
+    core.request_shutdown();
+    assert!(
+        empty_ready,
+        "no unrelated daemon or writer makes this fence pending"
+    );
+    assert!(
+        owned_before_poll,
+        "terminal cleanup acquires its actual writer before the detached future's first poll"
+    );
+    assert_eq!(
+        settled,
+        Some(true),
+        "the real no-registration cleanup settles its owned writer"
+    );
+    // This exercises admission/settlement only. No registered subscription or
+    // remote DELETE exists in this fixture.
 }

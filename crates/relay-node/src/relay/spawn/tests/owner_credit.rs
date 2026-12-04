@@ -380,7 +380,9 @@ fn credit_broker(
             let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
                 continue;
             };
-            if bytes.len() > 16 * 1024 || std::time::Instant::now() >= deadline {
+            // The header bound ends at its terminator. A coalesced body
+            // belongs to the separate framing/length checks below.
+            if end + 4 > 16 * 1024 || std::time::Instant::now() >= deadline {
                 continue;
             }
             let Ok(head) = std::str::from_utf8(&bytes[..end]) else {
@@ -662,13 +664,16 @@ fn credit_clean_roots(full_name: &str) -> bool {
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
+        let observed = child.0.try_wait().unwrap();
+        // Check a fresh clock after the OS poll, before accepting an exit:
+        // parent descheduling must not qualify a late-completed child.
         assert!(
             std::time::Instant::now() < deadline,
             "credit child exceeded bound"
         );
+        if let Some(status) = observed {
+            break status;
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     use std::io::{Read as _, Seek as _};

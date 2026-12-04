@@ -8,6 +8,7 @@ use std::sync::{
 struct SaveGate {
     entered: AtomicBool,
     finished: AtomicBool,
+    watchdog_exited: AtomicBool,
     released: Mutex<bool>,
     changed: std::sync::Condvar,
 }
@@ -39,9 +40,16 @@ pub(super) fn before_save(path: &Path) -> Option<SaveFinished> {
     if let Some(gate) = held {
         let released = gate.released.lock().unwrap();
         gate.entered.store(true, Ordering::SeqCst);
-        let _ = gate
+        let waited = gate
             .changed
             .wait_timeout_while(released, Duration::from_secs(30), |r| !*r);
+        let explicitly_released = waited
+            .as_ref()
+            .is_ok_and(|(released, timeout)| **released && !timeout.timed_out());
+        if !explicitly_released {
+            gate.watchdog_exited.store(true, Ordering::SeqCst);
+        }
+        drop(waited);
         Some(SaveFinished(gate))
     } else {
         None
@@ -153,10 +161,13 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
             &mut saving,
         )
         .await;
-        let deadline_expired_while_held =
-            entered && !*gate.released.lock().unwrap() && !gate.finished.load(Ordering::SeqCst);
+        let deadline_expired_while_held = entered
+            && !*gate.released.lock().unwrap()
+            && !gate.finished.load(Ordering::SeqCst)
+            && !gate.watchdog_exited.load(Ordering::SeqCst);
         tokio::time::resume();
-        let was_timeout = timed_on_time && matches!(&timed,Ok(Ok(Err(reason))) if reason=="timed out");
+        let was_timeout =
+            timed_on_time && matches!(&timed,Ok(Ok(Err(reason))) if reason=="timed out");
         let outer = InstanceLock::acquire(&core.config.paths).unwrap();
         let owner_core = core.clone();
         let saved_path = path.clone();
@@ -204,6 +215,10 @@ async fn expired_attachment_await_keeps_real_store_writer_owned_until_bytes_are_
                 .await
                 .ok(),
         };
+        assert!(
+            !gate.watchdog_exited.load(Ordering::SeqCst),
+            "actual save hold must be released explicitly before its watchdog"
+        );
         assert!(entered && was_timeout && deadline_expired_while_held && still_owned && real_writer_finished,
             "fetch={fetch} entered={entered} timeout={was_timeout} held_at_timeout={deadline_expired_while_held} owned={still_owned} finished={real_writer_finished}");
         assert!(

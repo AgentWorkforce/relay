@@ -483,15 +483,11 @@ async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_sta
     let cleanup = Probe::new(home.clone(), &codex, "codex-cleanup", false);
     let watchers = start(&core);
     until(|| cleanup.finished() >= 1).await;
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            core.blocking_write_producers_stopped()
-        )
-        .await
-        .is_err(),
-        "actual maintenance producer is still live"
-    );
+    let producer_live_before_stop = {
+        let fence = core.blocking_write_producers_stopped();
+        tokio::pin!(fence);
+        matches!(futures_util::poll!(&mut fence), std::task::Poll::Pending)
+    };
     let socket_path = home.path().join("r.sock");
     let pointer = home.path().join("pointer");
     let outbound = Arc::new(crate::relay::outbound::Outbound::new(
@@ -511,12 +507,11 @@ async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_sta
     let core_kept_serving = !core.stopping();
     let listener_freed = !crate::relay::transport::is_served(&socket_path) && !pointer.exists();
     // Observe the actual producer fence BEFORE requesting Core shutdown.
-    let producer_live_after_stop = within(
-        Duration::from_millis(50),
-        core.blocking_write_producers_stopped(),
-    )
-    .await
-    .is_err();
+    let producer_live_after_stop = {
+        let fence = core.blocking_write_producers_stopped();
+        tokio::pin!(fence);
+        matches!(futures_util::poll!(&mut fence), std::task::Poll::Pending)
+    };
     core.request_shutdown();
     assert!(within(Duration::from_secs(5), watchers.stop())
         .await
@@ -533,7 +528,11 @@ async fn standalone_socket_stop_finishes_while_the_core_maintenance_producer_sta
             .expect("actual writer fence real-wall deadline")
     );
     assert!(
-        socket_done && core_kept_serving && listener_freed && producer_live_after_stop,
+        socket_done
+            && core_kept_serving
+            && listener_freed
+            && producer_live_before_stop
+            && producer_live_after_stop,
         "socket drain must exclude live daemon-maintenance leases"
     );
     home.finish();
@@ -637,11 +636,17 @@ async fn n38_both_early_runner_stops_fence_the_real_prestarted_cleanup_producer(
         })
         .await
         .is_ok();
-        let actual_writer_pending = {
-            let writers = core.blocking_writes_stopped();
-            tokio::pin!(writers);
-            futures_util::poll!(&mut writers).is_pending()
-        };
+        let actual_writer_pending = within(Duration::from_secs(5), async {
+            while observed.runner_writer_pending().is_none() {
+                if runner.is_finished() {
+                    return false;
+                }
+                tokio::task::yield_now().await;
+            }
+            observed.runner_writer_pending() == Some(true)
+        })
+        .await
+        .unwrap_or(false);
         let held_through_sql = sql_entered
             && actual_writer_pending
             && !runner.is_finished()

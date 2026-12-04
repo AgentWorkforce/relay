@@ -76,7 +76,7 @@ impl Core {
     /// reported without the token; the registration expires at the gate
     /// with it.
     pub(crate) async fn release_launch_gate(&self, name: &str, invocation_id: &str) {
-        self.release_launch_gate_unless(name, invocation_id, None)
+        self.release_launch_gate_unless(name, invocation_id, None, |_| Some(()))
             .await;
     }
 
@@ -87,28 +87,52 @@ impl Core {
     /// it too). Decided under the gate lock an answer's send holds, so
     /// a send whose claim is then released (a refused token) is seen as
     /// still owed.
+    // Direct low-level test callers exercise owed/release decisions alone.
+    // Production end reconciliation must supply its post-wait scoped permit.
+    #[cfg(test)]
     pub(crate) async fn release_ended_launch_gate(
         &self,
         name: &str,
         invocation_id: &str,
         agent_id: &str,
     ) -> EndedGateRelease {
-        #[cfg(test)]
-        crate::relay::daemon::lifecycle_probe::ended_gate_waiting(&self.store.path());
-        self.release_launch_gate_unless(name, invocation_id, Some(agent_id))
+        self.release_ended_launch_gate_if(name, invocation_id, agent_id, |_| Some(()))
             .await
     }
 
-    async fn release_launch_gate_unless(
+    /// The permit is obtained from the fresh Store decision AFTER the Gate
+    /// lock wait and retained through the finite local credential mutation.
+    /// A failed/contended proof retains release responsibility for a retry.
+    pub(crate) async fn release_ended_launch_gate_if<P>(
+        &self,
+        name: &str,
+        invocation_id: &str,
+        agent_id: &str,
+        current: impl FnOnce(&crate::relay::store::Store) -> Option<P> + Send,
+    ) -> EndedGateRelease {
+        #[cfg(test)]
+        crate::relay::daemon::lifecycle_probe::ended_gate_waiting(&self.store.path());
+        self.release_launch_gate_unless(name, invocation_id, Some(agent_id), current)
+            .await
+    }
+
+    async fn release_launch_gate_unless<P>(
         &self,
         name: &str,
         invocation_id: &str,
         owing: Option<&str>,
+        current: impl FnOnce(&crate::relay::store::Store) -> Option<P> + Send,
     ) -> EndedGateRelease {
         let lock = self.gate_locks.get(name);
         let _renewals = lock.lock().await;
         let launched = match owing {
             Some(agent_id) => match self.store.update_current(|store| {
+                // The returned guard lives through owes/removal, but is never
+                // retained across HTTP. An earlier boolean preflight would
+                // leave a publication gap after the Gate wait.
+                let Some(_permit) = current(store) else {
+                    return (None, None);
+                };
                 let owes_answer = store.registrations.iter().any(|r| {
                     r.agent_id == agent_id
                         && r.spawn
@@ -116,7 +140,7 @@ impl Core {
                             .is_some_and(|s| s.invocation_id == invocation_id)
                 }) && store.owes_automatic_reply(agent_id);
                 if owes_answer {
-                    return (true, None);
+                    return (Some(true), None);
                 }
                 let released = match store.launch_gates.0.get(name) {
                     Some(held) if held.invocation_id == invocation_id => {
@@ -124,11 +148,11 @@ impl Core {
                     }
                     _ => None,
                 };
-                (false, released)
+                (Some(false), released)
             }) {
-                Err(_) => return EndedGateRelease::RetryStore,
-                Ok((true, _)) => return EndedGateRelease::Owed,
-                Ok((false, held)) => held,
+                Err(_) | Ok((None, _)) => return EndedGateRelease::RetryStore,
+                Ok((Some(true), _)) => return EndedGateRelease::Owed,
+                Ok((Some(false), held)) => held,
             },
             // Explicit unconditional cleanup keeps its existing volatile-only
             // behavior; no new persisted-work decision is required here.

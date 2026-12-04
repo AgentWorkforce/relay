@@ -43,9 +43,135 @@ impl Drop for Permit {
     }
 }
 
+/// Only finite write-capable work started by one session socket. The same
+/// worker retains its Core-global permit as well; daemon shutdown still waits
+/// for every Core producer/writer, including work unrelated to this socket.
+#[derive(Clone, Default)]
+pub(crate) struct SocketWrites(Arc<Tracker>);
+tokio::task_local! { static SOCKET_WRITES: SocketWrites; }
+impl SocketWrites {
+    pub(super) fn capture() -> Option<Self> {
+        SOCKET_WRITES.try_with(Clone::clone).ok()
+    }
+    pub(super) fn start(&self) -> Permit {
+        self.0.start()
+    }
+    pub(crate) fn scope<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        // One pointer avoids embedding the full route/worker future again.
+        SOCKET_WRITES.scope(self.clone(), Box::pin(work))
+    }
+    pub(super) fn sync_scope<T>(&self, work: impl FnOnce() -> T) -> T {
+        SOCKET_WRITES.sync_scope(self.clone(), work)
+    }
+    pub(crate) async fn stopped(&self) -> bool {
+        self.0.stopped().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n47_socket_scope_retains_nested_writers_and_isolates_unrelated_work_and_panics() {
+        use crate::relay::op_sender::fifo_test_child;
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n47_socket_scope_retains_nested_writers_and_isolates_unrelated_work_and_panics"
+            ),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        let (core, _signals) =
+            crate::relay::daemon::lifecycle_probe::core(&home, Plugins::default());
+        let own = SocketWrites::default();
+        let other = SocketWrites::default();
+        let (unrelated_entered_tx, unrelated_entered_rx) = tokio::sync::oneshot::channel();
+        let (unrelated_release_tx, unrelated_release_rx) = std::sync::mpsc::channel();
+        let unrelated = core.spawn_blocking_write(move || {
+            let _ = unrelated_entered_tx.send(());
+            unrelated_release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok()
+        });
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let marker = home.join("actual-socket-write");
+        let output = marker.clone();
+        let nested_core = core.clone();
+        let outer = own
+            .scope(async {
+                core.spawn_owned_write(async move {
+                    let deep_core = nested_core.clone();
+                    nested_core
+                        .spawn_blocking_write(move || {
+                            let inherited = SocketWrites::capture().is_some();
+                            let deep = deep_core.spawn_owned_write(async move {
+                                let _ = entered_tx.send(SocketWrites::capture().is_some());
+                                let released = release_rx.await.is_ok();
+                                (
+                                    released,
+                                    std::fs::write(output, b"settled nested socket write").is_ok(),
+                                )
+                            });
+                            (inherited, deep)
+                        })
+                        .await
+                })
+            })
+            .await;
+        let outer_result = outer.await;
+        let (blocking_inherited, mut deep) = outer_result.unwrap().unwrap();
+        let unrelated_entered = unrelated_entered_rx.await.is_ok();
+        let async_inherited = entered_rx.await.unwrap_or(false);
+        let local_pending = tokio::time::timeout(Duration::from_millis(50), own.stopped())
+            .await
+            .is_err();
+        let other_healthy = other.stopped().await;
+        let global_pending =
+            tokio::time::timeout(Duration::from_millis(50), core.blocking_writes_stopped())
+                .await
+                .is_err();
+        let _ = release_tx.send(());
+        let first_deep = tokio::time::timeout(Duration::from_secs(2), &mut deep).await;
+        let local_done = own.stopped().await;
+        let global_still_pending =
+            tokio::time::timeout(Duration::from_millis(50), core.blocking_writes_stopped())
+                .await
+                .is_err();
+        let _ = unrelated_release_tx.send(());
+        let unrelated_done = unrelated.await;
+        let global_done = core.blocking_writes_stopped().await;
+        let panicked = own
+            .scope(async { core.spawn_owned_write(async { panic!("socket-owned fixture panic") }) })
+            .await
+            .await;
+        if let Err(error) = panicked {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+        }
+        let own_failed = !own.stopped().await;
+        let other_still_healthy = other.stopped().await;
+        let global_failed = !core.blocking_writes_stopped().await;
+        assert!(unrelated_entered && blocking_inherited && async_inherited);
+        assert!(local_pending && other_healthy && global_pending);
+        assert!(matches!(first_deep, Ok(Ok((true, true)))) && local_done && global_still_pending);
+        assert!(matches!(unrelated_done, Ok(true)) && global_done);
+        assert!(
+            std::fs::read(marker).ok().as_deref()
+                == Some(b"settled nested socket write".as_slice())
+        );
+        assert!(own_failed && other_still_healthy && global_failed);
+        fifo_test_child::complete(&home);
+    }
+
     use crate::relay::daemon::{Config, Core, InstanceLock, Plugins};
     use crate::relay::paths::CorePaths;
     use std::time::Duration;

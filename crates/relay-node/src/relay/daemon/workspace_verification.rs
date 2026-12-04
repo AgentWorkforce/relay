@@ -17,14 +17,53 @@ async fn bounded_workspace_recovery(
     recovery: impl std::future::Future<Output = Option<(Workspace, client::WorkspaceInfo)>>,
 ) -> RecoveryOutcome {
     let mut stopping = core.shutdown_requested();
+    let deadline = tokio::time::Instant::now() + WORKSPACE_RECOVERY_BUDGET;
+    tokio::pin!(recovery);
+    // Tokio timeout polls its inner future first. Check both sides of that
+    // poll so a late-ready callback cannot pass the absolute deadline.
+    let observed = std::future::poll_fn(|cx| {
+        if tokio::time::Instant::now() >= deadline {
+            return std::task::Poll::Ready(Err(()));
+        }
+        match std::future::Future::poll(recovery.as_mut(), cx) {
+            std::task::Poll::Ready(value) => {
+                std::task::Poll::Ready(if tokio::time::Instant::now() < deadline {
+                    Ok(value)
+                } else {
+                    Err(())
+                })
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    });
     tokio::select! {
         biased;
         _ = async { drop(stopping.wait_for(|stop| *stop).await); } => RecoveryOutcome::Interrupted,
-        result = tokio::time::timeout(WORKSPACE_RECOVERY_BUDGET, recovery) => match result {
-            Ok(completed) => RecoveryOutcome::Completed(completed),
-            Err(_) => RecoveryOutcome::Interrupted,
+        result = tokio::time::timeout_at(deadline, observed) => match result {
+            // A callback may itself request shutdown during its final poll.
+            _ if core.stopping() => RecoveryOutcome::Interrupted,
+            Ok(Ok(completed)) => RecoveryOutcome::Completed(completed),
+            _ => RecoveryOutcome::Interrupted,
         },
     }
+}
+
+// Called only with the credential mutex held: status belongs to this same
+// local discovery snapshot. No ID means no automatic replacement authority.
+// Preserve a legacy/pasted status-known ID only while origin/IDs agree.
+fn captured_workspace_recovery_id(
+    workspace: &Workspace,
+    status: &WorkspaceStatus,
+) -> Option<String> {
+    if status.base_url.as_deref() != Some(workspace.base_url.as_str())
+        || matches!((&workspace.workspace_id,&status.workspace_id),(Some(a),Some(b)) if a!=b)
+    {
+        return None;
+    }
+    workspace
+        .workspace_id
+        .clone()
+        .or_else(|| status.workspace_id.clone())
 }
 
 impl Core {
@@ -56,12 +95,17 @@ impl Core {
     pub(super) async fn verify_workspace_with_identity(
         &self,
     ) -> Result<(WorkspaceStatus, Option<Workspace>), RpcError> {
-        let mut workspace = self.workspace.lock().unwrap().clone().ok_or_else(|| {
-            RpcError::new(
-                ErrorKind::NotSignedIn,
-                "No Agent Relay workspace key was found.",
-            )
-        })?;
+        let (mut workspace, captured_recovery_id) = {
+            let current = self.workspace.lock().unwrap();
+            let workspace = current.clone().ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::NotSignedIn,
+                    "No Agent Relay workspace key was found.",
+                )
+            })?;
+            let expected = captured_workspace_recovery_id(&workspace, &self.status().workspace);
+            (workspace, expected)
+        };
         if workspace.is_gate_only() {
             return self.verify_gate_workspace(&workspace).await;
         }
@@ -83,17 +127,30 @@ impl Core {
                 .err()
                 .is_some_and(crate::relay::node_credential::rejects_credential)
         {
-            let expected_id = self
-                .status()
-                .workspace
-                .workspace_id
-                .or_else(|| workspace.workspace_id.clone());
-            if let (Some(account), Some(expected_id)) = (&self.plugins.account, expected_id) {
+            if let (Some(account), Some(expected_id)) =
+                (&self.plugins.account, captured_recovery_id)
+            {
                 match bounded_workspace_recovery(
                     self,
                     // Construct the account callback only if recovery is
                     // polled: construction itself may start owned work.
                     async {
+                        // Recheck just before constructing the callback, but
+                        // never pass a newer status ID alongside the refused
+                        // credential. Account installation retains its own CAS.
+                        let current = {
+                            let current = self.workspace.lock().unwrap();
+                            current.as_ref() == Some(&workspace)
+                                && captured_workspace_recovery_id(
+                                    &workspace,
+                                    &self.status().workspace,
+                                )
+                                .as_deref()
+                                    == Some(expected_id.as_str())
+                        };
+                        if !current {
+                            return None;
+                        }
                         account
                             .recover_workspace_key(&workspace, &expected_id)
                             .await
@@ -331,6 +388,68 @@ mod tests {
 
 #[cfg(test)]
 mod recovery_ownership_tests {
+    #[tokio::test(start_paused = true)]
+    async fn n46_recovery_rejects_ready_values_observed_after_the_absolute_deadline() {
+        use std::future::Future as _;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::task::Poll;
+        for phase in ["on-time", "expired-before-poll", "expires-in-poll"] {
+            let home = tempfile::tempdir().unwrap();
+            let (core, _signals) =
+                crate::relay::daemon::lifecycle_probe::core(home.path(), Plugins::default());
+            let polls = AtomicUsize::new(0);
+            let ready = std::cell::Cell::new(phase != "expired-before-poll");
+            let began = tokio::time::Instant::now();
+            let callback = std::future::poll_fn(|cx| {
+                polls.fetch_add(1, AtomicOrdering::SeqCst);
+                if phase == "expires-in-poll" {
+                    // advance changes the paused clock before yielding. Return
+                    // Ready from that same callback poll to exercise the
+                    // post-poll fence, independently of the timeout's timer.
+                    let advance = tokio::time::advance(std::time::Duration::from_secs(31));
+                    tokio::pin!(advance);
+                    let _ = advance.as_mut().poll(cx);
+                }
+                if ready.get() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            });
+            let (initial_pending, result) = {
+                let bounded = bounded_workspace_recovery(&core, callback);
+                tokio::pin!(bounded);
+                if phase == "expired-before-poll" {
+                    let pending = futures_util::poll!(&mut bounded).is_pending();
+                    ready.set(true);
+                    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+                    (pending, bounded.await)
+                } else {
+                    (false, bounded.await)
+                }
+            };
+            let elapsed = tokio::time::Instant::now() - began;
+            core.request_shutdown();
+            assert_eq!(
+                polls.load(AtomicOrdering::SeqCst),
+                1,
+                "{phase}: never repoll an expired callback"
+            );
+            if phase == "on-time" {
+                assert_eq!(elapsed, std::time::Duration::ZERO);
+                assert_eq!(result, RecoveryOutcome::Completed(None));
+            } else {
+                assert!(elapsed >= std::time::Duration::from_secs(30));
+                assert_eq!(
+                    result,
+                    RecoveryOutcome::Interrupted,
+                    "{phase}: a late Ready is not completion"
+                );
+                assert_eq!(initial_pending, phase == "expired-before-poll");
+            }
+        }
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -478,6 +597,78 @@ mod recovery_ownership_tests {
 
 // These real-HTTP controls reuse the Unix-only protected sender fixture.
 // The platform-independent recovery ownership controls above remain universal.
+
+#[cfg(test)]
+pub(super) mod discovery_publication_probe {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    type Entry = (Arc<()>, mpsc::Sender<()>);
+    fn entries() -> &'static Mutex<HashMap<PathBuf, Entry>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+        ENTRIES.get_or_init(Default::default)
+    }
+    pub(super) struct Guard(PathBuf, Arc<()>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut held = entries().lock().unwrap();
+            if held
+                .get(&self.0)
+                .is_some_and(|(identity, _)| Arc::ptr_eq(identity, &self.1))
+            {
+                held.remove(&self.0);
+            }
+        }
+    }
+    pub(super) fn once(path: &Path) -> (Guard, mpsc::Receiver<()>) {
+        let (sender, receiver) = mpsc::channel();
+        let identity = Arc::new(());
+        let inserted = {
+            let mut held = entries().lock().unwrap();
+            match held.entry(path.into()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((identity.clone(), sender));
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
+        };
+        // Preserve the original witness and never poison its registry lock.
+        assert!(inserted, "duplicate exact discovery-publication probe");
+        (Guard(path.into(), identity), receiver)
+    }
+    pub(in crate::relay::daemon) fn entered(path: &Path) {
+        let entry = entries().lock().unwrap().remove(path);
+        if let Some((_, sender)) = entry {
+            let _ = sender.send(());
+        }
+    }
+
+    #[test]
+    fn n47_duplicate_discovery_probe_keeps_original_and_later_identity_usable() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("state.json");
+        let (original, receiver) = once(&path);
+        let duplicate = std::panic::catch_unwind(|| once(&path));
+        let rejected = duplicate.is_err();
+        if let Err(payload) = duplicate {
+            crate::relay::server::discard_panic_payload(payload);
+        }
+        entered(&path);
+        let original_received = receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .is_ok();
+        let (later, later_receiver) = once(&path);
+        drop(original); // an obsolete guard cannot remove the new identity
+        entered(&path);
+        let later_received = later_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .is_ok();
+        drop(later);
+        assert!(rejected && original_received && later_received);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod recovery_retry_tests {
     use super::*;
@@ -660,8 +851,16 @@ mod recovery_retry_tests {
         workspace: Workspace,
     }
     fn fixture(pasted: bool, node: bool, refuse: bool) -> Fixture {
+        fixture_with_refusal_observer(pasted, node, refuse, Box::new(|| {}))
+    }
+    fn fixture_with_refusal_observer(
+        pasted: bool,
+        node: bool,
+        refuse: bool,
+        on_refusal: Box<dyn Fn() + Send>,
+    ) -> Fixture {
         let home = Arc::new(tempfile::tempdir().unwrap());
-        let (url, seen) = fake_engine(Box::new(|request| {
+        let (url, seen) = fake_engine(Box::new(move |request| {
             assert_eq!(request.method, "GET");
             assert!(request.path == "/v1/workspace" || request.path == "/relay-node/v1/workspace");
             let authorization = request.header("authorization").unwrap_or_default();
@@ -678,6 +877,7 @@ mod recovery_retry_tests {
                     authorization == format!("Bearer {OLD}")
                         || authorization == format!("Bearer {NODE}")
                 );
+                on_refusal();
                 Some((401, serde_json::json!({"ok": false, "error": {"code": "unauthorized", "message": "fixture refusal"}}).to_string()))
             }
         }));
@@ -857,6 +1057,131 @@ mod recovery_retry_tests {
             within(Duration::from_secs(2), f.core.blocking_writes_stopped()).await,
             Ok(true)
         ));
+    }
+
+    #[tokio::test]
+    async fn n47_workspace_recovery_uses_captured_identity_and_refuses_changed_or_unknown_subjects()
+    {
+        let Some(containment)=crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+            concat!(module_path!(), "::", "n47_workspace_recovery_uses_captured_identity_and_refuses_changed_or_unknown_subjects"),
+            Duration::from_secs(60),
+        ) else {return;};
+        crate::relay::op_sender::fifo_test_child::loading(&containment);
+        for phase in [
+            "same",
+            "status-only",
+            "unknown",
+            "replaced",
+            "status-mismatch",
+        ] {
+            let current = Arc::new(Mutex::new(Weak::<Core>::new()));
+            let reading = current.clone();
+            let changed = Arc::new(AtomicBool::new(false));
+            let did_change = changed.clone();
+            let f = fixture_with_refusal_observer(
+                phase == "status-only",
+                false,
+                true,
+                Box::new(move || {
+                    let Some(core) = reading.lock().unwrap().upgrade() else {
+                        return;
+                    };
+                    if phase == "replaced" {
+                        let saved = core
+                            .store
+                            .update_current(|s| {
+                                let cloud = s.cloud.as_mut().unwrap();
+                                cloud.key = Secret::new(LATER);
+                                cloud.workspace_id = Some("rw_other_recovery_subject".into());
+                            })
+                            .is_ok();
+                        did_change.store(saved && core.rediscover_workspace(), Ordering::Release);
+                    } else if phase == "status-mismatch" {
+                        core.hub.update(|status| {
+                            status.workspace.workspace_id = Some("rw_other_recovery_subject".into())
+                        });
+                        did_change.store(true, Ordering::Release);
+                    }
+                }),
+            );
+            *current.lock().unwrap() = Arc::downgrade(&f.core);
+            if phase == "unknown" {
+                f.core
+                    .store
+                    .update_current(|s| s.cloud.as_mut().unwrap().workspace_id = None)
+                    .unwrap();
+                f.core.rediscover_workspace();
+                f.core
+                    .hub
+                    .update(|status| status.workspace.workspace_id = None);
+            }
+            let expected = f.core.workspace();
+            let core = f.core.clone();
+            let mut task = f
+                .core
+                .spawn_owned_write(async move { core.verify_workspace_with_identity().await });
+            let (on_time, result) = joined_within(Duration::from_secs(5), &mut task).await;
+            let normal = on_time && matches!(&result, Ok(Ok(_)));
+            let observed = match result {
+                Ok(Ok(value)) => Some(value),
+                Ok(Err(error)) => {
+                    if error.is_panic() {
+                        crate::relay::server::discard_panic_payload(error.into_panic());
+                    }
+                    None
+                }
+                Err(_) => {
+                    task.abort();
+                    if let Err(error) = task.await {
+                        if error.is_panic() {
+                            crate::relay::server::discard_panic_payload(error.into_panic());
+                        }
+                    }
+                    None
+                }
+            };
+            let calls = f.account.calls.load(Ordering::Acquire);
+            let actual = f.core.workspace();
+            let status = f.core.status().workspace;
+            let old_gets = gets(&f, OLD);
+            let later_gets = gets(&f, LATER);
+            finish(&f).await;
+            drop(f); // Joins the actual HTTP fixture before changed assertions.
+            assert!(normal, "actual refused GET/recovery owner settled: {phase}");
+            assert_eq!(old_gets, 1);
+            assert_eq!(
+                later_gets, 0,
+                "no replacement credential lookup borrowed by refused A"
+            );
+            assert_eq!(
+                calls,
+                usize::from(matches!(phase, "same" | "status-only")),
+                "constructor receives only A's captured compatible ID"
+            );
+            if phase == "replaced" {
+                assert!(changed.load(Ordering::Acquire));
+                assert!(actual.as_ref().is_some_and(|w| w.key == Secret::new(LATER)
+                    && w.workspace_id.as_deref() == Some("rw_other_recovery_subject")));
+                assert!(matches!(observed, Some(Ok((_, None)))));
+                assert_eq!(status.verification, Verification::Pending);
+            } else {
+                assert_eq!(
+                    actual, expected,
+                    "refusal cannot install or relabel a workspace"
+                );
+                assert!(
+                    matches!(observed,Some(Err(ref error)) if error.data.kind==ErrorKind::Unauthorized)
+                );
+                if phase == "status-mismatch" {
+                    assert!(changed.load(Ordering::Acquire));
+                    assert_eq!(
+                        status.workspace_id.as_deref(),
+                        Some("rw_other_recovery_subject")
+                    );
+                }
+            }
+        }
+        crate::relay::op_sender::fifo_test_child::complete(&containment);
     }
 
     #[tokio::test]
@@ -1167,7 +1492,9 @@ mod recovery_retry_tests {
                 cloud.key = Secret::new(NEW);
             }
         });
-        let (status_held, key_fenced, holder_joined, discovery_joined) =
+        let (_publication_guard, publication) =
+            discovery_publication_probe::once(&f.core.store.path());
+        let (status_held, actual_publication_entered, key_fenced, holder_joined, discovery_joined) =
             std::thread::scope(|scope| {
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel();
                 let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1182,19 +1509,15 @@ mod recovery_retry_tests {
                 let status_held = entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
                 let discovering = f.core.clone();
                 let discovery = scope.spawn(move || discovering.rediscover_workspace());
-                let until = std::time::Instant::now() + Duration::from_secs(2);
-                let key_fenced = loop {
-                    if matches!(
+                // The actual function has installed the new key and reached
+                // its real Hub publication while the Hub owner remains held.
+                let actual_publication_entered =
+                    publication.recv_timeout(Duration::from_secs(2)).is_ok();
+                let key_fenced = actual_publication_entered
+                    && matches!(
                         f.core.workspace.try_lock(),
                         Err(std::sync::TryLockError::WouldBlock)
-                    ) {
-                        break true;
-                    }
-                    if std::time::Instant::now() >= until {
-                        break false;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                };
+                    );
                 // Always release and join both OS workers before any assertion.
                 let _ = release_tx.send(());
                 let settled = |result: std::thread::Result<bool>| match result {
@@ -1206,6 +1529,7 @@ mod recovery_retry_tests {
                 };
                 (
                     status_held,
+                    actual_publication_entered,
                     key_fenced,
                     settled(holder.join()),
                     settled(discovery.join()),
@@ -1214,7 +1538,13 @@ mod recovery_retry_tests {
         let current = f.core.workspace();
         let status = f.core.status().workspace;
         finish(&f).await;
-        assert!(saved.is_ok() && status_held && holder_joined && discovery_joined);
+        assert!(
+            saved.is_ok()
+                && status_held
+                && actual_publication_entered
+                && holder_joined
+                && discovery_joined
+        );
         assert!(
             key_fenced,
             "real discovery keeps its key mutex while actual Hub publication is blocked"

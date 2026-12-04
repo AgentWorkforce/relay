@@ -140,7 +140,7 @@ impl History {
         let Some(events) = self.records.get(&index(actor, key)) else {
             return Ok(Vec::new());
         };
-        let mut groups: BTreeMap<&str, (&Scope, bool, bool)> = BTreeMap::new();
+        let mut groups: BTreeMap<&str, (&Scope, Option<&Uploaded>, bool, bool)> = BTreeMap::new();
         for event in events {
             if !event.scope.valid()
                 || event
@@ -153,21 +153,24 @@ impl History {
             {
                 return Err(());
             }
-            let group = groups
-                .entry(&event.generation)
-                .or_insert((&event.scope, false, false));
-            if group.0 != &event.scope {
+            let group = groups.entry(&event.generation).or_insert((
+                &event.scope,
+                event.uploaded.as_ref(),
+                false,
+                false,
+            ));
+            if group.0 != &event.scope || group.1 != event.uploaded.as_ref() {
                 return Err(());
             }
             if event.not_written {
-                group.2 = true;
+                group.3 = true;
             } else {
-                group.1 = true;
+                group.2 = true;
             }
         }
         groups
             .into_values()
-            .map(|(scope, started, closed)| {
+            .map(|(scope, _uploaded, started, closed)| {
                 if started {
                     Ok((scope, closed))
                 } else {
@@ -334,6 +337,36 @@ impl History {
             return Err(());
         }
         Ok(Some((uploaded.file_ids.clone(), scope.clone())))
+    }
+
+    /// The exact immutable Start must still be open in the current file.
+    /// This is passive uncertainty evidence, never dispatch/receipt authority.
+    pub(super) fn pending_start(&self, attempt: &Attempt) -> bool {
+        let expected = &attempt.0;
+        if expected.not_written {
+            return false;
+        }
+        let Ok(groups) = self.generations(&expected.scope.actor_id, &expected.scope.key_sha256)
+        else {
+            return false;
+        };
+        if groups
+            .iter()
+            .any(|(scope, closed)| !closed && *scope != &expected.scope)
+        {
+            return false;
+        }
+        let Some(events) = self
+            .records
+            .get(&index(&expected.scope.actor_id, &expected.scope.key_sha256))
+        else {
+            return false;
+        };
+        let mut same = events
+            .iter()
+            .filter(|event| event.generation == expected.generation)
+            .peekable();
+        same.peek().is_some() && same.all(|event| event == expected)
     }
 
     /// Append only the exact owner's positively established prewrite outcome.
@@ -1032,5 +1065,106 @@ mod uploaded_capacity_tests {
             history == baseline,
             "closed immutable observations and upload identities are never evicted to admit growth"
         );
+    }
+}
+
+#[cfg(test)]
+mod exact_terminal_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decoded_no_write_requires_the_whole_immutable_upload_snapshot() {
+        const KEY: &str = "exact-terminal-fixture";
+        let scope = Scope::for_send(
+            "actor",
+            "https://history.invalid",
+            KEY,
+            &json!({"to":"alice","text":"same wire request","attachments":["file-A"]}),
+        )
+        .unwrap();
+        let uploaded = Uploaded {
+            fingerprints: vec![digest(b"original bytes and metadata")],
+            file_ids: vec!["file-A".into()],
+        };
+        // Exercise decoded observations, including legacy pairs and both event
+        // orders; validation must not elect a matching subset of a generation.
+        for legacy in [false, true] {
+            let mut history = History::default();
+            let attempt = history
+                .begin_with_uploaded(scope.clone(), false, (!legacy).then_some(uploaded.clone()))
+                .unwrap()
+                .unwrap();
+            history.not_written(&attempt).unwrap();
+            let baseline = serde_json::to_value(&history).unwrap();
+            for mutation in 0..5 {
+                let mut wire = baseline.clone();
+                let records = wire["records"]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap();
+                match mutation {
+                    0 => {}
+                    1 => {
+                        records[1]["uploaded"] = json!({
+                        "fingerprints":uploaded.fingerprints,"fileIds":["file-B"]});
+                    }
+                    2 => {
+                        records[1]["uploaded"] = json!({
+                        "fingerprints":[digest(b"different bytes")],"fileIds":uploaded.file_ids});
+                    }
+                    3 => {
+                        if legacy {
+                            records[1]["uploaded"] = serde_json::to_value(&uploaded).unwrap();
+                        } else {
+                            records[1].as_object_mut().unwrap().remove("uploaded");
+                        }
+                    }
+                    4 => {
+                        let mut conflicting_start = records[0].clone();
+                        conflicting_start["uploaded"] = json!({
+                            "fingerprints":uploaded.fingerprints,"fileIds":["file-B"]});
+                        records.push(conflicting_start);
+                    }
+                    _ => unreachable!(),
+                }
+                for reverse in [false, true] {
+                    let mut ordered = wire.clone();
+                    if reverse {
+                        ordered["records"]
+                            .as_object_mut()
+                            .unwrap()
+                            .values_mut()
+                            .next()
+                            .unwrap()
+                            .as_array_mut()
+                            .unwrap()
+                            .reverse();
+                    }
+                    let mut decoded: History = serde_json::from_value(ordered).unwrap();
+                    let before = decoded.clone();
+                    if mutation == 0 {
+                        assert_eq!(decoded.prior("actor", KEY), Ok(Prior::KnownUnsent));
+                        decoded.not_written(&attempt).unwrap();
+                        assert!(decoded == before, "an exact terminal remains idempotent");
+                    } else {
+                        assert!(decoded.prior("actor", KEY).is_err());
+                        assert!(decoded.not_written(&attempt).is_err());
+                        assert!(matches!(
+                            decoded.begin(scope.clone(), true),
+                            Err(BeginError::Unavailable)
+                        ));
+                        assert!(
+                            decoded == before,
+                            "conflicting observations remain unknown and unchanged"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

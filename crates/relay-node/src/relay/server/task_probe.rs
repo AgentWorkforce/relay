@@ -17,6 +17,7 @@ struct State {
     writer_panics: AtomicUsize,
     forwarder_panics: AtomicUsize,
     queued_ids: Mutex<std::collections::HashSet<u64>>,
+    returned_tasks: Mutex<Option<(usize, usize)>>,
 }
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
     static V: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
@@ -47,6 +48,9 @@ impl Probe {
             self.1.writers.load(Ordering::Acquire),
             self.1.forwarders.load(Ordering::Acquire),
         )
+    }
+    pub(super) fn returned_tasks(&self) -> Option<(usize, usize)> {
+        *self.1.returned_tasks.lock().unwrap()
     }
     pub(super) fn blocked(&self) -> bool {
         self.1.pending_writers.load(Ordering::Acquire) != 0
@@ -206,5 +210,18 @@ pub(super) fn queued(path: &Path, line: &[u8]) {
                 state.queued_ids.lock().unwrap().insert(id);
             }
         }
+    }
+}
+
+/// Snapshot inside the actual accept-loop owner after its connection drain.
+/// A missing call is also observable; a later zero count cannot invent it.
+pub(super) fn returned(path: &Path) {
+    let state = registry().lock().unwrap().get(path).cloned();
+    if let Some(state) = state {
+        let counts = (
+            state.writers.load(Ordering::Acquire),
+            state.forwarders.load(Ordering::Acquire),
+        );
+        *state.returned_tasks.lock().unwrap() = Some(counts);
     }
 }

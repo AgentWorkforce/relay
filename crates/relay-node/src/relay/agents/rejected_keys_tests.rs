@@ -13,6 +13,37 @@ use std::time::Duration;
 const OLD: &str = "rk_live_old";
 const CURRENT: &str = "rk_live_current";
 
+/// A private fault fixture's backup is restored normally with an observed
+/// Result. Unwind cleanup is best effort and never erases an unexpected file.
+struct FaultStoreRestore {
+    path: std::path::PathBuf,
+    backup: std::path::PathBuf,
+}
+impl FaultStoreRestore {
+    fn restore(&self) -> std::io::Result<()> {
+        if !self.backup.try_exists()? {
+            return Ok(());
+        }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata) if metadata.file_type().is_dir() => std::fs::remove_dir(&self.path)?,
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "fault fixture path is no longer its temporary directory",
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::rename(&self.backup, &self.path)
+    }
+}
+impl Drop for FaultStoreRestore {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
 /// One request as Relaycast saw it: method, path, and the bearer key.
 type Seen = (String, String, String);
 
@@ -5534,25 +5565,8 @@ async fn absent_spawn_cleanup_retains_postcommit_read_errors_and_retries_only_th
 ) {
     let mut maintenance_settled = true;
     use crate::relay::store::{GateEnrolment, StoreHandle};
-    use std::path::PathBuf;
     if removal_scope_clean_roots(concat!(module_path!(), "::", "absent_spawn_cleanup_retains_postcommit_read_errors_and_retries_only_the_exact_unheld_owner")) { return; }
-    struct RestoreStore {
-        path: PathBuf,
-        backup: PathBuf,
-    }
-    impl RestoreStore {
-        fn restore(&self) {
-            if self.backup.exists() {
-                std::fs::remove_dir(&self.path).unwrap();
-                std::fs::rename(&self.backup, &self.path).unwrap();
-            }
-        }
-    }
-    impl Drop for RestoreStore {
-        fn drop(&mut self) {
-            self.restore();
-        }
-    }
+    type RestoreStore = FaultStoreRestore;
     for phase in [
         "retry",
         "same-handle-reattach",
@@ -5633,7 +5647,7 @@ async fn absent_spawn_cleanup_retains_postcommit_read_errors_and_retries_only_th
         assert!(stopped.0.lock().unwrap().is_empty());
         core.retry_absent_spawn_cleanups().await; // still unreadable: no stop or new HTTP
         assert!(stopped.0.lock().unwrap().is_empty());
-        restore.restore();
+        restore.restore().expect("normal fault fixture restoration");
         let mut replacement = owner.clone();
         replacement.archived_at = None;
         replacement.missing_since = None;
@@ -6084,7 +6098,6 @@ async fn n30_gate_bearer_selection_rechecks_resources_after_its_lock_wait() {
 async fn n30_absent_gate_alias_read_errors_keep_progress_and_distinct_owner_scopes() {
     let mut maintenance_settled = true;
     use crate::relay::store::{AgentAlias, GateEnrolment, RetiredAlias, StoreHandle};
-    use std::path::PathBuf;
     if removal_scope_clean_roots(concat!(
         module_path!(),
         "::",
@@ -6093,23 +6106,7 @@ async fn n30_absent_gate_alias_read_errors_keep_progress_and_distinct_owner_scop
         return;
     }
 
-    struct RestoreStore {
-        path: PathBuf,
-        backup: PathBuf,
-    }
-    impl RestoreStore {
-        fn restore(&self) {
-            if self.backup.exists() {
-                std::fs::remove_dir(&self.path).unwrap();
-                std::fs::rename(&self.backup, &self.path).unwrap();
-            }
-        }
-    }
-    impl Drop for RestoreStore {
-        fn drop(&mut self) {
-            self.restore();
-        }
-    }
+    type RestoreStore = FaultStoreRestore;
 
     async fn captured_absence(
         core: &Arc<Core>,
@@ -6289,7 +6286,7 @@ async fn n30_absent_gate_alias_read_errors_keep_progress_and_distinct_owner_scop
                     stopped.0.lock().unwrap().is_empty(),
                     "unfinished alias responsibility precedes any local stop"
                 );
-                restore.restore();
+                restore.restore().expect("normal fault fixture restoration");
             }
             assert!(
                 owners
@@ -6363,7 +6360,7 @@ async fn n30_absent_gate_alias_read_errors_keep_progress_and_distinct_owner_scop
                 );
                 assert_eq!(seen.lock().unwrap().len(), 2);
                 assert!(stopped.0.lock().unwrap().is_empty());
-                restore.restore();
+                restore.restore().expect("normal fault fixture restoration");
                 maintenance_settled &= retry_gate_cleanup_and_settle_owned_work(&core).await;
                 expected.extend([
                     "rg_alias_a_retired_fixture",
@@ -6660,10 +6657,113 @@ async fn n30_alias_completion_survives_verified_node_carryover_during_its_actual
         .update_current(|s| s.add(owner.clone(), Secret::new("rg_carry_reattached_fixture")))
         .unwrap();
     core.store.update_current(|_| ()).unwrap();
-    core.carry_spawn_node_for_alias_test("carry-new-node", "new-desk");
+    // First real save B is held before translating any evidence. A second
+    // actual C carryover must reach a real WouldBlock on that same local guard.
+    let (mut carryover, saved_b) = crate::relay::spawn::carryover_probe::arm(
+        &core.store.path(),
+        "carry-middle-node",
+        "carry-new-node",
+    );
+    struct CarryDone(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CarryDone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let first_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let second_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first_body = first_done.clone();
+    let first_core = core.clone();
+    let mut first = tokio::task::spawn_blocking(move || {
+        let _actual_body_finished = CarryDone(first_body);
+        first_core.carry_spawn_node_for_alias_test("carry-middle-node", "middle-desk");
+    });
+    let first_saved = matches!(
+        crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(2), saved_b).await,
+        Ok(Ok(()))
+    );
+    let second_core = core.clone();
+    let second_body = second_done.clone();
+    let mut second = if first_saved {
+        Some(tokio::task::spawn_blocking(move || {
+            let _actual_body_finished = CarryDone(second_body);
+            second_core.carry_spawn_node_for_alias_test("carry-new-node", "new-desk");
+        }))
+    } else {
+        None
+    };
+    let second_contended = if first_saved {
+        crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(2), async {
+            while !carryover.contended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    } else {
+        false
+    };
+    let saved_b_row = StoreHandle::open(core.store.path(), &core.machine_prefix)
+        .try_read_current(|s| s.registration_named(&owner.name).cloned())
+        .ok()
+        .flatten();
+    carryover.release();
+    let (first_on_time, mut first_result) =
+        crate::relay::daemon::lifecycle_probe::joined_within(Duration::from_secs(5), &mut first)
+            .await;
+    // A timeout does not consume the JoinHandle or stop a blocking worker.
+    // Retain the primary failure, and reawait only still-pending handles.
+    if first_result.is_err() {
+        release.release();
+        first_result = crate::relay::daemon::lifecycle_probe::joined_within(
+            Duration::from_secs(5),
+            &mut first,
+        )
+        .await
+        .1;
+    }
+    let (second_on_time, mut second_result) = if let Some(second) = second.as_mut() {
+        let (on_time, result) =
+            crate::relay::daemon::lifecycle_probe::joined_within(Duration::from_secs(5), second)
+                .await;
+        (on_time, Some(result))
+    } else {
+        (false, None)
+    };
+    if second_result.as_ref().is_some_and(|result| result.is_err()) {
+        release.release();
+        second_result = Some(
+            crate::relay::daemon::lifecycle_probe::joined_within(
+                Duration::from_secs(5),
+                second.as_mut().unwrap(),
+            )
+            .await
+            .1,
+        );
+    }
+    let carryovers_drained = matches!(&first_result, Ok(Ok(())))
+        && matches!(&second_result, Some(Ok(Ok(()))))
+        && first_done.load(Ordering::Acquire)
+        && second_done.load(Ordering::Acquire);
+    let carryovers_settled = first_on_time && second_on_time && carryovers_drained;
+    if !first_saved || !second_contended || !carryovers_settled {
+        // Never proceed under an uncertain blocking owner. Explicitly release
+        // the actual HTTP response; normal test failure remains inside the
+        // owned child and KeptHome does not authorize fixture cleanup.
+        release.release();
+        core.request_shutdown();
+        if carryovers_drained {
+            core.stop().await;
+        }
+        drop(_server);
+        assert!(first_saved && second_contended && carryovers_settled,
+            "actual ordered carryover boundaries: first={first_result:?} second={second_result:?} bodies_finished={carryovers_drained}");
+        return;
+    }
     let carried = core
         .store
         .read(|s| s.registration_named(&owner.name).unwrap().clone());
+    let carried_evidence = core.exact_observed_spawn_binding_for_test(&carried);
     let mut expected = owner.clone();
     expected.spawn.as_mut().unwrap().node_id = "carry-new-node".into();
     expected.spawn.as_mut().unwrap().node_name = "new-desk".into();
@@ -6691,7 +6791,16 @@ async fn n30_alias_completion_survives_verified_node_carryover_during_its_actual
             s.tokens.get(&owner.name).cloned(),
         )
     });
-    maintenance_settled &= retry_gate_cleanup_and_settle_owned_work(&core).await; // present current owner vetoes remaining alias/stop
+    maintenance_settled &= retry_gate_cleanup_and_settle_owned_work(&core).await;
+    if !maintenance_settled {
+        // This case is contained by the existing owned child. Stop producers,
+        // join the released HTTP fixture, and retain KeptHome on failure;
+        // never alter its Store or schedule a second phase under live work.
+        core.request_shutdown();
+        core.stop().await;
+        drop(_server);
+        panic!("owned alias maintenance did not settle; no later scenario phase was started");
+    } // present current owner vetoes remaining alias/stop
     let current_veto_calls = seen.lock().unwrap().clone();
     let current_veto_stops = stopped.0.lock().unwrap().clone();
     let retained_after = StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
@@ -6702,10 +6811,28 @@ async fn n30_alias_completion_survives_verified_node_carryover_during_its_actual
     });
     other.update_current(|s| s.remove(&owner.name)).unwrap();
     maintenance_settled &= retry_gate_cleanup_and_settle_owned_work(&core).await;
+    if !maintenance_settled {
+        // This case is contained by the existing owned child. Stop producers,
+        // join the released HTTP fixture, and retain KeptHome on failure;
+        // never alter its Store or schedule a second phase under live work.
+        core.request_shutdown();
+        core.stop().await;
+        drop(_server);
+        panic!("owned alias maintenance did not settle; no later scenario phase was started");
+    }
     let calls = seen.lock().unwrap().clone();
     let stops = stopped.0.lock().unwrap().clone();
     let completed = !core.has_absent_gate_alias_cleanup(&carried);
     maintenance_settled &= retry_gate_cleanup_and_settle_owned_work(&core).await;
+    if !maintenance_settled {
+        // This case is contained by the existing owned child. Stop producers,
+        // join the released HTTP fixture, and retain KeptHome on failure;
+        // never alter its Store or schedule a second phase under live work.
+        core.request_shutdown();
+        core.stop().await;
+        drop(_server);
+        panic!("owned alias maintenance did not settle; no later scenario phase was started");
+    }
     let repeat_free = *seen.lock().unwrap() == calls && *stopped.0.lock().unwrap() == stops;
     core.stop().await;
     assert!(
@@ -6713,6 +6840,17 @@ async fn n30_alias_completion_survives_verified_node_carryover_during_its_actual
         "every scheduled cleanup pass must settle its actual owned work within the fixture budget"
     );
     assert!(entered && no_stop_before_release);
+    assert!(
+        first_saved && second_contended && carryovers_settled && carried_evidence,
+        "saved B and later saved C retain final exact observed work and memo scope"
+    );
+    assert_eq!(
+        saved_b_row
+            .as_ref()
+            .and_then(|r| r.spawn.as_ref())
+            .map(|s| (s.node_id.as_str(), s.node_name.as_str())),
+        Some(("carry-middle-node", "middle-desk"))
+    );
     assert_eq!(
         exited.load(Ordering::Acquire),
         1,
@@ -8153,6 +8291,9 @@ async fn n34_rotation_reports_current_only_for_the_actual_saved_key_and_control_
         let switch_at_request = switch.clone();
         let proof: Arc<Mutex<Option<Hook>>> = Arc::default();
         let proof_at_request = proof.clone();
+        let retried: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let at_retry = retried.clone();
+        let saved_before_retry: Arc<Mutex<Option<crate::relay::store::Store>>> = Arc::default();
         let (base, seen, _server) = relaycast(move |method, path, key| match (method, path, key) {
             ("DELETE", "/v1/agents/gone", OLD) => {
                 switch_at_request
@@ -8170,7 +8311,14 @@ async fn n34_rotation_reports_current_only_for_the_actual_saved_key_and_control_
                     .expect("actual immutable-actor proof GET")();
                 agent("agent-gone", "gone")
             }
-            ("DELETE", "/v1/agents/gone", CURRENT) => (204, String::new()),
+            ("DELETE", "/v1/agents/gone", CURRENT) => {
+                at_retry
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("exact proved-key retry")();
+                (204, String::new())
+            }
             _ => panic!("unexpected rotation traffic"),
         });
         let (core, _home) = core(&base);
@@ -8190,6 +8338,12 @@ async fn n34_rotation_reports_current_only_for_the_actual_saved_key_and_control_
                         registration("kept", "01a0c221-6806-7210-af25-97e104b15050", &base);
                     kept.machine_prefix = Some(core.machine_prefix.clone());
                     s.add(kept, Secret::new("at_rotation_kept_fixture"));
+                    s.pending_cleanups = Some(vec![PendingCleanup {
+                        name: "foreign-pending".into(),
+                        base_url: base.clone(),
+                        workspace_key: Secret::new(OLD),
+                        kind: CleanupKind::Agent,
+                    }]);
                 }
             })
             .unwrap();
@@ -8217,6 +8371,15 @@ async fn n34_rotation_reports_current_only_for_the_actual_saved_key_and_control_
                     .unwrap();
             }
         }));
+        let retry_path = core.store.path();
+        let retry_prefix = core.machine_prefix.clone();
+        let retry_snapshot = saved_before_retry.clone();
+        *retried.lock().unwrap() = Some(Box::new(move || {
+            // Open only after the current-key DELETE actually arrives: a
+            // handle captured before proof would read its stale cached row.
+            let fresh = StoreHandle::open(retry_path, &retry_prefix);
+            *retry_snapshot.lock().unwrap() = Some(fresh.read(Clone::clone));
+        }));
         let outcome = core.unregister_archived("gone").await;
         let saved = StoreHandle::open(core.store.path(), &core.machine_prefix)
             .read(|s| (s.registrations.clone(), s.tokens.clone()));
@@ -8231,33 +8394,50 @@ async fn n34_rotation_reports_current_only_for_the_actual_saved_key_and_control_
             ("DELETE".into(), "/v1/agents/gone".into(), OLD.into()),
             ("GET".into(), "/v1/agents/gone".into(), CURRENT.into()),
         ];
-        if phase.starts_with("legacy") {
+        outcome.unwrap();
+        expected.push(("DELETE".into(), "/v1/agents/gone".into(), CURRENT.into()));
+        let before_retry = saved_before_retry
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("fresh disk at actual retry");
+        let proved = before_retry.registration_named("gone").unwrap();
+        assert_eq!(
+            proved.workspace_key,
+            Some(Secret::new(CURRENT)),
+            "{phase}: exact subject was saved before retry HTTP"
+        );
+        assert_eq!(
+            proved.control_url.as_deref(),
+            Some("https://proved-control.invalid")
+        );
+        assert!(saved.0.iter().all(|r| r.name != "gone") && !saved.1.contains_key("gone"));
+        if phase == "legacy-other-copy" {
+            let kept = saved.0.iter().find(|r| r.name == "kept").unwrap();
             assert_eq!(
-                outcome.unwrap_err().data.kind,
-                ErrorKind::Unauthorized,
-                "unpersisted legacy proof remains Unknown"
+                kept.workspace_key,
+                Some(Secret::new(OLD)),
+                "unbound fallback workspace is not rotated"
             );
-            assert_eq!(saved.0.iter().find(|r| r.name == "gone"), Some(&owner));
-            assert_eq!(saved.1.get("gone"), Some(&token));
-            if phase == "legacy-other-copy" {
-                let kept = saved.0.iter().find(|r| r.name == "kept").unwrap();
-                assert_eq!(kept.workspace_key, Some(Secret::new(CURRENT)));
-                assert_eq!(
-                    kept.control_url.as_deref(),
-                    Some("https://proved-control.invalid")
-                );
-            }
+            assert_eq!(kept.control_url, None);
+            assert_eq!(before_retry.registration_named("kept"), Some(kept));
+            let cleanup = before_retry.pending_cleanups.as_ref().unwrap();
+            assert_eq!(cleanup.len(), 1);
+            assert_eq!(
+                cleanup[0].workspace_key,
+                Secret::new(OLD),
+                "unbound pending cleanup keeps its workspace"
+            );
+            assert_eq!(
+                saved.1.get("kept"),
+                Some(&Secret::new("at_rotation_kept_fixture"))
+            );
         } else {
-            outcome.unwrap();
-            expected.push(("DELETE".into(), "/v1/agents/gone".into(), CURRENT.into()));
-            assert!(
-                saved.0.is_empty() && saved.1.is_empty(),
-                "actual saved/prior-saved pair still permits cleanup"
-            );
+            assert!(saved.0.is_empty() && saved.1.is_empty());
         }
         assert_eq!(
             calls, expected,
-            "{phase}: no current-key DELETE from a proof that did not save this subject"
+            "{phase}: only exact persisted subject permits the one current-key retry"
         );
     }
     removal_scope_child_complete();
@@ -8611,6 +8791,9 @@ async fn n35_alias_save_checks_the_fresh_captured_owner_before_skipping_exact_ga
         "same-agent-target",
         "same-agent-origin",
         "alias-role",
+        "name-holder",
+        "active-alias-holder",
+        "retired-alias-holder",
         "archived",
         "title",
         "missing-since",
@@ -8700,6 +8883,40 @@ async fn n35_alias_save_checks_the_fresh_captured_owner_before_skipping_exact_ga
                         .update_current(|s| {
                             if phase == "absent" {
                                 s.remove("gone");
+                            } else if matches!(
+                                phase,
+                                "name-holder" | "active-alias-holder" | "retired-alias-holder"
+                            ) {
+                                let mut holder = registration(
+                                    if phase == "name-holder" {
+                                        "fresh-alias"
+                                    } else {
+                                        "foreign-holder"
+                                    },
+                                    "01a0c221-6806-7210-af25-97e104b15050",
+                                    &captured.base_url,
+                                );
+                                holder.agent_id = "foreign-name-holder-id".into();
+                                holder.machine_prefix = captured.machine_prefix.clone();
+                                if phase != "name-holder" {
+                                    let alias = crate::relay::store::AgentAlias {
+                                        name: "fresh-alias".into(),
+                                        agent_id: "foreign-alias-holder-id".into(),
+                                        token: Secret::new("rg_foreign_alias_holder_fixture"),
+                                        registered_at: "2026-12-04T00:00:00Z".into(),
+                                        gate: None,
+                                    };
+                                    if phase == "active-alias-holder" {
+                                        holder.alias = Some(alias);
+                                    } else {
+                                        holder.retired_aliases =
+                                            Some(vec![crate::relay::store::RetiredAlias {
+                                                alias,
+                                                retired_at: "2026-12-04T00:00:00Z".into(),
+                                            }]);
+                                    }
+                                }
+                                s.add(holder, Secret::new("rg_foreign_name_holder_fixture"));
                             } else {
                                 let current = s
                                     .registrations
@@ -8815,10 +9032,15 @@ async fn n35_alias_save_checks_the_fresh_captured_owner_before_skipping_exact_ga
                 result.unwrap_err().data.kind,
                 if phase == "absent" {
                     ErrorKind::NotFound
+                } else if matches!(
+                    phase,
+                    "name-holder" | "active-alias-holder" | "retired-alias-holder"
+                ) {
+                    ErrorKind::Conflict
                 } else {
                     ErrorKind::Busy
                 },
-                "{phase}: absence stays NotFound, real owner/route/role conflicts are Busy"
+                "{phase}: absence, current name collision and captured-scope changes stay distinct"
             );
             assert_eq!(
                 fresh, expected,
@@ -9061,23 +9283,7 @@ async fn n36_absent_alias_rechecks_after_gate_wait_and_keeps_refused_work() {
         return;
     }
     use crate::relay::store::{AgentAlias, GateEnrolment, StoreHandle};
-    struct Restore {
-        path: std::path::PathBuf,
-        backup: std::path::PathBuf,
-    }
-    impl Restore {
-        fn restore(&self) {
-            if self.backup.exists() {
-                std::fs::remove_dir(&self.path).unwrap();
-                std::fs::rename(&self.backup, &self.path).unwrap();
-            }
-        }
-    }
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            self.restore();
-        }
-    }
+    type Restore = FaultStoreRestore;
     for phase in ["absent", "reattached", "store-unknown"] {
         let (base, seen, server) = relaycast(|m, p, k| {
             assert_eq!((m, p, k), ("DELETE", "/v1/agent", "rg_absent_guard_alias"));
@@ -9136,7 +9342,7 @@ async fn n36_absent_alias_rechecks_after_gate_wait_and_keeps_refused_work() {
             drop(gate);
             result = removing.await;
         }
-        restore.restore();
+        restore.restore().expect("normal fault fixture restoration");
         let first_calls = seen.lock().unwrap().clone();
         let pending_pair = core.pending_absent_gate_aliases(&owner);
         let queued = core.pending_gate_cleanup_for_test();
@@ -9812,14 +10018,19 @@ async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardo
         "related-target",
         "related-agent",
         "current",
+        "fallback-absent",
+        "fallback-failed-absent",
+        "fallback-replacement",
     ] {
         type Hook = Box<dyn FnOnce() + Send>;
         let change: Arc<Mutex<Option<Hook>>> = Arc::default();
         let at_proof = change.clone();
         let (base, seen, server) = relaycast(move |m, p, k| {
             if m == "GET" && p == "/v1/agents/gone" && k == CURRENT {
-                if let Some(f) = at_proof.lock().unwrap().take() {
-                    f();
+                if !phase.starts_with("fallback-") {
+                    if let Some(f) = at_proof.lock().unwrap().take() {
+                        f();
+                    }
                 }
                 return not_found();
             }
@@ -9827,7 +10038,18 @@ async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardo
                 return rejected();
             }
             if m == "DELETE" && p == "/v1/webhooks/wh_proof_fixture" && k == CURRENT {
-                return (204, String::new());
+                if phase.starts_with("fallback-") {
+                    at_proof
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("actual fallback DELETE boundary")();
+                }
+                return if phase == "fallback-failed-absent" {
+                    (503, r#"{"ok":false,"error":{"code":"unavailable","message":"fallback unavailable"}}"#.into())
+                } else {
+                    (204, String::new())
+                };
             }
             panic!("unexpected key-proof removal operation");
         });
@@ -9875,14 +10097,17 @@ async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardo
                 .update_current(|s| {
                     if phase != "current" {
                         s.remove(&old.name);
-                        if phase != "absent" {
+                        if !matches!(
+                            phase,
+                            "absent" | "fallback-absent" | "fallback-failed-absent"
+                        ) {
                             let mut next = old.clone();
                             next.agent_id = "new-proof-agent".into();
                             next.target.id = "new-proof-target".into();
                             next.spawn = None;
                             next.webhook = None;
                             next.workspace_key = Some(Secret::new(CURRENT));
-                            if phase != "replacement" {
+                            if !matches!(phase, "replacement" | "fallback-replacement") {
                                 next.name = "kept".into();
                             }
                             if phase == "related-target" {
@@ -9919,7 +10144,7 @@ async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardo
             ),
             ("GET".into(), "/v1/agents/gone".into(), CURRENT.into()),
         ];
-        if phase == "current" {
+        if phase == "current" || phase.starts_with("fallback-") {
             expected_calls.push((
                 "DELETE".into(),
                 "/v1/webhooks/wh_proof_fixture".into(),
@@ -9930,7 +10155,10 @@ async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardo
             calls, expected_calls,
             "{phase}: no subsequent by-name agent/channel DELETE"
         );
-        if phase == "absent" {
+        if matches!(
+            phase,
+            "absent" | "fallback-absent" | "fallback-failed-absent"
+        ) {
             assert!(
                 matches!(result,Err(ref e) if e.data.kind==ErrorKind::Busy && e.message.contains("retained unfinished"))
             );
@@ -9939,24 +10167,24 @@ async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardo
                 vec![owner.target.clone()],
                 "exact captured spawn release reached"
             );
-            assert_eq!(
-                progress,
-                vec![(
-                    owner.clone(),
-                    vec![
-                        WorkspaceRemovalResource::Webhook("wh_proof_fixture".into()),
-                        WorkspaceRemovalResource::Channel {
-                            name: "proof-channel".into(),
-                            id: "proof-channel-id".into()
-                        },
-                        WorkspaceRemovalResource::Agent {
-                            name: "gone".into(),
-                            id: owner.agent_id.clone()
-                        },
-                    ]
-                )],
-                "full captured owner and pending resource suffix retained"
-            );
+            let mut pending = vec![
+                WorkspaceRemovalResource::Channel {
+                    name: "proof-channel".into(),
+                    id: "proof-channel-id".into(),
+                },
+                WorkspaceRemovalResource::Agent {
+                    name: "gone".into(),
+                    id: owner.agent_id.clone(),
+                },
+            ];
+            if phase != "fallback-absent" {
+                pending.insert(
+                    0,
+                    WorkspaceRemovalResource::Webhook("wh_proof_fixture".into()),
+                );
+            }
+            assert_eq!(progress, vec![(owner.clone(), pending)],
+                "{phase}: only confirmed fallback webhook progress retires; complete unattempted suffix stays retained");
             assert_eq!(final_store, expected.lock().unwrap().clone().unwrap());
         } else if phase == "current" {
             result.unwrap();
@@ -9975,4 +10203,497 @@ async fn n41_unreachable_key_proof_transfers_complete_absence_to_captured_teardo
         }
     }
     crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test]
+async fn n45_takeover_after_first_alias_delete_fences_every_later_effect() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n45_takeover_after_first_alias_delete_fences_every_later_effect"
+        ),
+        Duration::from_secs(60),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    use crate::relay::store::{AgentAlias, StoreHandle};
+    for archived in [false, true] {
+        for phase in ["unchanged", "title", "replacement", "takeover"] {
+            type Hook = Box<dyn FnOnce() + Send>;
+            let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+            let effect = hook.clone();
+            let (base, seen, server) = relaycast(move |method, path, key| {
+                assert_eq!((method, key), ("DELETE", CURRENT));
+                match path {
+                    "/v1/agents/first-alias" => effect
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("actual first alias DELETE")(
+                    ),
+                    "/v1/agents/gone" => assert!(
+                        matches!(phase, "unchanged" | "title"),
+                        "changed owner must not reach canonical DELETE"
+                    ),
+                    _ => panic!("unexpected takeover fixture path"),
+                }
+                (204, String::new())
+            });
+            let (template, _home) = core(&base);
+            let config = template.config.clone();
+            let workspace = template.workspace.lock().unwrap().clone();
+            drop(template);
+            let stopped = Arc::new(AbsentSpawnProbe::default());
+            let (core, _) = Core::with_plugins(
+                config,
+                crate::relay::daemon::Plugins {
+                    spawner: stopped.clone(),
+                    ..Default::default()
+                },
+            );
+            *core.workspace.lock().unwrap() = workspace;
+            let mut owner = registration("gone", "old-final-commit-target", &base);
+            owner.machine_prefix = Some(core.machine_prefix.clone());
+            owner.workspace_key = Some(Secret::new(CURRENT));
+            owner.archived_at = archived.then(|| "2026-12-03T00:00:00Z".into());
+            owner.spawn = Some(serde_json::from_value(serde_json::json!({
+                "nodeID":"node", "nodeName":"desk", "invocationID":"final-commit-invocation", "harness":"codex"
+            })).unwrap());
+            owner.alias = Some(AgentAlias {
+                name: "first-alias".into(),
+                agent_id: "first-alias-id".into(),
+                token: Secret::new("at_first_alias_takeover_fixture"),
+                registered_at: "2026-12-04T00:00:00Z".into(),
+                gate: None,
+            });
+            core.store
+                .update_current(|s| s.add(owner.clone(), Secret::new("at_final_commit_fixture")))
+                .unwrap();
+            let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            let changed = Arc::new(Mutex::new(None));
+            let capture = changed.clone();
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                other
+                    .update_current(|s| {
+                        let current = s
+                            .registrations
+                            .iter_mut()
+                            .find(|r| r.name == "gone")
+                            .unwrap();
+                        match phase {
+                            "title" => current.title = "benign title during DELETE".into(),
+                            "replacement" => {
+                                current.agent_id = "replacement-agent".into();
+                                current.target.id = "replacement-target".into();
+                                current.spawn.as_mut().unwrap().invocation_id =
+                                    "replacement-invocation".into();
+                                s.tokens.insert(
+                                    "gone".into(),
+                                    Secret::new("at_replacement_final_fixture"),
+                                );
+                            }
+                            "takeover" => {
+                                current.spawn.as_mut().unwrap().taken_over_at =
+                                    Some("2026-12-04T00:00:00Z".into())
+                            }
+                            _ => {}
+                        }
+                    })
+                    .unwrap();
+                *capture.lock().unwrap() =
+                    Some(other.read(|s| (s.registrations.clone(), s.tokens.clone())));
+            }));
+            let result = if archived {
+                core.unregister_archived("gone").await
+            } else {
+                core.unregister("gone").await
+            };
+            let saved = StoreHandle::open(core.store.path(), &core.machine_prefix)
+                .read(|s| (s.registrations.clone(), s.tokens.clone()));
+            let calls = seen.lock().unwrap().clone();
+            let stops = stopped.0.lock().unwrap().clone();
+            let changed = changed.lock().unwrap().clone();
+            let effect_ran = hook.lock().unwrap().is_none();
+            core.stop().await;
+            drop(server);
+            assert!(
+                effect_ran,
+                "{archived}/{phase}: actual remote boundary reached"
+            );
+            let mut expected_calls = vec![(
+                "DELETE".into(),
+                "/v1/agents/first-alias".into(),
+                CURRENT.into(),
+            )];
+            if matches!(phase, "unchanged" | "title") {
+                expected_calls.push(("DELETE".into(), "/v1/agents/gone".into(), CURRENT.into()));
+            }
+            assert_eq!(calls, expected_calls, "{archived}/{phase}: actual first effect never grants later stale cleanup authority");
+            if matches!(phase, "unchanged" | "title") {
+                result.unwrap();
+                assert!(saved.0.is_empty() && saved.1.is_empty());
+                assert_eq!(stops, vec![owner.target.clone()]);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().data.kind,
+                    ErrorKind::Busy,
+                    "{archived}/{phase}"
+                );
+                assert_eq!(
+                    Some(saved),
+                    changed,
+                    "entire fresh replacement/takeover and token retained"
+                );
+                assert!(
+                    stops.is_empty(),
+                    "no stale stop after the first effect changes captured ownership"
+                );
+            }
+        }
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+struct N47ConditionalCleanupCloud {
+    signed_in: Arc<std::sync::atomic::AtomicBool>,
+}
+impl crate::relay::cloud_session::CloudAccess for N47ConditionalCleanupCloud {
+    fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+        None
+    }
+    fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
+        None
+    }
+    fn request(
+        &self,
+        _: &'static str,
+        _: String,
+        _: Option<serde_json::Value>,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<serde_json::Value, crate::relay::cloud_session::CloudError>,
+    > {
+        Box::pin(async { Err(crate::relay::cloud_session::CloudError::SignedOut) })
+    }
+    fn device_token(&self) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+        Box::pin(async move {
+            self.signed_in
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| Secret::new("sh_at_conditional_cleanup_fixture"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn n47_conditional_alias_cleanup_retains_missing_local_device_and_rechecks_on_retry() {
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n47_conditional_alias_cleanup_retains_missing_local_device_and_rechecks_on_retry"
+    )) {
+        return;
+    }
+    use crate::relay::store::{AgentAlias, GateEnrolment, StoreHandle};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for phase in ["signed-in-later", "fresh-holder", "gate-refusal"] {
+        let refused = phase == "gate-refusal";
+        let (base, seen, server) = relaycast(move |method, path, bearer| {
+            match (method, path, bearer) {
+                ("DELETE", "/v1/agent", "rg_conditional_old_fixture") =>
+                    (401, r#"{"ok":false,"error":{"code":"relaygate_unauthenticated","message":"expired"}}"#.into()),
+                ("POST", "/v1/register", "sh_at_conditional_cleanup_fixture") if refused =>
+                    (403, r#"{"ok":false,"error":{"code":"relaygate_denied","message":"not permitted"}}"#.into()),
+                ("POST", "/v1/register", "sh_at_conditional_cleanup_fixture") =>
+                    (200, serde_json::json!({"token":"rg_conditional_new_fixture", "agent_id":"conditional-alias-id", "gid":4201,
+                        "user_id":"user_fixture", "expires_at":"2099-01-01T00:00:00Z"}).to_string()),
+                ("DELETE", "/v1/agent", "rg_conditional_new_fixture") => (204, String::new()),
+                _ => panic!("unexpected conditional cleanup request"),
+            }
+        });
+        let (template, _home) = core(&base);
+        let config = template.config.clone();
+        drop(template);
+        let signed_in = Arc::new(AtomicBool::new(false));
+        let (core, _signals) = Core::with_plugins(
+            config,
+            crate::relay::daemon::Plugins {
+                cloud: Arc::new(N47ConditionalCleanupCloud {
+                    signed_in: signed_in.clone(),
+                }),
+                ..Default::default()
+            },
+        );
+        let owner = registration(
+            "absent-conditional-owner",
+            "conditional-owner-target",
+            &base,
+        );
+        let alias = AgentAlias {
+            name: "conditional-alias".into(),
+            agent_id: "conditional-alias-id".into(),
+            token: Secret::new("rg_conditional_old_fixture"),
+            registered_at: owner.registered_at.clone(),
+            gate: Some(GateEnrolment {
+                recovery: Some(Secret::new("conditional-recovery-fixture")),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                renew_at: "2098-01-01T00:00:00Z".into(),
+            }),
+        };
+        let first = core
+            .delete_gate_alias_for_absent_owner(&owner, &alias)
+            .await;
+        let retained = core.pending_gate_cleanup_for_test();
+        let first_calls = seen.lock().unwrap().clone();
+        signed_in.store(true, Ordering::SeqCst);
+        if phase == "fresh-holder" {
+            let mut holder = registration(&alias.name, "different-current-target", &base);
+            holder.agent_id = "different-current-agent".into();
+            StoreHandle::open(core.store.path(), &core.machine_prefix)
+                .update_current(|s| s.add(holder, Secret::new("rg_current_holder_fixture")))
+                .unwrap();
+        }
+        let before_retry =
+            StoreHandle::open(core.store.path(), &core.machine_prefix).read(Clone::clone);
+        core.retry_gate_alias_cleanup_for_test(&alias.name).await;
+        core.retry_gate_alias_cleanup_for_test(&alias.name).await;
+        let final_queue = core.pending_gate_cleanup_for_test();
+        let calls = seen.lock().unwrap().clone();
+        let after_retry =
+            StoreHandle::open(core.store.path(), &core.machine_prefix).read(Clone::clone);
+        let claimed = core.claiming.lock().unwrap().contains(&alias.name);
+        core.stop().await;
+        drop(server);
+        assert_eq!(
+            first.unwrap_err().data.kind,
+            ErrorKind::NotSignedIn,
+            "{phase}: local absence is not Gate refusal"
+        );
+        assert_eq!(
+            first_calls,
+            vec![(
+                "DELETE".into(),
+                "/v1/agent".into(),
+                "rg_conditional_old_fixture".into()
+            )]
+        );
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            (
+                &retained[0].0,
+                &retained[0].1,
+                &retained[0].2,
+                &retained[0].3,
+                retained[0].4
+            ),
+            (&base, &alias.name, &alias.agent_id, &alias.token, true)
+        );
+        assert!(
+            final_queue.is_empty() && !claimed,
+            "{phase}: exact responsibility settles after actual retry or fresh holder veto"
+        );
+        assert_eq!(
+            after_retry, before_retry,
+            "{phase}: cleanup does not mutate current registrations/tokens"
+        );
+        assert_eq!(after_retry.launch_gates.0, before_retry.launch_gates.0);
+        assert_eq!(
+            calls.len(),
+            match phase {
+                "fresh-holder" => 1,
+                "gate-refusal" => 2,
+                _ => 3,
+            }
+        );
+        if phase == "signed-in-later" {
+            assert_eq!(
+                calls[2],
+                (
+                    "DELETE".into(),
+                    "/v1/agent".into(),
+                    "rg_conditional_new_fixture".into()
+                )
+            );
+        }
+    }
+    removal_scope_child_complete();
+}
+
+#[test]
+fn n47_store_fault_restore_handles_partial_setup_and_preserves_unexpected_files() {
+    let home = tempfile::tempdir().unwrap();
+    for partial in [false, true] {
+        let path = home.path().join(if partial {
+            "partial-store"
+        } else {
+            "directory-store"
+        });
+        let backup = path.with_extension("backup");
+        std::fs::write(&path, b"original fixture bytes").unwrap();
+        let restore = FaultStoreRestore {
+            path: path.clone(),
+            backup: backup.clone(),
+        };
+        std::fs::rename(&path, &backup).unwrap();
+        if !partial {
+            std::fs::create_dir(&path).unwrap();
+        }
+        let unwound = std::panic::catch_unwind(move || {
+            let _restore = restore;
+            panic!("controlled fixture setup failure");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original fixture bytes");
+        assert!(!backup.exists());
+    }
+    let path = home.path().join("unexpected-current-file");
+    let backup = path.with_extension("backup");
+    std::fs::write(&backup, b"captured backup").unwrap();
+    std::fs::write(&path, b"unexpected current bytes").unwrap();
+    let restore = FaultStoreRestore {
+        path: path.clone(),
+        backup: backup.clone(),
+    };
+    assert_eq!(
+        restore.restore().unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    drop(restore); // best-effort failure must not panic or remove this file
+    assert_eq!(std::fs::read(path).unwrap(), b"unexpected current bytes");
+    assert_eq!(std::fs::read(backup).unwrap(), b"captured backup");
+}
+
+#[tokio::test]
+async fn n47_each_workspace_delete_rechecks_effective_legacy_key_without_rebinding_saved_keys() {
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n47_each_workspace_delete_rechecks_effective_legacy_key_without_rebinding_saved_keys"
+    )) {
+        return;
+    }
+    use crate::relay::agents::removal::WorkspaceRemovalResource as Resource;
+    use crate::relay::store::{StoreHandle, Webhook};
+    for phase in [
+        "legacy-key",
+        "legacy-origin",
+        "saved-key",
+        "saved-origin",
+        "unchanged",
+    ] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let change = hook.clone();
+        let (base, seen, server) = relaycast(move |method, path, key| {
+            assert_eq!((method, key), ("DELETE", CURRENT));
+            if path == "/v1/webhooks/wh_effective_fixture" {
+                change
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("actual first webhook DELETE")();
+            } else {
+                assert!(matches!(
+                    path,
+                    "/v1/channels/effective-channel" | "/v1/agents/gone"
+                ));
+            }
+            (204, String::new())
+        });
+        let (core, _home) = core(&base);
+        core.workspace.lock().unwrap().as_mut().unwrap().key = Secret::new(CURRENT);
+        let mut owner = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+        owner.workspace_key = phase.starts_with("saved-").then(|| Secret::new(CURRENT));
+        owner.machine_prefix = Some(core.machine_prefix.clone());
+        owner.archived_at = Some("2026-12-03T00:00:00Z".into());
+        owner.webhook = Some(Webhook {
+            id: "wh_effective_fixture".into(),
+            url: "https://fixture.invalid/hook".into(),
+            token: Secret::new("wh_effective_token"),
+            channel_name: "effective-channel".into(),
+            channel_id: "effective-channel-id".into(),
+        });
+        core.store
+            .update_current(|s| s.add(owner.clone(), Secret::new("at_effective_owner")))
+            .unwrap();
+        let captured = core.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            let mut current = captured.workspace.lock().unwrap();
+            let current = current.as_mut().unwrap();
+            match phase {
+                "legacy-key" | "saved-key" => current.key = Secret::new("rk_other_current_fixture"),
+                "legacy-origin" | "saved-origin" => {
+                    current.base_url = "http://different.example.test".into()
+                }
+                _ => {}
+            }
+        }));
+        let result = core.unregister_archived("gone").await;
+        let progress = core.workspace_removal_progress_for_test();
+        let final_store =
+            StoreHandle::open(core.store.path(), &core.machine_prefix).read(Clone::clone);
+        let calls = seen.lock().unwrap().clone();
+        let consumed = hook.lock().unwrap().is_none();
+        core.stop().await;
+        drop(server);
+        assert!(
+            consumed,
+            "{phase}: actual webhook callback changed fallback scope"
+        );
+        let first = (
+            "DELETE".into(),
+            "/v1/webhooks/wh_effective_fixture".into(),
+            CURRENT.into(),
+        );
+        if phase.starts_with("legacy-") {
+            assert!(
+                matches!(result, Err(ref error) if error.data.kind == ErrorKind::Busy),
+                "{phase}"
+            );
+            assert_eq!(
+                calls,
+                vec![first],
+                "{phase}: no next channel/agent DELETE with stale fallback"
+            );
+            assert_eq!(final_store.registration_named("gone"), Some(&owner));
+            assert_eq!(
+                final_store.tokens.get("gone"),
+                Some(&Secret::new("at_effective_owner"))
+            );
+            assert_eq!(
+                progress,
+                vec![(
+                    owner.clone(),
+                    vec![
+                        Resource::Channel {
+                            name: "effective-channel".into(),
+                            id: "effective-channel-id".into()
+                        },
+                        Resource::Agent {
+                            name: "gone".into(),
+                            id: owner.agent_id.clone()
+                        },
+                    ]
+                )]
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(
+                calls,
+                vec![
+                    first,
+                    (
+                        "DELETE".into(),
+                        "/v1/channels/effective-channel".into(),
+                        CURRENT.into()
+                    ),
+                    ("DELETE".into(), "/v1/agents/gone".into(), CURRENT.into())
+                ]
+            );
+            assert!(final_store.registration_named("gone").is_none());
+            assert!(progress.is_empty());
+        }
+    }
+    removal_scope_child_complete();
 }

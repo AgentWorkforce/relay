@@ -214,6 +214,7 @@ fn read_request_observed(
     let version = fields.next()?;
     if !field_name(&method)
         || !path.starts_with('/')
+        || path.contains('#')
         || path
             .chars()
             .any(|character| character.is_whitespace() || character.is_control())
@@ -723,6 +724,21 @@ impl SendHold {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.0 && !g.1 && !g.2
+    }
+
+    // Test assertion callback only: hold-state remains locked while the
+    // finite Gate mutation records revocation. The responder drops Gate
+    // state before entering this hold; never acquire this under Gate state.
+    #[cfg(test)]
+    fn while_holding<T>(&self, observe: impl FnOnce() -> T) -> Option<T> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.0 || state.1 || state.2 {
+            return None;
+        }
+        Some(observe())
     }
 
     /// Whether a send has arrived, waiting at most `within`.
@@ -1979,19 +1995,30 @@ mod contract_tests {
             });
             // Release and join even when arrival/completion assertions fail.
             let arrived = hold.arrived(Duration::from_secs(5));
-            let revoked_binding = if arrived && revoke {
-                let mut g = model.state.lock().unwrap();
-                let removed = g.valid.remove("rg_fixture");
-                let binding_matches =
-                    g.bindings.get("rg_fixture").map(String::as_str) == Some("si_fixture");
-                Some((removed, binding_matches))
-            } else {
-                None
-            };
+            let decision = arrived
+                .then(|| {
+                    hold.while_holding(|| {
+                        if revoke {
+                            let mut g = model.state.lock().unwrap();
+                            let removed = g.valid.remove("rg_fixture");
+                            let binding_matches = g.bindings.get("rg_fixture").map(String::as_str)
+                                == Some("si_fixture");
+                            Some((removed, binding_matches))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .flatten();
+            let held_when_decided = decision.is_some();
+            let revoked_binding = decision.flatten();
             drop(release);
             let answer = received.recv_timeout(Duration::from_secs(5));
             let joined = worker.join();
-            assert!(arrived, "actual signed send reached unlocked hold");
+            assert!(
+                arrived && held_when_decided,
+                "actual signed send was still actively held at the revocation/positive decision"
+            );
             assert!(
                 joined.is_ok(),
                 "actual held-send worker joined before assertions"
@@ -2165,6 +2192,7 @@ mod contract_tests {
             );
         }
         for target in [
+            "/fixture#fragment",
             "/fixture\textra",
             "/fixture\u{b}extra",
             "/fixture\u{c}extra",
@@ -2186,6 +2214,8 @@ mod contract_tests {
                 "/fixture",
                 "/fixture?text=encoded%20space",
                 "/fixture%09encoded",
+                "/fixture%23encoded",
+                "/fixture?literal=encoded%23fragment",
             ] {
                 let raw = format!(
                     "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"

@@ -19,8 +19,9 @@ use crate::relay::workspace::{Secret, Workspace};
 /// What the core's current key says of a rejected saved key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KeyProof {
-    /// The current key's workspace holds this agent: the saved key was
-    /// rotated, and the current key now stands in every saved copy.
+    /// The current key's workspace holds this exact agent and its key was
+    /// saved. A rejected key saved on that subject can migrate its copies;
+    /// a legacy subject with no saved key adopts only its own proved key.
     Current {
         key: Secret,
         control_url: Option<String>,
@@ -171,11 +172,30 @@ impl Core {
             if !same_subject || !(known_old || already_proved) {
                 return None;
             }
-            let changed =
-                store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref());
-            // A zero count can also mean a legacy None key was never saved,
-            // even when another copy migrated. Current describes this exact
-            // saved subject, not merely a successful proof GET or row count.
+            let changed = if registration.workspace_key.as_ref() == Some(rejected) {
+                // Only a saved rejected key binds the old workspace to this
+                // subject's proof. Other saved copies may then migrate too.
+                store.rotate_workspace_key(&base, rejected, &current, control_url.as_deref())
+            } else if registration.workspace_key.is_none() {
+                // Legacy fallback authority was not saved on this subject.
+                // Its immutable-agent proof adopts only this exact row; the
+                // rejected fallback may belong to another workspace here.
+                if already_proved {
+                    0
+                } else {
+                    let mut adopted = held.clone();
+                    adopted.workspace_key = Some(current.clone());
+                    adopted.control_url = control_url.clone();
+                    store.update(adopted);
+                    1
+                }
+            } else {
+                // A request made with another key cannot establish that this
+                // subject's saved key was the rejected one.
+                return None;
+            };
+            // Current describes this exact saved subject, not merely a
+            // successful proof GET or another row's migration count.
             store
                 .registration_named(&registration.name)
                 .filter(|saved| {
@@ -193,10 +213,17 @@ impl Core {
             Ok(Some(_)) => {
                 self.hub.activity(
                     Level::Info,
-                    format!(
-                        "@{}'s saved workspace key was replaced since it registered; this computer's agents in that workspace now use the current one.",
-                        registration.name
-                    ),
+                    if registration.workspace_key.is_none() {
+                        format!(
+                            "@{}'s legacy registration now uses the current workspace key that proved this exact agent.",
+                            registration.name
+                        )
+                    } else {
+                        format!(
+                            "@{}'s saved workspace key was replaced since it registered; this computer's agents in that workspace now use the current one.",
+                            registration.name
+                        )
+                    },
                 );
                 KeyProof::Current {
                     key: current,

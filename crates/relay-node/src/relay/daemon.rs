@@ -12,6 +12,7 @@
 //! parent app hosts it — its stdin closing.
 
 mod blocking_writes;
+pub(crate) use blocking_writes::SocketWrites;
 mod watchers;
 use crate::relay::agents::KeyedLocks;
 use crate::relay::backoff::{BackoffNotice, RelaycastBackoff, WorkspaceScope};
@@ -522,6 +523,8 @@ impl Core {
             let changed = *current != found;
             *current = found.clone();
             if changed {
+                #[cfg(test)]
+                workspace_verification::discovery_publication_probe::entered(&self.store.path());
                 // Publish Pending while the same credential lock still owns
                 // the install: no observer may pair this key with the prior
                 // key's Verified status.
@@ -644,9 +647,18 @@ impl Core {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> tokio::task::JoinHandle<T> {
         let permit = self.blocking_writes.start();
+        let socket = SocketWrites::capture();
+        let socket_permit = socket.as_ref().map(SocketWrites::start);
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            work()
+            let owned = move || {
+                let _permit = permit;
+                let _socket_permit = socket_permit;
+                work()
+            };
+            match socket {
+                Some(scope) => scope.sync_scope(owned),
+                None => owned(),
+            }
         })
     }
 
@@ -659,9 +671,18 @@ impl Core {
         work: impl std::future::Future<Output = T> + Send + 'static,
     ) -> tokio::task::JoinHandle<T> {
         let permit = self.blocking_writes.start();
+        let socket = SocketWrites::capture();
+        let socket_permit = socket.as_ref().map(SocketWrites::start);
         tokio::spawn(async move {
-            let _permit = permit;
-            work.await
+            let owned = async move {
+                let _permit = permit;
+                let _socket_permit = socket_permit;
+                work.await
+            };
+            match socket {
+                Some(scope) => scope.scope(owned).await,
+                None => owned.await,
+            }
         })
     }
 
@@ -700,6 +721,9 @@ impl Core {
 
     async fn stop_runtime(&self) {
         self.push.lock().await.stop().await;
+        // The push consumer is already quiesced during runner shutdown.
+        // Its Stopped signals cannot clear the snapshot after it has joined.
+        self.hub.update(|status| status.push.clear());
         self.stop_spawn_node().await;
     }
 }
@@ -1035,7 +1059,7 @@ async fn run_owned_with_replies(
         core.push.lock().await.stop().await;
         let pumps_settled = core.deliveries_stopped().await;
         let producers_settled = core.blocking_write_producers_stopped().await;
-        let writers_settled = core.blocking_writes_stopped().await;
+        let writers_settled = runner_writers_stopped(&core).await;
         core.stop().await;
         if !pumps_settled || !producers_settled || !writers_settled {
             anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
@@ -1110,11 +1134,12 @@ async fn run_owned_with_replies(
                 &mut replies,
                 &mut refresher,
                 core.deliveries_stopped(),
+                &core.store.path(),
             )
             .await;
         }
         let producers_settled = core.blocking_write_producers_stopped().await;
-        let writers_settled = core.blocking_writes_stopped().await;
+        let writers_settled = runner_writers_stopped(&core).await;
         core.stop().await;
         if !settled || !producers_settled || !writers_settled || !push_settled {
             anyhow::bail!("background work did not settle; daemon state cannot be reused safely");
@@ -1197,6 +1222,7 @@ async fn run_owned_with_replies(
             &mut replies,
             &mut refresher,
             core.deliveries_stopped(),
+            &core.store.path(),
         )
         .await;
     }
@@ -1222,7 +1248,7 @@ async fn run_owned_with_replies(
     let server_stopped = matches!(server_result, Ok(true));
     // Admitted calls can time out while their tracked blocking closure is
     // still writing. No admitted producer remains after both server drains.
-    let writers_settled = core.blocking_writes_stopped().await;
+    let writers_settled = runner_writers_stopped(&core).await;
     core.stop_runtime().await;
     let members_settled = stop_cancellable_background_task(members).await;
     drop(socket);
@@ -1277,6 +1303,22 @@ pub(crate) mod settlement_probe;
 #[cfg(test)]
 pub(crate) mod watcher_write_probe;
 
+// Keep the observer on the actual runner-owned future. A separate caller's
+// fence poll cannot prove that this runner reached the boundary.
+async fn runner_writers_stopped(core: &Core) -> bool {
+    let stopped = core.blocking_writes_stopped();
+    tokio::pin!(stopped);
+    #[cfg(test)]
+    {
+        let first = futures_util::poll!(&mut stopped);
+        lifecycle_probe::runner_writer_fence(&core.store.path(), first.is_pending());
+        if let std::task::Poll::Ready(healthy) = first {
+            return healthy;
+        }
+    }
+    stopped.await
+}
+
 /// Construct the real grace deadline once. The test probe records this exact
 /// deadline, not a guessed number of scheduler yields before timer creation.
 async fn background_settlement(
@@ -1288,9 +1330,10 @@ async fn background_settlement(
 ) -> std::result::Result<bool, tokio::time::error::Elapsed> {
     let started = tokio::time::Instant::now();
     let deadline = started + Duration::from_secs(10);
+    let store_path = core.store.path();
     let settlement = tokio::time::timeout_at(
         deadline,
-        settle_background(delivery, replies, refresher, pumps),
+        settle_background(delivery, replies, refresher, pumps, &store_path),
     );
     #[cfg(test)]
     settlement_probe::armed(&core.store.path(), started, deadline);
@@ -1307,6 +1350,7 @@ async fn settle_background(
     replies: &mut Option<tokio::task::JoinHandle<()>>,
     refresher: &mut Option<tokio::task::JoinHandle<std::result::Result<(), ()>>>,
     pumps: impl std::future::Future<Output = bool>,
+    _store_path: &Path,
 ) -> bool {
     let mut joined = true;
     if let Some(task) = delivery.as_mut() {
@@ -1321,7 +1365,18 @@ async fn settle_background(
     if let Some(handle) = refresher.as_mut() {
         // Both a panic in the async wrapper and the actual blocking pass are
         // failed settlement; neither may be converted into a healthy exit.
-        joined &= matches!(background_joined(handle.await), Some(Ok(())));
+        #[cfg(test)]
+        let result = {
+            let first = futures_util::poll!(&mut *handle);
+            lifecycle_probe::refresh_join(_store_path, first.is_pending());
+            match first {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => handle.await,
+            }
+        };
+        #[cfg(not(test))]
+        let result = handle.await;
+        joined &= matches!(background_joined(result), Some(Ok(())));
         *refresher = None;
     }
     joined
@@ -2130,16 +2185,31 @@ mod retained_prerun_stop_runner_tests {
         .await
         .is_ok();
         core.request_shutdown();
-        let result = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+        let (on_time, mut result) =
+            lifecycle_probe::joined_within(Duration::from_secs(15), &mut task).await;
         if result.is_err() {
-            task.abort();
-            let _ = task.await;
-            panic!("ordinary runner did not finish its bounded shutdown");
+            let (_, cleanup) =
+                lifecycle_probe::joined_within(Duration::from_secs(5), &mut task).await;
+            result = cleanup;
         }
-        result
-            .unwrap()
-            .expect("runner task")
-            .expect("clean ordinary shutdown");
+        if result.is_err() {
+            // A task abort cannot stop an admitted blocking callback.
+            // Retain its backing on unproven settlement.
+            let _ = home.keep();
+            panic!("ordinary runner did not settle after bounded cleanup");
+        }
+        assert!(
+            on_time,
+            "ordinary runner exceeded its shutdown watchdog after cleanup"
+        );
+        assert!(
+            matches!(result, Ok(Ok(Ok(())))),
+            "clean ordinary shutdown: {result:?}"
+        );
+        assert!(
+            core.status().push.is_empty(),
+            "stopped push channels must not remain Live"
+        );
         assert!(startup_seen, "ordinary real runner must reach startup");
         assert!(
             startup_synced,
@@ -2190,11 +2260,16 @@ mod background_grace_tests {
         let mut refresher = Some(tokio::spawn(async { Ok(()) }));
         let drain_witness = pumped.clone();
         let result = {
-            let settling =
-                settle_background(&mut delivery, &mut replies, &mut refresher, async move {
+            let settling = settle_background(
+                &mut delivery,
+                &mut replies,
+                &mut refresher,
+                async move {
                     drain_witness.store(true, Ordering::SeqCst);
                     true
-                });
+                },
+                Path::new(""),
+            );
             tokio::pin!(settling);
             let early = tokio::time::timeout(Duration::from_millis(50), &mut settling).await;
             let completed_early = early.is_ok();
@@ -2237,7 +2312,14 @@ mod background_grace_tests {
         let mut replies = Some(tokio::spawn(async {}));
         let mut refresher = Some(tokio::spawn(async { Ok(()) }));
         assert!(
-            settle_background(&mut delivery, &mut replies, &mut refresher, async { true }).await,
+            settle_background(
+                &mut delivery,
+                &mut replies,
+                &mut refresher,
+                async { true },
+                Path::new("")
+            )
+            .await,
             "healthy completed workers retain success"
         );
     }

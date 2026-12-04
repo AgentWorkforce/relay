@@ -103,7 +103,7 @@ async fn server_eof_while_client_stays_open(door: &mut CoreStream) -> bool {
         tokio::time::timeout(Duration::from_secs(3), door.read_to_end(&mut tail)).await,
         Ok(Ok(_))
     );
-    closed && !String::from_utf8_lossy(&tail).contains("queued")
+    closed && tail.is_empty()
 }
 
 #[tokio::test]

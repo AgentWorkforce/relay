@@ -368,6 +368,7 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
         });
         let client = Client::new(&origin, bearer.expose()).unwrap();
         let outbox = Outbox::new(&private);
+        let after = seen.lock().unwrap().len(); // includes preparation in the cached-retry no-network boundary
         let prepared = outbox
             .prepare_locked(
                 &states,
@@ -396,7 +397,6 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             journal["proof_header"],
             posts[0].header("Relay-Sender-Proof").unwrap()
         );
-        let after = seen.lock().unwrap().len();
         assert_eq!(
             outbox
                 .dispatch_with(prepared, &client, &mut || panic!(
@@ -414,7 +414,12 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
         drop(owner);
         model.state.lock().unwrap().send_hold = None;
         h.stop().await; // actual task already joined; idempotent fixture cleanup.
-        drop(retained.0.take().unwrap());
+        retained
+            .0
+            .take()
+            .unwrap()
+            .close()
+            .expect("settled original fixture home closes");
     }
     super::super::fifo_test_child::complete(&owned_child_home);
 }
@@ -699,7 +704,12 @@ async fn actual_orphaned_writer(panic_after_accept: bool) {
     );
     assert!(crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_ok());
     drop(h);
-    drop(retained.0.take().unwrap());
+    retained
+        .0
+        .take()
+        .unwrap()
+        .close()
+        .expect("settled original fixture home closes");
 }
 
 #[tokio::test]
@@ -866,7 +876,12 @@ async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_call
     assert!(h.core.blocking_writes_stopped().await);
     assert!(crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_ok());
     h.stop().await;
-    drop(retained.0.take().unwrap());
+    retained
+        .0
+        .take()
+        .unwrap()
+        .close()
+        .expect("settled original fixture home closes");
     super::super::fifo_test_child::complete(&owned_child_home);
 }
 

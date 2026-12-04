@@ -388,6 +388,7 @@ pub fn prepare_with(
         }
     }
     let awaits_renewal = admission.journaled
+        && !matches!(prepared, Prepared::Done(_))
         && prepared.awaits_same_family_renewal(
             &states
                 .load(&admission.agent)
@@ -1819,6 +1820,98 @@ mod tests {
                         Some(super::super::Operation::Renew)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn n46_prepare_keeps_known_original_outcomes_when_later_state_reads_fail() {
+        use std::sync::{Arc, Mutex};
+        struct Restore {
+            path: std::path::PathBuf,
+            backup: std::path::PathBuf,
+        }
+        impl Restore {
+            fn restore(&self) {
+                if self.backup.exists() {
+                    std::fs::remove_dir(&self.path).unwrap();
+                    std::fs::rename(&self.backup, &self.path).unwrap();
+                }
+            }
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.restore();
+            }
+        }
+        for accepted in [true, false] {
+            let fault: Arc<Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>> =
+                Arc::default();
+            let at_outcome = fault.clone();
+            let (url, seen) = fake_engine(Box::new(move |request| {
+                if request.path == "/v1/agent/sender-incarnation/outcome" {
+                    let (path, backup) = at_outcome.lock().unwrap().take().unwrap();
+                    std::fs::rename(&path, &backup).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                    if accepted {
+                        super::super::http::tests::ok(serde_json::json!({
+                            "status":"accepted", "message_id":"500000000000000009",
+                            "outcome":{"id":"500000000000000009"}
+                        }))
+                    } else {
+                        super::super::http::tests::fail(410, "sender_original_unavailable")
+                    }
+                } else {
+                    enrollment_answer(request)
+                }
+            }));
+            let (folder, states, _keys, client) = enrolled(&url);
+            let original = states.load("local-1").unwrap();
+            let initial = prepare_with(
+                admit(folder.path(), "local-1", Some("n46-known-original")).unwrap(),
+                client,
+                &Target::Name("w"),
+                "hi",
+                "n46-known-original",
+                false,
+            )
+            .unwrap();
+            drop(initial); // A real durable Pending, never dispatched.
+            let restore = Restore {
+                path: folder.path().join("op-sender-state/local-1.json"),
+                backup: folder.path().join("op-sender-state/local-1.original"),
+            };
+            *fault.lock().unwrap() = Some((restore.path.clone(), restore.backup.clone()));
+            let before = seen.lock().unwrap().len();
+            let admission = admit(folder.path(), "local-1", Some("n46-known-original")).unwrap();
+            let journaled = admission.journaled;
+            let result = prepare_with(
+                admission,
+                Client::loopback_for_tests(&url, "at_changed"),
+                &Target::Name("w"),
+                "hi",
+                "n46-known-original",
+                true,
+            )
+            .and_then(ProtectedOp::dispatch);
+            let calls = seen.lock().unwrap()[before..].to_vec();
+            let load_failed = states.load("local-1").is_err();
+            let fault_hit = fault.lock().unwrap().is_none();
+            restore.restore();
+            let restored = states.load("local-1").unwrap();
+            drop(seen); // The actual HTTP worker is joined before assertions.
+            assert!(journaled && fault_hit && load_failed);
+            assert_eq!(restored, original);
+            assert_eq!(
+                calls.len(),
+                1,
+                "outcome-only recovery never binds, renews or posts a DM"
+            );
+            assert_eq!(calls[0].path, "/v1/agent/sender-incarnation/outcome");
+            if accepted {
+                assert_eq!(result.unwrap().message_id, "500000000000000009");
+            } else {
+                assert_eq!(result, Err(SendError::OriginalUnavailable));
             }
         }
     }

@@ -248,6 +248,15 @@ jobs:
       - name: Test strict Store file settlement
         shell: bash
         run: 'cargo test --locked --lib relay::store::tests::strict_store_settlement_flushes_without_truncating_persisted_attempts -- --exact'
+      - name: Test Windows sender lock namespace identity
+        shell: bash
+        run: 'cargo test --locked --lib relay::op_sender::lock_namespace::windows_identity_tests -- --test-threads=1'
+      - name: Test Windows queue physical identity
+        shell: bash
+        run: 'cargo test --locked --lib relay::codex::queue::one_shot_cleanup_tests::n44_windows_expiry_identity_retains_full_values_and_rejects_unknown_sentinels -- --exact --test-threads=1'
+      - name: Test native early-stop endpoint and retained effects
+        shell: bash
+        run: 'cargo test --locked --lib relay::delivery::lifecycle_tests::early_stopped_runner_closes_actual_push_before_draining_healthy_effects_and_retains_failure -- --exact --test-threads=1'
       - name: Test where the install lives
         shell: bash
         run: 'cargo test --locked --lib -- install::'

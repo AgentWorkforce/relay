@@ -296,7 +296,8 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
             });
         } else {
             core.store.read(|s| {
-                assert!(s.replies.is_some());
+                assert_eq!(s.replies.as_ref(), Some(&vec![row.clone()]),
+                    "the complete original claimed reply list survives every raced cancellation: {phase}");
                 let kept = &s.automatic_reply_attempts.as_ref().unwrap()[0];
                 if phase == "raced-nonce" {
                     let mut newer = attempt.clone();
@@ -426,9 +427,14 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
         let reservation_witness = no_reservation_at_recheck.clone();
         let fake = support::op_sender_tls::start(Box::new(move |r| {
             if r.method == "GET" && r.path == "/v1/agents/alice" {
-                assert_eq!(
+                // This registration is Gate-backed. Both real directory
+                // lookups use its own saved actor bearer, never the distinct
+                // workspace key retained on the registration below.
+                assert_eq!(r.header("Authorization"), Some("Bearer at_worker_fixture"));
+                assert_ne!(
                     r.header("Authorization"),
-                    Some("Bearer rk_requester_fixture")
+                    Some("Bearer rk_requester_fixture"),
+                    "Gate requester lookup must not borrow workspace authority"
                 );
                 if counted.fetch_add(1, Ordering::SeqCst) >= 1 {
                     let location = inspection.lock().unwrap().clone();
@@ -582,13 +588,26 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
                     .any(|r| r.agent_id == owner.agent_id && r.target == owner.target);
                 let no_unfinished = s.automatic_reply_attempts.iter().flatten().next().is_none()
                     && s.reply_claims.iter().flatten().next().is_none();
-                let no_or_owed = if phase == "unavailable" {
-                    s.replies.as_ref() == Some(&vec![row.clone()])
-                        && s.owes_automatic_reply(&owner.agent_id)
-                } else {
-                    !s.owes_automatic_reply(&owner.agent_id)
+                let exact_rows: Vec<_> = s
+                    .replies
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.agent_id == owner.agent_id && r.message_id == "42")
+                    .cloned()
+                    .collect();
+                let exact_reply_state = match phase {
+                    "reassigned" => exact_rows.is_empty(),
+                    "unavailable" => {
+                        exact_rows == vec![row.clone()] && s.owes_automatic_reply(&owner.agent_id)
+                    }
+                    "unchanged" => {
+                        let mut claimed = row.clone();
+                        claimed.claimed = Some(true);
+                        exact_rows == vec![claimed]
+                    }
+                    _ => false,
                 };
-                present_owner && no_unfinished && no_or_owed
+                present_owner && no_unfinished && exact_reply_state
             })
             .unwrap_or(false);
         let retry_start = seen.lock().unwrap().len();

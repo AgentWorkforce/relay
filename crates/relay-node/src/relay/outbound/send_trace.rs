@@ -116,6 +116,52 @@ pub(crate) fn control_test_expiry(key: &str) -> TestExpiry {
     TestExpiry(key.into(), state)
 }
 
+/// A copied absolute admission boundary, independent of whether the caller
+/// has polled its Tokio timeout or dropped its future yet. Already-admitted
+/// work keeps its owner and is never cancelled by this timestamp.
+#[derive(Clone)]
+pub(super) struct AdmissionDeadline {
+    at: Instant,
+    #[cfg(test)]
+    controlled: Option<Arc<ControlledExpiry>>,
+}
+impl AdmissionDeadline {
+    fn new(started: Instant, duration: Duration, key: Option<&str>) -> Self {
+        let _ = key;
+        Self {
+            at: started.checked_add(duration).unwrap_or(started),
+            #[cfg(test)]
+            controlled: key.and_then(|key| {
+                CONTROLLED_EXPIRIES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(key)
+                    .cloned()
+            }),
+        }
+    }
+    pub(super) fn live(&self) -> bool {
+        #[cfg(test)]
+        if self.controlled.as_ref().is_some_and(|c| *c.0.borrow()) {
+            return false;
+        }
+        Instant::now() < self.at
+    }
+    pub(super) fn expired_error(&self, keyed: bool) -> OutboundError {
+        if keyed {
+            super::ordinary_uncertain_error(true)
+        } else {
+            OutboundError::new(504,"send_timed_out",
+            "The request deadline elapsed before send admission. This attempt did not start a send.")
+        }
+    }
+}
+pub(super) fn admission_deadline() -> AdmissionDeadline {
+    Trace::capture()
+        .map(|trace| trace.admission_deadline())
+        .unwrap_or_else(|| AdmissionDeadline::new(Instant::now(), DEADLINE, None))
+}
+
 /// Where a send is, in order. A send that never got further than
 /// `Accepting` or `Uploading` sent nothing; one that reached `Writing` may
 /// have been sent.
@@ -133,12 +179,14 @@ pub(crate) enum Stage {
 
 #[derive(Default)]
 struct Marks {
+    admission_deadline: Option<AdmissionDeadline>,
     /// When each stage after `Accepting` began.
     stages: Vec<(Stage, Instant)>,
     /// `@name`, `name@machine` or `#channel`.
     recipient: Option<String>,
-    /// The key a retry generated, when the caller gave none.
+    /// Recovery identity for a generated fallback or a recorded caller retry.
     retry_key: Option<String>,
+    retry_key_generated: bool,
     /// Positive constructor/prewrite result for this generated attempt only.
     /// Keep its digest in diagnostics while preserving the definite refusal.
     retry_known_unwritten: bool,
@@ -190,6 +238,11 @@ impl Trace {
         deadline: Duration,
         send: impl Future<Output = Result<Value, OutboundError>>,
     ) -> Result<Value, OutboundError> {
+        self.marks().admission_deadline = Some(AdmissionDeadline::new(
+            self.started,
+            deadline,
+            self.key.as_deref(),
+        ));
         // The test expiry wrapper owns and pins its input. Keep that input
         // indirect so its extra state machine does not embed the full send
         // future again on debug test threads. Drop still owns the same send.
@@ -237,6 +290,16 @@ impl Trace {
         TRACE.try_with(Clone::clone).ok()
     }
 
+    pub(super) fn admission_deadline(&self) -> AdmissionDeadline {
+        self.marks().admission_deadline.clone().unwrap_or_else(|| {
+            AdmissionDeadline::new(
+                self.started,
+                deadline_for(self.key.as_deref()),
+                self.key.as_deref(),
+            )
+        })
+    }
+
     pub(super) fn admit_retained(&self) {
         self.marks().retained_dispatch = true;
     }
@@ -273,13 +336,23 @@ impl Trace {
         let generated = {
             let marks = self.marks();
             (!marks.retry_known_unwritten)
-                .then(|| marks.retry_key.clone())
+                .then(|| {
+                    marks
+                        .retry_key
+                        .clone()
+                        .map(|key| (key, marks.retry_key_generated))
+                })
                 .flatten()
         };
-        if let Some(key) = generated {
+        if let Some((key, generated)) = generated {
             let seconds = deadline.as_secs();
+            let evidence = if generated {
+                "The generated ordinary retry may have been accepted."
+            } else {
+                "An earlier recorded ordinary attempt with this caller-supplied key may have been accepted."
+            };
             return OutboundError::new(504, "send_in_doubt", format!(
-                "Agent Relay did not finish within {seconds} seconds. The generated ordinary retry may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
+                "Agent Relay did not finish within {seconds} seconds. {evidence} Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send. Preserve the complete original request, including the same files/attachments."
             ));
         }
         let (refused, earlier_refusal) = {
@@ -461,7 +534,20 @@ pub(crate) fn retry_key(key: &str) {
     let _ = TRACE.try_with(|trace| {
         let mut marks = trace.marks();
         marks.retry_key = Some(key.to_string());
+        marks.retry_key_generated = true;
         marks.retry_known_unwritten = false;
+    });
+}
+
+/// Preserve the exact original caller key without calling it generated.
+/// This records possible older ordinary delivery, never a new acceptance.
+pub(crate) fn ordinary_retry_key(key: &str) {
+    let _ = TRACE.try_with(|trace| {
+        let mut marks = trace.marks();
+        marks.retry_key = Some(key.into());
+        marks.retry_key_generated = false;
+        marks.retry_known_unwritten = false;
+        marks.earlier_attempt = true;
     });
 }
 
@@ -755,6 +841,73 @@ mod keyed_refusal_deadline_tests {
                         && !log.contains("Current recipient refused")
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_retry_source_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn n45_caller_retry_deadline_keeps_exact_key_without_claiming_it_was_generated() {
+        for retained in [false, true] {
+            let key = "caller-private-original-key";
+            let trace = Trace::start(Some(key));
+            if retained {
+                trace.admit_retained();
+            }
+            let result = trace
+                .clone()
+                .run(Duration::from_secs(1), async {
+                    ordinary_retry_key(key);
+                    mark(Stage::Receipt);
+                    refused(&OutboundError::new(
+                        403,
+                        "not_a_member",
+                        "only current attempt refused",
+                    ));
+                    std::future::pending::<Result<Value, OutboundError>>().await
+                })
+                .await;
+            let error = result.as_ref().unwrap_err();
+            assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+            assert!(
+                error.message.contains(key)
+                    && error.message.contains("caller-supplied key")
+                    && error.message.contains("same ordinary route/mode")
+                    && error.message.contains("recipient, parent and text")
+            );
+            assert!(!error.message.contains("generated"));
+            let line = trace.line(&result, Instant::now());
+            assert!(!line.contains(key) && !line.contains("private-original"));
+            assert!(line.contains(&format!("retry_idempotency={}", hashed(Some(key)))));
+        }
+    }
+}
+
+#[cfg(test)]
+mod original_files_advice_tests {
+    use super::*;
+    #[test]
+    fn n47_generated_retry_and_deadline_advice_preserve_original_files() {
+        let key = "generated-file-advice-fixture";
+        let ordinary = super::super::generated_ordinary_uncertain(key);
+        let trace = Trace::start(None);
+        {
+            let mut marks = trace.marks();
+            marks.retry_key = Some(key.into());
+            marks.retry_key_generated = true;
+        }
+        let deadline = trace.timed_out(DEADLINE);
+        for error in [ordinary, deadline] {
+            assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+            assert!(error
+                .message
+                .contains("complete original request, including the same files/attachments"));
+            assert!(error
+                .message
+                .contains("exact key, recipient, parent and text"));
+            assert!(error.message.contains("same ordinary route/mode"));
         }
     }
 }

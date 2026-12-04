@@ -267,6 +267,7 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
     let completed = Arc::new((
         std::sync::atomic::AtomicBool::new(false),
         tokio::sync::Notify::new(),
+        Mutex::new(None),
     ));
     names.lookup_completed = Some(completed.clone());
     let waiting = Arc::new((AtomicUsize::new(0), tokio::sync::Notify::new()));
@@ -280,6 +281,7 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
     // Keep the caller alive until its independent worker actually polls the
     // unavailable semaphore to Pending. A caller watchdog firing first is not
     // evidence that any lookup was queued before cancellation.
+    let expected_deadline = Instant::now() + names.deadline;
     let mut lookup = Box::pin(names.get("/abandoned"));
     let caller_pending = std::future::poll_fn(|context| {
         std::task::Poll::Ready(std::future::Future::poll(lookup.as_mut(), context).is_pending())
@@ -303,6 +305,7 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
         .await
         .is_ok();
     let timed_out = completed.0.load(Ordering::Acquire);
+    let completed_when = *completed.2.lock().unwrap();
     let all_held = names.workers.available_permits() == 0;
     drop(permits);
     let free = names.workers.clone().try_acquire_many_owned(WORKERS as u32);
@@ -327,4 +330,8 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
         completed_while_held && timed_out && all_held,
         "abandoned waiter itself must exit at its deadline before any worker permit is freed"
     );
+    assert!(completed_when.is_some_and(|when| {
+        when >= expected_deadline
+            && when <= expected_deadline + Duration::from_millis(5)
+    }), "actual task completed at the original100ms deadline (5ms timer tolerance), not merely before a later watchdog: {completed_when:?} vs {expected_deadline:?}");
 }

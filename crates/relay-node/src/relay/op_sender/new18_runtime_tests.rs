@@ -608,47 +608,23 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
         ]
         .map(|p| requests(&seen, p, None).len());
         let result = socket_send(&h, body.clone(), &key).await;
-        assert!(
-            damaged.load(Ordering::SeqCst),
-            "real privacy read damaged route before locked admission"
-        );
-        if outcome == "accepted" {
-            assert_eq!(result.unwrap()["message_id"], original.unwrap());
-        } else if outcome == "deleted" {
-            assert_eq!(code(result), (410, "sender_original_unavailable".into()));
-        } else {
-            assert_eq!(code(result), (504, "send_in_doubt".into()));
-        }
-        assert!(
-            !seen.lock().unwrap()[retry_log_start..].iter().any(|r| {
-                r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
-            }),
-            "route-failed recovery sends no message under ANY key"
-        );
-        assert_eq!(
-            h.fake
-                .requests()
-                .iter()
-                .filter(
-                    |r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
-                )
-                .count(),
-            old_origin_posts,
-            "route-failed recovery cannot escape to original origin"
-        );
-        assert_eq!(
-            requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len(),
-            lookups + 1
-        );
-        assert_eq!(
-            [
-                "/v1/register",
-                "/v1/agent/sender-incarnation/challenge",
-                ENROLL
-            ]
-            .map(|p| requests(&seen, p, None).len()),
-            binds
-        );
+        let retry_damaged = damaged.load(Ordering::SeqCst);
+        let retry_posts = seen.lock().unwrap()[retry_log_start..]
+            .iter()
+            .any(|r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies")));
+        let retry_old_origin_posts = h
+            .fake
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies")))
+            .count();
+        let retry_lookups = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+        let retry_binds = [
+            "/v1/register",
+            "/v1/agent/sender-incarnation/challenge",
+            ENROLL,
+        ]
+        .map(|p| requests(&seen, p, None).len());
         // New key under the same route fault must fail before preparation/POST.
         std::fs::write(&path, &valid).unwrap();
         let fresh_key = format!("new18-fresh-{outcome}");
@@ -691,6 +667,27 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
         // refusal oracle; h.stop consumes the harness and its owned home.
         std::fs::write(&path, &valid).unwrap();
         h.stop().await;
+        assert!(
+            retry_damaged,
+            "real privacy read damaged route before locked admission"
+        );
+        if outcome == "accepted" {
+            assert_eq!(result.unwrap()["message_id"], original.unwrap());
+        } else if outcome == "deleted" {
+            assert_eq!(code(result), (410, "sender_original_unavailable".into()));
+        } else {
+            assert_eq!(code(result), (504, "send_in_doubt".into()));
+        }
+        assert!(
+            !retry_posts,
+            "route-failed recovery sends no message under ANY key"
+        );
+        assert_eq!(
+            retry_old_origin_posts, old_origin_posts,
+            "route-failed recovery cannot escape to original origin"
+        );
+        assert_eq!(retry_lookups, lookups + 1);
+        assert_eq!(retry_binds, binds);
         let fresh = fresh.unwrap_err();
         assert!(
             fresh_damage.load(Ordering::SeqCst),

@@ -83,6 +83,10 @@ pub(super) fn same_archived_removal_owner_scope(
         && current.base_url == expected.base_url
         && current.control_url == expected.control_url
         && current.gate.is_some() == expected.gate.is_some()
+        // Taking over the same invocation ends the captured cleanup's local
+        // authority before its next effect, not only at the final Store CAS.
+        && current.spawn.as_ref().map(|s| &s.taken_over_at)
+            == expected.spawn.as_ref().map(|s| &s.taken_over_at)
         && current
             .spawn
             .as_ref()
@@ -1128,7 +1132,10 @@ impl Core {
                         .await;
                 }
                 KeyProof::Unreachable => {
-                    if !self.leave_unreachable(&verified, name, archived).await? {
+                    if !self
+                        .leave_unreachable(&verified, name, archived, &mut attempt)
+                        .await?
+                    {
                         // Proof awaited; confirmed complete absence still owns
                         // captured local teardown and unfinished exact resources.
                         self.save_workspace_removal_progress(&verified, &attempt);
@@ -1173,6 +1180,7 @@ impl Core {
         registration: &Registration,
         name: &str,
         archived: bool,
+        attempt: &mut WorkspaceRemovalAttempt,
     ) -> Result<bool, RpcError> {
         // Proof awaited: Unreachable describes the remote workspace, not the
         // current local lifecycle. Never turn it into a revived agent's cleanup.
@@ -1209,7 +1217,25 @@ impl Core {
                         &self.relaycast_scope(base, &current.key),
                         &result,
                     );
-                    result.is_ok()
+                    let revoked = result.is_ok();
+                    if revoked {
+                        // The fallback proves only this exact webhook, not
+                        // its channel or any remaining by-name agent cleanup.
+                        attempt.pending.retain(|resource| {
+                            resource != &WorkspaceRemovalResource::Webhook(webhook.id.clone())
+                        });
+                        self.save_workspace_removal_progress(registration, attempt);
+                    }
+                    // The fallback awaited too. Confirmed absence transfers
+                    // the exact unfinished suffix; related/replaced owners
+                    // veto settlement rather than losing that responsibility.
+                    if self
+                        .removal_current_or_absent(registration, archived, |_| ())?
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
+                    revoked
                 }
                 None => false,
             };
@@ -1344,6 +1370,14 @@ impl Core {
             .is_none()
         {
             return Err(RemovalFailure::Absent);
+        }
+        // A legacy None key resolves through the current matching workspace.
+        // Compare that effective request credential after the fresh owner
+        // fence; None == None on the saved row does not preserve old authority.
+        // An explicit saved key remains independent of unrelated workspace changes.
+        if self.key_for(registration).as_ref() != Some(key) {
+            return Err(RpcError::new(ErrorKind::Busy,
+                "The effective removal workspace key or origin changed before the next DELETE; confirmed progress was retained and current resources were kept.").into());
         }
         // Even a previously completed step must pass the fresh owner fence
         // before its caller advances local alias bookkeeping.
@@ -1793,7 +1827,15 @@ mod cr19_removal_identity_tests {
         rotated.workspace_key = Some(Secret::new("rk_current"));
         rotated.title = "new harmless title".into();
         assert!(same_archived_removal_identity(&rotated, &expected));
-        for change in ["id", "name", "target", "origin", "control", "invocation"] {
+        for change in [
+            "id",
+            "name",
+            "target",
+            "origin",
+            "control",
+            "invocation",
+            "takeover",
+        ] {
             let mut changed = expected.clone();
             match change {
                 "id" => changed.agent_id = "replacement".into(),
@@ -1802,6 +1844,10 @@ mod cr19_removal_identity_tests {
                 "origin" => changed.base_url = "https://other.invalid".into(),
                 "control" => changed.control_url = Some("https://other.invalid".into()),
                 "invocation" => changed.spawn.as_mut().unwrap().invocation_id = "inv-2".into(),
+                "takeover" => {
+                    changed.spawn.as_mut().unwrap().taken_over_at =
+                        Some("2026-12-04T00:00:00Z".into())
+                }
                 _ => unreachable!(),
             }
             assert!(
