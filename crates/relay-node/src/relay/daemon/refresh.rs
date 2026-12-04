@@ -244,6 +244,7 @@ mod maintenance_tests {
 
     #[tokio::test(start_paused = true)]
     async fn n7_periodic_account_maintenance_cancels_on_stop_and_deadline() {
+        assert_eq!(ACCOUNT_MAINTENANCE_BUDGET, Duration::from_secs(30));
         for phase in ["stop", "deadline", "complete"] {
             let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
             let account = Arc::new(MaintainingAccount {
@@ -269,7 +270,8 @@ mod maintenance_tests {
             let mut deadline_cancelled = false;
             let mut completed_tools = false;
             if entered && phase == "deadline" {
-                tokio::time::advance(ACCOUNT_MAINTENANCE_BUDGET - Duration::from_millis(1)).await;
+                // Independent contract: changing the production constant must fail.
+                tokio::time::advance(Duration::from_millis(29_999)).await;
                 tokio::task::yield_now().await;
                 cancelled_early = account.cancelled.load(Ordering::SeqCst);
                 tokio::time::advance(Duration::from_millis(1)).await;

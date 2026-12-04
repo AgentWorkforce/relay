@@ -756,12 +756,16 @@ impl ProtectedOp {
                     if *refusal != super::Refusal::Unauthorized);
             if self.journaled && uncertain {
                 let states = SenderStates::new(&self.source.private_dir);
-                states.settle_io().map_err(|_| SendError::Storage)?;
-                let state = states
-                    .load(&self.source.agent)
-                    .map_err(|_| SendError::Storage)?;
-                if let Some(pending) = state.pending.as_ref().filter(|p| p.terminal) {
-                    return Err(super::http::lifecycle_error(pending));
+                // Guidance is secondary to the frozen dispatch outcome.
+                // Failure to settle/read cannot make a possible original unsent.
+                if let Some(state) = states
+                    .settle_io()
+                    .ok()
+                    .and_then(|()| states.load(&self.source.agent).ok())
+                {
+                    if let Some(pending) = state.pending.as_ref().filter(|p| p.terminal) {
+                        return Err(super::http::lifecycle_error(pending));
+                    }
                 }
             }
             return result;
@@ -1771,6 +1775,170 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn n35_failed_lifecycle_guidance_preserves_actual_uncertainty_and_terminal_outcomes() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+        struct Restore {
+            path: std::path::PathBuf,
+            old: std::path::PathBuf,
+        }
+        impl Restore {
+            fn restore(&self) {
+                if self.old.exists() {
+                    if self.path.is_dir() {
+                        std::fs::remove_dir(&self.path).unwrap();
+                    } else {
+                        std::fs::remove_file(&self.path).unwrap();
+                    }
+                    std::fs::rename(&self.old, &self.path).unwrap();
+                }
+            }
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.restore();
+            }
+        }
+        for phase in ["load", "settle", "accepted", "deleted"] {
+            type Fault = Box<dyn FnOnce() + Send>;
+            let fault: Arc<Mutex<Option<Fault>>> = Arc::default();
+            let serving = fault.clone();
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_at_http = hit.clone();
+            let (url, seen) = fake_engine(Box::new(move |request| {
+                let applies = request.path == "/v1/agent/sender-incarnation/outcome"
+                    || (request.path == "/v1/dm" && matches!(phase, "accepted" | "deleted"));
+                if applies {
+                    serving
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("one real HTTP fault boundary")();
+                    hit_at_http.store(true, Ordering::SeqCst);
+                }
+                match request.path.as_str() {
+                    "/v1/dm" if phase == "accepted" => Some((
+                        201,
+                        json!({"ok":true,"data":{"id":"77","message":{"id":"77"}}}).to_string(),
+                    )),
+                    "/v1/dm" if phase == "deleted" => {
+                        super::super::http::tests::fail(410, "sender_original_unavailable")
+                    }
+                    "/v1/dm" => None,
+                    "/v1/agent/sender-incarnation/outcome" => {
+                        super::super::http::tests::fail(503, "unavailable")
+                    }
+                    _ => enrollment_answer(request),
+                }
+            }));
+            let (folder, states, _keys, client) = enrolled(&url);
+            let original = states.load("local-1").unwrap();
+            let before_prepare = seen.lock().unwrap().len();
+            // A genuinely fresh admission is not marked journaled. First make
+            // the real durable Pending entry and drop its owner WITHOUT HTTP.
+            // The next exact admission must select that existing operation.
+            let pending = prepare_with(
+                admit(folder.path(), "local-1", Some("n35-guidance")).unwrap(),
+                Client::loopback_for_tests(&url, "at_test"),
+                &Target::Name("w"),
+                "hi",
+                "n35-guidance",
+                false,
+            )
+            .unwrap();
+            drop(pending);
+            let op = prepare_with(
+                admit(folder.path(), "local-1", Some("n35-guidance")).unwrap(),
+                client,
+                &Target::Name("w"),
+                "hi",
+                "n35-guidance",
+                false,
+            )
+            .unwrap();
+            assert!(
+                op.journaled,
+                "actual same-key admission must reach post-dispatch lifecycle guidance"
+            );
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                before_prepare,
+                "preparation/drop never dispatched a hidden request"
+            );
+            let state_dir = folder.path().join("op-sender-state");
+            let path = if phase == "settle" {
+                state_dir
+            } else {
+                state_dir.join("local-1.json")
+            };
+            let restore = Restore {
+                old: path.with_extension("guidance-original"),
+                path,
+            };
+            let changed = restore.path.clone();
+            let backup = restore.old.clone();
+            *fault.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&changed, &backup).unwrap();
+                if phase == "settle" {
+                    std::fs::write(&changed, b"not a state directory").unwrap();
+                } else {
+                    std::fs::create_dir(&changed).unwrap();
+                }
+            }));
+            let before = seen.lock().unwrap().len();
+            let result = op.dispatch();
+            let calls = seen.lock().unwrap()[before..].to_vec();
+            let settle_failed = states.settle_io().is_err();
+            let load_failed = states.load("local-1").is_err();
+            let files: Vec<_> = std::fs::read_dir(folder.path().join("op-sender-outbox"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            let journal: Value =
+                serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+            // Restore exact file namespace after the consumed operation/actor lease
+            // and before hard assertions or fixture-home cleanup.
+            restore.restore();
+            assert!(hit.load(Ordering::SeqCst) && fault.lock().unwrap().is_none());
+            assert!(load_failed);
+            assert_eq!(
+                settle_failed,
+                phase == "settle",
+                "{phase}: distinct actual settle/read fault"
+            );
+            assert_eq!(states.load("local-1").unwrap(), original);
+            assert_eq!(files.len(), 1);
+            assert_eq!(calls.iter().filter(|r| r.path == "/v1/dm").count(), 1);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                    .count(),
+                usize::from(matches!(phase, "load" | "settle"))
+            );
+            assert_eq!(calls[0].header("Idempotency-Key"), Some("n35-guidance"));
+            match phase {
+                "accepted" => {
+                    assert_eq!(result.unwrap().message_id, "77");
+                    assert_eq!(journal["status"], "accepted");
+                }
+                "deleted" => {
+                    assert_eq!(result, Err(SendError::OriginalUnavailable));
+                    assert_eq!(journal["status"], "refused");
+                }
+                _ => {
+                    assert_eq!(result, Err(SendError::InDoubt));
+                    assert_eq!(journal["status"], "pending");
+                }
+            }
+            assert_eq!(journal["may_have_sent"], true);
+            assert_eq!(journal["dispatch_revision"], 1);
         }
     }
 }

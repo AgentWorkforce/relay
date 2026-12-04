@@ -140,6 +140,49 @@ impl StoreHandle {
     }
 }
 
+/// Only the ordinary pre-admission lane uses cancellable acquisition.
+/// No cancellation can release a lock after its write has been admitted.
+pub(super) fn lock_file_while(
+    path: &Path,
+    waiting: &impl Fn() -> bool,
+) -> std::io::Result<Option<fs::File>> {
+    if !waiting() {
+        return Ok(None);
+    }
+    let file = crate::platform::fs::private(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+    )
+    .open(path)?;
+    #[cfg(test)]
+    let mut observed = false;
+    loop {
+        if !waiting() {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let probe = if !observed {
+            observed = true;
+            crate::relay::outbound::ordinary_claim_probe::try_store_lock(&file, path)
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let probe: Option<std::io::Result<()>> = None;
+        match probe.unwrap_or_else(|| file.try_lock_exclusive()) {
+            Ok(()) => return Ok(Some(file)),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                std::thread::sleep(std::time::Duration::from_millis(1))
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// `path`, created readable by this user only, held under an exclusive
 /// `flock` until the file is closed or unlocked: the store's own lock and
 /// the session refresh lock alike.

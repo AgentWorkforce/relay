@@ -129,6 +129,8 @@ pub struct AgentRecord {
     pub process: Option<Seen<ProcessLiveness>>,
     pub work: Option<Seen<WorkState>>,
     pub unfinished: Option<UnfinishedWork>,
+    /// Process-local notice progress for this bound end episode; never serialized.
+    pub(super) ended_notice_sent: bool,
     /// When a spawned Grok leader was first seen quietly idle. Cleared when
     /// it works, waits, or its process is no longer known to be running.
     /// Not evidence of work: only the clock for [`GROK_LEADER_IDLE`].
@@ -165,6 +167,7 @@ impl AgentRecord {
             // Not knowing never undoes a seen end.
             ProcessLiveness::Unknown if was_exited => Transition::Unchanged,
             ProcessLiveness::Exited if !was_exited => {
+                self.ended_notice_sent = false;
                 self.process = Some(Seen::new(ProcessLiveness::Exited, now));
                 self.unfinished = Some(UnfinishedWork {
                     ended_at: iso(now),
@@ -176,6 +179,7 @@ impl AgentRecord {
                 }
             }
             ProcessLiveness::Running if was_exited => {
+                self.ended_notice_sent = false;
                 self.process = Some(Seen::new(ProcessLiveness::Running, now));
                 self.unfinished = None;
                 Transition::Revived

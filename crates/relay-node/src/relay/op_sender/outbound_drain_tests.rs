@@ -50,8 +50,62 @@ async fn observe_held_writer_fence<T>(
     (observation.is_err() && completed.is_none(), completed)
 }
 
+// Keep the actual daemon or its outer-lock owner available after the first
+// watchdog. A cleanup completion never turns that original timeout into PASS.
+// If even cleanup remains unknown, the enclosing owned child is killed/reaped;
+// we never claim aborting only a wrapper settled its blocking writers.
+async fn settle_actual_drain_owner_with_budget<T>(
+    owner: &mut tokio::task::JoinHandle<T>,
+    completed: Option<Result<T, tokio::task::JoinError>>,
+    first: Duration,
+    cleanup: Duration,
+    on_cleanup: Option<Box<dyn FnOnce()>>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    if completed.is_some() {
+        return completed;
+    }
+    let (on_time, result) =
+        crate::relay::daemon::lifecycle_probe::joined_within(first, owner).await;
+    match result {
+        Ok(result) if on_time => Some(result),
+        Ok(_) => None, // consumed late result: never repoll, original failure stays
+        Err(_) => {
+            if let Some(release) = on_cleanup {
+                release();
+            }
+            let _cleanup =
+                crate::relay::daemon::lifecycle_probe::joined_within(cleanup, owner).await;
+            None // even a completed cleanup is not the original timely result
+        }
+    }
+}
+async fn settle_actual_drain_owner<T>(
+    owner: &mut tokio::task::JoinHandle<T>,
+    completed: Option<Result<T, tokio::task::JoinError>>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    settle_actual_drain_owner_with_budget(
+        owner,
+        completed,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        None,
+    )
+    .await
+}
+
 #[tokio::test]
 async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_success() {
+    let Some(owned_child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "daemon_shutdown_drains_actual_signed_session_send_before_reporting_success"
+        ),
+        Duration::from_secs(120),
+    ) else {
+        return;
+    };
+    super::super::fifo_test_child::loading(&owned_child_home);
     if run_with_clean_tls_roots(concat!(
         module_path!(),
         "::",
@@ -178,12 +232,7 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
             let pending_at_warning = !daemon.is_finished();
             let unaccepted_before_release = !model.state.lock().unwrap().accepted.contains_key(key);
             drop(release); // BEFORE assertions; actual fake server must drain.
-            let exit = match early_exit {
-                Some(result) => Some(result),
-                None => tokio::time::timeout(Duration::from_secs(15), &mut daemon)
-                    .await
-                    .ok(),
-            };
+            let exit = settle_actual_drain_owner(&mut daemon, early_exit).await;
             let accepted_at_exit = at_real_exit.load(std::sync::atomic::Ordering::SeqCst);
             (
                 entered,
@@ -322,10 +371,22 @@ async fn daemon_shutdown_drains_actual_signed_session_send_before_reporting_succ
         h.stop().await; // actual task already joined; idempotent fixture cleanup.
         drop(retained.0.take().unwrap());
     }
+    super::super::fifo_test_child::complete(&owned_child_home);
 }
 
 #[tokio::test]
 async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writer_finishes() {
+    let Some(owned_child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writer_finishes"
+        ),
+        Duration::from_secs(120),
+    ) else {
+        return;
+    };
+    super::super::fifo_test_child::loading(&owned_child_home);
     if run_with_clean_tls_roots(concat!(
         module_path!(),
         "::",
@@ -334,9 +395,21 @@ async fn timed_out_actual_protected_post_keeps_outer_lock_until_its_journal_writ
         return;
     }
     actual_orphaned_writer(false).await;
+    super::super::fifo_test_child::complete(&owned_child_home);
 }
 #[tokio::test]
 async fn actual_post_accept_writer_panic_after_http_timeout_fails_socket_and_daemon_settlement() {
+    let Some(owned_child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "actual_post_accept_writer_panic_after_http_timeout_fails_socket_and_daemon_settlement"
+        ),
+        Duration::from_secs(120),
+    ) else {
+        return;
+    };
+    super::super::fifo_test_child::loading(&owned_child_home);
     if run_with_clean_tls_roots(concat!(
         module_path!(),
         "::",
@@ -345,6 +418,7 @@ async fn actual_post_accept_writer_panic_after_http_timeout_fails_socket_and_dae
         return;
     }
     actual_orphaned_writer(true).await;
+    super::super::fifo_test_child::complete(&owned_child_home);
 }
 async fn actual_orphaned_writer(panic_after_accept: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -492,10 +566,9 @@ async fn actual_orphaned_writer(panic_after_accept: bool) {
         // after draining cleanup even if this hold-active witness regressed.
         let backend_held_before_release = hold.holding();
         drop(release);
-        let result = match completed {
-            Some(result) => Ok(result),
-            None => tokio::time::timeout(Duration::from_secs(15), &mut owner).await,
-        };
+        let result = settle_actual_drain_owner(&mut owner, completed)
+            .await
+            .ok_or("actual daemon did not finish within its first watchdog");
         (
             entered,
             timed_out,
@@ -586,6 +659,17 @@ async fn actual_orphaned_writer(panic_after_accept: bool) {
 
 #[tokio::test]
 async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_callback_finishes() {
+    let Some(owned_child_home) = super::super::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_callback_finishes"
+        ),
+        Duration::from_secs(120),
+    ) else {
+        return;
+    };
+    super::super::fifo_test_child::loading(&owned_child_home);
     if run_with_clean_tls_roots(concat!(
         module_path!(),
         "::",
@@ -707,10 +791,9 @@ async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_call
             && hold.holding();
         let no_reply = h.fake.calls("POST", &reply_path).len() == before;
         hold.release();
-        let exit = match completed {
-            Some(result) => Ok(result),
-            None => within(Duration::from_secs(15), &mut owner).await,
-        };
+        let exit = settle_actual_drain_owner(&mut owner, completed)
+            .await
+            .ok_or("actual daemon did not finish within its first watchdog");
         (entered, replied, writer_fence_held, owned, no_reply, exit)
     };
     let ((status, answer), (entered, replied, writer_fence_held, owned, no_reply, exit)) =
@@ -735,4 +818,84 @@ async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_call
     assert!(crate::relay::daemon::InstanceLock::acquire(&h.core.config.paths).is_ok());
     h.stop().await;
     drop(retained.0.take().unwrap());
+    super::super::fifo_test_child::complete(&owned_child_home);
+}
+
+#[tokio::test]
+async fn n35_drain_watchdog_retains_actual_join_and_never_qualifies_late_cleanup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct ObservedDrop(Arc<AtomicUsize>);
+    impl Drop for ObservedDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let observed = dropped.clone();
+    let mut ready = tokio::spawn(async move { ObservedDrop(observed) });
+    let ready_seen = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(2), async {
+        while !ready.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !ready_seen {
+        ready.abort();
+        let _ = ready.await;
+        assert!(ready_seen, "owned async unit became ready");
+        return;
+    }
+    let late = settle_actual_drain_owner_with_budget(
+        &mut ready,
+        None,
+        Duration::ZERO,
+        Duration::from_secs(2),
+        None,
+    )
+    .await;
+    assert!(late.is_none());
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "late consumed result dropped exactly once, never repolled"
+    );
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let observed = dropped.clone();
+    let (release, waiting) = tokio::sync::oneshot::channel();
+    let mut pending = tokio::spawn(async move {
+        waiting.await.unwrap();
+        ObservedDrop(observed)
+    });
+    let cleanup_entered = Arc::new(AtomicUsize::new(0));
+    let hit = cleanup_entered.clone();
+    let result = settle_actual_drain_owner_with_budget(
+        &mut pending,
+        None,
+        Duration::ZERO,
+        Duration::from_secs(2),
+        Some(Box::new(move || {
+            hit.fetch_add(1, Ordering::SeqCst);
+            let _ = release.send(());
+        })),
+    )
+    .await;
+    let finished = pending.is_finished();
+    if !finished {
+        pending.abort();
+        let _ = pending.await;
+    } // this unit owns only a plain async task
+    assert_eq!(
+        cleanup_entered.load(Ordering::SeqCst),
+        1,
+        "release only after first result was actually unconsumed"
+    );
+    assert!(
+        result.is_none(),
+        "second cleanup success cannot qualify first timeout"
+    );
+    assert!(
+        finished && dropped.load(Ordering::SeqCst) == 1,
+        "actual pending join completed/consumed before cleanup ended"
+    );
 }

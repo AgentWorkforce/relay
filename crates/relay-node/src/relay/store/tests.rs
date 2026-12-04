@@ -7553,10 +7553,10 @@ fn n7_frozen_plain_dm_rechecks_channel_evidence_in_the_claiming_store() {
                         && e.channel_id == "channel"));
             }
             let excluded = matches!(source, "row" | "fact" | "route" | "kind");
-            let expected = if existing_claim {
-                TargetClaim::Owned
-            } else if excluded {
+            let expected = if excluded {
                 TargetClaim::Gone
+            } else if existing_claim {
+                TargetClaim::Owned
             } else {
                 TargetClaim::Claimed
             };
@@ -7577,8 +7577,11 @@ fn n7_frozen_plain_dm_rechecks_channel_evidence_in_the_claiming_store() {
             );
             let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
             reopened.read(|s| {
-                if excluded && !existing_claim {
-                    assert_eq!(s.replies, before.replies, "rejected parent stays unclaimed");
+                if excluded {
+                    assert_eq!(
+                        s.replies, before.replies,
+                        "channel veto preserves the complete existing row"
+                    );
                     assert_eq!(
                         s.reply_claims, before.reply_claims,
                         "no new owner fabricated"
@@ -7625,4 +7628,333 @@ fn n7_current_noop_preserves_interleaved_parent_witnesses_without_replacing_inod
     );
     assert_eq!(fs::read(&dir.path).unwrap(), before);
     assert_eq!(fs::metadata(&dir.path).unwrap().ino(), inode);
+}
+
+#[test]
+fn n35_decode_preserves_exact_owned_legacy_rows_without_resurrecting_absent_rows() {
+    for phase in [
+        "owned",
+        "false-bit",
+        "no-claim",
+        "legacy-claim",
+        "foreign-parent",
+        "foreign-owner",
+        "public-route",
+        "no-peer",
+        "absent",
+    ] {
+        let owner = fresh("n35-legacy-owner");
+        let actor = owner.agent_id.clone();
+        let mut store = Store::default();
+        store.add(owner.clone(), token("fixture"));
+        let mut row = automatic_row(&owner, "parent", false);
+        row.routing_version = None;
+        row.claimed = (phase == "false-bit").then_some(false);
+        store.replies = (phase != "absent").then(|| vec![row.clone()]);
+        let claim = ReplyClaim {
+            agent_id: if phase == "foreign-owner" {
+                "other-owner".into()
+            } else {
+                actor.clone()
+            },
+            message_id: if phase == "foreign-parent" {
+                "other-parent".into()
+            } else {
+                "parent".into()
+            },
+            owner: "original-key".into(),
+            journal_actor_id: (phase != "legacy-claim").then(|| actor.clone()),
+        };
+        store.reply_claims = (phase != "no-claim").then(|| vec![claim]);
+        store.reply_routes = Some(vec![ReplyRoute {
+            agent_id: actor.clone(),
+            message_id: "parent".into(),
+            kind: Some("dm".into()),
+            peer_id: (phase != "no-peer").then(|| "exact-peer".into()),
+            channel_id: Some(
+                if phase == "public-route" {
+                    "channel"
+                } else {
+                    "dmch_fixture"
+                }
+                .into(),
+            ),
+            ..Default::default()
+        }]);
+        let expected_claims = store.reply_claims.clone();
+        let expected_routes = store.reply_routes.clone();
+        let decoded = Store::decode(&store.encode(), PREFIX).unwrap().store;
+        let expected = matches!(phase, "owned" | "false-bit").then(|| vec![row.clone()]);
+        assert_eq!(
+            decoded.replies, expected,
+            "{phase}: only exact owned existing rows survive"
+        );
+        assert_eq!(decoded.reply_claims, expected_claims);
+        assert_eq!(decoded.reply_routes, expected_routes);
+        let dir = Dir::new();
+        dir.write(&store);
+        let reopened = StoreHandle::open(dir.path.clone(), PREFIX);
+        assert_eq!(
+            reopened.read(|s| s.replies.clone()),
+            expected,
+            "{phase}: real handle decode"
+        );
+    }
+}
+
+#[test]
+fn n35_unsettled_release_memos_reserve_only_their_exact_owner_and_parent() {
+    let owner = fresh("n35-memo-owner");
+    let actor = owner.agent_id.clone();
+    let row = automatic_row(&owner, "parent", false);
+    let attempt = AutomaticReplyAttempt {
+        agent_id: actor.clone(),
+        message_id: "parent".into(),
+        nonce: "nonce".into(),
+        sender_agent_id: actor.clone(),
+        invocation_id: None,
+        base_url: owner.base_url.clone(),
+        target: owner.target.clone(),
+        destination: row.destination.clone(),
+        text: "frozen".into(),
+        request_key: "original-key".into(),
+        may_have_sent: false,
+    };
+    let cancelled = AutomaticReplyRecovery::CancelRequester(Box::new(AutomaticReplyCancellation {
+        reply: row.clone(),
+        registration: owner.clone(),
+        sender_identity: (actor.clone(), None),
+    }));
+    for recovery in [
+        AutomaticReplyRecovery::RestoreUnsent,
+        AutomaticReplyRecovery::RequeueRefused,
+        AutomaticReplyRecovery::FinishTerminal,
+        cancelled,
+    ] {
+        let mut store = Store::default();
+        store.add(owner.clone(), token("fixture"));
+        store.replies = Some(vec![row.clone()]);
+        store
+            .automatic_reply_releases
+            .0
+            .push(AutomaticReplyRelease {
+                attempt: attempt.clone(),
+                visible: false,
+                recovery,
+            });
+        assert!(
+            store.automatic_reply_attempts.is_none(),
+            "attempt absence is not release completion"
+        );
+        assert!(store.socket_reply_reserved(
+            &actor,
+            &Endpoint::Name("alice".into()),
+            Some("parent")
+        ));
+        assert!(store.automatic_reply_reserved_for_parent(&actor, Some("parent")));
+        assert!(!store.automatic_reply_reserved_for_parent("foreign-owner", Some("parent")));
+        assert!(!store.automatic_reply_reserved_for_parent(&actor, Some("foreign-parent")));
+        store.automatic_reply_releases.0.clear();
+        assert!(!store.automatic_reply_reserved_for_parent(&actor, Some("parent")));
+    }
+}
+
+#[test]
+fn n35_cancellable_current_update_settles_before_actual_mutex_or_flock_unlock() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+    for memory in [true, false] {
+        let dir = Dir::new();
+        let owner = fresh("cancellable-current-owner");
+        let mut initial = Store::default();
+        initial.add(owner, token("fixture"));
+        dir.write(&initial);
+        let handle = Arc::new(StoreHandle::open(dir.path.clone(), PREFIX));
+        let original_bytes = fs::read(&dir.path).unwrap();
+        // Open applies normal decode/migration state (for example the desktop
+        // sync source ID). Cancellation must preserve that actual starting
+        // memory, as well as the separately captured complete on-disk bytes.
+        let original_memory = handle.read(Clone::clone);
+        let memory_lock = memory.then(|| handle.inner.lock().unwrap());
+        let mut lock_path = dir.path.clone().into_os_string();
+        lock_path.push(".lock");
+        let file_lock = (!memory).then(|| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(PathBuf::from(lock_path))
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&file).unwrap();
+            file
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let handle = handle.clone();
+            let cancelled = cancelled.clone();
+            let polls = polls.clone();
+            let callbacks = callbacks.clone();
+            std::thread::spawn(move || {
+                let failsafe = Instant::now() + Duration::from_secs(3);
+                let result = handle.update_current_while(
+                    || {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                        !cancelled.load(Ordering::SeqCst) && Instant::now() < failsafe
+                    },
+                    |s| {
+                        callbacks.fetch_add(1, Ordering::SeqCst);
+                        s.registrations[0].title = "must not run".into();
+                        17
+                    },
+                );
+                let _ = tx.send(result);
+            })
+        };
+        // Repeated predicates while a real lock is held distinguish acquisition
+        // polling from merely cancelling before this worker starts.
+        let until = Instant::now() + Duration::from_secs(2);
+        while polls.load(Ordering::SeqCst) < 8 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let contended = polls.load(Ordering::SeqCst) >= 8;
+        cancelled.store(true, Ordering::SeqCst);
+        let before_unlock = rx.recv_timeout(Duration::from_secs(1));
+        let unchanged_while_held = fs::read(&dir.path).ok().as_ref() == Some(&original_bytes);
+        // Cleanup always precedes assertions, including the old blocking
+        // implementation's failure to answer before this release.
+        drop(memory_lock);
+        drop(file_lock);
+        let joined = worker.join();
+        assert!(joined.is_ok(), "owned lock waiter joined");
+        assert!(
+            contended,
+            "actual acquisition was contended: memory={memory}"
+        );
+        assert!(
+            matches!(before_unlock, Ok(Ok(None))),
+            "cancelled before unlock: memory={memory}"
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert!(unchanged_while_held);
+        assert_eq!(fs::read(&dir.path).unwrap(), original_bytes);
+        assert_eq!(handle.read(Clone::clone), original_memory);
+        assert_eq!(
+            handle
+                .update_current_while(
+                    || true,
+                    |s| {
+                        s.registrations[0].title = "positive saved".into();
+                        17
+                    }
+                )
+                .unwrap(),
+            Some(17)
+        );
+        assert_eq!(
+            StoreHandle::open(dir.path.clone(), PREFIX).read(|s| s.registrations[0].title.clone()),
+            "positive saved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_admission() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for phase in [
+        "explicit-intent",
+        "target-removed",
+        "retiring-alias",
+        "positive",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+            temp.path(),
+            crate::relay::daemon::Plugins::default(),
+        );
+        let mut captured = fresh("current-claim-owner");
+        captured.reply_with_final_answer = Some(false);
+        if phase == "retiring-alias" {
+            captured.name = "old-name".into();
+            captured.agent_id = "old-actor".into();
+        }
+        let mut canonical = captured.clone();
+        if phase == "retiring-alias" {
+            canonical.name = "new-name".into();
+            canonical.agent_id = "new-actor".into();
+        }
+        core.store
+            .update_current(|s| {
+                if phase != "target-removed" {
+                    s.add(canonical.clone(), token("fixture"));
+                }
+                if phase == "explicit-intent" {
+                    s.reply_routes = Some(vec![ReplyRoute {
+                        agent_id: canonical.agent_id.clone(),
+                        message_id: "parent".into(),
+                        kind: Some("dm".into()),
+                        peer_id: Some("exact-peer".into()),
+                        channel_id: Some("dmch_fixture".into()),
+                        ..Default::default()
+                    }]);
+                    s.pre_queue_intents = Some(vec![ReplyClaim {
+                        agent_id: canonical.agent_id.clone(),
+                        message_id: "parent".into(),
+                        owner: "original-protected-key".into(),
+                        journal_actor_id: None,
+                    }]);
+                }
+            })
+            .unwrap();
+        let before = core.store.read(|s| s.clone());
+        let selector_absent = before
+            .socket_reply_target(
+                &canonical.agent_id,
+                &Endpoint::Name("peer".into()),
+                Some("parent"),
+            )
+            .is_none();
+        let admitted = AtomicUsize::new(0);
+        let result = core.claim_socket_reply_for_waiting_request(
+            &captured,
+            &Endpoint::Name("peer".into()),
+            Some("parent"),
+            None,
+            || true,
+            || {
+                admitted.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        let after = core.store.read(|s| s.clone());
+        core.stop().await;
+        if matches!(phase, "explicit-intent" | "target-removed") {
+            assert!(
+                matches!(result, Err(ref e) if e.data.kind == crate::relay::protocol::ErrorKind::Conflict),
+                "{phase}: fresh refusal"
+            );
+            assert_eq!(
+                admitted.load(Ordering::SeqCst),
+                0,
+                "{phase}: no admission callback"
+            );
+            assert_eq!(after, before, "{phase}: full Store unchanged");
+            assert!(
+                selector_absent,
+                "explicit parent must veto even when selector is absent"
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(true)),
+                "{phase}: live canonical target admits"
+            );
+            assert_eq!(admitted.load(Ordering::SeqCst), 1);
+        }
+    }
 }

@@ -18,6 +18,7 @@ struct State {
     refresh_stop_after_workspace: AtomicBool,
     refresh_completed: AtomicUsize,
     refresh_maintenance: AtomicUsize,
+    ended_gate_waits: AtomicUsize,
     refresh_submissions: Mutex<Vec<tokio::time::Instant>>,
     outbound: Mutex<Option<bool>>,
     notice_at_stop: Mutex<Option<bool>>,
@@ -72,6 +73,9 @@ impl SyncProbe {
     }
     pub(crate) fn refresh_maintenance(&self) -> usize {
         self.1.refresh_maintenance.load(Ordering::Acquire)
+    }
+    pub(crate) fn ended_gate_waits(&self) -> usize {
+        self.1.ended_gate_waits.load(Ordering::Acquire)
     }
     pub(crate) fn refresh_submissions(&self) -> Vec<tokio::time::Instant> {
         self.1.refresh_submissions.lock().unwrap().clone()
@@ -199,6 +203,14 @@ async fn late_join_observation_retains_the_result_and_pending_observation_can_re
 
 // The refresh task records admission BEFORE submitting blocking work.
 // Callback execution time cannot distinguish early submission from pool delay.
+// Actual ended-Gate helper intake, after observation's fresh scope fence
+// and before its real Gate mutex wait. Existing exact-path probe registry.
+pub(crate) fn ended_gate_waiting(path: &Path) {
+    if let Some(state) = registry().lock().unwrap().get(path).cloned() {
+        state.ended_gate_waits.fetch_add(1, Ordering::Release);
+    }
+}
+
 pub(crate) fn refresh_submitted(path: &Path) {
     if let Some(state) = registry().lock().unwrap().get(path).cloned() {
         state

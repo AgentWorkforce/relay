@@ -1375,6 +1375,25 @@ impl Core {
         let Some((registration, _)) = self.agent_credential(agent) else {
             return Ok(admit());
         };
+        self.claim_socket_reply_for_waiting_request(
+            &registration,
+            endpoint,
+            reply_to,
+            admission,
+            || true,
+            admit,
+        )
+    }
+
+    pub(crate) fn claim_socket_reply_for_waiting_request(
+        &self,
+        registration: &Registration,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        waiting: impl Fn() -> bool,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<bool, RpcError> {
         // Tests only: this core's claim saves fail, as a full disk would.
         #[cfg(test)]
         if claim_save_failures::armed(&self.store.path()) {
@@ -1400,15 +1419,21 @@ impl Core {
         // Read in the same change as the claim: during a rename the old
         // name still sends, but its answers are already the new agent's.
         self.store
-            .update_current(|store| {
-                let owner = store.reply_owner(&registration).agent_id.clone();
+            .update_current_while(waiting, |store| {
+                let Some(current) = store.registration_for(&registration.target) else {
+                    return Err(RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                        "The admitted sender is no longer registered for this session. This attempt did not start a send."));
+                };
+                let owner = current.agent_id.clone();
                 if store.socket_reply_reserved(&owner, endpoint, reply_to) {
                     return Err(RpcError::new(
                         crate::relay::protocol::ErrorKind::Conflict,
                         "An unfinished automatic attempt owns this answer. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry.",
                     ));
                 }
-                if let Some(parent) = store.socket_reply_target(&owner, endpoint, reply_to) {
+                let reserved_parent = reply_to.map(str::to_owned)
+                    .or_else(|| store.socket_reply_target(&owner, endpoint, None));
+                if let Some(parent) = reserved_parent {
                     for reservation in store.pre_queue_intents.iter().flatten().filter(|intent| {
                         intent.agent_id == owner && intent.message_id == parent
                     }) {
@@ -1444,7 +1469,7 @@ impl Core {
                     crate::relay::protocol::ErrorKind::StoreFailed,
                     format!("Could not save reply state. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry. {error}"),
                 )
-            })?
+            })?.unwrap_or(Ok(false))
     }
 
     /// [`crate::relay::store::Store::socket_reply_target`] for `agent`,

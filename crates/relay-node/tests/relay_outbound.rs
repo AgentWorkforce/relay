@@ -3823,6 +3823,7 @@ async fn a_session_folder_that_never_answers_leaves_the_core_responsive() {
         .expect("the core stops while a lookup is still hung")
         .unwrap()
         .unwrap();
+    h._temp.disable_cleanup(false); // actual manually joined runner proved healthy
 }
 
 #[tokio::test]

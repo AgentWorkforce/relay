@@ -214,7 +214,7 @@ pub struct Core {
     pub(crate) gate_renewals: Mutex<crate::relay::agents::GateRenewals>,
     /// Gate agents whose undo could not delete them yet; empty without a
     /// gate.
-    pub(crate) gate_cleanups: Mutex<Vec<crate::relay::agents::GateCleanup>>,
+    pub(crate) gate_cleanups: Mutex<crate::relay::agents::GateCleanups>,
     pub(crate) delivery: Mutex<DeliveryState>,
     pub(crate) claude_delivery: ClaudeDeliveryPolicy,
     pub(crate) mobile_claude_plugins: crate::relay::claude_mobile_plugin::Installations,

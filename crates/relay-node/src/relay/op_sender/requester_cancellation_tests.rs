@@ -23,6 +23,9 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         "malformed-non-string-id",
         "malformed-empty-id",
         "raced-nonce",
+        "raced-body",
+        "raced-request-key",
+        "raced-full-tuple",
         "raced-invocation",
         "raced-protected",
         "raced-dispatch-witness",
@@ -141,6 +144,20 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                         "raced-nonce" => {
                             let a = &mut s.automatic_reply_attempts.as_mut().unwrap()[0];
                             a.nonce = "newer-nonce".into();
+                        }
+                        "raced-body" => {
+                            s.automatic_reply_attempts.as_mut().unwrap()[0].text =
+                                "newer body".into();
+                        }
+                        "raced-request-key" => {
+                            s.automatic_reply_attempts.as_mut().unwrap()[0].request_key =
+                                "newer-key".into();
+                        }
+                        "raced-full-tuple" => {
+                            let current = &mut s.automatic_reply_attempts.as_mut().unwrap()[0];
+                            current.nonce = "newer-nonce".into();
+                            current.text = "newer body".into();
+                            current.request_key = "newer-key".into();
                         }
                         "raced-invocation" => {
                             s.registrations[0].spawn.as_mut().unwrap().invocation_id =
@@ -272,6 +289,24 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                         kept, &newer,
                         "only nonce changed; body/key cannot mask the nonce guard"
                     );
+                } else if matches!(
+                    phase,
+                    "raced-body" | "raced-request-key" | "raced-full-tuple"
+                ) {
+                    let mut current = attempt.clone();
+                    if phase != "raced-request-key" {
+                        current.text = "newer body".into();
+                    }
+                    if phase != "raced-body" {
+                        current.request_key = "newer-key".into();
+                    }
+                    if phase == "raced-full-tuple" {
+                        current.nonce = "newer-nonce".into();
+                    }
+                    assert_eq!(
+                        kept, &current,
+                        "complete newer tuple survives cancellation: {phase}"
+                    );
                 } else if phase == "raced-dispatch-witness" {
                     let mut possibly_sent = attempt.clone();
                     possibly_sent.may_have_sent = true;
@@ -298,6 +333,30 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
                     assert_eq!(s.reply_claims.as_ref().unwrap()[0].owner, "protected-key");
                 }
                 assert!(s.automatic_reply_releases.0.is_empty());
+            });
+        }
+        if matches!(
+            phase,
+            "raced-body" | "raced-request-key" | "raced-full-tuple"
+        ) {
+            let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            reopened.read(|store| {
+                let mut current = attempt.clone();
+                if phase != "raced-request-key" {
+                    current.text = "newer body".into();
+                }
+                if phase != "raced-body" {
+                    current.request_key = "newer-key".into();
+                }
+                if phase == "raced-full-tuple" {
+                    current.nonce = "newer-nonce".into();
+                }
+                assert_eq!(
+                    store.automatic_reply_attempts.as_ref().unwrap(),
+                    &vec![current],
+                    "reopened complete current tuple retained: {phase}"
+                );
+                assert!(store.automatic_reply_releases.0.is_empty());
             });
         }
         if phase == "raced-dispatch-witness" {

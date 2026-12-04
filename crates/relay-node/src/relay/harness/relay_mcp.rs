@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
-const FRAME_LIMIT: u64 = 128 * 1024;
+// JSON can encode each allowed text byte as a six-byte escape. Keep
+// 64KiB text +255visible-ASCII key +recipient/parent/envelope bounded while
+// allowing their valid combinations; the decoded argument limits stay exact.
+const FRAME_LIMIT: u64 = 512 * 1024;
 pub(crate) const TOOL: &str = "send_relay_message";
 
 #[derive(Clone, Copy)]
@@ -142,6 +145,10 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         // Preserve that current-attempt refusal with scoped keyed guidance.
         // A missing or otherwise unclassified 504 cannot prove non-delivery.
         let known_unsent = status == 504
+            // A receipt or any extra top-level field contradicts the
+            // canonical error-only timeout. Preserve uncertainty instead.
+            && response.as_object().is_some_and(|fields| fields.len() == 2
+                && fields.contains_key("ok") && fields.contains_key("error"))
             && response.get("ok") == Some(&Value::Bool(false))
             && response["error"].is_object()
             && code == Some("send_timed_out")
@@ -306,12 +313,14 @@ fn dispatch(request: &Value, send: &mut impl FnMut(&Value) -> Result<Value>) -> 
     json!({"jsonrpc":"2.0","id":request["id"],"result":result})
 }
 
-pub fn run(build: &Build) -> Result<()> {
-    let mut reader = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
+fn run_io(
+    reader: &mut impl BufRead,
+    output: &mut impl Write,
+    send: &mut impl FnMut(&Value) -> Result<Value>,
+) -> Result<()> {
     loop {
         let mut line = String::new();
-        if (&mut reader).take(FRAME_LIMIT + 1).read_line(&mut line)? == 0 {
+        if (&mut *reader).take(FRAME_LIMIT + 1).read_line(&mut line)? == 0 {
             return Ok(());
         }
         if line.len() as u64 > FRAME_LIMIT || !line.ends_with('\n') {
@@ -321,10 +330,18 @@ pub fn run(build: &Build) -> Result<()> {
         if request.get("id").is_none() {
             continue;
         }
-        let response = dispatch(&request, &mut |arguments| send_message(arguments, build));
+        let response = dispatch(&request, send);
         writeln!(output, "{response}")?;
         output.flush()?;
     }
+}
+
+pub fn run(build: &Build) -> Result<()> {
+    let mut reader = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    run_io(&mut reader, &mut output, &mut |arguments| {
+        send_message(arguments, build)
+    })
 }
 
 #[cfg(test)]

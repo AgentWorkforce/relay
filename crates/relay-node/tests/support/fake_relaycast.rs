@@ -1199,7 +1199,13 @@ fn queue(
     };
     // Preserve the original message route, including an explicit null override,
     // after delivery retirement. Queue-local non-null overrides stay local.
-    if let Some(stored) = world.messages.iter_mut().find(|m| m.id == message.id) {
+    let newest = world.messages.last().is_some_and(|m| m.id == message.id);
+    let stored = if newest {
+        world.messages.last_mut()
+    } else {
+        world.messages.iter_mut().find(|m| m.id == message.id)
+    };
+    if let Some(stored) = stored {
         if stored.channel_id.is_none() && !stored.null_channel {
             stored.channel_id = channel_id.map(str::to_string);
         }

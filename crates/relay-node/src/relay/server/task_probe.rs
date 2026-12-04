@@ -16,6 +16,7 @@ struct State {
     panic_next_line: AtomicBool,
     writer_panics: AtomicUsize,
     forwarder_panics: AtomicUsize,
+    queued_ids: Mutex<std::collections::HashSet<u64>>,
 }
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<State>>> {
     static V: OnceLock<Mutex<HashMap<PathBuf, Arc<State>>>> = OnceLock::new();
@@ -37,6 +38,9 @@ impl Probe {
         };
         assert!(inserted, "duplicate exact-path server task probe");
         Self(path.into(), s)
+    }
+    pub(super) fn queued(&self, id: u64) -> bool {
+        self.1.queued_ids.lock().unwrap().contains(&id)
     }
     pub(super) fn active(&self) -> (usize, usize) {
         (
@@ -190,4 +194,17 @@ fn duplicate_registration_preserves_the_original_server_probe_without_poisoning(
         (0, 0),
         "normal retirement still permits a fresh probe"
     );
+}
+
+/// Called after the actual Frames reader has committed a complete line to
+/// read-ahead. Test evidence retains numeric IDs only, never request text.
+pub(super) fn queued(path: &Path, line: &[u8]) {
+    let state = registry().lock().unwrap().get(path).cloned();
+    if let Some(state) = state {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
+            if let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) {
+                state.queued_ids.lock().unwrap().insert(id);
+            }
+        }
+    }
 }

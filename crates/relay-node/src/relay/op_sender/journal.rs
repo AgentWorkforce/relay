@@ -296,6 +296,7 @@ pub struct ReadyState {
     pub(super) states: SenderStates,
     pub(super) keys: KeyStore,
     pub(super) physical_owner: super::enrollment::ActorLockProof,
+    pub(super) physical_outbox: std::sync::Arc<super::lock_namespace::DirectoryIdentity>,
 }
 
 /// Journaled protected sends, beside the OP sender state.
@@ -557,7 +558,14 @@ impl Outbox {
         }
         // Recovery reads state and journal, both durable. Runtime keys are
         // needed for new signing/binding/resend, never to learn an original.
+        // First preparation has no outbox yet. Use the same checked 0700,
+        // no-symlink durable creation as journal writes BEFORE capturing it.
+        super::private_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
         settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
+        let physical_outbox = std::sync::Arc::new(
+            super::lock_namespace::DirectoryIdentity::capture(&self.dir)
+                .map_err(|_| SendError::Storage)?,
+        );
         states.settle().map_err(|_| SendError::Storage)?;
         let file = self.path(agent, request_key)?;
         let body_bytes = serde_json::to_vec(body).expect("body always serializes");
@@ -619,6 +627,9 @@ impl Outbox {
                     status: Status::Pending,
                 };
                 // Durable before the first network call.
+                if !physical_outbox.matches(&self.dir) {
+                    return Err(SendError::Storage);
+                }
                 self.save(&file, &entry)?;
                 entry
             }
@@ -630,6 +641,9 @@ impl Outbox {
         // recheck current known workspace/actor at dispatch, even after retire.
         let still_bound =
             matches!(entry.status, Status::Pending) && resend_authorized(&entry, &state, keys);
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::Storage);
+        }
         Ok(Prepared::Ready(
             crate::relay::op_sender::journal::ReadyState {
                 file,
@@ -639,6 +653,7 @@ impl Outbox {
                 states: states.clone(),
                 keys: keys.clone(),
                 physical_owner: owner.proof(),
+                physical_outbox,
             },
         ))
     }
@@ -701,14 +716,21 @@ impl Outbox {
         client: &Client,
         revision_advanced: &mut bool,
         physical_owner: &super::enrollment::ActorLockProof,
+        physical_outbox: &super::lock_namespace::DirectoryIdentity,
     ) -> Result<Option<Result<Receipt, SendError>>, SendError> {
         let Some(observe) = observer.as_mut() else {
             return Ok(None);
         };
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::InDoubt);
+        }
         if !physical_owner.owns(states, &entry.agent) {
             return Err(SendError::InDoubt);
         }
         observe();
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::InDoubt);
+        }
         if !physical_owner.owns(states, &entry.agent) {
             return Err(SendError::InDoubt);
         }
@@ -738,6 +760,9 @@ impl Outbox {
                     SendError::Unconfigured
                 },
             );
+        }
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::InDoubt);
         }
         if !physical_owner.owns(states, &current.agent) {
             return Err(SendError::InDoubt);
@@ -779,20 +804,40 @@ impl Outbox {
         mut on_outcome_only: Option<&mut dyn FnMut()>,
         classify_missing: bool,
     ) -> Result<Receipt, SendError> {
-        let (file, mut entry, still_bound, states, keys, physical_owner) = match prepared {
-            Prepared::Done(crate::relay::op_sender::journal::Completed(result)) => return result,
-            Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
-                file,
-                entry,
-                still_bound,
-                states,
-                keys,
-                physical_owner,
-                ..
-            }) => (file, entry, still_bound, states, keys, physical_owner),
-        };
+        let (file, mut entry, still_bound, states, keys, physical_owner, physical_outbox) =
+            match prepared {
+                Prepared::Done(crate::relay::op_sender::journal::Completed(result)) => {
+                    return result
+                }
+                Prepared::Ready(crate::relay::op_sender::journal::ReadyState {
+                    file,
+                    entry,
+                    still_bound,
+                    states,
+                    keys,
+                    physical_owner,
+                    physical_outbox,
+                    ..
+                }) => (
+                    file,
+                    entry,
+                    still_bound,
+                    states,
+                    keys,
+                    physical_owner,
+                    physical_outbox,
+                ),
+            };
+        // A stale proof cannot dispatch after the original owner released it.
+        // This lease retains the actual flock through callbacks, HTTP and save.
+        let _actor_lease = physical_owner
+            .lease(&states, &entry.agent)
+            .ok_or(SendError::Unconfigured)?;
         // The original guard can still lock a displaced file. Same logical
         // enrollment data in a restored path is not the captured namespace.
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::InDoubt);
+        }
         if !physical_owner.owns(&states, &entry.agent) {
             return Err(SendError::Unconfigured);
         }
@@ -829,6 +874,9 @@ impl Outbox {
                 },
             );
         }
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::InDoubt);
+        }
         if !physical_owner.owns(&states, &entry.agent) {
             return Err(SendError::Unconfigured);
         }
@@ -847,6 +895,7 @@ impl Outbox {
                 client,
                 &mut revision_advanced,
                 &physical_owner,
+                &physical_outbox,
             )? {
                 return result;
             }
@@ -859,6 +908,9 @@ impl Outbox {
             && before_send.is_none()
         {
             return Err(SendError::AnswerUnknown);
+        }
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::InDoubt);
         }
         if !physical_owner.owns(&states, &entry.agent) {
             return Err(SendError::Unconfigured);
@@ -875,6 +927,9 @@ impl Outbox {
                 Some(claim) => (*claim)(),
                 None => Ok(()),
             };
+            if !physical_outbox.matches(&self.dir) {
+                return Err(SendError::InDoubt);
+            }
             if !physical_owner.owns(&states, &entry.agent) {
                 return Err(SendError::InDoubt);
             }
@@ -914,6 +969,9 @@ impl Outbox {
                     },
                 );
             }
+            if !physical_outbox.matches(&self.dir) {
+                return Err(SendError::InDoubt);
+            }
             if !physical_owner.owns(&states, &entry.agent) {
                 return Err(SendError::InDoubt);
             }
@@ -930,6 +988,7 @@ impl Outbox {
                     client,
                     &mut revision_advanced,
                     &physical_owner,
+                    &physical_outbox,
                 )? {
                     return result;
                 }
@@ -953,6 +1012,7 @@ impl Outbox {
                     client,
                     &mut revision_advanced,
                     &physical_owner,
+                    &physical_outbox,
                 )? {
                     return result;
                 }
@@ -980,6 +1040,9 @@ impl Outbox {
                         );
                         entry.may_have_sent = Some(true);
                         self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
+                        if !physical_outbox.matches(&self.dir) {
+                            return Err(SendError::InDoubt);
+                        }
                         if !physical_owner.owns(&states, &entry.agent) {
                             return Err(SendError::InDoubt);
                         }
@@ -988,7 +1051,8 @@ impl Outbox {
                                 refusal @ (Refusal::Forbidden
                                 | Refusal::RateLimited
                                 | Refusal::Unauthorized
-                                | Refusal::Invalid),
+                                | Refusal::Invalid
+                                | Refusal::Stale),
                             )) if earlier_dispatch_possible => {
                                 // A present-bearer/proof refusal says nothing
                                 // about the earlier exact operation's acceptance.
@@ -1052,6 +1116,9 @@ impl Outbox {
         };
         // A remote/observer callback can also rebind storage while HTTP is
         // outstanding. Never persist its result into a replacement namespace.
+        if !physical_outbox.matches(&self.dir) {
+            return Err(SendError::InDoubt);
+        }
         if !physical_owner.owns(&states, &entry.agent) {
             return Err(SendError::InDoubt);
         }
@@ -2467,54 +2534,192 @@ mod tests {
 
     #[test]
     fn a_refusal_that_cannot_be_recorded_stays_pending_and_in_doubt() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        // Fails the outbox's directory syncs while armed (by the fake Engine
-        // as it answers), so the terminal save fails before its rename.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        // Armed by the actual DM response, after the pre-HTTP witness save:
+        // only the terminal outbox save can hit this directory-sync failure.
         static FAIL_OUTBOX_SYNC: AtomicBool = AtomicBool::new(false);
+        static FAILED_SYNCS: AtomicUsize = AtomicUsize::new(0);
         fn outbox_sync(dir: &Path) -> std::io::Result<()> {
             if FAIL_OUTBOX_SYNC.load(Ordering::SeqCst)
                 && dir.file_name().is_some_and(|n| n == "op-sender-outbox")
             {
+                FAILED_SYNCS.fetch_add(1, Ordering::SeqCst);
                 return Err(std::io::Error::other("injected outbox sync failure"));
             }
             super::super::sync_dir(dir)
         }
-        let (url, seen) = fake_engine(Box::new(|r| match r.path.as_str() {
-            "/v1/dm" => {
-                FAIL_OUTBOX_SYNC.store(true, Ordering::SeqCst);
-                fail(409, "sender_incarnation_stale")
+        struct ResetSync;
+        impl Drop for ResetSync {
+            fn drop(&mut self) {
+                FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
             }
-            _ => enrollment_answer(r),
-        }));
-        let (folder, states, keys, client) = enrolled(&url);
-        let send = |outbox: &Outbox| {
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-18", &client)
-        };
-        let dms = || {
-            seen.lock()
-                .unwrap()
+        }
+        let _reset = ResetSync;
+        for phase in ["terminal-refusal", "stale-missing", "stale-unavailable"] {
+            FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+            FAILED_SYNCS.store(0, Ordering::SeqCst);
+            let accepted = Arc::new(AtomicBool::new(false));
+            let recover_original = accepted.clone();
+            let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+                "/v1/dm" => {
+                    FAIL_OUTBOX_SYNC.store(true, Ordering::SeqCst);
+                    // Unlike a current stale proof, this documented identity
+                    // conflict is a terminal refusal of the frozen operation.
+                    fail(
+                        409,
+                        if phase == "terminal-refusal" {
+                            "idempotency_key_reused"
+                        } else {
+                            "sender_incarnation_stale"
+                        },
+                    )
+                }
+                "/v1/agent/sender-incarnation/outcome" => {
+                    if recover_original.load(Ordering::SeqCst) {
+                        Some((200, r#"{"ok":true,"data":{"status":"accepted","message_id":"91","outcome":{"id":"91"}}}"#.into()))
+                    } else if phase == "stale-missing" {
+                        Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into()))
+                    } else {
+                        fail(503, "unavailable")
+                    }
+                }
+                _ => enrollment_answer(r),
+            }));
+            let (folder, states, keys, client) = enrolled(&url);
+            let send = |outbox: &Outbox| {
+                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-18", &client)
+            };
+            let first = send(&Outbox::with_sync(folder.path(), outbox_sync));
+            FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+            let failed_syncs = FAILED_SYNCS.load(Ordering::SeqCst);
+            let outbox = Outbox::new(folder.path());
+            let file = outbox.path("local-1", "op-18").unwrap();
+            let pending: Entry = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let first_calls = seen.lock().unwrap().clone();
+            // The reopened retry uses normal durable sync. A stale refusal
+            // with earlier possible dispatch must learn the original outcome;
+            // missing/unavailable is uncertainty, never a cached stale result.
+            let again = send(&outbox);
+            FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+            let retried: Entry = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let second_calls = seen.lock().unwrap().clone();
+            let (recovered, settled) = if phase != "terminal-refusal" {
+                accepted.store(true, Ordering::SeqCst);
+                let result = send(&outbox);
+                FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+                let saved: Entry = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                (Some(result), Some(saved))
+            } else {
+                (None, None)
+            };
+            let before_cached = seen.lock().unwrap().len();
+            let cached = send(&outbox);
+            FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
+            let all_calls = seen.lock().unwrap().clone();
+            drop(seen); // actual owned fake listener settled before hard assertions
+
+            assert_eq!(
+                first,
+                Err(SendError::InDoubt),
+                "{phase}: unrecorded terminal answer stays uncertain"
+            );
+            assert!(
+                failed_syncs > 0,
+                "{phase}: actual post-response terminal sync failed"
+            );
+            assert_eq!(pending.status, Status::Pending);
+            assert_eq!(
+                (pending.may_have_sent, pending.dispatch_revision),
+                (Some(true), Some(1))
+            );
+            assert_eq!(first_calls.iter().filter(|r| r.path == "/v1/dm").count(), 1);
+            assert!(
+                !first_calls
+                    .iter()
+                    .any(|r| r.path == "/v1/agent/sender-incarnation/outcome"),
+                "fresh first refusal has no nonexistent earlier dispatch to query"
+            );
+            assert!(
+                retried.matches_frozen(&pending),
+                "same immutable request/actor/enrollment/proof"
+            );
+            assert_eq!(
+                (retried.may_have_sent, retried.dispatch_revision),
+                (Some(true), Some(2))
+            );
+            assert_eq!(
+                second_calls.iter().filter(|r| r.path == "/v1/dm").count(),
+                2
+            );
+            let posts: Vec<_> = all_calls.iter().filter(|r| r.path == "/v1/dm").collect();
+            for post in &posts {
+                assert_eq!(post.body, posts[0].body, "exact frozen retry bytes");
+                for header in [
+                    super::super::INCARNATION_HEADER,
+                    super::super::PROOF_HEADER,
+                    "Idempotency-Key",
+                ] {
+                    assert!(post.header(header).is_some());
+                    assert_eq!(
+                        post.header(header),
+                        posts[0].header(header),
+                        "same signed retry tuple"
+                    );
+                }
+            }
+            assert_eq!(
+                all_calls.len(),
+                before_cached,
+                "settled result is cached: no POST or outcome lookup"
+            );
+            let lookups: Vec<_> = all_calls
                 .iter()
-                .filter(|r| r.path == "/v1/dm")
-                .count()
-        };
-        // Refused, but unrecorded: in doubt, never the refusal.
-        assert_eq!(
-            send(&Outbox::with_sync(folder.path(), outbox_sync)),
-            Err(SendError::InDoubt)
-        );
-        FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
-        assert_eq!(dms(), 1);
-        // Reopened: still pending, so the same key sends the frozen request
-        // again; now the refusal is recorded and answered.
-        let outbox = Outbox::new(folder.path());
-        FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
-        let again = send(&outbox);
-        FAIL_OUTBOX_SYNC.store(false, Ordering::SeqCst);
-        assert_eq!(again, Err(SendError::Refused(Refusal::Stale)));
-        assert_eq!(dms(), 2);
-        // From the journal from now on: no request.
-        assert_eq!(send(&outbox), Err(SendError::Refused(Refusal::Stale)));
-        assert_eq!(dms(), 2);
+                .filter(|r| r.path == "/v1/agent/sender-incarnation/outcome")
+                .collect();
+            if phase == "terminal-refusal" {
+                assert_eq!(again, Err(SendError::Refused(Refusal::IdempotencyReused)));
+                assert_eq!(
+                    retried.status,
+                    Status::Refused {
+                        refusal: "idempotency_reused".into()
+                    }
+                );
+                assert_eq!(cached, Err(SendError::Refused(Refusal::IdempotencyReused)));
+                assert_eq!(posts.len(), 2);
+                assert!(
+                    lookups.is_empty(),
+                    "documented terminal identity conflict needs no outcome fallback"
+                );
+            } else {
+                assert_eq!(again, Err(SendError::InDoubt));
+                assert_eq!(
+                    retried.status,
+                    Status::Pending,
+                    "unresolved original cannot become terminal stale"
+                );
+                assert_eq!(posts.len(), 3);
+                assert_eq!(
+                    lookups.len(),
+                    2,
+                    "unknown then accepted original, not a new operation"
+                );
+                for lookup in lookups {
+                    let actual: Value = serde_json::from_slice(&lookup.body).unwrap();
+                    assert_eq!(
+                        actual,
+                        serde_json::json!({"request_key":"op-18",
+                        "incarnation_id":pending.incarnation_id,"original_proof_sha256":pending.intent.digest()})
+                    );
+                }
+                let accepted = recovered.unwrap().unwrap();
+                assert_eq!(accepted.message_id, "91");
+                let settled = settled.unwrap();
+                assert!(settled.matches_frozen(&pending));
+                assert_eq!(settled.dispatch_revision, Some(3));
+                assert!(matches!(settled.status, Status::Accepted { .. }));
+                assert_eq!(cached.unwrap(), accepted, "cached exact original receipt");
+            }
+        }
     }
 
     #[test]
@@ -3840,14 +4045,14 @@ mod tests {
     #[test]
     fn n10_prior_401_or_invalid_post_resolves_only_the_exact_original() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        for refusal in [Refusal::Unauthorized, Refusal::Invalid] {
+        for refusal in [Refusal::Unauthorized, Refusal::Invalid, Refusal::Stale] {
             for outcome in ["accepted", "deleted", "missing", "unavailable"] {
                 let phase = Arc::new(AtomicUsize::new(0));
                 let serving = phase.clone();
-                let (status, code) = if refusal == Refusal::Unauthorized {
-                    (401, "unauthorized")
-                } else {
-                    (403, "sender_incarnation_invalid")
+                let (status, code) = match refusal {
+                    Refusal::Unauthorized => (401, "unauthorized"),
+                    Refusal::Stale => (409, "sender_incarnation_stale"),
+                    _ => (403, "sender_incarnation_invalid"),
                 };
                 let (url, seen) = fake_engine(Box::new(move |request| {
                     match request.path.as_str() {
@@ -3947,6 +4152,7 @@ mod tests {
         for (status, code, refusal) in [
             (401, "unauthorized", Refusal::Unauthorized),
             (403, "sender_incarnation_invalid", Refusal::Invalid),
+            (409, "sender_incarnation_stale", Refusal::Stale),
         ] {
             let (url, seen) = fake_engine(Box::new(move |request| {
                 if request.path == "/v1/dm" {
@@ -4209,5 +4415,375 @@ mod tests {
                 assert_eq!(seen.lock().unwrap().len(), before_cached);
             }
         }
+    }
+
+    #[test]
+    fn n35_split_dispatch_requires_live_owner_and_keeps_actual_lock_through_callbacks() {
+        for phase in ["before", "claim", "observer", "cached"] {
+            let (url, seen, _) = engine(Arc::new(Mutex::new(false)), true);
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            let key = "n35-live-owner";
+            let mut owner = Some(states.lock("local-1").unwrap());
+            let prepare = |held: &super::super::ActorLock| {
+                outbox
+                    .prepare_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        key,
+                        &client,
+                        held,
+                    )
+                    .unwrap()
+            };
+            if phase == "cached" {
+                outbox
+                    .dispatch(prepare(owner.as_ref().unwrap()), &client)
+                    .unwrap();
+            }
+            let mut prepared = prepare(owner.as_ref().unwrap());
+            if phase == "observer" {
+                if let Prepared::Ready(ready) = &mut prepared {
+                    ready.still_bound = false;
+                }
+            }
+            let path = outbox.path("local-1", key).unwrap();
+            let before_journal = std::fs::read(&path).unwrap();
+            let before_http = seen.lock().unwrap().len();
+            let lease_held = std::cell::Cell::new(false);
+            let callbacks = std::cell::Cell::new(0);
+            if matches!(phase, "before" | "cached") {
+                drop(owner.take());
+                // Proof and Prepared alone must not extend actual ownership.
+                drop(
+                    states
+                        .lock("local-1")
+                        .expect("original owner really released"),
+                );
+            }
+            let mut release = || {
+                callbacks.set(callbacks.get() + 1);
+                drop(owner.take());
+                let attempted = states.lock("local-1");
+                lease_held.set(matches!(&attempted, Err(super::super::EnrollError::Busy)));
+                drop(attempted);
+            };
+            let result = if phase == "observer" {
+                outbox.dispatch_observed(prepared, &client, None, Some(&mut release))
+            } else {
+                outbox.dispatch_with(prepared, &client, &mut || {
+                    release();
+                    Ok(())
+                })
+            };
+            let after_journal = std::fs::read(&path).unwrap();
+            let after_http = seen.lock().unwrap().len();
+            let fresh = states.lock("local-1").expect("dispatch lease settled");
+            assert_eq!(
+                result,
+                Err(if matches!(phase, "before" | "cached") {
+                    SendError::Unconfigured
+                } else {
+                    SendError::InDoubt
+                }),
+                "{phase}"
+            );
+            assert_eq!(
+                callbacks.get(),
+                usize::from(matches!(phase, "claim" | "observer"))
+            );
+            assert_eq!(lease_held.get(), matches!(phase, "claim" | "observer"));
+            assert_eq!(
+                after_http, before_http,
+                "{phase}: no POST/outcome under revoked owner"
+            );
+            assert_eq!(
+                after_journal, before_journal,
+                "{phase}: no stale journal rewrite"
+            );
+            let receipt = outbox.dispatch(prepare(&fresh), &client).unwrap();
+            assert!(!receipt.message_id.is_empty());
+            assert_eq!(
+                dm_requests(&seen).len(),
+                1,
+                "fresh exact owner progresses/cached stays cached"
+            );
+        }
+    }
+
+    #[test]
+    fn n35_outbox_replacement_never_receives_old_callback_or_http_terminal_writes() {
+        struct Swap {
+            path: PathBuf,
+            old: PathBuf,
+            name: std::ffi::OsString,
+            replacement: Option<Vec<u8>>,
+        }
+        impl Swap {
+            fn replace(&mut self) {
+                assert!(self.replacement.is_none());
+                std::fs::rename(&self.path, &self.old).unwrap();
+                std::fs::create_dir(&self.path).unwrap();
+                let mut bytes = std::fs::read(self.old.join(&self.name)).unwrap();
+                bytes.push(b'\n'); // valid complete JSON, independently owned bytes
+                std::fs::write(self.path.join(&self.name), &bytes).unwrap();
+                self.replacement = Some(bytes);
+            }
+            fn restore(&mut self) {
+                if self.old.exists() {
+                    std::fs::remove_dir_all(&self.path).unwrap();
+                    std::fs::rename(&self.old, &self.path).unwrap();
+                }
+            }
+        }
+        impl Drop for Swap {
+            fn drop(&mut self) {
+                self.restore();
+            }
+        }
+        for phase in ["before", "claim", "observer", "http"] {
+            type Action = Box<dyn FnOnce() + Send>;
+            let action: Arc<Mutex<Option<Action>>> = Arc::default();
+            let at_http = action.clone();
+            let effects: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+            let backend = effects.clone();
+            let (url, seen) = fake_engine(Box::new(move |r| {
+                if r.path == "/v1/dm" {
+                    if let Some(action) = at_http.lock().unwrap().take() {
+                        action();
+                    }
+                    let mut made = backend.lock().unwrap();
+                    let id = made
+                        .entry(r.header("Idempotency-Key").unwrap().into())
+                        .or_insert("73".into())
+                        .clone();
+                    Some((
+                        201,
+                        serde_json::json!({"ok":true,"data":{"id":id,"message":{"id":id}}})
+                            .to_string(),
+                    ))
+                } else {
+                    enrollment_answer(r)
+                }
+            }));
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            let owner = states.lock("local-1").unwrap();
+            let key = "n35-outbox-directory";
+            let prepare = || {
+                outbox
+                    .prepare_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        key,
+                        &client,
+                        &owner,
+                    )
+                    .unwrap()
+            };
+            let mut prepared = prepare();
+            if phase == "observer" {
+                if let Prepared::Ready(ready) = &mut prepared {
+                    ready.still_bound = false;
+                }
+            }
+            let file = outbox.path("local-1", key).unwrap();
+            let original = std::fs::read(&file).unwrap();
+            let swap = Arc::new(Mutex::new(Swap {
+                path: outbox.dir.clone(),
+                old: folder.path().join("old-outbox"),
+                name: file.file_name().unwrap().into(),
+                replacement: None,
+            }));
+            if phase == "http" {
+                let held = swap.clone();
+                *action.lock().unwrap() = Some(Box::new(move || held.lock().unwrap().replace()));
+            }
+            let before = seen.lock().unwrap().len();
+            let calls = std::cell::Cell::new(0);
+            let result = if phase == "observer" {
+                outbox.dispatch_observed(
+                    prepared,
+                    &client,
+                    None,
+                    Some(&mut || {
+                        calls.set(calls.get() + 1);
+                        swap.lock().unwrap().replace();
+                    }),
+                )
+            } else {
+                if phase == "before" {
+                    swap.lock().unwrap().replace();
+                }
+                outbox.dispatch_with(prepared, &client, &mut || {
+                    calls.set(calls.get() + 1);
+                    if phase == "claim" {
+                        swap.lock().unwrap().replace();
+                    }
+                    Ok(())
+                })
+            };
+            let after = seen.lock().unwrap()[before..].to_vec();
+            let replacement = std::fs::read(&file).unwrap();
+            let wanted = swap
+                .lock()
+                .unwrap()
+                .replacement
+                .clone()
+                .expect("actual directory replacement happened");
+            let saved_old =
+                std::fs::read(swap.lock().unwrap().old.join(file.file_name().unwrap())).unwrap();
+            swap.lock().unwrap().restore();
+            action.lock().unwrap().take();
+            assert_eq!(result, Err(SendError::InDoubt), "{phase}");
+            assert_eq!(
+                replacement, wanted,
+                "{phase}: no witness/terminal save in replacement outbox"
+            );
+            assert_eq!(
+                after.len(),
+                usize::from(phase == "http"),
+                "{phase}: no HTTP after predispatch/claim/observer substitution"
+            );
+            assert_eq!(calls.get(), usize::from(phase != "before"));
+            if phase == "http" {
+                assert_eq!(after[0].path, "/v1/dm");
+                assert_eq!(after[0].header("Idempotency-Key"), Some(key));
+                let kept: Entry = serde_json::from_slice(&saved_old).unwrap();
+                assert!(matches!(kept.status, Status::Pending));
+                assert_eq!(kept.dispatch_revision, Some(1));
+            } else {
+                assert_eq!(saved_old, original);
+            }
+            // A different receiver still dispatches using the originating
+            // captured directory when its physical identity is restored.
+            let elsewhere = tempfile::tempdir().unwrap();
+            let receiver = Outbox::new(elsewhere.path());
+            let receipt = receiver.dispatch(prepare(), &client).unwrap();
+            assert_eq!(receipt.message_id, "73");
+            assert!(!elsewhere.path().join("op-sender-outbox").exists());
+            assert_eq!(effects.lock().unwrap().len(), 1);
+            let count = seen.lock().unwrap().len();
+            keys.remove("local-1").unwrap();
+            assert_eq!(receiver.dispatch(prepare(), &client).unwrap(), receipt);
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                count,
+                "cached recovery does not need runtime key/HTTP"
+            );
+        }
+    }
+
+    #[test]
+    fn n35_fresh_outbox_is_created_privately_before_capture_and_malformed_roots_refuse() {
+        let Some(child_home) = super::super::fifo_test_child::home_with_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "n35_fresh_outbox_is_created_privately_before_capture_and_malformed_roots_refuse"
+            ),
+            std::time::Duration::from_secs(30),
+        ) else {
+            return;
+        };
+        super::super::fifo_test_child::loading(&child_home);
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{symlink, PermissionsExt},
+        };
+        for phase in ["fresh", "file", "symlink", "fifo", "sync-failed"] {
+            let (url, seen, _) = engine(Arc::new(Mutex::new(false)), true);
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = if phase == "sync-failed" {
+                Outbox::with_sync(folder.path(), |_| {
+                    Err(std::io::Error::other("owned creation sync failure"))
+                })
+            } else {
+                Outbox::new(folder.path())
+            };
+            assert!(
+                !outbox.dir.exists(),
+                "enrollment alone did not create an outbox"
+            );
+            let marker = b"unmodified replacement bytes";
+            let target = folder.path().join("outbox-target");
+            match phase {
+                "file" => std::fs::write(&outbox.dir, marker).unwrap(),
+                "symlink" => {
+                    std::fs::create_dir(&target).unwrap();
+                    std::fs::write(target.join("marker"), marker).unwrap();
+                    symlink(&target, &outbox.dir).unwrap();
+                }
+                "fifo" => {
+                    let path = std::ffi::CString::new(outbox.dir.as_os_str().as_bytes()).unwrap();
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                }
+                _ => {}
+            }
+            let owner = states.lock("local-1").unwrap();
+            let before = seen.lock().unwrap().len();
+            let prepared = outbox.prepare_locked(
+                &states,
+                &keys,
+                "local-1",
+                "/v1/dm",
+                &dm(),
+                "n35-new-outbox",
+                &client,
+                &owner,
+            );
+            let no_http = seen.lock().unwrap().len() == before;
+            if phase == "fresh" {
+                let prepared =
+                    prepared.expect("first protected preparation creates its journal directory");
+                assert_eq!(
+                    std::fs::metadata(&outbox.dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert!(no_http, "durable preparation remains pre-network");
+                let stored: Entry = serde_json::from_slice(
+                    &std::fs::read(outbox.path("local-1", "n35-new-outbox").unwrap()).unwrap(),
+                )
+                .unwrap();
+                assert!(matches!(stored.status, Status::Pending));
+                assert_eq!(stored.may_have_sent, Some(false));
+                outbox.dispatch(prepared, &client).unwrap();
+                assert_eq!(dm_requests(&seen).len(), 1);
+            } else {
+                assert!(
+                    matches!(prepared, Err(SendError::Storage)),
+                    "{phase}: no permissive physical capture"
+                );
+                assert!(no_http);
+                match phase {
+                    "file" => assert_eq!(std::fs::read(&outbox.dir).unwrap(), marker),
+                    "symlink" => {
+                        assert!(std::fs::symlink_metadata(&outbox.dir)
+                            .unwrap()
+                            .file_type()
+                            .is_symlink());
+                        assert_eq!(std::fs::read(target.join("marker")).unwrap(), marker);
+                    }
+                    "fifo" => {
+                        use std::os::unix::fs::FileTypeExt;
+                        assert!(std::fs::symlink_metadata(&outbox.dir)
+                            .unwrap()
+                            .file_type()
+                            .is_fifo());
+                    }
+                    "sync-failed" => {
+                        assert!(std::fs::read_dir(&outbox.dir).unwrap().next().is_none())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        super::super::fifo_test_child::complete(&child_home);
     }
 }

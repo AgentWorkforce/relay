@@ -1099,11 +1099,11 @@ async fn frozen_none_checks_new_automatic_reservations_without_claiming_new_answ
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_unblocks() {
+async fn ordinary_claim_wait_cancels_admission_before_store_unlock() {
     if run_with_clean_tls_roots(concat!(
         module_path!(),
         "::",
-        "ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_unblocks"
+        "ordinary_claim_wait_cancels_admission_before_store_unlock"
     )) {
         return;
     }
@@ -1192,8 +1192,21 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     let wait_order = order.clone();
     let wait_stamp = release_stamp.clone();
     let wait_seen = claim_wait_order.clone();
+    let wait_had_actual_guards = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wait_guards = wait_had_actual_guards.clone();
+    let wait_gate = gate.clone();
+    let wait_private = private.clone();
+    let wait_actor = actor.clone();
     let _wait_probe =
         crate::relay::outbound::ordinary_claim_probe::arm_store_wait(&path, move || {
+            wait_guards.store(
+                wait_gate.try_lock().is_err()
+                    && matches!(
+                        super::super::SenderStates::new(&wait_private).lock(&wait_actor),
+                        Err(super::super::EnrollError::Busy)
+                    ),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             let _stamp = wait_stamp.lock().unwrap();
             wait_seen.store(
                 wait_order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
@@ -1262,17 +1275,23 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
             && acquired_order < released_probe_order
             && released_probe_order < actual_wait_order
             && actual_wait_order < completed_order;
-        let renewal_owned = controller_gate.try_lock().is_err();
-        let actor_owned = matches!(
-            super::super::SenderStates::new(&controller_private).lock(&controller_actor),
-            Err(super::super::EnrollError::Busy)
-        );
+        let release_until = std::time::Instant::now() + Duration::from_secs(2);
+        let (renewal_released, actor_released) = loop {
+            let renewal_released = controller_gate.try_lock().is_ok();
+            let actor_released = super::super::SenderStates::new(&controller_private)
+                .lock(&controller_actor)
+                .is_ok();
+            if (renewal_released && actor_released) || std::time::Instant::now() >= release_until {
+                break (renewal_released, actor_released);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
         let no_post = requests(&controller_seen, "/v1/dm", None).len() == before;
         drop(lock);
         (
             entered,
-            renewal_owned,
-            actor_owned,
+            renewal_released,
+            actor_released,
             no_post,
             answered_while_held,
             lock_owned,
@@ -1335,6 +1354,10 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     h.stop().await;
     let witness = witness.expect("owned wall-clock controller did not panic");
     assert!(
+        wait_had_actual_guards.load(std::sync::atomic::Ordering::SeqCst),
+        "actual lock contention started with both sender guards held"
+    );
+    assert!(
         matches!(writer_health, Ok(true)),
         "actual claim writers settled healthy: {writer_health:?}"
     );
@@ -1355,7 +1378,7 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     );
     assert!(
         guard_released,
-        "actual guards released only after claim completion"
+        "cancelled queued admission releases real guards before Store unlock"
     );
     assert!(
         untouched,
@@ -2767,11 +2790,156 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
     use socket2::{Domain, Protocol, Socket, Type};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+    // A request is classified before any DM retry ordinal or effect witness.
+    // The last flag identifies only this control's separately seeded token;
+    // no credential or raw header is retained in diagnostic output.
+    type FixtureRequest = (String, Option<String>, Value, bool, bool);
+    async fn fixture_request(
+        stream: &mut tokio::net::TcpStream,
+        controlled_authorization: &str,
+    ) -> Result<FixtureRequest, String> {
+        let mut bytes = Vec::new();
+        let (head, body_at, length) = loop {
+            if bytes.len() > 65_536 {
+                return Err("oversized fixture request".into());
+            }
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8(bytes[..end].to_vec()).map_err(|e| e.to_string())?;
+                let method = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_ascii_whitespace().next())
+                    .unwrap_or("");
+                let declared = head.lines().skip(1).find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim())
+                });
+                let transfer_encoded = head.lines().skip(1).any(|line| {
+                    line.split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+                });
+                if method != "POST" {
+                    if !matches!(method, "GET" | "HEAD")
+                        || transfer_encoded
+                        || declared.is_some_and(|value| value != "0")
+                    {
+                        return Err("unexpected non-POST fixture framing".into());
+                    }
+                    break (head, end + 4, 0);
+                }
+                let length = declared.ok_or_else(|| format!("POST fixture requires Content-Length (transfer_encoded={transfer_encoded})"))?;
+                if transfer_encoded
+                    || length.is_empty()
+                    || !length.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err("invalid POST fixture framing".into());
+                }
+                let length = length
+                    .parse::<usize>()
+                    .map_err(|_| "invalid POST fixture length")?;
+                if length > 65_536 {
+                    return Err("oversized fixture body".into());
+                }
+                break (head, end + 4, length);
+            }
+            let mut part = [0u8; 4096];
+            let count = stream.read(&mut part).await.map_err(|e| e.to_string())?;
+            if count == 0 {
+                return Err("incomplete fixture header".into());
+            }
+            bytes.extend_from_slice(&part[..count]);
+        };
+        while bytes.len() < body_at + length {
+            let mut part = [0u8; 4096];
+            let count = stream.read(&mut part).await.map_err(|e| e.to_string())?;
+            if count == 0 {
+                return Err("incomplete fixture body".into());
+            }
+            bytes.extend_from_slice(&part[..count]);
+        }
+        let method_path = head.lines().next().unwrap_or_default().to_string();
+        let key = head.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("idempotency-key")
+                .then(|| value.trim().to_string())
+        });
+        let proof = head
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("relay-sender-proof:"));
+        let authorization: Vec<_> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            })
+            .collect();
+        let controlled = authorization.as_slice() == [controlled_authorization];
+        let body = if method_path.starts_with("POST ") {
+            serde_json::from_slice(&bytes[body_at..body_at + length]).map_err(|e| e.to_string())?
+        } else {
+            Value::Null
+        };
+        Ok((method_path, key, body, proof, controlled))
+    }
+    // None is the exact DM mutation. Some(false) is an already-supported
+    // bodyless read; Some(true) is only the exact unkeyed/unproved heartbeat.
+    fn fixture_background(request: &FixtureRequest) -> Result<Option<bool>, String> {
+        if request.0.starts_with("GET ") || request.0.starts_with("HEAD ") {
+            return Ok(Some(false));
+        }
+        if request.0 == "POST /v1/dm HTTP/1.1" {
+            return Ok(None);
+        }
+        if request.0 == "POST /v1/agents/heartbeat HTTP/1.1" {
+            if request.1.is_some() || request.3 || request.2 != json!({}) {
+                return Err("heartbeat must be exact JSON{} without key or protected proof".into());
+            }
+            return Ok(Some(true));
+        }
+        use sha2::Digest as _;
+        let known = if request.0 == "POST /v1/agent/node-token HTTP/1.1" {
+            "node-token"
+        } else {
+            "other"
+        };
+        Err(format!("unsupported POST fixture route: known={known}, key_present={}, protected_proof={}, request_line_sha256={:x}",
+            request.1.is_some(), request.3, sha2::Sha256::digest(request.0.as_bytes())))
+    }
+    async fn fixture_background_response(
+        stream: &mut tokio::net::TcpStream,
+        request: &FixtureRequest,
+        heartbeat: bool,
+    ) -> Result<(), String> {
+        let wire = if heartbeat {
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        } else {
+            let response = r#"{"ok":true,"data":[]}"#;
+            let body = if request.0.starts_with("HEAD ") {
+                ""
+            } else {
+                response
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                response.len()
+            )
+        };
+        stream
+            .write_all(wire.as_bytes())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     for mode in [
         "all-server",
         "server-then-auth",
         "all-server-then-opt-in",
+        "later-current-refused",
         "healthy",
+        "marker-save-failed",
     ] {
         let h = Harness::start_inner_using(
             true,
@@ -2818,96 +2986,108 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                     .base_url = base;
             })
             .unwrap();
+        // This real client control has a separately seeded valid fake token.
+        // It cannot be mistaken for a naturally scheduled Core heartbeat.
+        let heartbeat_agent = h
+            .fake
+            .seed_agent("controlled-heartbeat", "agent", json!({}));
+        let heartbeat_token = crate::relay::workspace::Secret::new(heartbeat_agent.token);
+        let controlled_authorization = format!("Bearer {}", heartbeat_token.expose());
+        let heartbeat_base = format!("http://{address}");
+        let (heartbeat_go, heartbeat_ready) = tokio::sync::oneshot::channel::<()>();
         let (listening, ready) = tokio::sync::oneshot::channel::<std::net::TcpListener>();
         let (stop, mut stopping) = tokio::sync::oneshot::channel::<()>();
         let hit = Arc::new(AtomicBool::new(false));
         let observed = hit.clone();
+        let marker_core = h.core.clone();
+        let fail_marker = mode == "marker-save-failed";
         let probe =
             ordinary_claim_probe::arm_after_connect_refusal(&h.core.store.path(), move || {
                 socket.listen(8).unwrap();
                 socket.set_nonblocking(true).unwrap();
                 observed.store(true, Ordering::SeqCst);
+                if fail_marker {
+                    marker_core.store.fail_writes(true);
+                }
                 let _ = listening.send(socket.into());
             });
         let mut server = tokio::spawn(async move {
             let listener = tokio::select! {
-                _ = &mut stopping => return Ok::<_, String>((Vec::new(), 0usize)),
+                _ = &mut stopping => return Ok::<_, String>((Vec::new(), Vec::<String>::new(), 0usize, 0usize, false)),
                 value = ready => tokio::net::TcpListener::from_std(value.map_err(|_| "refusal branch did not enable listener")?).map_err(|e| e.to_string())?,
             };
             let mut seen = Vec::new();
-            let mut committed = std::collections::HashSet::new();
+            let mut committed = std::collections::HashMap::<String, (Value, Value)>::new();
+            let mut created_effects = Vec::new();
+            let mut cache_hits = 0usize;
+            let mut heartbeat_go = Some(heartbeat_go);
+            let mut heartbeat_count = 0usize;
+            let mut controlled_before_receipt = false;
             loop {
                 let (mut stream, _) = tokio::select! {
                     _ = &mut stopping => break,
                     value = listener.accept() => value.map_err(|e| e.to_string())?,
                 };
                 let request = tokio::time::timeout(Duration::from_secs(2), async {
-                    let mut bytes = Vec::new();
-                    let (head, body_at, length) = loop {
-                        if bytes.len() > 65_536 { return Err("oversized fixture request".to_string()); }
-                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head = String::from_utf8(bytes[..end].to_vec()).map_err(|e| e.to_string())?;
-                            let method = head.lines().next().and_then(|line| line.split_ascii_whitespace().next()).unwrap_or("");
-                            let declared = head.lines().skip(1).find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length").then(|| value.trim())
-                            });
-                            let transfer_encoded = head.lines().skip(1).any(|line| line.split_once(':').is_some_and(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")));
-                            // The live Core also makes bodyless background reads.
-                            // They are not mutation candidates and have no JSON
-                            // body. Classify them before requiring POST framing.
-                            if method != "POST" {
-                                if !matches!(method, "GET" | "HEAD") || transfer_encoded || declared.is_some_and(|value| value != "0") {
-                                    return Err("unexpected non-POST fixture framing".to_string());
-                                }
-                                let response = r#"{"ok":true,"data":[]}"#;
-                                let body = if method == "HEAD" { "" } else { response };
-                                let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", response.len());
-                                stream.write_all(wire.as_bytes()).await.map_err(|e| e.to_string())?;
-                                return Ok::<_, String>(());
-                            }
-                            // SDK JSON mutations have known-size bodies. Never
-                            // default an absent POST length/body to an empty send.
-                            let length = declared.ok_or_else(|| format!("POST fixture requires Content-Length (transfer_encoded={transfer_encoded})"))?;
-                            if transfer_encoded || length.is_empty() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
-                                return Err("invalid POST fixture framing".to_string());
-                            }
-                            let length = length.parse::<usize>().map_err(|_| "invalid POST fixture length")?;
-                            if length > 65_536 { return Err("oversized fixture body".to_string()); }
-                            break (head, end + 4, length);
-                        }
-                        let mut part = [0u8; 4096];
-                        let count = stream.read(&mut part).await.map_err(|e| e.to_string())?;
-                        if count == 0 { return Err("incomplete fixture header".to_string()); }
-                        bytes.extend_from_slice(&part[..count]);
-                    };
-                    while bytes.len() < body_at + length {
-                        let mut part = [0u8; 4096];
-                        let count = stream.read(&mut part).await.map_err(|e| e.to_string())?;
-                        if count == 0 { return Err("incomplete fixture body".to_string()); }
-                        bytes.extend_from_slice(&part[..count]);
+                    let request = fixture_request(&mut stream, &controlled_authorization).await?;
+                    if let Some(heartbeat) = fixture_background(&request)? {
+                        fixture_background_response(&mut stream, &request, heartbeat).await?;
+                        heartbeat_count += usize::from(heartbeat);
+                        return Ok::<_, String>(());
                     }
-                    let key = head.lines().skip(1).find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("idempotency-key").then(|| value.trim().to_string())
-                    });
-                    let body: Value = serde_json::from_slice(&bytes[body_at..body_at+length]).map_err(|e| e.to_string())?;
-                    let method_path = head.lines().next().unwrap_or_default().to_string();
-                    let proof = head.lines().any(|line| line.to_ascii_lowercase().starts_with("relay-sender-proof:"));
+                    let (method_path, key, body, proof, _) = request;
                     let attempt = seen.len();
-                    if let Some(key) = &key { committed.insert(key.clone()); }
+                    let operation_key = key.as_ref().ok_or("DM requires its generated idempotency key")?;
+                    let outcome = match committed.entry(operation_key.clone()) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            // The actual fake message effect is created once,
+                            // before its first receipt is deliberately lost.
+                            let id = (500_000_000_000_009_991u64 + created_effects.len() as u64).to_string();
+                            let outcome = json!({"id":id,"conversation_id":"dm_fallback"});
+                            created_effects.push(id);
+                            entry.insert((body.clone(), outcome.clone()));
+                            outcome
+                        }
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            if entry.get().0 != body { return Err("same-key DM body conflict".into()); }
+                            cache_hits += 1;
+                            entry.get().1.clone()
+                        }
+                    };
                     seen.push((method_path, key, body, proof));
+                    if attempt == 0 {
+                        heartbeat_go.take().ok_or("control was armed exactly once")?
+                            .send(()).map_err(|_| "controlled heartbeat owner was dropped")?;
+                        // The first DM response stays held: its SDK cannot
+                        // start a retry until the actual production heartbeat
+                        // request is classified and its response is written.
+                        // The join-owned client completion is checked later.
+                        // This remains inside the original absolute2s I/O bound.
+                        loop {
+                            let (mut background, _) = listener.accept().await.map_err(|e| e.to_string())?;
+                            let request = fixture_request(&mut background, &controlled_authorization).await?;
+                            let heartbeat = fixture_background(&request)?
+                                .ok_or("a DM cannot overtake its held first receipt")?;
+                            fixture_background_response(&mut background, &request, heartbeat).await?;
+                            heartbeat_count += usize::from(heartbeat);
+                            if heartbeat && request.4 {
+                                controlled_before_receipt = true;
+                                break;
+                            }
+                        }
+                    }
                     let status = match (mode, attempt) {
-                        ("all-server" | "all-server-then-opt-in", 0..=2) | ("server-then-auth", 0) => 503,
+                        ("all-server" | "all-server-then-opt-in" | "later-current-refused", 0..=2) | ("server-then-auth", 0) => 503,
                         ("server-then-auth", 1) => 401,
+                        ("later-current-refused", 3) => 404,
                         _ => 200,
                     };
                     // The fake commits the exact keyed mutation before losing
                     // its receipt, then answers the later same-key recovery.
                     let response = if status == 200 {
-                        json!({"ok":true,"data":{"id":"500000000000009991","conversation_id":"dm_fallback"}})
+                        json!({"ok":true,"data":outcome})
                     } else {
-                        json!({"ok":false,"error":{"code":if status == 401 {"unauthorized"} else {"internal_error"},"message":"fixture response lost after commit"}})
+                        json!({"ok":false,"error":{"code":if status == 401 {"unauthorized"} else if status == 404 {"recipient_not_found"} else {"internal_error"},"message":"fixture response lost after commit"}})
                     }.to_string();
                     let wire = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len());
                     stream.write_all(wire.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -2915,10 +3095,47 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                 }).await.map_err(|_| "fixture I/O exceeded finite bound".to_string())?;
                 request?;
             }
-            Ok((seen, committed.len()))
+            Ok((
+                seen,
+                created_effects,
+                cache_hits,
+                heartbeat_count,
+                controlled_before_receipt,
+            ))
         });
         let payload = json!({"to":"alice","text":"exact generated fallback bytes"});
-        let first = h.call(IN_CODEX, "POST", "/send", payload.clone()).await;
+        // Both futures belong to this scope; no auxiliary task can detach.
+        // Start the control's I/O budget at its actual ready event, not at
+        // earlier Core admission. A send that ends before that event cancels
+        // the wait, so an early error cannot leave join! waiting forever.
+        let (send_completed, send_completion) = tokio::sync::oneshot::channel::<()>();
+        let (first, controlled_heartbeat) = tokio::join!(
+            async {
+                let result = h.call(IN_CODEX, "POST", "/send", payload.clone()).await;
+                let _ = send_completed.send(());
+                result
+            },
+            async {
+                tokio::select! {
+                    ready = heartbeat_ready => {
+                        ready.map_err(|_| "first DM did not release the heartbeat control")?;
+                        tokio::time::timeout(Duration::from_secs(3),
+                            crate::relay::client::heartbeat(&heartbeat_base, &heartbeat_token))
+                            .await.map_err(|_| "controlled heartbeat exceeded its finite bound")?
+                            .map_err(|_| "actual production heartbeat did not complete")
+                    }
+                    _ = send_completion => Err("send ended before its controlled heartbeat"),
+                }
+            }
+        );
+        // Restore the real per-Store failure seam before fixture settlement.
+        // Keep the result until all owned server/Core work has stopped.
+        let marker_reset = if fail_marker {
+            h.core.store.fail_writes(false);
+            Some(h.core.store.update_current(|_| ()))
+        } else {
+            None
+        };
         let recovery_key = first.as_ref().err().and_then(|error| {
             error
                 .message
@@ -2967,20 +3184,62 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(error) => Err(error),
         };
+        // Read actual saved state while this harness still owns its home.
+        // stop consumes the harness and may remove that storage; only assert
+        // the latched disk result after all actual owned work has settled.
+        let persisted_history = {
+            let reopened =
+                crate::relay::store::StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+            reopened.read(|store| store.ordinary_fallback_history.clone())
+        };
         h.stop().await;
 
         if let Some(result) = opt_in {
             result.expect("actual operator opt-in setup succeeded after owned cleanup");
+        }
+        if let Some(result) = marker_reset {
+            result.expect("marker failure seam was reset before owned fixture settlement");
         }
         assert!(
             hit.load(Ordering::SeqCst),
             "{mode}: actual initial connect refusal reached the fallback"
         );
         assert!(server_on_time, "{mode}: owned server settled normally");
-        let (seen, effects) = server_result
-            .expect("owned server joined")
-            .unwrap_or_else(|error| panic!("{mode}: real HTTP fixture completed: {error}"));
-        let expected = if mode == "all-server" {
+        let (seen, created_effects, cache_hits, heartbeat_count, controlled_before_receipt) =
+            server_result
+                .expect("owned server joined")
+                .unwrap_or_else(|error| panic!("{mode}: real HTTP fixture completed: {error}"));
+        if fail_marker {
+            assert!(
+                seen.is_empty() && created_effects.is_empty() && cache_hits == 0,
+                "failed durable marker suppresses every fallback DM/effect"
+            );
+            assert!(
+                !controlled_before_receipt && controlled_heartbeat.is_err(),
+                "no first DM means no manufactured heartbeat readiness"
+            );
+            assert!(recovery_key.is_none() && recovery.is_none());
+            assert_eq!(journal_entries.unwrap(), 0);
+            let error = first.unwrap_err();
+            assert_eq!((error.status, error.code.as_str()), (503, "save_failed"));
+            assert!(
+                error.message.contains("fallback did not start")
+                    && error.message.contains("nothing was sent by this attempt")
+                    && !error.message.contains("may have been accepted")
+            );
+            assert!(
+                persisted_history.is_none(),
+                "actual reopened disk has no invented generated history"
+            );
+            continue;
+        }
+        assert!(
+            controlled_heartbeat.is_ok(),
+            "{mode}: actual owned heartbeat completed: {controlled_heartbeat:?}"
+        );
+        assert!(controlled_before_receipt && heartbeat_count >= 1,
+            "{mode}: exact heartbeat request classified/response written before first DM response, outside DM ordinal/effects");
+        let expected = if mode == "all-server" || mode == "later-current-refused" {
             4
         } else if mode == "server-then-auth" || mode == "all-server-then-opt-in" {
             3
@@ -2993,8 +3252,15 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
             "{mode}: finite SDK fallback plus one explicit recovery only"
         );
         assert_eq!(
-            effects, 1,
-            "{mode}: one keyed backend effect, even when its first receipt was lost"
+            created_effects.len(),
+            1,
+            "{mode}: one actual fake message creation, even when its first receipt was lost"
+        );
+        assert_eq!(created_effects[0], "500000000000009991");
+        assert_eq!(
+            cache_hits,
+            seen.len() - 1,
+            "{mode}: every duplicate key validates the original body and reuses its stored outcome"
         );
         assert_eq!(
             journal_entries.unwrap(),
@@ -3003,10 +3269,56 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
         );
         let key = seen[0].1.as_deref().expect("generated HTTP key");
         assert!(key.starts_with("probe-send-v1-"), "{mode}");
+        assert_eq!(persisted_history.as_ref().expect("actual reopened generated history")
+            .prior(&actor, key), Ok(crate::relay::store::ordinary_fallbacks::Prior::PossiblySent),
+            "actual generated operation stays durably recorded after errors/acceptance/recovery: {mode}");
+        // Inspect only settled, owned requests. Every value below is a
+        // boolean, count, fixed classification or digest: never a raw key,
+        // request target/header, credential or message body. Keep the exact
+        // wire/key/proof predicate unchanged while identifying its failing part.
+        use sha2::Digest as _;
+        let digest = |value: &[u8]| format!("{:x}", sha2::Sha256::digest(value));
+        let safe_wire: Vec<Value> = seen.iter().enumerate().map(|(index, request)| {
+            let fields: Vec<_> = request.0.split_ascii_whitespace().collect();
+            let body = serde_json::to_vec(&request.2).expect("fixture JSON serializes");
+            let version = match fields.get(2).copied() {
+                Some("HTTP/1.0") => "HTTP/1.0",
+                Some("HTTP/1.1") => "HTTP/1.1",
+                Some("HTTP/2.0") => "HTTP/2.0",
+                _ => "other-or-missing",
+            };
+            json!({
+                "index":index,
+                "request_line_exact":request.0 == "POST /v1/dm HTTP/1.1",
+                "request_line_bytes":request.0.len(),
+                "request_line_sha256":digest(request.0.as_bytes()),
+                "request_line_fields":fields.len(),
+                "method_is_post":fields.first().copied() == Some("POST"),
+                "target_is_dm":fields.get(1).copied() == Some("/v1/dm"),
+                "known_route":match fields.get(1).copied() {
+                    Some("/v1/dm") => "dm",
+                    Some("/v1/agent/node-token") => "node-token",
+                    Some("/v1/agents/heartbeat") => "agent-heartbeat",
+                    _ => "other-or-missing",
+                },
+                "target_is_absolute":fields.get(1).is_some_and(|value| value.starts_with("http://") || value.starts_with("https://")),
+                "version":version,
+                "key_present":request.1.is_some(),
+                "key_equal_first":request.1.as_deref() == Some(key),
+                "key_reserved_prefix":request.1.as_deref().is_some_and(|value| value.starts_with("probe-send-v1-")),
+                "key_bytes":request.1.as_ref().map(String::len),
+                "key_sha256":request.1.as_ref().map(|value| digest(value.as_bytes())),
+                "protected_proof_present":request.3,
+                "body_equal_first":request.2 == seen[0].2,
+                "body_equal_requested":request.2 == json!({"to":"alice","text":"exact generated fallback bytes","mode":"wait"}),
+                "body_bytes":body.len(),
+                "body_sha256":digest(&body)
+            })
+        }).collect();
         assert!(
             seen.iter()
                 .all(|r| r.0 == "POST /v1/dm HTTP/1.1" && r.1.as_deref() == Some(key) && !r.3),
-            "{mode}: exact ordinary route/key and no protected proof"
+            "{mode}: exact ordinary route/key and no protected proof; safe_wire={safe_wire:?}"
         );
         assert!(
             seen.windows(2).all(|rows| rows[0].2 == rows[1].2),
@@ -3046,6 +3358,24 @@ async fn generated_fallback_errors_return_the_exact_key_for_committed_outcome_re
                         && refused
                             .message
                             .contains("no new protected operation was prepared")
+                );
+            } else if mode == "later-current-refused" {
+                // The first request committed before three lost receipts. The
+                // next logical request receives a real definite 404, but this
+                // says nothing about the older operation's possible outcome.
+                let refused = recovery.unwrap().unwrap_err();
+                assert_eq!(
+                    (refused.status, refused.code.as_str()),
+                    (504, "send_in_doubt")
+                );
+                assert!(
+                    refused
+                        .message
+                        .contains("recorded ordinary keyed operation")
+                        && refused.message.contains(&format!("Idempotency-Key: {key}"))
+                        && refused.message.contains("same ordinary route/mode")
+                        && !refused.message.contains("nothing was sent"),
+                    "older recorded possibility survives a later real current-attempt refusal"
                 );
             } else {
                 assert_eq!(
@@ -3123,7 +3453,7 @@ async fn an_existing_protected_generated_prefix_journal_keeps_exact_outcome_reco
     assert_eq!(
         after_recovery.len(),
         after_original.len(),
-        "existing exact journal answers without a new send despite the reserved prefix"
+        "existing exact journal answers without a new send despite its generated-looking caller prefix"
     );
 }
 
@@ -3386,17 +3716,48 @@ async fn a_keyed_sdk_channel_retry_cannot_hide_acceptance_behind_later_auth_refu
     use support::op_sender_tls as tls;
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
+    let effects = Arc::new(AtomicUsize::new(0));
+    let created = effects.clone();
+    let cache_hits = Arc::new(AtomicUsize::new(0));
+    let cached = cache_hits.clone();
+    let accepted = Arc::new(Mutex::new(std::collections::HashMap::<
+        String,
+        (Value, Value),
+    >::new()));
+    let saved = accepted.clone();
     let (h, seen, _actor, fake) = ordinary_response_workspace_fixture(Box::new(move |r| {
         if r.method != "POST" || r.path != "/v1/channels/general/messages" {
             return None;
         }
-        match called.fetch_add(1, Ordering::SeqCst) {
+        let index = called.fetch_add(1, Ordering::SeqCst);
+        let Some(key) = r.header("Idempotency-Key") else {
+            return tls::fail(400, "fixture_missing_key");
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(&r.body) else {
+            return tls::fail(400, "fixture_bad_body");
+        };
+        let outcome = match saved.lock().unwrap().entry(key.to_string()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let id = (500_000_000_000_009_995u64
+                    + created.fetch_add(1, Ordering::SeqCst) as u64)
+                    .to_string();
+                let outcome = json!({"id":id,"agent_id":"fixture","agent_name":"codex-api",
+                    "text":"same channel bytes","blocks":null,"created_at":"2026-12-04T00:00:00Z"});
+                entry.insert((body, outcome.clone()));
+                outcome
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if entry.get().0 != body {
+                    return tls::fail(409, "fixture_idempotency_conflict");
+                }
+                cached.fetch_add(1, Ordering::SeqCst);
+                entry.get().1.clone()
+            }
+        };
+        match index {
             0 => tls::fail(503, "internal_error"),
             1 => tls::fail(401, "unauthorized"),
-            _ => tls::ok(
-                json!({"id":"500000000000009995","agent_id":"fixture","agent_name":"codex-api",
-                "text":"same channel bytes","blocks":null,"created_at":"2026-12-04T00:00:00Z"}),
-            ),
+            _ => tls::ok(outcome),
         }
     }))
     .await;
@@ -3419,6 +3780,17 @@ async fn a_keyed_sdk_channel_retry_cannot_hide_acceptance_behind_later_auth_refu
         "two bounded SDK attempts plus one explicit exact retry"
     );
     assert_eq!(posts.len(), 3);
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "only the first POST creates a fake message"
+    );
+    assert_eq!(
+        cache_hits.load(Ordering::SeqCst),
+        2,
+        "later exact-key/body requests recover the saved operation"
+    );
+    assert_eq!(accepted.lock().unwrap().len(), 1);
     assert!(posts.iter().all(
         |r| r.header("Idempotency-Key") == Some("ordinary-sdk-history")
             && r.header("Relay-Sender-Proof").is_none()
@@ -3428,4 +3800,81 @@ async fn a_keyed_sdk_channel_retry_cannot_hide_acceptance_behind_later_auth_refu
         serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
         json!({"text":"same channel bytes","mode":"wait"})
     );
+}
+
+#[tokio::test]
+async fn a_fresh_protected_caller_key_with_generated_spelling_has_no_invented_ordinary_history() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "a_fresh_protected_caller_key_with_generated_spelling_has_no_invented_ordinary_history"
+    )) {
+        return;
+    }
+    use crate::relay::store::ordinary_fallbacks::{History, Prior, Scope};
+    for foreign in [false, true] {
+        let (h, _model, private, seen, actor, _fake) = gate_over_https().await;
+        let key = "probe-send-v1-fresh-caller-key";
+        if foreign {
+            // Passive history from a different historical actor can survive
+            // its registration. It must not become this caller's provenance.
+            h.core
+                .store
+                .update_current(|store| {
+                    store
+                        .ordinary_fallback_history
+                        .get_or_insert_with(History::default)
+                        .begin(
+                            Scope::for_send(
+                                "foreign-historical-actor",
+                                "https://old.invalid",
+                                key,
+                                &json!({"to":"other","text":"other operation"}),
+                            )
+                            .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                })
+                .unwrap();
+        }
+        let before = seen.lock().unwrap().len();
+        let sent = socket_send(&h, json!({"to":"alice","text":"fresh caller key"}), key).await;
+        let posts: Vec<_> = seen.lock().unwrap()[before..]
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/v1/dm")
+            .cloned()
+            .collect();
+        let caller_prior = h.core.store.read(|store| {
+            store
+                .ordinary_fallback_history
+                .as_ref()
+                .map_or(Ok(Prior::Untracked), |history| history.prior(&actor, key))
+        });
+        let foreign_prior = foreign.then(|| {
+            h.core.store.read(|store| {
+                store
+                    .ordinary_fallback_history
+                    .as_ref()
+                    .unwrap()
+                    .prior("foreign-historical-actor", key)
+            })
+        });
+        let journaled =
+            crate::relay::op_sender::journal::Outbox::new(&private).has_entry(&actor, key);
+        h.stop().await;
+        assert!(
+            sent.is_ok(),
+            "caller key spelling cannot invent a prior ordinary operation"
+        );
+        assert_eq!(posts.len(), 1, "one actual fresh protected POST");
+        assert!(
+            posts[0].header("Idempotency-Key") == Some(key)
+                && posts[0].header("Relay-Sender-Proof").is_some()
+                && posts[0].header("Relay-Sender-Incarnation").is_some()
+        );
+        assert_eq!(caller_prior, Ok(Prior::Untracked));
+        assert_eq!(foreign_prior, foreign.then_some(Ok(Prior::PossiblySent)));
+        assert_eq!(journaled, Ok(true));
+    }
 }

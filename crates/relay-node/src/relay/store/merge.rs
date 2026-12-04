@@ -28,9 +28,15 @@ impl Store {
             ours.ingress_records.as_ref(),
             theirs.ingress_records.as_ref(),
         ]);
+        let ordinary_fallback_history = ordinary_fallbacks::History::merged([
+            base.ordinary_fallback_history.as_ref(),
+            ours.ordinary_fallback_history.as_ref(),
+            theirs.ordinary_fallback_history.as_ref(),
+        ]);
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.ingress_records = ingress_records;
+            result.ordinary_fallback_history = ordinary_fallback_history;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
@@ -48,6 +54,7 @@ impl Store {
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
             result.ingress_records = ingress_records;
+            result.ordinary_fallback_history = ordinary_fallback_history;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
@@ -67,6 +74,7 @@ impl Store {
             registrations,
             tokens,
             ingress_records,
+            ordinary_fallback_history,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
             agent_repositories: merge_maps(
                 &base.agent_repositories,

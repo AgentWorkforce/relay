@@ -1068,3 +1068,177 @@ async fn n31_followed_takeover_retires_only_the_exact_reclaimed_process_binding(
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n35_saved_takeover_retires_only_its_actual_preprocess_scope_before_absence() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n35_saved_takeover_retires_only_its_actual_preprocess_scope_before_absence"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    for competing in ["none", "invocation", "process"] {
+        let home = tempfile::tempdir().unwrap();
+        let claude = FakeClaude::new(false);
+        let (core, _) = core(home.path(), claude.clone());
+        spawned(&core, "c1", SessionKind::ClaudeTerminal, claude::ID);
+        core.observe_spawned().await;
+        let original = named(&core, "c1");
+        let old_scope = crate::relay::spawn::SpawnStopScope::of(&original).unwrap();
+        let token = core.store.read(|s| s.tokens["c1"].clone());
+        let other = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let foreign = if competing != "none" {
+            let mut next = original.clone();
+            if competing == "invocation" {
+                next.spawn.as_mut().unwrap().invocation_id = "competing-invocation".into();
+            } else {
+                claude.resume();
+                next.spawn.as_mut().unwrap().process = Some(RESUMED);
+            }
+            other
+                .update_current(|s| {
+                    s.remove("c1");
+                    s.add(next.clone(), token.clone());
+                })
+                .unwrap();
+            core.store.update_current(|_| ()).unwrap();
+            core.observe_spawned().await;
+            let scope = crate::relay::spawn::SpawnStopScope::of(&next).unwrap();
+            other
+                .update_current(|s| {
+                    s.remove("c1");
+                    s.add(original.clone(), token.clone());
+                })
+                .unwrap();
+            core.store.update_current(|_| ()).unwrap();
+            core.observe_spawned().await;
+            Some(scope)
+        } else {
+            None
+        };
+        core.take_over("c1", false, TURN_WAIT).await.unwrap();
+        let exact_old_retired = !core
+            .ledger()
+            .lock()
+            .observed_spawn_scopes
+            .get("c1")
+            .is_some_and(|rows| rows.contains(&old_scope));
+        core.observe_spawned().await;
+        let captured = named(&core, "c1");
+        let current_scope = crate::relay::spawn::SpawnStopScope::of(&captured).unwrap();
+        let history = core
+            .ledger()
+            .lock()
+            .observed_spawn_scopes
+            .get("c1")
+            .cloned()
+            .unwrap_or_default();
+        other.update_current(|s| s.remove("c1")).unwrap();
+        let action = core.lock_spawn_action("c1").await;
+        let first = core.stop_absent_spawned(&captured).unwrap();
+        if let Some(scope) = &foreign {
+            core.ledger().lock().retire_observed_scope(scope);
+        }
+        let final_cleanup = if foreign.is_some() {
+            core.stop_absent_spawned(&captured).unwrap()
+        } else {
+            first
+        };
+        drop(action);
+        let stops = claude.stops.load(Ordering::SeqCst);
+        core.stop().await;
+        assert!(
+            exact_old_retired,
+            "actual saved takeover superseded exact pre-scope"
+        );
+        assert!(history.contains(&current_scope));
+        if let Some(scope) = foreign {
+            assert!(history.contains(&scope));
+            assert!(!first, "competing scope still vetoes absence cleanup");
+        } else {
+            assert!(first);
+        }
+        assert!(final_cleanup);
+        assert_eq!(
+            stops, 1,
+            "taken-over session cleanup never stops the resumed user process"
+        );
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n35_busy_adoption_suppresses_only_its_sample_until_saved_and_ticket_advanced() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n35_busy_adoption_suppresses_only_its_sample_until_saved_and_ticket_advanced"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    let home = tempfile::tempdir().unwrap();
+    let claude = FakeClaude::new(false);
+    let (core, turns) = core(home.path(), claude.clone());
+    spawned(&core, "c1", SessionKind::ClaudeTerminal, claude::ID);
+    core.observe_spawned().await;
+    core.take_over("c1", false, TURN_WAIT).await.unwrap();
+    core.observe_spawned().await;
+    let saved = named(&core, "c1");
+    assert!(saved.spawn.as_ref().unwrap().process.is_none());
+    let before = core.ledger().lock().record_for(&saved).cloned().unwrap();
+    claude.resume();
+    let mut second = saved.clone();
+    second.name = "c2".into();
+    second.agent_id = "agent_c2".into();
+    second.target.id = "0b6f2d0e-8a51-4a5c-9c3e-5d1f0a2b3c4e".into();
+    let origin = second.spawn.as_mut().unwrap();
+    origin.invocation_id = "inv_c2".into();
+    origin.taken_over_at = None;
+    origin.process = Some(RESUMED);
+    core.store
+        .update_current(|s| s.add(second.clone(), Secret::new("at_second_fixture")))
+        .unwrap();
+    turns.working.store(true, Ordering::SeqCst);
+    let action = core.lock_spawn_action("c1").await;
+    core.observe_spawned().await;
+    let held = named(&core, "c1");
+    let record_held = core.ledger().lock().record_for(&held).cloned();
+    let ordinary_work = core
+        .ledger()
+        .lock()
+        .record_for(&second)
+        .and_then(|r| r.work)
+        .map(|s| s.state);
+    drop(action);
+    core.observe_spawned().await;
+    let current = named(&core, "c1");
+    let after = core.ledger().lock().record_for(&current).cloned();
+    core.stop().await;
+    assert_eq!(held, saved, "busy action never saved replacement");
+    assert_eq!(
+        record_held,
+        Some(before),
+        "P1 sample cannot publish under saved P0/None scope"
+    );
+    assert_eq!(
+        ordinary_work,
+        Some(WorkState::Working),
+        "non-adoption-dependent sample still publishes"
+    );
+    assert_eq!(current.spawn.as_ref().unwrap().process, Some(RESUMED));
+    let after = after.unwrap();
+    assert_eq!(after.process.unwrap().state, ProcessLiveness::Running);
+    assert_eq!(after.work.unwrap().state, WorkState::Working);
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}

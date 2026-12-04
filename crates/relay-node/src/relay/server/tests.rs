@@ -892,6 +892,13 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
         }
         let release = Release(served.probe.clone());
         send(&mut write, 4, Ping::NAME, json!({})).await;
+        let ping_queued = within(Duration::from_secs(5), async {
+            while !tasks.queued(4) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
         if writer_panics {
             tasks.panic_on_next_line();
         } else {
@@ -949,8 +956,8 @@ async fn actual_io_child_failure_ends_connection_but_retains_admitted_effect() {
         }
         assert!(subscription.get("error").is_none());
         assert!(
-            joined_on_time && admitted && observed && retained && closed,
-            "writer_panics={writer_panics} admitted={admitted} observed={observed} retained={retained} closure={closure:?} closed_hooks={} recorded={} active={active:?} forwarder_panics={} writer_panics_observed={}",
+            joined_on_time && admitted && ping_queued && observed && retained && closed,
+            "writer_panics={writer_panics} admitted={admitted} ping_queued={ping_queued} observed={observed} retained={retained} closure={closure:?} closed_hooks={} recorded={} active={active:?} forwarder_panics={} writer_panics_observed={}",
             served.probe.closed_count(), served.probe.recorded.load(Ordering::SeqCst),
             tasks.forwarder_panics(), tasks.writer_panics()
         );

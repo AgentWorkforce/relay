@@ -20,6 +20,19 @@ use crate::relay::sdk_gaps::{
 };
 use crate::relay::store::LaunchGate;
 
+/// Result of the local release decision, not a remote exactly-once proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndedGateRelease {
+    Completed,
+    Owed,
+    RetryStore,
+}
+impl EndedGateRelease {
+    pub(crate) fn needs_retry(self) -> bool {
+        matches!(self, Self::RetryStore)
+    }
+}
+
 impl Core {
     /// Registers launched agent `name` at relaygate `gate_url` with its
     /// launch's one-time `credential`, which is spent here whatever the
@@ -78,9 +91,11 @@ impl Core {
         name: &str,
         invocation_id: &str,
         agent_id: &str,
-    ) {
+    ) -> EndedGateRelease {
+        #[cfg(test)]
+        crate::relay::daemon::lifecycle_probe::ended_gate_waiting(&self.store.path());
         self.release_launch_gate_unless(name, invocation_id, Some(agent_id))
-            .await;
+            .await
     }
 
     async fn release_launch_gate_unless(
@@ -88,31 +103,32 @@ impl Core {
         name: &str,
         invocation_id: &str,
         owing: Option<&str>,
-    ) {
+    ) -> EndedGateRelease {
         let lock = self.gate_locks.get(name);
         let _renewals = lock.lock().await;
         let launched = match owing {
-            Some(agent_id) => self
-                .store
-                .update_current(|store| {
-                    let owes_answer = store.registrations.iter().any(|r| {
-                        r.agent_id == agent_id
-                            && r.spawn
-                                .as_ref()
-                                .is_some_and(|s| s.invocation_id == invocation_id)
-                    }) && store.owes_automatic_reply(agent_id);
-                    if owes_answer {
-                        return None;
+            Some(agent_id) => match self.store.update_current(|store| {
+                let owes_answer = store.registrations.iter().any(|r| {
+                    r.agent_id == agent_id
+                        && r.spawn
+                            .as_ref()
+                            .is_some_and(|s| s.invocation_id == invocation_id)
+                }) && store.owes_automatic_reply(agent_id);
+                if owes_answer {
+                    return (true, None);
+                }
+                let released = match store.launch_gates.0.get(name) {
+                    Some(held) if held.invocation_id == invocation_id => {
+                        store.launch_gates.0.remove(name)
                     }
-                    match store.launch_gates.0.get(name) {
-                        Some(held) if held.invocation_id == invocation_id => {
-                            store.launch_gates.0.remove(name)
-                        }
-                        _ => None,
-                    }
-                })
-                .ok()
-                .flatten(),
+                    _ => None,
+                };
+                (false, released)
+            }) {
+                Err(_) => return EndedGateRelease::RetryStore,
+                Ok((true, _)) => return EndedGateRelease::Owed,
+                Ok((false, held)) => held,
+            },
             // Explicit unconditional cleanup keeps its existing volatile-only
             // behavior; no new persisted-work decision is required here.
             None => self.store.launch_gates(|gates| match gates.0.get(name) {
@@ -123,7 +139,7 @@ impl Core {
         // Failed deciding saves retain both persisted work and this handle's
         // held registration. The local owed decision/removal is atomic.
         let Some(launched) = launched else {
-            return;
+            return EndedGateRelease::Completed;
         };
         self.forget_gate_renewal(name);
         if let Err(error) = gate_delete_self(&launched.gate_url, &launched.token).await {
@@ -132,6 +148,7 @@ impl Core {
                 format!("@{name} could not be released at relaygate: {error}. It expires there with its token."),
             );
         }
+        EndedGateRelease::Completed
     }
 
     /// Renews launched agent `name`'s registration with a refresh of its

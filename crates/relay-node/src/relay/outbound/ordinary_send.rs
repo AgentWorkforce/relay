@@ -24,6 +24,13 @@ struct Request {
     trace: Option<send_trace::Trace>,
 }
 impl Request {
+    fn waiting(&self) -> bool {
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == Phase::Waiting
+    }
     fn admit(&self) -> bool {
         // Never hold this short lock over Store I/O or an await. Request drop
         // and admission have one order, including the worker-result handoff.
@@ -55,8 +62,14 @@ impl Drop for RequestGuard {
     }
 }
 
-type Result =
-    std::result::Result<(relaycast::Result<client::Sent>, Option<Admission>), OutboundError>;
+type Result = std::result::Result<
+    (
+        relaycast::Result<client::Sent>,
+        Option<Admission>,
+        Option<crate::relay::store::ordinary_fallbacks::Attempt>,
+    ),
+    OutboundError,
+>;
 pub(super) struct Pending {
     request: RequestGuard,
     task: tokio::task::JoinHandle<Result>,
@@ -103,7 +116,7 @@ fn claim_error(error: RpcError, idempotency_key: Option<String>) -> OutboundErro
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     core: Arc<Core>,
-    name: String,
+    registration: crate::relay::store::Registration,
     endpoint: Endpoint,
     parent: Option<String>,
     base: String,
@@ -112,6 +125,7 @@ pub(super) fn start(
     attachments: Vec<String>,
     owner_approval: Option<Map<String, Value>>,
     key: Option<String>,
+    history_operation: Value,
     renewals: RenewalGuard,
     admission: Option<Admission>,
 ) -> Pending {
@@ -122,6 +136,7 @@ pub(super) fn start(
     let request_guard = RequestGuard(request.clone());
     let owned_request = request.clone();
     let owned_core = core.clone();
+    let history_actor = registration.agent_id.clone();
     let task = core.spawn_owned_write(async move {
         let claim_renewals = renewals.clone();
         let _renewals = renewals;
@@ -135,11 +150,12 @@ pub(super) fn start(
                 #[cfg(test)]
                 super::ordinary_claim_probe::observe(&claim_core.store.path());
                 let claim = || {
-                    claim_core.claim_socket_reply_if_with_admission(
-                        &name,
+                    claim_core.claim_socket_reply_for_waiting_request(
+                        &registration,
                         &endpoint,
                         parent.as_deref(),
                         admission.as_ref(),
+                        || claim_request.waiting(),
                         || claim_request.admit(),
                     )
                 };
@@ -168,6 +184,19 @@ pub(super) fn start(
         // the /send deadline. Admission is not proof that HTTP already began.
         // It performs ONE bounded HTTP attempt; outer live-request logic alone
         // may renew/retry. Never invoke SDK-hidden retries after cancellation.
+        let history = if let Some(key) = key.as_deref() {
+            super::begin_ordinary_fallback_history(
+                &owned_core,
+                &history_actor,
+                &base,
+                key,
+                &history_operation,
+                true,
+            )
+            .await?
+        } else {
+            None
+        };
         if let Some(trace) = &owned_request.trace {
             trace.writing();
         }
@@ -183,7 +212,7 @@ pub(super) fn start(
             key.is_some(),
         )
         .await;
-        Ok((result, admission))
+        Ok((result, admission, history))
     });
     Pending {
         request: request_guard,

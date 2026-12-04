@@ -361,23 +361,25 @@ fn removal_revision_source<'a>(
             })
             .or(Some(held));
     }
-    // Preserve the existing explicit legacy clear protocol. An omission is
-    // never a clear. A legacy writer starting a true hold from a non-held
-    // baseline also retains its conservative hold rather than an old receipt.
+    let rollback = revision_rows
+        .iter()
+        .rev()
+        .copied()
+        .find(|e| e.removal_cleanup_revision.as_ref().unwrap().rolled_back);
+    // A no-revision false can clear an observed legacy hold, but cannot
+    // erase a positive rollback receipt. Retaining that receipt grants no
+    // ordinary cleanup authority and does not restore later readiness.
+    // A new legacy true hold remains conservative evidence of new work.
     if rows.iter().any(|e| {
         e.removal_cleanup_revision.is_none()
-            && (e.removal_cleanup == Some(false)
+            && ((e.removal_cleanup == Some(false) && rollback.is_none())
                 || (before.is_none_or(|old| old.removal_cleanup != Some(true))
                     && e.removal_cleanup == Some(true)))
     }) {
         return None;
     }
 
-    revision_rows
-        .iter()
-        .rev()
-        .copied()
-        .find(|e| e.removal_cleanup_revision.as_ref().unwrap().rolled_back)
+    rollback
         .or_else(|| revision_rows.last().copied())
         .or_else(|| before.filter(valid))
 }
@@ -470,10 +472,7 @@ pub(super) fn reconcile_removal_cleanup(
                 } else {
                     old
                 };
-                if (old == Some(true)
-                    || original.is_some_and(|i| i.removal_cleanup_revision.is_some()))
-                    && entry.removal_cleanup == Some(false)
-                {
+                if old == Some(true) && entry.removal_cleanup == Some(false) {
                     // Clearing an observed hold restores the clearing side's
                     // readiness too. A stale true/ready=false row selected for
                     // an unrelated edit cannot turn an active rollback into
@@ -490,7 +489,14 @@ pub(super) fn reconcile_removal_cleanup(
                 }
                 if let Some(source) = revision {
                     entry.removal_cleanup = source.removal_cleanup;
-                    entry.ready = source.ready;
+                    // A newly completed rollback restores its own readiness.
+                    // An unchanged receipt is lineage, not a replay of old
+                    // readiness over a later ordinary unsubscribe/setup edit.
+                    if original.and_then(|i| i.removal_cleanup_revision.as_ref())
+                        != source.removal_cleanup_revision.as_ref()
+                    {
+                        entry.ready = source.ready;
+                    }
                     entry.removal_cleanup_revision = source.removal_cleanup_revision.clone();
                 } else {
                     entry.removal_cleanup_revision = None;
@@ -869,6 +875,174 @@ mod retained_terminal_hold_tests {
                     "{changed}: no cross-scope terminal inheritance"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod n35_rollback_receipt_merge_tests {
+    use super::super::{Registration, Store, StoreHandle};
+    use super::*;
+
+    fn original(marker: Option<bool>) -> Store {
+        let mut entry = Integration::new("github", "owner/repo", "rw_fixture");
+        entry.ready = Some(true);
+        entry.removal_cleanup = marker;
+        let mut owner: Registration = serde_json::from_value(serde_json::json!({
+            "name":"worker","agentID":"owner","baseURL":"https://relay.test",
+            "target":{"kind":"codex","id":"session"},
+            "registeredAt":"2026-12-04T00:00:00Z","machinePrefix":"fixture"
+        }))
+        .unwrap();
+        owner.integrations = Some(vec![entry]);
+        let mut store = Store::default();
+        store.add(owner, crate::relay::workspace::Secret::new("at_fixture"));
+        store
+    }
+    fn entry(store: &Store) -> &Integration {
+        &store.registrations[0].integrations.as_ref().unwrap()[0]
+    }
+    fn entry_mut(store: &mut Store) -> &mut Integration {
+        &mut store.registrations[0].integrations.as_mut().unwrap()[0]
+    }
+
+    #[test]
+    fn n35_stale_ordinary_save_preserves_rollback_before_another_stale_hold() {
+        for marker in [None, Some(false)] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("store.json");
+            let current = StoreHandle::open(path.clone(), "fixture");
+            let initial = original(marker);
+            current.update_current(|s| *s = initial.clone()).unwrap();
+            let ordinary = StoreHandle::open(path.clone(), "fixture");
+            current
+                .update_current(|s| entry_mut(s).hold_for_removal())
+                .unwrap();
+            let stale_held = StoreHandle::open(path.clone(), "fixture");
+            let held = current.read(Clone::clone);
+            let restored = entry(&held).rolled_back_to(entry(&initial));
+            let receipt = restored.removal_cleanup_revision.clone().unwrap();
+            assert_eq!(
+                receipt.id,
+                entry(&held).removal_cleanup_revision.as_ref().unwrap().id
+            );
+            assert!(receipt.rolled_back);
+            current
+                .update_current(|s| *entry_mut(s) = restored.clone())
+                .unwrap();
+            ordinary
+                .update(|s| s.registrations[0].title = "stale ordinary title".into())
+                .unwrap();
+            let saved = StoreHandle::open(path.clone(), "fixture").read(Clone::clone);
+            assert_eq!(
+                entry(&saved),
+                &restored,
+                "ordinary omission cannot erase rollback receipt"
+            );
+            assert_eq!(saved.tokens, initial.tokens);
+            stale_held
+                .update(|s| s.registrations[0].title = "later stale held title".into())
+                .unwrap();
+            let final_store = StoreHandle::open(path, "fixture").read(Clone::clone);
+            assert_eq!(
+                entry(&final_store),
+                &restored,
+                "same old hold cannot resurrect after ordinary metadata save"
+            );
+            assert_eq!(final_store.tokens, initial.tokens);
+        }
+    }
+
+    #[test]
+    fn n35_rollback_lineage_and_later_readiness_remain_distinct_in_both_merge_orders() {
+        for marker in [None, Some(false)] {
+            let initial = original(marker);
+            let mut held = initial.clone();
+            entry_mut(&mut held).hold_for_removal();
+            let mut rolled = held.clone();
+            *entry_mut(&mut rolled) = entry(&held).rolled_back_to(entry(&initial));
+            let receipt = entry(&rolled).removal_cleanup_revision.clone().unwrap();
+            for full in [false, true] {
+                for reverse in [false, true] {
+                    // A stale ordinary false/unknown row is not rollback cancellation.
+                    let mut ordinary = initial.clone();
+                    let mut rollback = rolled.clone();
+                    if full {
+                        ordinary.registrations[0].title = "ordinary changed".into();
+                        rollback.show_relay_messages = Some(false);
+                    }
+                    let merge = |base: &Store, a: &Store, b: &Store| {
+                        if reverse {
+                            Store::merged(base, b, a)
+                        } else {
+                            Store::merged(base, a, b)
+                        }
+                    };
+                    let saved = merge(&initial, &ordinary, &rollback);
+                    assert_eq!(
+                        entry(&saved),
+                        entry(&rolled),
+                        "full={full}/reverse={reverse}: positive receipt survives"
+                    );
+                    let mut stale = held.clone();
+                    stale.registrations[0].title = "stale hold".into();
+                    let settled = merge(&held, &stale, &saved);
+                    assert_eq!(entry(&settled), entry(&rolled));
+
+                    for was_ready in [false, true] {
+                        let mut before = rolled.clone();
+                        entry_mut(&mut before).ready = Some(was_ready);
+                        let mut edited = before.clone();
+                        entry_mut(&mut edited).ready = Some(!was_ready);
+                        let mut other = before.clone();
+                        if full {
+                            edited.allow_self_registration = Some(false);
+                            other.show_relay_messages = Some(false);
+                        }
+                        let changed = merge(&before, &edited, &other);
+                        let mut expected = entry(&before).clone();
+                        expected.ready = Some(!was_ready);
+                        assert_eq!(entry(&changed), &expected,
+                            "unchanged receipt cannot replay readiness full={full}/reverse={reverse}/ready={was_ready}");
+                    }
+                    let mut later_hold = rolled.clone();
+                    entry_mut(&mut later_hold).hold_for_removal();
+                    assert_ne!(
+                        entry(&later_hold)
+                            .removal_cleanup_revision
+                            .as_ref()
+                            .unwrap()
+                            .id,
+                        receipt.id
+                    );
+                    let later = merge(&held, &rolled, &later_hold);
+                    assert_eq!(
+                        entry(&later),
+                        entry(&later_hold),
+                        "old rollback never clears a later hold"
+                    );
+                    let mut retired = held.clone();
+                    retired.registrations[0].integrations = None;
+                    assert!(merge(&held, &retired, &rolled).registrations[0]
+                        .integrations
+                        .is_none());
+                }
+            }
+        }
+        // Existing explicit legacy false clear remains supported without a
+        // competing positive rollback receipt; its readiness is preserved.
+        let mut before = original(Some(true));
+        entry_mut(&mut before).ready = Some(false);
+        let mut cleared = before.clone();
+        entry_mut(&mut cleared).removal_cleanup = Some(false);
+        entry_mut(&mut cleared).ready = Some(true);
+        for reverse in [false, true] {
+            let merged = if reverse {
+                Store::merged(&before, &before, &cleared)
+            } else {
+                Store::merged(&before, &cleared, &before)
+            };
+            assert_eq!(entry(&merged), entry(&cleared));
         }
     }
 }

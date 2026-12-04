@@ -1566,9 +1566,35 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
     assert!(!doubt.message.contains("nothing was sent"));
     assert_eq!(dms(), 1);
     // The same key recovers the original message, not a second one.
+    let original_post = requests(&seen, "/v1/dm", Some("after-accept"))
+        .last()
+        .cloned();
+    let before_recovery = seen.lock().unwrap().len();
     let recovered = socket_send(&h, body, "after-accept").await.unwrap();
+    let recovery_posts: Vec<_> = seen.lock().unwrap()[before_recovery..]
+        .iter()
+        .filter(|request| request.method == "POST" && request.path == "/v1/dm")
+        .cloned()
+        .collect();
     assert_eq!(recovered["message_id"], "500000000000000001");
     h.stop().await;
+    let original_post = original_post.expect("actual original protected DM was captured");
+    assert!(
+        original_post.header("Relay-Sender-Proof").is_some()
+            && original_post.header("Relay-Sender-Incarnation").is_some()
+    );
+    assert!(
+        recovery_posts
+            .iter()
+            .all(|request| request.header("Idempotency-Key")
+                == original_post.header("Idempotency-Key")
+                && request.body == original_post.body
+                && request.header("Relay-Sender-Proof")
+                    == original_post.header("Relay-Sender-Proof")
+                && request.header("Relay-Sender-Incarnation")
+                    == original_post.header("Relay-Sender-Incarnation")),
+        "every recovery DM is an exact resend; no new-key/body/proof/incarnation send"
+    );
 }
 
 // MARK: Original authority first (CORE-RENEW-1/2/3 at 9395072)
@@ -8625,11 +8651,9 @@ async fn fixture_restart_refuses_failed_old_daemon_before_editing() {
     for panic in [false, true] {
         let mut h = Harness::start_gate().await;
         h.core.request_shutdown();
-        tokio::time::timeout(Duration::from_secs(15), h.task.take().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        h.settle_runner().await;
+        // Before attaching any synthetic owner, cancellation must retain its backing home.
+        h._temp.disable_cleanup(true);
         h.task = Some(tokio::spawn(async move {
             if panic {
                 panic!("fixture-injected old daemon panic");
@@ -8672,11 +8696,9 @@ async fn fixture_restart_refuses_timeout_before_editing_and_releases_injected_ta
     }
     let mut h = Harness::start_gate().await;
     h.core.request_shutdown();
-    tokio::time::timeout(Duration::from_secs(15), h.task.take().unwrap())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    h.settle_runner().await;
+    // Before attaching any synthetic owner, cancellation must retain its backing home.
+    h._temp.disable_cleanup(true);
     // Only the synthetic old-runner boundary remains; no real daemon is held.
     let (release, held) = tokio::sync::oneshot::channel();
     let (finished, done) = tokio::sync::oneshot::channel();
@@ -8698,20 +8720,23 @@ async fn fixture_restart_refuses_timeout_before_editing_and_releases_injected_ta
     // Process the actual fifteen-second harness deadline in timer order.
     tokio::time::sleep(Duration::from_secs(16)).await;
     tokio::time::resume();
-    let observed =
-        crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(3), &mut attempt).await;
-    let watchdog_expired = observed.is_err();
+    let (on_time, observed) =
+        crate::relay::daemon::lifecycle_probe::joined_within(Duration::from_secs(3), &mut attempt)
+            .await;
+    let watchdog_expired = !on_time;
     // A missing inner timeout must not strand the synthetic old runner.
     // Release and drain it BEFORE any assertion, then settle the attempt too.
     let _ = release.send(());
     let drained = crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), done).await;
     let result = match observed {
         Ok(result) => Some(result),
-        Err(_) => {
-            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(15), &mut attempt)
-                .await
-                .ok()
-        }
+        Err(_) => crate::relay::daemon::lifecycle_probe::joined_within(
+            Duration::from_secs(15),
+            &mut attempt,
+        )
+        .await
+        .1
+        .ok(),
     };
     assert!(!watchdog_expired, "restart did not enforce its own timeout");
     assert!(
@@ -9076,11 +9101,9 @@ async fn fixture_timeout_preserves_late_writer_storage_for_restart_and_stop() {
     for restarting in [true, false] {
         let mut h = Harness::start_gate().await;
         h.core.request_shutdown();
-        tokio::time::timeout(Duration::from_secs(15), h.task.take().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        h.settle_runner().await;
+        // Before attaching any synthetic owner, cancellation must retain its backing home.
+        h._temp.disable_cleanup(true);
         let root = h._temp.path().to_path_buf();
         let marker = h.config.app_data_dir.join("late-owned-fixture-write");
         std::fs::create_dir_all(&h.config.app_data_dir).unwrap();
@@ -9109,20 +9132,23 @@ async fn fixture_timeout_preserves_late_writer_storage_for_restart_and_stop() {
         });
         tokio::time::sleep(Duration::from_secs(16)).await;
         tokio::time::resume();
-        let timed_out =
-            crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(3), &mut attempted)
-                .await;
+        let (_on_time, timed_out) = crate::relay::daemon::lifecycle_probe::joined_within(
+            Duration::from_secs(3),
+            &mut attempted,
+        )
+        .await;
         let retained_while_waiting = root.is_dir() && !marker.exists();
         let _ = release.send(());
         let written =
             crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), done).await;
         let result = match timed_out {
             Ok(result) => Some(result),
-            Err(_) => crate::relay::daemon::lifecycle_probe::within(
+            Err(_) => crate::relay::daemon::lifecycle_probe::joined_within(
                 Duration::from_secs(15),
                 &mut attempted,
             )
             .await
+            .1
             .ok(),
         };
         // Capture every result, then cleanup only after actual writer completion.
@@ -9369,5 +9395,27 @@ async fn default_gate_model_protected_reply_uses_upstream_self_without_identity_
     assert_eq!(
         local, actor,
         "no rewriting the Gate-local Store identity to fit participant data"
+    );
+}
+
+#[tokio::test]
+async fn fixture_successful_manual_runner_settlement_reenables_home_cleanup() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "fixture_successful_manual_runner_settlement_reenables_home_cleanup"
+    )) {
+        return;
+    }
+    let mut h = Harness::start_gate().await;
+    let home = h._temp.path().to_path_buf();
+    h.core.request_shutdown();
+    h.settle_runner().await;
+    let consumed = h.task.is_none() && !h.runner_failed;
+    drop(h);
+    assert!(consumed, "actual successful runner join consumed once");
+    assert!(
+        !home.exists(),
+        "successful manual settlement permits TempDir cleanup"
     );
 }

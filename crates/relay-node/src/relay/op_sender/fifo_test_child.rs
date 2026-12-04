@@ -49,6 +49,20 @@ pub(crate) fn home(full_name: &str) -> Option<PathBuf> {
 /// A whole HTTP/settlement scenario has its own finite process budget. The
 /// two-second actual open-boundary controls keep using `home` unchanged.
 pub(crate) fn home_with_budget(full_name: &str, scenario_budget: Duration) -> Option<PathBuf> {
+    home_owned(full_name, scenario_budget, false)
+}
+
+/// Drain fixtures cannot safely detach the actual daemon/outer-lock owner.
+/// Capture their output and supervise this exact process, with child-only TLS
+/// root cleanup so no extra inheriting TLS subprocess is needed.
+pub(crate) fn home_with_clean_tls_budget(
+    full_name: &str,
+    scenario_budget: Duration,
+) -> Option<PathBuf> {
+    home_owned(full_name, scenario_budget, true)
+}
+
+fn home_owned(full_name: &str, scenario_budget: Duration, clean_tls: bool) -> Option<PathBuf> {
     let name = full_name.split_once("::").expect("qualified test name").1;
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return Some(
@@ -61,16 +75,21 @@ pub(crate) fn home_with_budget(full_name: &str, scenario_budget: Duration) -> Op
     let owned_home = tempfile::tempdir().unwrap();
     let home = owned_home.path().to_path_buf();
     let mut output = tempfile::tempfile().unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
         .env(HOME, &home)
         // Nested fake/Harness storage belongs to this exact child too.
         .env("TMPDIR", &home)
         .stdout(std::process::Stdio::from(output.try_clone().unwrap()))
-        .stderr(std::process::Stdio::from(output.try_clone().unwrap()))
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::from(output.try_clone().unwrap()));
+    if clean_tls {
+        command
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR");
+    }
+    let child = command.spawn().unwrap();
     let mut owned = OwnedChild(Some(child));
     // From this point unknown process state must preserve backing storage.
     let home = owned_home.keep();

@@ -231,6 +231,11 @@ async fn connection(
     });
 
     let mut frames = Frames::new(read, MAX_FRAME_BYTES);
+    #[cfg(test)]
+    {
+        let path = core.store.path();
+        frames.observe_queued(move |line| task_probe::queued(&path, line));
+    }
     let mut closed = Closed::new(core.clone(), context);
     let mut session = session;
     let mut close_hook_failed = false;

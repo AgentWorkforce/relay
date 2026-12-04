@@ -295,6 +295,18 @@ impl Core {
         harnesses: &[HarnessId],
         repositories: &[String],
     ) -> Advertisement {
+        let registrations = self.spawned_registrations();
+        self.spawn_advertisement_from(harnesses, repositories, &registrations)
+    }
+
+    /// One captured registration view supplies BOTH advertised agents and
+    /// slot counts. A later reconciliation may update the next frame only.
+    pub(super) fn spawn_advertisement_from(
+        &self,
+        harnesses: &[HarnessId],
+        repositories: &[String],
+        registrations: &[crate::relay::store::Registration],
+    ) -> Advertisement {
         let settings = self.spawn_settings();
         let recent_folders = settings
             .allow_teammates
@@ -305,14 +317,13 @@ impl Core {
         } else {
             harnesses
         };
-        let registrations = self.spawned_registrations();
         let now = Utc::now();
         let ledger = self.ledger();
         let mut state = ledger.lock();
-        let slots = self.slots_in(&state);
+        let slots = self.slots_in(&state, registrations);
         let mut work = WorkCounts::default();
         let mut agents = Vec::new();
-        for registration in &registrations {
+        for registration in registrations {
             let record = state.record_for(registration).cloned().unwrap_or_default();
             let (process, evidence) = (record.process_evidence(now), record.work_evidence(now));
             if record.holds_slot() {

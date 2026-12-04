@@ -748,6 +748,17 @@ async fn n31_absent_observed_projection_keeps_exact_scope_and_rejects_changed_ow
 #[cfg(unix)]
 #[tokio::test]
 async fn n31_scheduled_exit_keeps_observation_owned_until_real_queue_bookkeeping_finishes() {
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n31_scheduled_exit_keeps_observation_owned_until_real_queue_bookkeeping_finishes"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
     use crate::relay::op_sender::http::tests::fake_engine;
     let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
     let spawner = Arc::new(FakeSpawner::default());
@@ -756,6 +767,21 @@ async fn n31_scheduled_exit_keeps_observation_owned_until_real_queue_bookkeeping
     spawn(&core, "w1").await;
     observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
     core.observe_spawned().await;
+    // Spawn's queued delivery resolves its registration when it runs. Drain
+    // it before changing the origin or installing the measured queue gate.
+    let setup_drained = crate::relay::daemon::lifecycle_probe::within(
+        Duration::from_secs(5),
+        core.deliveries_stopped(),
+    )
+    .await;
+    if !matches!(setup_drained, Ok(true)) {
+        core.stop().await;
+        assert!(
+            matches!(setup_drained, Ok(true)),
+            "actual setup delivery pump settled before measured origin"
+        );
+        return;
+    }
     let (entered, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let mut release = OpenObservation(Some(release_tx));
@@ -855,6 +881,7 @@ async fn n31_scheduled_exit_keeps_observation_owned_until_real_queue_bookkeeping
     assert_eq!(reclaimed_pending, Some(0));
     drop(core);
     drop(home.0.take());
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
 }
 
 #[tokio::test]
@@ -1185,4 +1212,309 @@ async fn n7_end_bookkeeping_retries_after_unknown_store_but_discards_revived_or_
         drop(core);
         drop(home.0.take());
     }
+}
+
+#[tokio::test]
+async fn n35_observation_idle_action_defers_without_waiting_or_resetting_its_clock() {
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+    spawn(&core, "w1").await;
+    core.observe_spawned().await;
+    let owner = named(&core, "w1");
+    let clock = chrono::Utc::now() - chrono::Duration::hours(25);
+    core.ledger()
+        .lock()
+        .agents
+        .get_mut("w1")
+        .unwrap()
+        .idle_since = Some(clock);
+    let action = core.lock_spawn_action("w1").await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let hit = checks.clone();
+    let mut attempt = Box::pin(core.try_end_idle_grok_leader_checked(
+        &owner,
+        None,
+        Arc::new(move || {
+            hit.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+    ));
+    let early = match futures_util::poll!(&mut attempt) {
+        std::task::Poll::Ready(result) => Some(result),
+        std::task::Poll::Pending => None,
+    };
+    let deferred = matches!(&early, Some(Ok(())));
+    let checks_while_held = checks.load(Ordering::SeqCst);
+    let clock_while_held = core.ledger().lock().agents.get("w1").unwrap().idle_since;
+    drop(action);
+    // Drain an implementation that incorrectly awaited the action before
+    // reporting the latched failure; this predicate always vetoes effects.
+    let drained = match early {
+        Some(result) => Some(result),
+        None => crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), &mut attempt)
+            .await
+            .ok(),
+    };
+    drop(attempt);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let allowed = accepted.clone();
+    let fresh = if drained.is_some() {
+        Some(
+            core.try_end_idle_grok_leader_checked(
+                &owner,
+                None,
+                Arc::new(move || {
+                    allowed.fetch_add(1, Ordering::SeqCst);
+                    false
+                }),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let stopped = spawner.stopped.lock().unwrap().clone();
+    core.stop().await;
+    assert!(deferred && checks_while_held == 0 && clock_while_held == Some(clock));
+    assert!(matches!(drained, Some(Ok(()))) && matches!(fresh, Some(Ok(()))));
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "uncontended current admission reaches its predicate"
+    );
+    assert!(stopped.is_empty());
+    drop(core);
+    drop(home.0.take());
+}
+
+#[tokio::test]
+async fn n35_advertised_agents_and_slots_use_one_captured_registration_view() {
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    let core = core(home.0.as_ref().unwrap().path(), spawner);
+    let observer = observed(&core);
+    spawn(&core, "w1").await;
+    observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, false);
+    core.observe_spawned().await;
+    let captured = core.spawned_registrations();
+    assert_eq!(captured.len(), 1);
+    let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+    other
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "w1")
+                .unwrap()
+                .spawn
+                .as_mut()
+                .unwrap()
+                .process = Some(super::super::launch::SpawnedProcess {
+                pid: 9901,
+                start: 881,
+            })
+        })
+        .unwrap();
+    core.store.update_current(|_| ()).unwrap();
+    // This invokes the actual production snapshot helper after a real
+    // independent save, not a claimed scheduler/network interleaving.
+    let older = core.spawn_advertisement_from(&[], &[], &captured);
+    let newer = core.spawn_advertisement(&[], &[]);
+    core.stop().await;
+    assert_eq!(older.live.agents.len(), 1);
+    assert!(!older.live.agents[0].holds_slot);
+    assert_eq!(older.live.slots.held, 0);
+    assert_eq!(newer.live.agents.len(), 1);
+    assert!(newer.live.agents[0].holds_slot);
+    assert_eq!(newer.live.slots.held, 1);
+    drop(core);
+    drop(home.0.take());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_end_notice() {
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within, SyncProbe};
+    use crate::relay::op_sender::http::tests::fake_engine;
+    use crate::relay::store::{Destination, GateEnrolment, LaunchGate, Reply};
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_end_notice"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    struct Restore {
+        path: std::path::PathBuf,
+        old: std::path::PathBuf,
+    }
+    impl Restore {
+        fn restore(&self) {
+            if self.old.exists() {
+                std::fs::remove_dir(&self.path).unwrap();
+                std::fs::rename(&self.old, &self.path).unwrap();
+            }
+        }
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+    for phase in ["store-failed", "owed"] {
+        let (base, seen) = fake_engine(Box::new(|r| {
+            if r.path == "/v1/agent" {
+                assert_eq!(
+                    r.header("Authorization"),
+                    Some("Bearer rg_end_cleanup_fixture")
+                );
+                Some((204, String::new()))
+            } else {
+                Some((200, "{\"ok\":true,\"data\":[]}".into()))
+            }
+        }));
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner);
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        let setup = within(Duration::from_secs(5), core.deliveries_stopped()).await;
+        if !matches!(setup, Ok(true)) {
+            core.stop().await;
+            assert!(matches!(setup, Ok(true)));
+            return;
+        }
+        core.store
+            .update_current(|s| {
+                let r = s.registrations.iter_mut().find(|r| r.name == "w1").unwrap();
+                r.base_url = base.clone();
+                if phase == "owed" {
+                    r.reply_with_final_answer = Some(true);
+                }
+            })
+            .unwrap();
+        observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+        core.observe_spawned().await;
+        let owner = named(&core, "w1");
+        let invocation = owner.spawn.as_ref().unwrap().invocation_id.clone();
+        let now = chrono::Utc::now();
+        core.store.launch_gates(|g| {
+            g.0.insert(
+                "w1".into(),
+                LaunchGate {
+                    invocation_id: invocation.clone(),
+                    gate_url: base.clone(),
+                    agent_id: "gate-ended-owner".into(),
+                    token: Secret::new("rg_end_cleanup_fixture"),
+                    gate: GateEnrolment::launched(now, now + chrono::Duration::hours(1)),
+                },
+            );
+        });
+        if phase == "owed" {
+            core.store
+                .update_current(|s| {
+                    s.replies = Some(vec![Reply {
+                        agent_id: owner.agent_id.clone(),
+                        message_id: "owed".into(),
+                        destination: Destination::thread("owed"),
+                        claimed: Some(false),
+                        sender_name: Some("alice".into()),
+                        sender_address: None,
+                        channel_id: Some("dmch_fixture".into()),
+                        routing_version: Some(1),
+                    }])
+                })
+                .unwrap();
+        }
+        let expected = core
+            .store
+            .read(|s| (s.registrations.clone(), s.tokens.clone()));
+        let probe = SyncProbe::new(&core.store.path());
+        let held = core.gate_locks.get("w1").lock_owned().await;
+        let mut events = core.hub.subscribe();
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, true);
+        let watching = core.clone();
+        let mut pending = tokio::spawn(async move {
+            watching.observe_spawned().await;
+        });
+        let entered = within(Duration::from_secs(5), async {
+            while probe.ended_gate_waits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let restore = Restore {
+            path: core.store.path(),
+            old: core.store.path().with_extension("ended-gate-original"),
+        };
+        if entered && phase == "store-failed" {
+            std::fs::rename(&restore.path, &restore.old).unwrap();
+            std::fs::create_dir(&restore.path).unwrap();
+        }
+        drop(held);
+        let (on_time, joined) = joined_within(Duration::from_secs(5), &mut pending).await;
+        let normal = on_time && matches!(joined, Ok(Ok(())));
+        if joined.is_err() {
+            pending.abort();
+            let _ = pending.await;
+        }
+        let retained = core.ledger().lock().unfinished_ends.contains_key("w1");
+        let no_delete = seen.lock().unwrap().iter().all(|r| r.path != "/v1/agent");
+        let held_gate = core.store.launch_gates(|g| g.0.get("w1").cloned());
+        let notices =
+            |events: &mut tokio::sync::broadcast::Receiver<crate::relay::protocol::Event>| {
+                let mut n = 0;
+                while let Ok(e) = events.try_recv() {
+                    if e.topic == crate::relay::protocol::Topic::Activity
+                        && e.data["message"].as_str().is_some_and(|line| {
+                            line.contains("Spawned agent @w1 is no longer running")
+                        })
+                    {
+                        n += 1;
+                    }
+                }
+                n
+            };
+        let first_notices = notices(&mut events);
+        restore.restore();
+        if normal {
+            core.observe_spawned().await;
+            core.observe_spawned().await;
+        }
+        let repeat_notices = notices(&mut events);
+        let final_pending = core.ledger().lock().unfinished_ends.contains_key("w1");
+        if phase == "owed" && normal {
+            core.store.update_current(|s| s.replies = None).unwrap();
+            let outcome = core
+                .release_ended_launch_gate("w1", &invocation, &owner.agent_id)
+                .await;
+            assert!(!outcome.needs_retry());
+        }
+        let calls = seen.lock().unwrap().clone();
+        let left = core.store.launch_gates(|g| g.0.contains_key("w1"));
+        let saved = StoreHandle::open(core.store.path(), &core.machine_prefix)
+            .read(|s| (s.registrations.clone(), s.tokens.clone()));
+        core.stop().await;
+        drop(seen);
+        assert!(entered && normal && no_delete && held_gate.is_some());
+        assert_eq!(retained, phase == "store-failed");
+        assert_eq!(first_notices, 1);
+        assert_eq!(repeat_notices, 0);
+        assert!(!final_pending && !left);
+        let deletes: Vec<_> = calls.iter().filter(|r| r.path == "/v1/agent").collect();
+        assert_eq!(deletes.len(), 1);
+        assert!(deletes[0].header("Authorization") == Some("Bearer rg_end_cleanup_fixture"));
+        assert_eq!(
+            saved, expected,
+            "owner/token rows unchanged by local end bookkeeping"
+        );
+        drop(core);
+        drop(home.0.take());
+    }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
 }

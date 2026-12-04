@@ -151,7 +151,11 @@ async fn real_native_bridge_distinguishes_rpc_error_from_child_task_panic() {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            normal_error = serde_json::from_str::<Value>(&line).unwrap()["error"].is_object();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            normal_error = response["id"] == json!(2)
+                && response["error"]["code"]
+                    == json!(crate::relay::protocol::ErrorKind::Busy.code())
+                && response["error"]["data"]["kind"] == json!("busy");
         }
         drop(lines);
         drop(write);

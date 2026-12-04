@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: a protected send that may have been accepted returns `send_in_doubt` (504). Retry with the same key to recover the original receipt without a second message; unavailable journal or outcome evidence can keep the send uncertain.
 - `agent-relay-node send --idempotency-key <KEY>` and the native `send_relay_message` tool's optional `idempotency_key` forward a caller-chosen key through the session socket. Reuse the same key and exact request after an uncertain result; neither client mints a key.
 - `agent-relay-node`: a protected agent can continue after its relaygate token is renewed while its runtime remains approved. A refusal or uncertain retry preserves the protected path.
-- `agent-relay-node`: opting out affects new sends only; a previously journaled key stays protected for recovery. Agents never opted in retain ordinary sending when their sender state can be read and settled (with the existing ordinary-send allowance for unsupported Windows directory sync; stable physical app-data identities are still required, including usable 128-bit Windows file IDs), except a keyed request that times out before admission returns same-key `send_in_doubt` because it may retry an earlier attempt.
+- `agent-relay-node`: opting out affects new sends only; a previously journaled key stays protected for recovery. Agents never opted in retain ordinary sending on supported local storage, including Windows; sending is refused if local sender state cannot be verified. A keyed request that times out before admission returns same-key `send_in_doubt` because it may retry an earlier attempt.
 
 - `agent-relay-node`: a Skip voice message can start a native Codex turn with the Fast service tier when Cloud attests the exact delivered message, request and session for the signed-in person. An unavailable or expired attestation uses the ordinary tier. Activation requires the paired Skip client and an updated serving host.
 - `agent-relay-node`: a Claude Code on the web session can approve its own device sign-in with `approve_relay_device`, so a person no longer approves each new container. `DeviceLogin::begin_with` names the session and the workspace wanted when the sign-in starts, and the sign-in link, `/setup/sign-in` and `/setup/status` report which session it is bound to (`web_session`, a hash, never the id). Sign-in works as before on Cloud without this support; `DeviceLogin::begin` is unchanged.
@@ -32,9 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: ordinary sends with an unreadable receipt report an uncertain outcome. Keyed retries retain the original key; the session-socket error response returns a connection fallback’s generated key so the same request can recover its receipt. The unkeyed MCP adapter instead advises inspecting the conversation. A later protected opt-in cannot turn that ordinary retry into a fresh protected send.
-- `agent-relay-node`: a plain direct message cannot consume an automatic answer that acquired channel evidence while the send waited. Foreground alias removal retains its exact cleanup when canceled, and captured cleanup remains in memory when its owner disappears, and a stale local save cannot reinstate a successfully rolled-back subscription hold or clear a later removal.
-- `agent-relay-node`: the account-maintenance wait is bounded and interrupted at shutdown; spawned-agent exit bookkeeping retries after transient local Store read failures.
+- `agent-relay-node send`: an ordinary send with an unreadable receipt reports an uncertain outcome and preserves a caller-supplied retry key.
+- `agent-relay-node`: if an ordinary send uses a generated retry key, an uncertain result returns that key so the same ordinary request can recover its outcome when receipt evidence is available.
+- `send_relay_message`: an unkeyed send with an uncertain outcome advises inspecting the conversation before sending again.
+- `agent-relay-node`: opting into protected sending later cannot turn an earlier ordinary retry into a fresh protected send.
+- `agent-relay-node`: a direct message cannot consume an automatic reply that belongs in a channel after its destination changes while waiting to send.
+- `agent-relay-node`: canceling alias removal retains its unfinished cleanup for retry.
+- `agent-relay-node`: unfinished remote cleanup remains available in memory when its captured owner disappears, instead of silently losing the remaining work.
+- `agent-relay-node`: stale saves cannot restart a subscription removal that was rolled back without remote effects or clear a later removal.
+- `agent-relay-node`: shutdown interrupts pending account maintenance.
+- `agent-relay-node`: spawned-agent exit cleanup retries after temporary local store-read failures.
 
 - `daemon.shutdown`: in-flight sends and storage writes finish before the daemon exits, and worker failures remain visible after a request timeout.
 - `agent-relay-node`: periodic maintenance waits a full interval after each pass finishes.

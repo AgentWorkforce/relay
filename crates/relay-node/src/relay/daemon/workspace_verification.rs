@@ -330,10 +330,14 @@ mod recovery_ownership_tests {
             let draining = core.blocking_writes_stopped();
             tokio::pin!(draining);
             let owned_before = futures_util::poll!(&mut draining).is_pending();
+            let mut pending_before_deadline = true;
             if stop {
                 core.request_shutdown();
             } else {
-                tokio::time::advance(WORKSPACE_RECOVERY_BUDGET).await;
+                tokio::time::advance(std::time::Duration::from_millis(29_999)).await;
+                tokio::task::yield_now().await;
+                pending_before_deadline = !task.is_finished() && !dropped.load(Ordering::Acquire);
+                tokio::time::advance(std::time::Duration::from_millis(1)).await;
             }
             let (on_time, result) =
                 joined_within(std::time::Duration::from_secs(1), &mut task).await;
@@ -352,7 +356,8 @@ mod recovery_ownership_tests {
                 core.blocking_writes_stopped(),
             )
             .await;
-            assert!(actually_entered && owned_before);
+            assert!(actually_entered && owned_before && pending_before_deadline,
+                "actual recovery owns its permit through just before the independent 30-second deadline");
             assert!(
                 on_time,
                 "owned recovery caller observed within its real wall deadline"
@@ -727,7 +732,7 @@ mod recovery_retry_tests {
             // Real HTTP and the actual recovery entry have completed first.
             // Only then control the unchanged production 30-second timer.
             tokio::time::pause();
-            tokio::time::advance(WORKSPACE_RECOVERY_BUDGET).await;
+            tokio::time::advance(Duration::from_secs(30)).await;
             tokio::time::resume();
         } else {
             f.core.request_shutdown();

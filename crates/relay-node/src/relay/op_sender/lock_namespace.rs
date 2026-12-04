@@ -116,6 +116,38 @@ fn changed() -> io::Error {
     io::Error::other("OP sender lock namespace changed")
 }
 
+/// Captures one directory independently of actor-state/key-store roots.
+/// The retained descriptor prevents inode reuse while the preparation exists.
+pub(super) struct DirectoryIdentity {
+    canonical: PathBuf,
+    _directory: File,
+    id: Identity,
+}
+impl DirectoryIdentity {
+    pub(super) fn capture(path: &Path) -> io::Result<Self> {
+        let canonical = path.canonicalize()?;
+        let directory = directory(path)?;
+        let value = Self {
+            canonical,
+            id: identity(&directory)?,
+            _directory: directory,
+        };
+        if !value.matches(path) {
+            return Err(changed());
+        }
+        Ok(value)
+    }
+    pub(super) fn matches(&self, path: &Path) -> bool {
+        let check = || -> io::Result<bool> {
+            if path.canonicalize()? != self.canonical {
+                return Ok(false);
+            }
+            Ok(identity(&directory(path)?)? == self.id)
+        };
+        check().unwrap_or(false)
+    }
+}
+
 pub(super) struct Namespace {
     canonical: PathBuf,
     _directory: File,

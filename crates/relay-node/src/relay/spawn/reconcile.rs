@@ -203,6 +203,10 @@ impl Core {
             let Some(ticket) = tickets[index].clone() else {
                 continue;
             };
+            // This sample was taken using the discovered replacement,
+            // not the saved process. It gains publication authority only
+            // after both the exact save and ticket advancement succeed.
+            tickets[index] = None;
             let Some(_action) = self.try_lock_spawn_action(&name) else {
                 continue;
             };
@@ -435,15 +439,18 @@ impl Core {
             if !self.spawn_observation_current(&registration, &ticket, true) {
                 continue;
             }
-            if let Some(spawn) = &registration.spawn {
+            let gate_retry = if let Some(spawn) = &registration.spawn {
                 self.release_ended_launch_gate(
                     &registration.name,
                     &spawn.invocation_id,
                     &registration.agent_id,
                 )
-                .await;
-            }
-            {
+                .await
+                .needs_retry()
+            } else {
+                false
+            };
+            let report = {
                 let mut state = ledger.lock();
                 if !state.observation_current(&ticket)
                     || state.record_spawn_scopes.get(&registration.name) != Some(&ticket.scope)
@@ -466,16 +473,30 @@ impl Core {
                 {
                     reclaimed.unfinished.pending_deliveries = pending;
                 }
-                state.unfinished_ends.remove(&registration.name);
+                if !gate_retry {
+                    state.unfinished_ends.remove(&registration.name);
+                }
+                // Keep cleanup retry progress separately from the actual end
+                // notice. A Store outage cannot lose cleanup or repeat notices.
+                state
+                    .agents
+                    .get_mut(&registration.name)
+                    .is_some_and(|record| {
+                        let report = !record.ended_notice_sent;
+                        record.ended_notice_sent = true;
+                        report
+                    })
+            };
+            if report {
+                self.hub.activity(
+                    if turn_in_progress || pending.unwrap_or(0) > 0 {
+                        Level::Warning
+                    } else {
+                        Level::Info
+                    },
+                    ended_line(&registration.name, turn_in_progress, pending),
+                );
             }
-            self.hub.activity(
-                if turn_in_progress || pending.unwrap_or(0) > 0 {
-                    Level::Warning
-                } else {
-                    Level::Info
-                },
-                ended_line(&registration.name, turn_in_progress, pending),
-            );
             self.hub.invalidated(Listing::Agents);
             ledger.changed.notify_one();
         }
@@ -526,7 +547,7 @@ impl Core {
                 core.spawn_observation_current(&expected, &observed, true)
             });
             if let Err(error) = self
-                .end_idle_grok_leader_checked(&registration, mark, check)
+                .try_end_idle_grok_leader_checked(&registration, mark, check)
                 .await
             {
                 self.hub.activity(

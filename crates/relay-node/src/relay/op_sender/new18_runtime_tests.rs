@@ -104,11 +104,18 @@ async fn new18_unsigned_renewal_guidance_preserves_signed_uncertainty_and_origin
         let challenges = requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len();
         let enrollments = requests(&seen, ENROLL, None).len();
         model.state.lock().unwrap().outcome_down = false;
+        let before_recovery = seen.lock().unwrap().len();
         assert_eq!(
             socket_send(&h, old_body, old_key).await.unwrap()["message_id"],
             original
         );
         assert_eq!(requests(&seen, "/v1/dm", Some(old_key)).len(), 1);
+        assert!(
+            !seen.lock().unwrap()[before_recovery..]
+                .iter()
+                .any(|request| request.method == "POST" && request.path == "/v1/dm"),
+            "accepted original recovery sends no new DM under any key"
+        );
         assert_eq!(
             requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len(),
             challenges
@@ -506,8 +513,11 @@ async fn new18_post_callback_reload_preserves_nested_terminal_and_possible_dispa
     }
 }
 
-// 2016: fail only the current Core-store route read after real network privacy
-// verification. State/journal remain readable; all authority for resending is denied.
+// 2016: damage the current Core Store after real network privacy verification.
+// Existing protected journals retain original-only recovery on a route read error.
+// With no protected journal, the earlier ordinary-history check cannot establish
+// that the caller's key was never sent; it refuses before route/preparation/POST.
+// Sender state and protected journals remain readable in both cases.
 #[tokio::test]
 async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_requests_stay_closed()
 {
@@ -638,29 +648,60 @@ async fn new18_route_read_failure_recovers_only_confirmed_originals_and_fresh_re
             .iter()
             .filter(|r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies")))
             .count();
-        let fresh = socket_send(&h, body, &fresh_key).await.unwrap_err();
-        assert!(fresh_damage.load(Ordering::SeqCst));
-        assert_eq!((fresh.status, fresh.code.as_str()), (503, "save_failed"));
-        assert!(!Outbox::new(&private).has_entry(&actor, &fresh_key).unwrap());
-        assert!(
-            !seen.lock().unwrap()[fresh_log_start..].iter().any(|r| {
-                r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
-            }),
-            "fresh route failure sends no message under ANY key"
-        );
-        assert_eq!(
-            h.fake
-                .requests()
-                .iter()
-                .filter(
-                    |r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies"))
-                )
-                .count(),
-            fresh_old_origin_posts,
-            "fresh route failure cannot escape to original origin"
-        );
+        let admission_paths = [
+            "/v1/register",
+            "/v1/agent/sender-incarnation/challenge",
+            ENROLL,
+            "/v1/agent/sender-incarnation/outcome",
+        ];
+        let before_fresh_admission = admission_paths.map(|p| requests(&seen, p, None).len());
+        let fresh = socket_send(&h, body, &fresh_key).await;
+        let fresh_journal = Outbox::new(&private).has_entry(&actor, &fresh_key);
+        let fresh_posts = seen.lock().unwrap()[fresh_log_start..]
+            .iter()
+            .any(|r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies")));
+        let after_fresh_admission = admission_paths.map(|p| requests(&seen, p, None).len());
+        let after_fresh_old_origin_posts = h
+            .fake
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && (r.path == "/v1/dm" || r.path.ends_with("/replies")))
+            .count();
+        // Restore the real Store and settle Core before asserting any new
+        // refusal oracle; h.stop consumes the harness and its owned home.
         std::fs::write(&path, &valid).unwrap();
         h.stop().await;
+        let fresh = fresh.unwrap_err();
+        assert!(
+            fresh_damage.load(Ordering::SeqCst),
+            "actual privacy callback damaged the current Store"
+        );
+        assert_eq!((fresh.status, fresh.code.as_str()), (504, "send_in_doubt"));
+        assert!(
+            fresh.message.contains("may have been accepted")
+                && fresh.message.contains("same Idempotency-Key")
+                && !fresh
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("nothing was sent")
+                && !fresh.message.to_ascii_lowercase().contains("new key"),
+            "unreadable ordinary history cannot prove earlier use of the caller key unsent"
+        );
+        assert_eq!(
+            fresh_journal,
+            Ok(false),
+            "no protected preparation for the refused current attempt"
+        );
+        assert!(
+            !fresh_posts,
+            "fresh Store failure sends no message under ANY key"
+        );
+        assert_eq!(after_fresh_admission, before_fresh_admission,
+            "no registration, challenge, enrollment, or nonexistent original lookup for the fresh key");
+        assert_eq!(
+            after_fresh_old_origin_posts, fresh_old_origin_posts,
+            "fresh Store failure cannot escape to original origin"
+        );
     }
 }
 

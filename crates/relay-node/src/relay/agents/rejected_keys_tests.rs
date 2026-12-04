@@ -2932,6 +2932,26 @@ fn other_before_pending_mutation(core: &Core, phase: &str) {
         .unwrap();
 }
 
+// Independent expected lineage: capture the actual held generation before
+// rollback, require its uncompleted state, and flip only that generation's
+// receipt. Do not call the production rollback helper or erase this metadata.
+fn rolled_back_removal_revision_for_test(
+    held: &crate::relay::store::Integration,
+) -> serde_json::Value {
+    let revision = serde_json::to_value(
+        held.removal_cleanup_revision
+            .as_ref()
+            .expect("actual removal hold minted a revision"),
+    )
+    .unwrap();
+    let id = revision["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .expect("held generation has a nonempty identity");
+    assert_eq!(revision, serde_json::json!({"id": id, "rolledBack": false}));
+    serde_json::json!({"id": id, "rolledBack": true})
+}
+
 #[tokio::test]
 async fn archived_integration_deletes_recheck_current_eligibility_after_discovery_and_each_effect()
 {
@@ -3146,8 +3166,11 @@ async fn archived_integration_deletes_recheck_current_eligibility_after_discover
                         .integrations
                         .as_mut()
                         .unwrap()[0];
+                    let rollback_revision = rolled_back_removal_revision_for_test(entry);
                     entry.ready = original_cleanup_bits.0;
                     entry.removal_cleanup = original_cleanup_bits.1;
+                    entry.removal_cleanup_revision =
+                        Some(serde_json::from_value(rollback_revision).unwrap());
                 }
                 assert_eq!(
                     reopened.read(|s| (s.registrations.clone(), s.tokens.clone())),
@@ -3810,8 +3833,11 @@ async fn n6_cleanup_origin_blocks_background_after_revival_and_partial_effect_th
         let mut expected = at_mutation.lock().unwrap().clone().unwrap();
         if !partial {
             let entry = &mut expected.0.integrations.as_mut().unwrap()[0];
+            let rollback_revision = rolled_back_removal_revision_for_test(entry);
             entry.ready = original.integrations.as_ref().unwrap()[0].ready;
             entry.removal_cleanup = original.integrations.as_ref().unwrap()[0].removal_cleanup;
+            entry.removal_cleanup_revision =
+                Some(serde_json::from_value(rollback_revision).unwrap());
         }
         assert_eq!(
             reopened.read(|s| (
@@ -4283,11 +4309,45 @@ async fn n10_zero_effect_rollback_carries_verified_current_metadata_to_the_next_
                 .clone()
                 .expect("first real callback ran");
             let first_entry = &mut expected.0.integrations.as_mut().unwrap()[0];
+            let rollback_revision = rolled_back_removal_revision_for_test(first_entry);
+            let first_generation = rollback_revision["id"].as_str().unwrap().to_string();
             *first_entry = initial.integrations.as_ref().unwrap()[0].clone();
+            first_entry.removal_cleanup_revision =
+                Some(serde_json::from_value(rollback_revision).unwrap());
+            let actual = current.read(|s| {
+                (
+                    s.registration_named("gone").unwrap().clone(),
+                    s.tokens.get("gone").cloned(),
+                )
+            });
+            // The second hold is minted only after the first real callback.
+            // Bind its fresh identity here, while independently requiring a
+            // distinct, still-uncompleted generation and every other field.
+            let second_revision = serde_json::to_value(
+                actual.0.integrations.as_ref().unwrap()[1]
+                    .removal_cleanup_revision
+                    .as_ref()
+                    .expect("second actual discovery has its own held generation"),
+            )
+            .unwrap();
+            let second_generation = second_revision["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .expect("second hold has a nonempty identity");
+            assert_ne!(second_generation, first_generation.as_str());
+            assert_eq!(
+                second_revision,
+                serde_json::json!({"id": second_generation, "rolledBack": false})
+            );
+            assert!(initial.integrations.as_ref().unwrap()[1]
+                .removal_cleanup_revision
+                .is_none());
             let second_entry = &mut expected.0.integrations.as_mut().unwrap()[1];
             second_entry.ready = Some(false);
             second_entry.removal_cleanup = Some(true);
-            assert_eq!(current.read(|s|(s.registration_named("gone").unwrap().clone(),s.tokens.get("gone").cloned())),expected,
+            second_entry.removal_cleanup_revision =
+                Some(serde_json::from_value(second_revision).unwrap());
+            assert_eq!(actual,expected,
                 "second actual discovery sees restored entry plus permitted fresh metadata, never an adopted credential/owner");
             second_hit.fetch_add(1, Ordering::SeqCst);
         }));
@@ -4355,8 +4415,11 @@ async fn n10_zero_effect_rollback_carries_verified_current_metadata_to_the_next_
             if matches!(phase, "revived" | "refusal") {
                 // Same-owner zero-effect rollback succeeds, but its current
                 // lifecycle still refuses removal at the next fresh preflight.
-                expected.0.integrations.as_mut().unwrap()[0] =
-                    original.integrations.as_ref().unwrap()[0].clone();
+                let entry = &mut expected.0.integrations.as_mut().unwrap()[0];
+                let rollback_revision = rolled_back_removal_revision_for_test(entry);
+                *entry = original.integrations.as_ref().unwrap()[0].clone();
+                entry.removal_cleanup_revision =
+                    Some(serde_json::from_value(rollback_revision).unwrap());
             }
             assert_eq!(
                 reopened.read(|s| (
@@ -8121,6 +8184,542 @@ async fn n34_rotation_reports_current_only_for_the_actual_saved_key_and_control_
             calls, expected,
             "{phase}: no current-key DELETE from a proof that did not save this subject"
         );
+    }
+    removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn n35_gate_cleanup_coalesces_exact_inflight_and_queued_work_without_merging_other_identities(
+) {
+    if removal_scope_clean_roots(concat!(module_path!(), "::",
+        "n35_gate_cleanup_coalesces_exact_inflight_and_queued_work_without_merging_other_identities")) { return; }
+    use crate::relay::store::AgentAlias;
+    for phase in ["same-resource", "different-id", "different-origin"] {
+        let (base, seen, server) = relaycast(|method, path, _| {
+            assert_eq!((method, path), ("DELETE", "/v1/agent"));
+            (204, String::new())
+        });
+        let (other_base, other_seen, other_server) = relaycast(|method, path, _| {
+            assert_eq!((method, path), ("DELETE", "/v1/agent"));
+            (204, String::new())
+        });
+        let (core, _home) = core(&base);
+        let first = AgentAlias {
+            name: "coalesced-alias".into(),
+            agent_id: "captured-first".into(),
+            token: Secret::new("rg_coalesced_first"),
+            registered_at: "2026-12-04T00:00:00Z".into(),
+            gate: None,
+        };
+        let mut repeated = first.clone();
+        repeated.token = Secret::new("rg_coalesced_unproved_second");
+        if phase == "different-id" {
+            repeated.agent_id = "captured-second".into();
+        }
+        let repeated_base = if phase == "different-origin" {
+            &other_base
+        } else {
+            &base
+        };
+        let gate = core.gate_locks.get(&first.name).lock_owned().await;
+        let joint_ownership = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drop_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checked = core.clone();
+        let jointly_held = joint_ownership.clone();
+        let hits = drop_hits.clone();
+        let checked_name = first.name.clone();
+        let drop_probe = crate::relay::agents::gate_enrolment::gate_cleanup_drop_probe::arm(
+            &core.store.path(),
+            (base.clone(), first.name.clone(), first.agent_id.clone()),
+            Box::new(move || {
+                // Observe the ACTUAL mutexes at the release boundary. If the
+                // cleanup lock/identity is released first, this becomes false.
+                let cleanup_held = matches!(
+                    checked.gate_cleanups.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                let name_released = match checked.claiming.try_lock() {
+                    Ok(claiming) => !claiming.contains(&checked_name),
+                    Err(_) => false,
+                };
+                jointly_held.store(
+                    cleanup_held && name_released,
+                    std::sync::atomic::Ordering::Release,
+                );
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        let (pending, claimed, before_cancel) = {
+            let attempt = core.delete_gate_alias(&base, &first);
+            tokio::pin!(attempt);
+            let pending = matches!(futures_util::poll!(&mut attempt), std::task::Poll::Pending);
+            core.delete_gate_alias(repeated_base, &repeated).await;
+            let claimed = core.claiming.lock().unwrap().contains(&first.name);
+            let queued = core.pending_gate_cleanup_for_test();
+            (pending, claimed, queued)
+        }; // actual pending future dropped; no claiming guard spans its Drop.
+        drop(drop_probe);
+        let after_cancel = core.pending_gate_cleanup_for_test();
+        core.delete_gate_alias(&base, &first).await;
+        let after_repeat = core.pending_gate_cleanup_for_test();
+        let accepted_while_held = server.accepted_count() + other_server.accepted_count();
+        drop(gate);
+        core.retry_gate_alias_cleanup_for_test(&first.name).await;
+        let final_queue = core.pending_gate_cleanup_for_test();
+        let final_claim = core.claiming.lock().unwrap().contains(&first.name);
+        let calls = seen.lock().unwrap().clone();
+        let other_calls = other_seen.lock().unwrap().clone();
+        core.stop().await;
+        assert!(
+            pending && claimed,
+            "{phase}: exact attempt really awaits held Gate lock"
+        );
+        assert_eq!(
+            drop_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{phase}: actual owned name-release checkpoint hit once"
+        );
+        assert!(
+            joint_ownership.load(std::sync::atomic::Ordering::Acquire),
+            "{phase}: cleanup admission mutex held until actual claiming entry is released"
+        );
+        assert_eq!(
+            accepted_while_held, 0,
+            "{phase}: held local gate prevents all transport"
+        );
+        let tuple = |url: &str, alias: &AgentAlias| {
+            (
+                url.to_string(),
+                alias.name.clone(),
+                alias.agent_id.clone(),
+                alias.token.clone(),
+                false,
+            )
+        };
+        let expected = if phase == "same-resource" {
+            vec![tuple(&base, &first)]
+        } else {
+            vec![tuple(repeated_base, &repeated), tuple(&base, &first)]
+        };
+        assert_eq!(
+            before_cancel,
+            if phase == "same-resource" {
+                vec![]
+            } else {
+                vec![tuple(repeated_base, &repeated)]
+            }
+        );
+        assert_eq!(
+            after_cancel, expected,
+            "{phase}: one responsibility per exact identity"
+        );
+        assert_eq!(
+            after_repeat, expected,
+            "{phase}: queued credentials/progress not reset"
+        );
+        assert!(final_queue.is_empty() && !final_claim);
+        let original = (
+            "DELETE".into(),
+            "/v1/agent".into(),
+            "rg_coalesced_first".into(),
+        );
+        let second = (
+            "DELETE".into(),
+            "/v1/agent".into(),
+            "rg_coalesced_unproved_second".into(),
+        );
+        if phase == "same-resource" {
+            assert_eq!(calls, vec![original]);
+            assert!(other_calls.is_empty());
+        } else if phase == "different-id" {
+            assert_eq!(calls, vec![second, original]);
+            assert!(other_calls.is_empty());
+        } else {
+            assert_eq!(calls, vec![original]);
+            assert_eq!(other_calls, vec![second]);
+        }
+    }
+    removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn n35_failed_rollback_store_transaction_stops_teardown_but_compare_miss_keeps_fresh_scope() {
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n35_failed_rollback_store_transaction_stops_teardown_but_compare_miss_keeps_fresh_scope"
+    )) {
+        return;
+    }
+    use crate::relay::store::{Store, StoreHandle};
+    struct RestoreFile {
+        path: std::path::PathBuf,
+        bytes: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+    impl RestoreFile {
+        fn restore(&mut self) -> std::io::Result<()> {
+            let mut bytes = self.bytes.lock().unwrap();
+            if let Some(saved) = bytes.as_ref() {
+                std::fs::write(&self.path, saved)?;
+                bytes.take();
+            }
+            Ok(())
+        }
+    }
+    impl Drop for RestoreFile {
+        fn drop(&mut self) {
+            let _ = self.restore();
+        }
+    }
+    for phase in ["rollback-store-error", "compare-miss", "unchanged-refusal"] {
+        type Hook = Box<dyn FnOnce() + Send>;
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let effect = hook.clone();
+        let (base, seen, _server) = relaycast(move |method, _, key| {
+            if method == "GET" && key == RELAYFILE {
+                effect
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("actual first discovery")();
+                return (403, r#"{"error":{"code":"fixture_refused"}}"#.into());
+            }
+            if method == "GET" {
+                empty_list()
+            } else {
+                (204, String::new())
+            }
+        });
+        let (core, _home) = core_with_relayfile(&base);
+        integrated(&core, &base, CURRENT, &["acme/api#1"]);
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let captured: Arc<Mutex<Option<Store>>> = Arc::default();
+        let witness = captured.clone();
+        let bytes = Arc::new(Mutex::new(None));
+        let backup = bytes.clone();
+        let path = core.store.path();
+        let prefix = core.machine_prefix.clone();
+        let mut restore = RestoreFile {
+            path: path.clone(),
+            bytes,
+        };
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            if phase == "compare-miss" {
+                other
+                    .update_current(|s| {
+                        s.registrations
+                            .iter_mut()
+                            .find(|r| r.name == "gone")
+                            .unwrap()
+                            .workspace_key = Some(Secret::new("rk_unproved_rollback_fixture"));
+                    })
+                    .unwrap();
+            }
+            // `other` was opened before the pending hold. Read the actual
+            // durable owner at this HTTP boundary, before corrupting its file;
+            // a stale independent-handle cache is not a pending-hold witness.
+            *witness.lock().unwrap() =
+                Some(StoreHandle::open(path.clone(), &prefix).read(Clone::clone));
+            if phase == "rollback-store-error" {
+                *backup.lock().unwrap() = Some(std::fs::read(&path).unwrap());
+                std::fs::write(&path, b"not valid Store JSON at the rollback boundary").unwrap();
+            }
+        }));
+        let mut warnings = core.hub.subscribe();
+        let result = core.unregister_archived("gone").await;
+        let restored = restore.restore();
+        let fresh = restored
+            .as_ref()
+            .ok()
+            .map(|_| StoreHandle::open(core.store.path(), &core.machine_prefix).read(Clone::clone));
+        let calls = seen.lock().unwrap().clone();
+        let callback_hit = hook.lock().unwrap().is_none();
+        let expected = captured.lock().unwrap().clone();
+        let notices: Vec<_> = std::iter::from_fn(|| warnings.try_recv().ok()).collect();
+        core.stop().await;
+        restored.expect("actual malformed-file fixture restored before cleanup/assertions");
+        assert!(
+            callback_hit,
+            "{phase}: actual provider discovery boundary ran"
+        );
+        let expected = expected.expect("actual pending hold was captured before refusal");
+        let pending = &expected
+            .registration_named("gone")
+            .unwrap()
+            .integrations
+            .as_ref()
+            .unwrap()[0];
+        assert_eq!(
+            (pending.ready, pending.removal_cleanup),
+            (Some(false), Some(true))
+        );
+        let revision = serde_json::to_value(
+            pending
+                .removal_cleanup_revision
+                .as_ref()
+                .expect("actual pending hold has generation"),
+        )
+        .unwrap();
+        assert!(revision["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(revision["rolledBack"], false);
+        let fresh = fresh.unwrap();
+        let deletes: Vec<_> = calls.iter().filter(|r| r.0 == "DELETE").cloned().collect();
+        if phase == "unchanged-refusal" {
+            result.expect("known pre-effect refusal retains the existing explicit removal policy");
+            assert!(
+                fresh.registration_named("gone").is_none() && !fresh.tokens.contains_key("gone")
+            );
+            assert_eq!(
+                deletes,
+                vec![
+                    (
+                        "DELETE".into(),
+                        "/v1/channels/agent-events-gone".into(),
+                        CURRENT.into()
+                    ),
+                    ("DELETE".into(), "/v1/agents/gone".into(), CURRENT.into()),
+                ]
+            );
+            assert!(notices.iter().any(|event| event.data["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("acme/api#1")
+                    && message.contains("may still be live"))));
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.data.kind,
+                if phase == "rollback-store-error" {
+                    ErrorKind::StoreFailed
+                } else {
+                    ErrorKind::Busy
+                },
+                "{phase}: real Store failure differs from compare miss"
+            );
+            assert!(
+                deletes.is_empty(),
+                "{phase}: rollback failure cannot become skipped refusal teardown"
+            );
+            assert_eq!(
+                fresh.registrations, expected.registrations,
+                "{phase}: exact pending owner/resources/generation retained"
+            );
+            assert_eq!(
+                fresh.tokens, expected.tokens,
+                "{phase}: exact token map retained"
+            );
+        }
+    }
+    removal_scope_child_complete();
+}
+
+#[tokio::test]
+async fn n35_alias_save_checks_the_fresh_captured_owner_before_skipping_exact_gate_undo() {
+    if removal_scope_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n35_alias_save_checks_the_fresh_captured_owner_before_skipping_exact_gate_undo"
+    )) {
+        return;
+    }
+    use crate::relay::store::{GateEnrolment, StoreHandle};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for phase in [
+        "absent",
+        "replacement",
+        "same-agent-target",
+        "same-agent-origin",
+        "unchanged",
+    ] {
+        let (base, seen, _server) =
+            relaycast(move |method, path, key| match (method, path) {
+                ("POST", "/v1/register") => {
+                    assert_eq!(key, "sh_at_removal_fixture");
+                    (200, serde_json::json!({"ok":true,"data":{
+                        "agent_id":"gate-new-alias-id","gid":1,"user_id":"fixture-user",
+                        "token":"rg_fresh_alias_owner_fixture","expires_at":"2099-01-01T00:00:00Z"
+                    }}).to_string())
+                }
+                ("DELETE", "/v1/agent") => {
+                    assert_ne!(phase, "unchanged");
+                    assert_eq!(
+                        key, "rg_fresh_alias_owner_fixture",
+                        "undo only actual issued alias token"
+                    );
+                    (204, String::new())
+                }
+                ("PATCH", "/v1/agent") => {
+                    assert_eq!(phase, "unchanged");
+                    (200, r#"{"ok":true,"data":{}}"#.into())
+                }
+                _ => panic!("unexpected fresh alias fixture method/route"),
+            });
+        let (template, _home) = core(&base);
+        let config = template.config.clone();
+        drop(template);
+        let (core, _signals) = Core::with_plugins(
+            config,
+            crate::relay::daemon::Plugins {
+                cloud: Arc::new(N10RemovalDeviceCloud {
+                    effect: Mutex::new(None),
+                    hits: std::sync::atomic::AtomicUsize::new(0),
+                }),
+                ..Default::default()
+            },
+        );
+        core.store
+            .update_current(|s| {
+                let mut owner = registration("gone", "01a0c221-6806-7210-af25-97e104b15049", &base);
+                owner.machine_prefix = Some(core.machine_prefix.clone());
+                owner.archived_at = None;
+                owner.missing_since = None;
+                owner.gate = Some(GateEnrolment {
+                    recovery: Some(Secret::new("n35-alias-owner-recovery-fixture")),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    renew_at: "2098-01-01T00:00:00Z".into(),
+                });
+                s.add(owner, Secret::new("rg_fresh_alias_original_owner"));
+            })
+            .unwrap();
+        let original = core
+            .store
+            .read(|s| s.registration_named("gone").unwrap().clone());
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        let before_save: Arc<
+            Mutex<
+                Option<(
+                    Vec<Registration>,
+                    std::collections::BTreeMap<String, Secret>,
+                )>,
+            >,
+        > = Arc::default();
+        let expected = before_save.clone();
+        let stale_cache = Arc::new(AtomicBool::new(false));
+        let stale = stale_cache.clone();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let claim_witness = claimed.clone();
+        let acting = core.clone();
+        let captured = original.clone();
+        let probe = crate::relay::agents::aliases::rename_save_probe::arm(
+            &core.store.path(),
+            "fresh-alias",
+            Box::new(move || {
+                Box::pin(async move {
+                    let rejected = acting.claim_name("fresh-alias").is_err();
+                    claim_witness.store(rejected, Ordering::SeqCst);
+                    if !rejected {
+                        acting.release_name("fresh-alias");
+                    }
+                    other
+                        .update_current(|s| {
+                            if phase == "absent" {
+                                s.remove("gone");
+                            } else {
+                                let current = s
+                                    .registrations
+                                    .iter_mut()
+                                    .find(|r| r.name == "gone")
+                                    .unwrap();
+                                match phase {
+                                    "replacement" => {
+                                        current.agent_id = "replacement-owner".into();
+                                        current.target.id = "new-session".into();
+                                    }
+                                    "same-agent-target" => current.target.id = "new-session".into(),
+                                    "same-agent-origin" => {
+                                        current.base_url =
+                                            "https://replacement-origin.invalid".into()
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .unwrap();
+                    stale.store(
+                        acting
+                            .store
+                            .read(|s| s.registration_named("gone") == Some(&captured)),
+                        Ordering::SeqCst,
+                    );
+                    *expected.lock().unwrap() =
+                        Some(other.read(|s| (s.registrations.clone(), s.tokens.clone())));
+                })
+            }),
+        );
+        let result = core.rename("gone", "fresh-alias").await;
+        drop(probe);
+        let fresh = StoreHandle::open(core.store.path(), &core.machine_prefix)
+            .read(|s| (s.registrations.clone(), s.tokens.clone()));
+        let expected = before_save.lock().unwrap().clone();
+        let claim_released = core.claim_name("fresh-alias").is_ok();
+        if claim_released {
+            core.release_name("fresh-alias");
+        }
+        let calls = seen.lock().unwrap().clone();
+        core.stop().await;
+        assert!(
+            claimed.load(Ordering::SeqCst) && stale_cache.load(Ordering::SeqCst),
+            "{phase}: actual enrollment finished under held name and original cached owner"
+        );
+        assert!(
+            claim_released,
+            "{phase}: local name claim settles after save/undo"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.0 == "POST" && r.1 == "/v1/register")
+                .count(),
+            1
+        );
+        let deletes: Vec<_> = calls.iter().filter(|r| r.0 == "DELETE").cloned().collect();
+        let expected = expected.expect("actual post-enrollment save probe ran");
+        if phase == "unchanged" {
+            result.expect("unchanged exact owner still saves normally");
+            assert!(deletes.is_empty());
+            let mut expected_owner = original;
+            let actual_alias = fresh
+                .0
+                .iter()
+                .find(|r| r.name == "gone")
+                .unwrap()
+                .alias
+                .clone()
+                .unwrap();
+            assert_eq!(
+                (
+                    actual_alias.name.as_str(),
+                    actual_alias.agent_id.as_str(),
+                    actual_alias.token.expose()
+                ),
+                (
+                    "fresh-alias",
+                    "gate-new-alias-id",
+                    "rg_fresh_alias_owner_fixture"
+                )
+            );
+            expected_owner.alias = Some(actual_alias);
+            assert_eq!(fresh.0, vec![expected_owner]);
+            assert_eq!(fresh.1, expected.1);
+        } else {
+            assert_eq!(
+                result.unwrap_err().data.kind,
+                ErrorKind::NotFound,
+                "{phase}: preserve failed-save contract"
+            );
+            assert_eq!(
+                fresh, expected,
+                "{phase}: fresh foreign/absent owner and complete token map untouched"
+            );
+            assert_eq!(
+                deletes,
+                vec![(
+                    "DELETE".into(),
+                    "/v1/agent".into(),
+                    "rg_fresh_alias_owner_fixture".into()
+                )],
+                "{phase}: fresh alias undone exactly once with issued own credential"
+            );
+        }
     }
     removal_scope_child_complete();
 }

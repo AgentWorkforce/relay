@@ -388,15 +388,18 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         })
         .await
         .is_ok();
-        let writer_settled = if native_first {
-            true
+        let first_owner_settled = if native_first {
+            matches!(
+                within(Duration::from_secs(5), core.deliveries_stopped()).await,
+                Ok(true)
+            )
         } else {
             matches!(within(Duration::from_secs(5), core.blocking_writes_stopped()).await, Ok(healthy) if healthy == !writer_panics)
         };
         let (premature_on_time, premature) =
             joined_within(Duration::from_millis(100), &mut owner).await;
         let separately_held = first_finished
-            && writer_settled
+            && first_owner_settled
             && premature.is_err()
             && InstanceLock::acquire(&core.config.paths).is_err()
             && !(if native_first {
@@ -423,12 +426,10 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
             joined_on_time && matches!(result,Ok(Ok(ref answer)) if answer.is_ok()==!writer_panics),
             "actual early-stop health: {result:?}"
         );
-        assert!(
-            actual_finished
-                && actual_exit.load(Ordering::Acquire)
-                && lock_available
-                && !socket.exists()
-        );
+        let exit_observed = actual_exit.load(Ordering::Acquire);
+        let socket_gone = !socket.exists();
+        assert!(actual_finished && exit_observed && lock_available && socket_gone,
+            "native_first={native_first} writer_panics={writer_panics} actual_finished={actual_finished} exit_observed={exit_observed} lock_available={lock_available} socket_gone={socket_gone}");
         assert_eq!(
             within(Duration::from_secs(5), core.blocking_writes_stopped())
                 .await

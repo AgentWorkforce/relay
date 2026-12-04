@@ -659,11 +659,14 @@ impl Core {
         registration: &Registration,
         alias: Option<&AgentAlias>,
     ) -> Result<(), RpcError> {
-        let saved = self.store.update(|store| {
+        let saved = self.store.update_current(|store| {
             let Some(mut current) = store.registration_named(&registration.name).cloned() else {
                 return false;
             };
-            if current.agent_id != registration.agent_id {
+            // Enrollment awaited: only the exact captured owner/route and
+            // prior alias state may accept this newly issued alias. A cached
+            // callback result cannot prove that a later merge kept its owner.
+            if current != *registration {
                 return false;
             }
             let taken_up = alias.map(|a| a.name.as_str());

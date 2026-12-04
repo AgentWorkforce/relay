@@ -1076,8 +1076,10 @@ impl Core {
                         &entry,
                     )
                 })
-                .ok()
-                .flatten();
+                .map_err(|error| RpcError::store(&error))?;
+            // A compare miss preserves the original cleanup error; a failed
+            // Store transaction above must stop teardown rather than masquerade
+            // as a refused subscription whose cleanup may be skipped.
             if let (Some(progress), Some(check)) = (restored, removal_check.as_mut()) {
                 *check.progress = Some(progress);
             }

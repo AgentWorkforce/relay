@@ -200,6 +200,9 @@ fn read_request_observed(
     let version = fields.next()?;
     if !field_name(&method)
         || !path.starts_with('/')
+        || path
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
         || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
         || fields.next().is_some()
     {
@@ -2119,11 +2122,33 @@ mod contract_tests {
                 "non-HTTP whitespace: {line}"
             );
         }
+        for target in [
+            "/fixture\textra",
+            "/fixture\u{b}extra",
+            "/fixture\u{c}extra",
+            "/fixture\rextra",
+            "/fixture\0extra",
+            "/fixture\u{7f}extra",
+            "/fixture\u{a0}extra",
+            "/fixture\u{2003}extra",
+        ] {
+            let raw = format!("GET {target} HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            assert!(
+                read_request(&mut std::io::Cursor::new(raw.as_bytes())).is_none(),
+                "whitespace/control inside request target: {target:?}"
+            );
+        }
         for method in ["GET", "POST", "X-CUSTOM"] {
-            let raw = format!("{method} /fixture HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
-            let got = read_request(&mut std::io::Cursor::new(raw.as_bytes())).unwrap();
-            assert_eq!(got.method, method);
-            assert_eq!(got.path, "/fixture");
+            for target in [
+                "/fixture",
+                "/fixture?text=encoded%20space",
+                "/fixture%09encoded",
+            ] {
+                let raw = format!("{method} {target} HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+                let got = read_request(&mut std::io::Cursor::new(raw.as_bytes())).unwrap();
+                assert_eq!(got.method, method);
+                assert_eq!(got.path, target);
+            }
         }
     }
     #[test]

@@ -310,6 +310,20 @@ impl Core {
             .await
     }
 
+    /// Observation retains its scheduled-pass admission; never wait for an
+    /// action held by a takeover which may itself be waiting for observation.
+    pub(crate) async fn try_end_idle_grok_leader_checked(
+        &self,
+        expected: &Registration,
+        mark: Option<u64>,
+        check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), RpcError> {
+        let Some(_agent) = self.try_lock_spawn_action(&expected.name) else {
+            return Ok(());
+        };
+        self.end_idle_grok_leader_held(expected, mark, check).await
+    }
+
     pub(crate) async fn end_idle_grok_leader_checked(
         &self,
         expected: &Registration,
@@ -317,6 +331,15 @@ impl Core {
         check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(), RpcError> {
         let _agent = self.lock_spawn_action(&expected.name).await;
+        self.end_idle_grok_leader_held(expected, mark, check).await
+    }
+
+    async fn end_idle_grok_leader_held(
+        &self,
+        expected: &Registration,
+        mark: Option<u64>,
+        check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), RpcError> {
         if !check() {
             return Ok(());
         }

@@ -223,37 +223,77 @@ impl Drop for OwnedActorFile {
 /// (`flock`): released when its owner exits, so a dead owner never needs a
 /// stale-lock takeover, and a live one is never stolen.
 pub struct ActorLock {
-    _file: OwnedActorFile,
+    _file: std::sync::Arc<OwnedActorFile>,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     actor: String,
     state_dir: PathBuf,
     namespace: std::sync::Arc<super::lock_namespace::Namespace>,
 }
 
-// Read-only acquisition evidence; this does not clone the flock descriptor or
-// extend its ownership. Split callers still retain their actual ActorLock.
+// A proof does not retain the flock. Dispatch must acquire a live lease;
+// dropping the original owner revokes future admission, while an admitted
+// dispatch retains the actual file until its callbacks, HTTP and save finish.
 #[derive(Clone)]
 pub(super) struct ActorLockProof {
+    file: std::sync::Weak<OwnedActorFile>,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     actor: String,
     state_dir: PathBuf,
     namespace: std::sync::Arc<super::lock_namespace::Namespace>,
 }
+// The real OS lock stays owned across an admitted dispatch, even if a split
+// caller drops its original guard in a callback or another thread.
+pub(super) struct ActorLockLease {
+    _file: std::sync::Arc<OwnedActorFile>,
+}
+
+fn owns_actor_namespace(
+    actor: &str,
+    state_dir: &Path,
+    namespace: &super::lock_namespace::Namespace,
+    states: &SenderStates,
+    agent: &str,
+) -> bool {
+    actor == agent
+        && states.dir.canonicalize().is_ok_and(|dir| dir == state_dir)
+        && states
+            .dir
+            .parent()
+            .is_some_and(|private| namespace.matches(private))
+}
+
 impl ActorLockProof {
     pub(super) fn owns(&self, states: &SenderStates, agent: &str) -> bool {
-        self.actor == agent
-            && states
-                .dir
-                .canonicalize()
-                .is_ok_and(|dir| dir == self.state_dir)
-            && states
-                .dir
-                .parent()
-                .is_some_and(|private| self.namespace.matches(private))
+        use std::sync::atomic::Ordering::Acquire;
+        self.live.load(Acquire)
+            && self.file.strong_count() > 0
+            && owns_actor_namespace(&self.actor, &self.state_dir, &self.namespace, states, agent)
+            && self.live.load(Acquire)
+    }
+
+    pub(super) fn lease(&self, states: &SenderStates, agent: &str) -> Option<ActorLockLease> {
+        if !self.owns(states, agent) {
+            return None;
+        }
+        let file = self.file.upgrade()?;
+        if !self.live.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        Some(ActorLockLease { _file: file })
+    }
+}
+
+impl Drop for ActorLock {
+    fn drop(&mut self) {
+        self.live.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
 impl ActorLock {
     pub(super) fn proof(&self) -> ActorLockProof {
         ActorLockProof {
+            file: std::sync::Arc::downgrade(&self._file),
+            live: self.live.clone(),
             actor: self.actor.clone(),
             state_dir: self.state_dir.clone(),
             namespace: self.namespace.clone(),
@@ -265,15 +305,8 @@ impl ActorLock {
     }
 
     pub(crate) fn owns(&self, states: &SenderStates, agent: &str) -> bool {
-        self.actor == agent
-            && states
-                .dir
-                .canonicalize()
-                .is_ok_and(|dir| dir == self.state_dir)
-            && states
-                .dir
-                .parent()
-                .is_some_and(|private| self.namespace.matches(private))
+        self.live.load(std::sync::atomic::Ordering::Acquire)
+            && owns_actor_namespace(&self.actor, &self.state_dir, &self.namespace, states, agent)
     }
 }
 
@@ -338,7 +371,8 @@ impl SenderStates {
         let namespace = std::sync::Arc::new(self.lock_namespace(agent, &file.0)?);
         Ok(ActorLock {
             namespace,
-            _file: file,
+            _file: std::sync::Arc::new(file),
+            live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             actor: agent.to_string(),
             state_dir,
         })

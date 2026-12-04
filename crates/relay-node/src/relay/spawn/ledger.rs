@@ -302,6 +302,49 @@ impl LedgerState {
         });
     }
 
+    /// The actual saved takeover retires only the precise binding it
+    /// superseded. Equal invocation alone cannot erase another process or
+    /// historical scope, and this never publishes a new process sample.
+    pub(super) fn note_saved_takeover(&mut self, before: &Registration, after: &Registration) {
+        let (Some(old), Some(new)) = (
+            super::SpawnStopScope::of(before),
+            super::SpawnStopScope::of(after),
+        ) else {
+            return;
+        };
+        let mut expected = old.clone();
+        expected.process = None;
+        expected.taken_over_at = new.taken_over_at.clone();
+        if old.taken_over_at.is_some() || new.taken_over_at.is_none() || expected != new {
+            return;
+        }
+        self.observation_tickets
+            .retain(|ticket| ticket.scope != old);
+        if let Some(scopes) = self.observed_spawn_scopes.get_mut(&old.name) {
+            scopes.retain(|scope| scope != &old);
+            if scopes.is_empty() {
+                self.observed_spawn_scopes.remove(&old.name);
+            }
+        }
+        if self.record_spawn_scopes.get(&old.name) == Some(&old) {
+            self.agents.remove(&old.name);
+            self.record_spawn_scopes.remove(&old.name);
+        }
+        if self.reclaimed_spawn_scopes.get(&old.name) == Some(&old) {
+            self.reclaimed.retain(|r| r.name != old.name);
+            self.reclaimed_spawn_scopes.remove(&old.name);
+        }
+        if self
+            .unfinished_ends
+            .get(&old.name)
+            .is_some_and(|(scope, _)| scope == &old)
+        {
+            self.unfinished_ends.remove(&old.name);
+        }
+        self.absent_cleanups
+            .retain(|held| super::SpawnStopScope::of(held).as_ref() != Some(&old));
+    }
+
     /// Only a successful fresh Store carryover can supersede a node label.
     /// Keep every other identity/process/takeover distinction and alias memo.
     pub(super) fn carry_observed_scope(&mut self, before: &Registration, after: &Registration) {
@@ -535,8 +578,7 @@ impl Core {
             .clone()
     }
 
-    pub(super) fn slots_in(&self, state: &LedgerState) -> SpawnSlots {
-        let spawned = self.spawned_registrations();
+    pub(super) fn slots_in(&self, state: &LedgerState, spawned: &[Registration]) -> SpawnSlots {
         let held = spawned.iter().filter(|r| state.holds_slot(r)).count() + state.unsaved.len();
         let held = held as u32;
         // A spawn already saved holds its place as a registration until its
@@ -560,7 +602,7 @@ impl Core {
     pub(crate) fn spawn_slots(&self) -> SpawnSlots {
         let ledger = self.ledger();
         let state = ledger.lock();
-        self.slots_in(&state)
+        self.slots_in(&state, &self.spawned_registrations())
     }
 
     /// Shows the places in the status.
@@ -597,7 +639,7 @@ impl Core {
             )
             .into());
         }
-        let slots = self.slots_in(&state);
+        let slots = self.slots_in(&state, &self.spawned_registrations());
         if let Err(refusal) = lifecycle::admit(slots, state.advertised_free) {
             return Err(SpawnError::Failure(Box::new(SpawnFailure {
                 code: refusal.code(),

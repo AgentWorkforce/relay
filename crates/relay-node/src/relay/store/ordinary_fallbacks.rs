@@ -1,0 +1,431 @@
+//! Passive generated-key provenance. This can veto a fresh protected send;
+//! it grants no dispatch, receipt, credential, parent or recipient authority.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn index(actor: &str, key: &str) -> String {
+    format!("{actor}:{key}")
+}
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Scope {
+    actor_id: String,
+    origin_sha256: String,
+    key_sha256: String,
+    operation_sha256: String,
+}
+impl Scope {
+    pub(crate) fn for_send(
+        actor: &str,
+        origin: &str,
+        key: &str,
+        operation: &Value,
+    ) -> Result<Self, ()> {
+        if actor.is_empty() || origin.is_empty() || key.is_empty() {
+            return Err(());
+        }
+        Ok(Self {
+            actor_id: actor.into(),
+            origin_sha256: digest(origin.as_bytes()),
+            key_sha256: digest(key.as_bytes()),
+            operation_sha256: digest(&serde_json::to_vec(operation).map_err(|_| ())?),
+        })
+    }
+    fn valid(&self) -> bool {
+        !self.actor_id.is_empty()
+            && valid_digest(&self.origin_sha256)
+            && valid_digest(&self.key_sha256)
+            && valid_digest(&self.operation_sha256)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Event {
+    scope: Scope,
+    generation: String,
+    not_written: bool,
+}
+#[derive(Clone)]
+pub(crate) struct Attempt(Event, bool);
+impl Attempt {
+    /// Captured atomically before this invocation appends its own Start.
+    pub(crate) fn prior_possible(&self) -> bool {
+        self.1
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Prior {
+    Untracked,
+    KnownUnsent,
+    PossiblySent,
+}
+
+/// No raw key, origin, body or token is serialized. Separate live generations
+/// prevent one constructor failure from clearing a concurrent possible send.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct History {
+    #[serde(default)]
+    records: BTreeMap<String, Vec<Event>>,
+}
+impl History {
+    fn generations(&self, actor: &str, key: &str) -> Result<Vec<(&Scope, bool)>, ()> {
+        let Some(events) = self.records.get(&index(actor, key)) else {
+            return Ok(Vec::new());
+        };
+        let mut groups: BTreeMap<&str, (&Scope, bool, bool)> = BTreeMap::new();
+        for event in events {
+            if !event.scope.valid()
+                || event.scope.actor_id != actor
+                || event.scope.key_sha256 != key
+                || event.generation.is_empty()
+            {
+                return Err(());
+            }
+            let group = groups
+                .entry(&event.generation)
+                .or_insert((&event.scope, false, false));
+            if group.0 != &event.scope {
+                return Err(());
+            }
+            if event.not_written {
+                group.2 = true;
+            } else {
+                group.1 = true;
+            }
+        }
+        groups
+            .into_values()
+            .map(|(scope, started, closed)| {
+                if started {
+                    Ok((scope, closed))
+                } else {
+                    Err(())
+                }
+            })
+            .collect()
+    }
+    pub(crate) fn prior(&self, actor: &str, key: &str) -> Result<Prior, ()> {
+        let groups = self.generations(actor, &digest(key.as_bytes()))?;
+        if groups.is_empty() {
+            Ok(Prior::Untracked)
+        } else if groups.iter().all(|(_, closed)| *closed) {
+            Ok(Prior::KnownUnsent)
+        } else {
+            Ok(Prior::PossiblySent)
+        }
+    }
+    /// Later ordinary retries are recorded only for an already-generated key.
+    /// Every live request gets a new generation, even if its scope is equal.
+    pub(crate) fn begin(
+        &mut self,
+        scope: Scope,
+        only_if_tracked: bool,
+    ) -> Result<Option<Attempt>, ()> {
+        if !scope.valid() {
+            return Err(());
+        }
+        let groups = self.generations(&scope.actor_id, &scope.key_sha256)?;
+        if groups.is_empty() && only_if_tracked {
+            return Ok(None);
+        }
+        if groups
+            .iter()
+            .any(|(old, closed)| !*closed && *old != &scope)
+        {
+            return Err(());
+        }
+        let prior_possible = groups.iter().any(|(_, closed)| !*closed);
+        let event = Event {
+            scope,
+            generation: super::random_uuid(),
+            not_written: false,
+        };
+        self.records
+            .entry(index(&event.scope.actor_id, &event.scope.key_sha256))
+            .or_default()
+            .push(event.clone());
+        Ok(Some(Attempt(event, prior_possible)))
+    }
+    /// Append only the exact owner's positively established prewrite outcome.
+    pub(crate) fn not_written(&mut self, attempt: &Attempt) -> Result<(), ()> {
+        self.generations(&attempt.0.scope.actor_id, &attempt.0.scope.key_sha256)?;
+        let events = self
+            .records
+            .get_mut(&index(
+                &attempt.0.scope.actor_id,
+                &attempt.0.scope.key_sha256,
+            ))
+            .ok_or(())?;
+        if !events.contains(&attempt.0) {
+            return Err(());
+        }
+        let mut terminal = attempt.0.clone();
+        terminal.not_written = true;
+        if !events.contains(&terminal) {
+            events.push(terminal);
+        }
+        Ok(())
+    }
+    /// Keep immutable observations and conflicts through new-Core fast/full
+    /// merges, including legacy omissions. This is not a direct-rewrite fence.
+    pub(super) fn merged(sources: [Option<&Self>; 3]) -> Option<Self> {
+        let first = sources.into_iter().flatten().next()?;
+        if sources.into_iter().flatten().all(|source| source == first) {
+            return Some(first.clone());
+        }
+        let mut result = Self::default();
+        for source in sources.into_iter().flatten() {
+            for (key, events) in &source.records {
+                let target = result.records.entry(key.clone()).or_default();
+                let mut seen: BTreeSet<_> = target.iter().cloned().collect();
+                target.extend(
+                    events
+                        .iter()
+                        .filter(|event| seen.insert((**event).clone()))
+                        .cloned(),
+                );
+            }
+        }
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::store::{Store, StoreHandle};
+    use serde_json::json;
+    const KEY: &str = "probe-send-v1-private-fixture-key";
+    fn scope(actor: &str, origin: &str, text: &str) -> Scope {
+        Scope::for_send(
+            actor,
+            origin,
+            KEY,
+            &json!({"to":"alice","text":text,"mode":"wait"}),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn durable_generated_history_survives_reopen_and_stale_omission_without_raw_payload() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("store.json");
+        let first = StoreHandle::open(path.clone(), "fixture");
+        let stale = StoreHandle::open(path.clone(), "fixture");
+        first
+            .update_current(|store| {
+                store
+                    .ordinary_fallback_history
+                    .get_or_insert_with(History::default)
+                    .begin(
+                        scope("actor", "https://one.invalid", "private fixture text"),
+                        false,
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+        stale
+            .update(|store| {
+                store.auto_activate = Some(false);
+                store.ordinary_fallback_history = None;
+            })
+            .unwrap();
+        let fresh = StoreHandle::open(path.clone(), "fixture");
+        fresh.read(|store| {
+            let history = store.ordinary_fallback_history.as_ref().unwrap();
+            assert_eq!(history.prior("actor", KEY), Ok(Prior::PossiblySent));
+            assert_eq!(history.prior("other", KEY), Ok(Prior::Untracked));
+        });
+        let bytes = std::fs::read_to_string(path).unwrap();
+        assert!(
+            !bytes.contains(KEY)
+                && !bytes.contains("private fixture text")
+                && !bytes.contains("https://one.invalid")
+        );
+        let legacy: Store = serde_json::from_str("{}").unwrap();
+        assert!(!serde_json::to_value(legacy)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("ordinaryFallbackHistory"));
+    }
+    #[test]
+    fn each_live_attempt_owns_its_no_write_generation_across_actual_handles() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("store.json");
+        let first = StoreHandle::open(path.clone(), "fixture");
+        let second = StoreHandle::open(path.clone(), "fixture");
+        let a = first
+            .update_current(|store| {
+                store
+                    .ordinary_fallback_history
+                    .get_or_insert_with(History::default)
+                    .begin(scope("actor", "https://one.invalid", "body"), false)
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        let b = second
+            .update_current(|store| {
+                store
+                    .ordinary_fallback_history
+                    .as_mut()
+                    .unwrap()
+                    .begin(scope("actor", "https://one.invalid", "body"), true)
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap();
+        first
+            .update_current(|store| {
+                store
+                    .ordinary_fallback_history
+                    .as_mut()
+                    .unwrap()
+                    .not_written(&a)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(
+            StoreHandle::open(path.clone(), "fixture").read(|store| store
+                .ordinary_fallback_history
+                .as_ref()
+                .unwrap()
+                .prior("actor", KEY)),
+            Ok(Prior::PossiblySent)
+        );
+        second
+            .update_current(|store| {
+                store
+                    .ordinary_fallback_history
+                    .as_mut()
+                    .unwrap()
+                    .not_written(&b)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(
+            StoreHandle::open(path, "fixture").read(|store| store
+                .ordinary_fallback_history
+                .as_ref()
+                .unwrap()
+                .prior("actor", KEY)),
+            Ok(Prior::KnownUnsent)
+        );
+    }
+    #[test]
+    fn history_unions_fast_full_branches_and_never_elects_a_conflicting_generation() {
+        let mut base = Store::default();
+        let a = base
+            .ordinary_fallback_history
+            .get_or_insert_with(History::default)
+            .begin(scope("actor", "https://one.invalid", "body"), false)
+            .unwrap()
+            .unwrap();
+        for full in [false, true] {
+            for reverse in [false, true] {
+                let mut omission = base.clone();
+                if full {
+                    omission.ordinary_fallback_history = None;
+                    omission.auto_activate = Some(false);
+                } else {
+                    assert!(omission == base, "real fast-clone control");
+                }
+                let mut completion = base.clone();
+                completion
+                    .ordinary_fallback_history
+                    .as_mut()
+                    .unwrap()
+                    .not_written(&a)
+                    .unwrap();
+                let merged = if reverse {
+                    Store::merged(&base, &completion, &omission)
+                } else {
+                    Store::merged(&base, &omission, &completion)
+                };
+                assert_eq!(
+                    merged
+                        .ordinary_fallback_history
+                        .as_ref()
+                        .unwrap()
+                        .prior("actor", KEY),
+                    Ok(Prior::KnownUnsent)
+                );
+            }
+        }
+        let mut conflicting = base.clone();
+        conflicting
+            .ordinary_fallback_history
+            .as_mut()
+            .unwrap()
+            .records
+            .values_mut()
+            .next()
+            .unwrap()[0]
+            .scope
+            .origin_sha256 = digest(b"different");
+        assert!(Store::merged(&base, &conflicting, &base)
+            .ordinary_fallback_history
+            .as_ref()
+            .unwrap()
+            .prior("actor", KEY)
+            .is_err());
+    }
+    #[test]
+    fn open_scope_cannot_be_retargeted_and_foreign_terminal_cannot_close_it() {
+        let mut history = History::default();
+        history
+            .begin(scope("actor", "https://one.invalid", "body"), false)
+            .unwrap();
+        assert!(history
+            .begin(scope("actor", "https://two.invalid", "body"), true)
+            .is_err());
+        assert!(history
+            .begin(scope("actor", "https://one.invalid", "different"), true)
+            .is_err());
+        let foreign = history
+            .begin(scope("other", "https://one.invalid", "body"), false)
+            .unwrap()
+            .unwrap();
+        history.not_written(&foreign).unwrap();
+        assert_eq!(history.prior("actor", KEY), Ok(Prior::PossiblySent));
+        assert_eq!(history.prior("other", KEY), Ok(Prior::KnownUnsent));
+        assert!(history
+            .begin(
+                Scope::for_send(
+                    "new",
+                    "https://one.invalid",
+                    "probe-send-v1-fresh",
+                    &json!({})
+                )
+                .unwrap(),
+                true
+            )
+            .unwrap()
+            .is_none());
+    }
+    #[test]
+    fn failed_marker_write_leaves_no_durable_record_or_send_permission() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("store.json");
+        let writer = StoreHandle::open(path.clone(), "fixture");
+        writer.update_current(|_| ()).unwrap();
+        writer.fail_writes(true);
+        assert!(writer
+            .update_current(|store| store
+                .ordinary_fallback_history
+                .get_or_insert_with(History::default)
+                .begin(scope("actor", "https://one.invalid", "body"), false))
+            .is_err());
+        assert!(StoreHandle::open(path, "fixture")
+            .read(|store| store.ordinary_fallback_history.is_none()));
+    }
+}

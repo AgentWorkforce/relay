@@ -394,14 +394,33 @@ async fn a_slow_actual_sweep_rearms_one_hour_after_completion_without_catchup() 
 
 #[tokio::test]
 async fn watcher_stop_accepts_normal_cancel_but_retains_prior_panic() {
-    for failed in [false, true] {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct DestructivePayload(Arc<AtomicBool>);
+    impl Drop for DestructivePayload {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            panic!("test-only watcher panic payload destructor");
+        }
+    }
+    struct Finished(Arc<AtomicBool>);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    for mode in ["cancel", "string-panic", "destructive-payload"] {
+        let dropped_payload = Arc::new(AtomicBool::new(false));
+        let payload_flag = dropped_payload.clone();
         let first = tokio::spawn(async move {
-            if failed {
+            if mode == "string-panic" {
                 panic!("test-only actual watcher panic");
+            }
+            if mode == "destructive-payload" {
+                std::panic::panic_any(DestructivePayload(payload_flag));
             }
             std::future::pending::<()>().await;
         });
-        if failed {
+        if mode != "cancel" {
             within(Duration::from_secs(5), async {
                 while !first.is_finished() {
                     tokio::task::yield_now().await;
@@ -410,12 +429,26 @@ async fn watcher_stop_accepts_normal_cancel_but_retains_prior_panic() {
             .await
             .unwrap();
         }
-        let watchers = Watchers(vec![first, tokio::spawn(std::future::pending::<()>())]);
-        assert_eq!(
-            within(Duration::from_secs(5), watchers.stop())
-                .await
-                .unwrap(),
-            !failed
+        let second_stopped = Arc::new(AtomicBool::new(false));
+        let second_flag = second_stopped.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let second = tokio::spawn(async move {
+            let _finished = Finished(second_flag);
+            let _ = entered_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let entered = within(Duration::from_secs(5), entered_rx).await;
+        let watchers = Watchers(vec![first, second]);
+        let stopped = within(Duration::from_secs(5), watchers.stop()).await;
+        assert!(matches!(entered, Ok(Ok(()))));
+        assert_eq!(stopped.unwrap(), mode == "cancel");
+        assert!(
+            second_stopped.load(Ordering::Acquire),
+            "later watcher actually joined"
+        );
+        assert!(
+            !dropped_payload.load(Ordering::Acquire),
+            "unknown panic payload is not destructed"
         );
     }
 }

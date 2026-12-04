@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 
 mod activation_journal;
 mod gate_enrolment;
-pub(crate) use gate_enrolment::{GateCleanup, GateRenewals, Renewal};
+pub(crate) use gate_enrolment::{GateCleanups, GateRenewals, Renewal};
 mod naming;
 mod registration_routes;
 mod removal;

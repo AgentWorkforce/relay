@@ -410,6 +410,88 @@ fn ordinary_uncertain_error(keyed: bool) -> OutboundError {
     )
 }
 
+fn ordinary_history_error(key: &str, existing_key: bool, conflicting: bool) -> OutboundError {
+    if existing_key || conflicting {
+        OutboundError::new(504, "send_in_doubt", format!(
+            "The ordinary key's recorded scope is unavailable or different. Idempotency-Key: {key}\nThis attempt did not start a new send. Inspect the original conversation and preserve the exact original key, route/mode, recipient, parent and text; no new protected operation is authorized."
+        ))
+    } else {
+        OutboundError::new(503, "save_failed",
+            "The initial connection was refused and the generated ordinary fallback could not record its local provenance. The fallback did not start; nothing was sent by this attempt.")
+    }
+}
+
+// Only passive evidence is recorded here. Initial ordinary direct-send callers
+// invoke this AFTER their cancellable claim admits, in the retained owner.
+// The fresh generated fallback is already past its initial admitted attempt.
+#[allow(clippy::too_many_arguments)]
+async fn begin_ordinary_fallback_history(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+    only_if_tracked: bool,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    use crate::relay::store::ordinary_fallbacks::{History, Scope};
+    let scope = Scope::for_send(actor, origin, key, operation)
+        .map_err(|_| ordinary_history_error(key, only_if_tracked, true))?;
+    let writer = core.clone();
+    let joined = core
+        .spawn_blocking_write(move || {
+            writer.store.update_current(|store| {
+                if only_if_tracked && store.ordinary_fallback_history.is_none() {
+                    return Ok(None);
+                }
+                store
+                    .ordinary_fallback_history
+                    .get_or_insert_with(History::default)
+                    .begin(scope, only_if_tracked)
+            })
+        })
+        .await;
+    match joined {
+        Ok(Ok(Ok(attempt))) => Ok(attempt),
+        Ok(Ok(Err(()))) => Err(ordinary_history_error(key, only_if_tracked, true)),
+        Ok(Err(_)) => Err(ordinary_history_error(key, only_if_tracked, false)),
+        Err(error) => {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            Err(ordinary_history_error(key, only_if_tracked, false))
+        }
+    }
+}
+async fn finish_unwritten_fallback_history(
+    core: &Arc<Core>,
+    attempt: crate::relay::store::ordinary_fallbacks::Attempt,
+) {
+    let writer = core.clone();
+    let joined = core
+        .spawn_blocking_write(move || {
+            writer.store.update_current(|store| {
+                store
+                    .ordinary_fallback_history
+                    .as_mut()
+                    .ok_or(())?
+                    .not_written(&attempt)
+            })
+        })
+        .await;
+    // A failed terminal save must not hide the original prewrite error or
+    // erase the durable possible-send record. Store keeps its save error.
+    if let Err(error) = joined {
+        if error.is_panic() {
+            crate::relay::server::discard_panic_payload(error.into_panic());
+        }
+    }
+}
+fn generated_ordinary_uncertain(key: &str) -> OutboundError {
+    OutboundError::new(504, "send_in_doubt", format!(
+        "The recorded ordinary keyed operation may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
+    ))
+}
+
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 #[derive(Clone)]
@@ -870,15 +952,22 @@ impl Outbound {
                     Admit::New => Ok((None, Some(admission), false)),
                 };
             }
-            // Generated ordinary retries have no OP journal and must not
-            // turn into a new signed operation after a later opt-in. Existing
-            // exact protected journals still recover through their own path.
-            if mode == Admit::New
-                && !admission.journaled()
-                && key.as_deref().is_some_and(|key| key.starts_with("probe-send-v1-"))
-            {
-                return Err(plain(OutboundError::new(504, "send_in_doubt",
-                    "This key belongs to an ordinary fallback whose outcome may already have been accepted. The sender is now protected; no new protected operation was prepared. Inspect the original conversation and restore the same ordinary route/mode before any same-key recovery; do not start a new send.")));
+            // Only actual durable ordinary provenance can veto this new
+            // protected operation. A caller's key spelling supplies no history.
+            // Existing exact protected journals retain their recovery path.
+            if mode == Admit::New && !admission.journaled() {
+                if let Some(key) = key.as_deref() {
+                    use crate::relay::store::ordinary_fallbacks::Prior;
+                    let prior = core.store.update_current(|store| {
+                        store.ordinary_fallback_history.as_ref().map_or(Ok(Prior::Untracked), |history| history.prior(&agent, key))
+                    });
+                    match prior {
+                        Ok(Ok(Prior::Untracked | Prior::KnownUnsent)) => (),
+                        Ok(Ok(Prior::PossiblySent)) => return Err(plain(OutboundError::new(504, "send_in_doubt",
+                            "This key has recorded ordinary fallback history whose outcome may already have been accepted. The sender is now protected; no new protected operation was prepared. Inspect the original conversation and restore the same ordinary route/mode before any same-key recovery; do not start a new send."))),
+                        _ => return Err(plain(op_admission_error(SendError::Storage, Some(key), true))),
+                    }
+                }
             }
             // A protected reply that may be sent is decided against its
             // parent's route as it is now, under this lock: only the exact
@@ -2449,10 +2538,24 @@ impl Outbound {
         // claims inside its dispatch, exactly the answer its journal fixed,
         // and only immediately before an actual send: never for a cached
         // answer or an outcome lookup, never a newer answer on a retry.
+        // Hash the captured semantic/wire inputs, never mutable title/credit or
+        // a secret. No raw operation is serialized into the evidence journal.
+        let ordinary_operation = json!({
+            "sender_target":registration.target,
+            "channel":channel,
+            "endpoint":endpoint.as_ref().map(|value| match value {
+                Endpoint::Name(name) => json!({"name":name}),
+                Endpoint::Address(address) => json!({"address":address}),
+            }),
+            "parent":reply_to,
+            "verified_reply_route":reply_binding,
+            "text":text, "attachments":attachments, "owner_approval":owner_approval,
+        });
+        let mut ordinary_history_attempt = None;
         let ordinary_send = if let (Some(endpoint), None) = (&endpoint, &protected_op) {
             Some(ordinary_send::start(
                 self.core.clone(),
-                registration.name.clone(),
+                registration.clone(),
                 endpoint.clone(),
                 reply_to.clone(),
                 registration.base_url.clone(),
@@ -2461,6 +2564,7 @@ impl Outbound {
                 attachments.clone(),
                 owner_approval.clone(),
                 idempotency_key.clone(),
+                ordinary_operation.clone(),
                 renewals.clone(),
                 _ordinary_admission.take(),
             ))
@@ -2531,10 +2635,23 @@ impl Outbound {
                 }
             }
         };
+        let was_protected = protected_op.is_some();
         if ordinary_send.is_none() {
+            if !was_protected {
+                if let Some(key) = idempotency_key.as_deref() {
+                    ordinary_history_attempt = begin_ordinary_fallback_history(
+                        &self.core,
+                        &registration.agent_id,
+                        base,
+                        key,
+                        &ordinary_operation,
+                        true,
+                    )
+                    .await?;
+                }
+            }
             send_trace::mark(send_trace::Stage::Writing);
         }
-        let was_protected = protected_op.is_some();
         let mut ordinary_sdk_backed = ordinary_send.is_none();
         let attempted_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dispatch_recovery_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2760,8 +2877,9 @@ impl Outbound {
                 }
                 None => match ordinary_send {
                     Some(pending) => {
-                        let (result, admission) = pending.finish().await?;
+                        let (result, admission, history) = pending.finish().await?;
                         _ordinary_admission = admission;
+                        ordinary_history_attempt = history;
                         result
                     }
                     None => send(idempotency_key.clone(), token.clone()).await,
@@ -2770,6 +2888,17 @@ impl Outbound {
         // Preserve the pinned SDK's finite live-request retry policy (three
         // total attempts): keyed 5xx or a known pre-handler admission denial.
         // Only this still-live request owns retries, never the retained owner.
+        // A current refusal describes only this invocation. Capture the
+        // older operation's passive uncertainty before explanation can await;
+        // its exact key must also survive a deadline during that explanation.
+        let prior_ordinary_possible = ordinary_history_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.prior_possible());
+        if prior_ordinary_possible {
+            if let Some(key) = idempotency_key.as_deref() {
+                send_trace::retry_key(key);
+            }
+        }
         let mut earlier_ordinary_uncertain = false;
         if !was_protected && endpoint.is_some() {
             for (attempt, backoff_ms) in [200, 400].into_iter().enumerate() {
@@ -2835,6 +2964,7 @@ impl Outbound {
             ordinary_sdk_backed = true;
             first = send(idempotency_key.clone(), token.clone()).await;
         }
+        let mut generated_key = None;
         let sent = match first {
             // An unkeyed first attempt stays on Relaycast's fast path. A
             // refused TCP connection cannot have reached the server, so only
@@ -2846,36 +2976,74 @@ impl Outbound {
                 ordinary_claim_probe::observe_after_connect_refusal(&self.core.store.path());
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
-                send_trace::retry_key(&key);
-                match send(Some(key.clone()), token.clone()).await {
-                    Ok(sent) => Ok(sent),
-                    Err(_) => {
-                        // This SDK-backed keyed call may have retried a 5xx
-                        // before its final error. That final error cannot prove
-                        // the generated operation was never accepted. Return
-                        // its actual key, not only its diagnostic hash.
-                        send_trace::mark(send_trace::Stage::Receipt);
-                        return Err(OutboundError::new(504, "send_in_doubt", format!(
-                            "The generated keyed retry may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
-                        )));
+                ordinary_history_attempt = match begin_ordinary_fallback_history(
+                    &self.core,
+                    &registration.agent_id,
+                    base,
+                    &key,
+                    &ordinary_operation,
+                    false,
+                )
+                .await
+                {
+                    Ok(attempt) => attempt,
+                    Err(storage) => {
+                        // No fallback SDK call exists to settle; preserve the
+                        // initial definitely-refused connection's normal path.
+                        let _ = self.settle(Err(error), registration, endpoint).await;
+                        return Err(storage);
                     }
-                }
+                };
+                send_trace::retry_key(&key);
+                generated_key = Some(key.clone());
+                ordinary_sdk_backed = true;
+                send(Some(key), token.clone()).await
             }
             result => result,
         };
         send_trace::mark(send_trace::Stage::Receipt);
-        if earlier_ordinary_uncertain && sent.is_err() {
-            return Err(OutboundError::new(504, "send_in_doubt",
-                "An earlier send attempt may have been accepted. Retry with the same Idempotency-Key, recipient, parent and text to recover its outcome."));
+        let uncertain = !was_protected && sent.as_ref().is_err_and(|error| {
+            ordinary_send_uncertain(error, idempotency_key.is_some() || generated_key.is_some(), ordinary_sdk_backed)
+                // A channel helper may have POSTed, joined and POSTed again.
+                // A constructor error from its later subcall cannot close
+                // recorded history for an earlier possibly accepted POST.
+                || (ordinary_sdk_backed && channel.is_some()
+                    && (generated_key.is_some() || ordinary_history_attempt.is_some()))
+        });
+        if !earlier_ordinary_uncertain && !uncertain {
+            if let Err(error) = &sent {
+                if generated_key.is_some() {
+                    send_trace::retry_not_written(&OutboundError::relaycast(error));
+                }
+                if let Some(history) = ordinary_history_attempt.take() {
+                    finish_unwritten_fallback_history(&self.core, history).await;
+                }
+            }
         }
-        if !was_protected
-            && sent.as_ref().is_err_and(|error| {
-                ordinary_send_uncertain(error, idempotency_key.is_some(), ordinary_sdk_backed)
-            })
-        {
-            return Err(ordinary_uncertain_error(idempotency_key.is_some()));
+        let recovery_key = generated_key.as_deref().or_else(|| {
+            prior_ordinary_possible
+                .then_some(idempotency_key.as_deref())
+                .flatten()
+        });
+        let outcome_error = if uncertain || (prior_ordinary_possible && sent.is_err()) {
+            Some(recovery_key.map_or_else(
+                || ordinary_uncertain_error(idempotency_key.is_some()),
+                generated_ordinary_uncertain,
+            ))
+        } else if earlier_ordinary_uncertain && sent.is_err() {
+            Some(OutboundError::new(504, "send_in_doubt",
+                "An earlier send attempt may have been accepted. Retry with the same Idempotency-Key, recipient, parent and text to recover its outcome."))
+        } else {
+            None
+        };
+        // Always process an actual SDK/HTTP Result through the ordinary
+        // recipient settlement before exposing its conservative outcome.
+        // This helper is diagnostic/recipient handling, not a claim write.
+        let settled = self.settle(sent, registration, endpoint).await;
+        if let Some(error) = outcome_error {
+            return Err(error);
         }
-        let sent = self.settle(sent, registration, endpoint).await?;
+        let sent = settled?;
         let reply_binding = if was_protected {
             verified_route.map(|route| (route, true))
         } else {

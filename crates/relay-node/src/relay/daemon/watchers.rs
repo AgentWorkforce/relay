@@ -24,6 +24,9 @@ impl Watchers {
         for task in self.0.drain(..) {
             if let Err(error) = task.await {
                 healthy &= error.is_cancelled();
+                if error.is_panic() {
+                    crate::relay::server::discard_panic_payload(error.into_panic());
+                }
             }
         }
         healthy

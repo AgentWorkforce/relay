@@ -74,6 +74,9 @@ struct Marks {
     recipient: Option<String>,
     /// The key a retry generated, when the caller gave none.
     retry_key: Option<String>,
+    /// Positive constructor/prewrite result for this generated attempt only.
+    /// Keep its digest in diagnostics while preserving the definite refusal.
+    retry_known_unwritten: bool,
     /// Relaycast's refusal of the write, known before the send went on to
     /// explain it (`refused`).
     refused: Option<OutboundError>,
@@ -166,6 +169,21 @@ impl Trace {
     /// nothing was sent too). Otherwise it may have been, and sending it
     /// again with the same `Idempotency-Key` sends it once.
     fn timed_out(&self, deadline: Duration) -> OutboundError {
+        // The generated SDK operation can outlive this request's wait. It
+        // must remain recoverable even when no SDK error reached this task.
+        // A later refusal cannot erase its hidden keyed retry history.
+        let generated = {
+            let marks = self.marks();
+            (!marks.retry_known_unwritten)
+                .then(|| marks.retry_key.clone())
+                .flatten()
+        };
+        if let Some(key) = generated {
+            let seconds = deadline.as_secs();
+            return OutboundError::new(504, "send_in_doubt", format!(
+                "Agent Relay did not finish within {seconds} seconds. The generated ordinary retry may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
+            ));
+        }
         if let Some(refused) = self.marks().refused.clone() {
             return refused;
         }
@@ -327,7 +345,21 @@ pub(crate) fn earlier_attempt(possible: bool) {
 
 /// The send under way was retried with `key`, which it generated.
 pub(crate) fn retry_key(key: &str) {
-    let _ = TRACE.try_with(|trace| trace.marks().retry_key = Some(key.to_string()));
+    let _ = TRACE.try_with(|trace| {
+        let mut marks = trace.marks();
+        marks.retry_key = Some(key.to_string());
+        marks.retry_known_unwritten = false;
+    });
+}
+
+/// Only the generated call's positively established constructor/prewrite
+/// failure can use this. A final HTTP error or unreadable receipt cannot.
+pub(crate) fn retry_not_written(error: &OutboundError) {
+    let _ = TRACE.try_with(|trace| {
+        let mut marks = trace.marks();
+        marks.retry_known_unwritten = true;
+        marks.refused = Some(error.clone());
+    });
 }
 
 /// Relaycast refused the send under way with `error`, before the send went
@@ -495,5 +527,67 @@ mod tests {
         keyed.admit_retained();
         let error = keyed.timed_out(Duration::from_secs(1));
         assert!(error.message.contains("Preserve the same key"));
+    }
+}
+
+#[cfg(test)]
+mod generated_deadline_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn actual_generated_retry_deadline_returns_key_but_diagnostic_keeps_only_digest() {
+        for retained in [false, true] {
+            let trace = Trace::start(None);
+            if retained {
+                trace.admit_retained();
+            }
+            let key = "probe-send-v1-private-trace-fixture";
+            let result = trace
+                .clone()
+                .run(Duration::from_secs(1), async {
+                    retry_key(key);
+                    mark(Stage::Writing);
+                    // A later current-attempt refusal cannot erase a prior
+                    // generated operation while its explanation is still pending.
+                    refused(&OutboundError::new(
+                        404,
+                        "agent_not_found",
+                        "current attempt refused",
+                    ));
+                    std::future::pending::<Result<Value, OutboundError>>().await
+                })
+                .await;
+            let error = result.as_ref().unwrap_err();
+            assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+            assert!(
+                error.message.contains(key)
+                    && error.message.contains("same ordinary route/mode")
+                    && error.message.contains("recipient, parent and text")
+            );
+            let line = trace.line(&result, Instant::now());
+            assert!(!line.contains(key) && !line.contains("private-trace-fixture"));
+            assert!(line.contains(&format!("retry_idempotency={}", hashed(Some(key)))));
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn positive_generated_prewrite_result_keeps_definite_refusal_when_deadline_fires() {
+        let trace = Trace::start(None);
+        let key = "probe-send-v1-never-dispatched-fixture";
+        let result = trace
+            .clone()
+            .run(Duration::from_secs(1), async {
+                retry_key(key);
+                mark(Stage::Writing);
+                retry_not_written(&OutboundError::new(
+                    503,
+                    "save_failed",
+                    "The fallback did not start.",
+                ));
+                std::future::pending::<Result<Value, OutboundError>>().await
+            })
+            .await;
+        let error = result.as_ref().unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (503, "save_failed"));
+        assert!(!error.message.contains(key) && !error.message.contains("may have been accepted"));
+        assert!(!trace.line(&result, Instant::now()).contains(key));
     }
 }

@@ -44,6 +44,8 @@ pub(super) struct Frames<R> {
     queued_bytes: usize,
     /// Whether a frame that ends reading was read.
     finished: bool,
+    #[cfg(test)]
+    queued_observer: Option<Box<dyn Fn(&[u8]) + Send>>,
 }
 
 impl<R: AsyncRead + Unpin> Frames<R> {
@@ -56,7 +58,14 @@ impl<R: AsyncRead + Unpin> Frames<R> {
             queued: VecDeque::new(),
             queued_bytes: 0,
             finished: false,
+            #[cfg(test)]
+            queued_observer: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_queued(&mut self, observer: impl Fn(&[u8]) + Send + 'static) {
+        self.queued_observer = Some(Box::new(observer));
     }
 
     /// The next frame: one read ahead first, else the next from the client.
@@ -93,6 +102,10 @@ impl<R: AsyncRead + Unpin> Frames<R> {
                 Frame::Line(line) => {
                     self.queued_bytes += line.len() + 1;
                     self.queued.push_back(line);
+                    #[cfg(test)]
+                    if let Some(observer) = &self.queued_observer {
+                        observer(self.queued.back().expect("just enqueued"));
+                    }
                 }
                 Frame::TooLarge => return HungUp::TooLarge,
             }

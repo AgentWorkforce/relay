@@ -436,6 +436,9 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                 r#"{"ok":false,"error":{"code":"send_timed_out","message":"Agent Relay could not send within 45 seconds, and nothing was sent. Try again."}}"#,
                 false,
             ),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"},"data":{"from":"devin-worker","to":"alice@laptop","message_id":"contradictory-receipt-id"}}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"},"data":null}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"},"message_id":"contradictory-receipt-id"}"#, true),
             (504, r#"{"ok":true,"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
             (504, r#"{"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
             (504, r#"{"ok":false,"error":{"code":"send_timed_out"}}"#, true),
@@ -512,6 +515,7 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
                 assert!(
                     !reason.contains("could not send this message")
                         && !reason.contains("private backend detail")
+                        && !reason.contains("contradictory-receipt-id")
                 );
                 assert_eq!(reason.contains("same idempotency_key"), keyed);
                 assert_eq!(reason.contains("inspect the conversation"), !keyed);
@@ -535,4 +539,73 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
             }
         }
     }
+}
+
+#[test]
+fn framed_maximum_key_and_text_fit_together_but_the_wire_reader_stays_bounded() {
+    for (text, keyed) in [
+        ("\"".repeat(65_440), false),
+        ("\"".repeat(65_440), true),
+        ("\u{1}".repeat(65_536), true),
+    ] {
+        let key = "\"".repeat(255); // visible ASCII with maximum JSON escaping
+        let mut arguments = json!({"to":"alice", "text":text});
+        if keyed {
+            arguments["idempotency_key"] = json!(key);
+        }
+        assert!(
+            valid_arguments(&arguments),
+            "every decoded field is supported"
+        );
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":TOOL,"arguments":arguments}});
+        let mut wire = serde_json::to_vec(&request).unwrap();
+        wire.push(b'\n');
+        if keyed {
+            assert!(
+                wire.len() > 128 * 1024,
+                "control exceeds the old wire-only limit"
+            );
+        }
+        let mut reader = std::io::Cursor::new(wire);
+        let mut output = Vec::new();
+        let mut called = 0usize;
+        run_io(
+            &mut reader,
+            &mut output,
+            &mut |actual: &Value| -> Result<Value> {
+                called += 1;
+                assert!(actual["text"].as_str() == Some(text.as_str()));
+                assert_eq!(
+                    actual["idempotency_key"].as_str(),
+                    keyed.then_some(key.as_str())
+                );
+                Ok(json!({"accepted":true,"message_id":"bounded-frame-fixture"}))
+            },
+        )
+        .unwrap();
+        assert_eq!(called, 1, "one actual bounded-reader dispatch");
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["id"], 1);
+        assert_ne!(response["result"]["isError"], true);
+        assert!(response.get("error").is_none());
+    }
+    let mut oversized = vec![b' '; FRAME_LIMIT as usize + 1];
+    oversized.push(b'\n');
+    let mut called = false;
+    let mut output = Vec::new();
+    let failure = run_io(
+        &mut std::io::Cursor::new(oversized),
+        &mut output,
+        &mut |_: &Value| -> Result<Value> {
+            called = true;
+            Ok(Value::Null)
+        },
+    )
+    .unwrap_err();
+    assert!(failure.to_string().contains("frame is too large"));
+    assert!(
+        !called && output.is_empty(),
+        "oversize refuses before dispatch/transport"
+    );
 }

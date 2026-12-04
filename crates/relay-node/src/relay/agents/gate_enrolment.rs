@@ -114,33 +114,104 @@ pub(crate) struct GateCleanup {
     not_before: Instant,
 }
 
+/// One short lock makes exact queued/in-flight cleanup admission atomic.
+/// Identity coalesces responsibility, never grants remote deletion authority.
+#[derive(Default)]
+pub(crate) struct GateCleanups {
+    queued: Vec<GateCleanup>,
+    in_flight: HashSet<(String, String, String)>,
+}
+impl GateCleanups {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.queued.len()
+    }
+
+    fn push(&mut self, cleanup: GateCleanup) {
+        let identity = cleanup.identity();
+        if !self.in_flight.contains(&identity)
+            && !self.queued.iter().any(|held| held.identity() == identity)
+        {
+            self.queued.push(cleanup);
+        }
+    }
+}
+
 /// Owns both the local name claim and the exact unfinished remote cleanup.
 /// Cancellation may leave the remote outcome unknown; it must neither strand
 /// the name nor discard the token/progress needed by the existing retry queue.
 struct GateCleanupAttempt<'a> {
     core: &'a Core,
     name: String,
+    identity: (String, String, String),
+    owns_claim: bool,
+    retry_scheduled: bool,
     cleanup: Option<GateCleanup>,
+}
+impl GateCleanupAttempt<'_> {
+    fn admit(core: &Core, cleanup: GateCleanup) -> Option<GateCleanupAttempt<'_>> {
+        let identity = cleanup.identity();
+        {
+            let mut held = core.gate_cleanups.lock().unwrap();
+            if held.in_flight.contains(&identity)
+                || held
+                    .queued
+                    .iter()
+                    .any(|queued| queued.identity() == identity)
+            {
+                return None;
+            }
+            held.in_flight.insert(identity.clone());
+        }
+        Some(GateCleanupAttempt {
+            core,
+            name: cleanup.name.clone(),
+            identity,
+            owns_claim: false,
+            retry_scheduled: false,
+            cleanup: Some(cleanup),
+        })
+    }
 }
 impl Drop for GateCleanupAttempt<'_> {
     fn drop(&mut self) {
-        if let Some(mut cleanup) = self.cleanup.take() {
-            cleanup.not_before = Instant::now() + RENEW_RETRY;
-            self.core
+        {
+            let mut held = self
+                .core
                 .gate_cleanups
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(cleanup);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Cleanup-state -> claiming is the only nested order. Keep exact
+            // admission owned until the actual name claim has been released;
+            // another caller cannot admit a duplicate in the release gap.
+            if self.owns_claim {
+                self.core
+                    .claiming
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.name);
+                #[cfg(test)]
+                gate_cleanup_drop_probe::run(&self.core.store.path(), &self.identity);
+            }
+            held.in_flight.remove(&self.identity);
+            if let Some(mut cleanup) = self.cleanup.take() {
+                if !self.retry_scheduled {
+                    cleanup.not_before = Instant::now() + RENEW_RETRY;
+                }
+                held.push(cleanup);
+            }
         }
-        self.core
-            .claiming
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.name);
     }
 }
 
 impl GateCleanup {
+    fn identity(&self) -> (String, String, String) {
+        (
+            self.base_url.clone(),
+            self.name.clone(),
+            self.agent_id.clone(),
+        )
+    }
     /// Waits for the gate's `Retry-After` when `error` named one, else
     /// [`RENEW_RETRY`].
     fn wait_after(&mut self, error: &GateError) {
@@ -285,14 +356,6 @@ impl Core {
     /// ([`Core::retry_gate_cleanups`]); a gate that still refuses leaves an
     /// agent that expires with its token.
     pub(super) async fn delete_gate_alias(&self, base_url: &str, alias: &AgentAlias) {
-        // A cancelled earlier attempt may already have transferred this exact
-        // resource to the owned queue. Preserve that token/refusal progress;
-        // the caller's pending alias memo must not start a duplicate attempt.
-        if self.gate_cleanups.lock().unwrap().iter().any(|held| {
-            held.base_url == base_url && held.name == alias.name && held.agent_id == alias.agent_id
-        }) {
-            return;
-        }
         let recovery = self
             .store
             .read(|s| s.gate_recovery(base_url, &alias.name))
@@ -321,18 +384,18 @@ impl Core {
     /// out (the cleanup is queued), and none starts meanwhile. A name
     /// enrolled here again reaches the same agent (same recovery proof),
     /// so a registration that holds it keeps it and nothing is deleted.
-    async fn run_gate_cleanup(&self, mut cleanup: GateCleanup) {
-        let name = cleanup.name.clone();
-        if self.claim_name(&name).is_err() {
-            cleanup.not_before = Instant::now() + RENEW_RETRY;
-            self.gate_cleanups.lock().unwrap().push(cleanup);
-            return;
+    async fn run_gate_cleanup(&self, cleanup: GateCleanup) {
+        if let Some(attempt) = GateCleanupAttempt::admit(self, cleanup) {
+            self.run_gate_cleanup_attempt(attempt).await;
         }
-        let mut attempt = GateCleanupAttempt {
-            core: self,
-            name: name.clone(),
-            cleanup: Some(cleanup),
-        };
+    }
+
+    async fn run_gate_cleanup_attempt(&self, mut attempt: GateCleanupAttempt<'_>) {
+        let name = attempt.name.clone();
+        if self.claim_name(&name).is_err() {
+            return; // Drop retains this exact work without releasing another claim.
+        }
+        attempt.owns_claim = true;
         let failed = {
             let lock = self.gate_locks.get(&name);
             let _removing = lock.lock().await;
@@ -340,9 +403,14 @@ impl Core {
                 .await
         };
         if let Some(error) = failed {
-            let mut cleanup = attempt.cleanup.take().expect("owned cleanup");
-            cleanup.wait_after(&error);
-            self.gate_cleanups.lock().unwrap().push(cleanup);
+            attempt
+                .cleanup
+                .as_mut()
+                .expect("owned cleanup")
+                .wait_after(&error);
+            attempt.retry_scheduled = true;
+            // Keep admission owned until Drop atomically transfers the updated
+            // retry to the queue; never remove another admitted attempt's key.
             self.hub.activity(
                 Level::Warning,
                 format!("@{name} could not be removed from relaygate yet: {error}."),
@@ -361,6 +429,7 @@ impl Core {
         self.gate_cleanups
             .lock()
             .unwrap()
+            .queued
             .iter()
             .map(|c| {
                 (
@@ -453,7 +522,11 @@ impl Core {
     pub(super) async fn retry_gate_alias_cleanup_for_test(&self, name: &str) {
         {
             let mut cleanups = self.gate_cleanups.lock().unwrap();
-            for cleanup in cleanups.iter_mut().filter(|cleanup| cleanup.name == name) {
+            for cleanup in cleanups
+                .queued
+                .iter_mut()
+                .filter(|cleanup| cleanup.name == name)
+            {
                 cleanup.not_before = Instant::now();
             }
         }
@@ -469,20 +542,32 @@ impl Core {
         // Remote alias responsibility must transfer before local spawn stop.
         self.retry_absent_gate_alias_cleanups().await;
         self.retry_absent_spawn_cleanups().await;
-        let due: Vec<GateCleanup> = {
-            let mut cleanups = self.gate_cleanups.lock().unwrap();
-            if cleanups.is_empty() {
-                return;
-            }
-            let now = Instant::now();
-            let (due, waiting) = std::mem::take(&mut *cleanups)
-                .into_iter()
-                .partition(|c| c.not_before <= now);
-            *cleanups = waiting;
-            due
-        };
-        for cleanup in due {
-            self.run_gate_cleanup(cleanup).await;
+        // Take only one owned attempt at a time. Unstarted siblings remain
+        // queued, and admission becomes visible under the same short lock.
+        let limit = self.gate_cleanups.lock().unwrap().queued.len();
+        for _ in 0..limit {
+            let attempt = {
+                let mut held = self.gate_cleanups.lock().unwrap();
+                let now = Instant::now();
+                let Some(index) = held.queued.iter().position(|c| c.not_before <= now) else {
+                    break;
+                };
+                let cleanup = held.queued.remove(index);
+                let identity = cleanup.identity();
+                assert!(
+                    held.in_flight.insert(identity.clone()),
+                    "queued cleanup already in flight"
+                );
+                GateCleanupAttempt {
+                    core: self,
+                    name: cleanup.name.clone(),
+                    identity,
+                    owns_claim: false,
+                    retry_scheduled: false,
+                    cleanup: Some(cleanup),
+                }
+            };
+            self.run_gate_cleanup_attempt(attempt).await;
         }
     }
 
@@ -1251,5 +1336,62 @@ mod wait_tests {
     fn a_tiny_retry_after_still_spaces_requests() {
         let before = Instant::now();
         assert!(wait_until(Duration::ZERO) >= before + RENEW_SPACING);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod gate_cleanup_drop_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    type Identity = (String, String, String);
+    type Callback = Box<dyn FnOnce() + Send>;
+    static NEXT: Mutex<Vec<(PathBuf, Identity, Arc<()>, Callback)>> = Mutex::new(Vec::new());
+    pub(in crate::relay::agents) struct Guard {
+        path: PathBuf,
+        identity: Identity,
+        token: Arc<()>,
+    }
+    pub(in crate::relay::agents) fn arm(
+        path: &Path,
+        identity: Identity,
+        callback: Callback,
+    ) -> Guard {
+        let token = Arc::new(());
+        let mut next = NEXT.lock().unwrap();
+        if next
+            .iter()
+            .any(|entry| entry.0 == path && entry.1 == identity)
+        {
+            drop(next);
+            panic!("duplicate exact Gate cleanup Drop probe");
+        }
+        next.push((path.into(), identity.clone(), token.clone(), callback));
+        Guard {
+            path: path.into(),
+            identity,
+            token,
+        }
+    }
+    pub(super) fn run(path: &Path, identity: &Identity) {
+        let callback = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|entry| entry.0 == path && &entry.1 == identity)
+                .map(|index| next.remove(index).3)
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NEXT.lock().unwrap().retain(|entry| {
+                !(entry.0 == self.path
+                    && entry.1 == self.identity
+                    && Arc::ptr_eq(&entry.2, &self.token))
+            });
+        }
     }
 }
