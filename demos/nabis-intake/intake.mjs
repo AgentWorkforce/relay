@@ -46,23 +46,60 @@ export function slackRecordTimestamp(path, approvedChannel) {
 
 export function routeSlackRecord(record, approvedChannel, path) {
   const ts = slackRecordTimestamp(path, approvedChannel);
+  const message =
+    record?._webhook !== undefined || record?.raw_event !== undefined
+      ? normalizeSlackWebhookRecord(record)
+      : record;
   if (
-    record?.channel !== approvedChannel ||
-    record.ts !== ts ||
-    record.user_is_bot !== false ||
-    record.subtype !== undefined ||
-    record.bot_id !== undefined ||
-    record.edited_ts !== null ||
-    record.thread_ts !== null ||
-    record.has_files !== false
+    message?.channel !== approvedChannel ||
+    message.ts !== ts ||
+    message.user_is_bot !== false ||
+    message.subtype !== undefined ||
+    message.bot_id !== undefined ||
+    message.edited_ts !== null ||
+    message.thread_ts !== null ||
+    message.has_files !== false
   ) {
     throw new Error('Expected a new human-authored Slack message in the approved test channel');
   }
   return routeSlackEvent(
-    { type: 'event_callback', event: { type: 'message', channel: record.channel, ts, text: record.text } },
+    { type: 'event_callback', event: { type: 'message', channel: message.channel, ts, text: message.text } },
     approvedChannel,
     'relayfile_slack_record'
   );
+}
+
+function normalizeSlackWebhookRecord(record) {
+  const event = record.raw_event;
+  if (
+    record._webhook?.eventType !== 'message.created' ||
+    event?.type !== 'message' ||
+    event.channel !== record.channel ||
+    event.ts !== record.ts ||
+    event.text !== record.text ||
+    event.user !== record.user ||
+    typeof event.user !== 'string' ||
+    !/^[UW][A-Z0-9]{7,}$/.test(event.user) ||
+    event.app_id != null ||
+    event.edited != null ||
+    event.thread_ts != null ||
+    record.has_files === true ||
+    (event.files !== undefined && (!Array.isArray(event.files) || event.files.length > 0))
+  ) {
+    return undefined;
+  }
+
+  return {
+    channel: record.channel,
+    ts: record.ts,
+    text: record.text,
+    user_is_bot: record.is_bot,
+    subtype: event.subtype ?? record.subtype,
+    bot_id: event.bot_id ?? (record.bot_id || undefined),
+    edited_ts: record.edited_ts,
+    thread_ts: record.thread_ts,
+    has_files: false,
+  };
 }
 
 export function research(sources) {

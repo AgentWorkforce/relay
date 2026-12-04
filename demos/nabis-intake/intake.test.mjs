@@ -55,6 +55,52 @@ test('the Relayfile adapter requires the approved path, channel and matching une
   }
 });
 
+test('the Relayfile adapter routes a live-created webhook record with matching Slack metadata', () => {
+  const channel = 'CEXAMPLE01';
+  const ts = '1796191200.000100';
+  const text = '[UC2 SYNTHETIC] intake juniper-001';
+  const user = 'UEXAMPLE01';
+  const path = `/slack/channels/${channel}__approved-test/messages/1796191200_000100/meta.json`;
+  const rawEvent = { type: 'message', channel, ts, text, user };
+  const record = {
+    channel,
+    ts,
+    text,
+    user,
+    is_bot: false,
+    bot_id: '',
+    edited_ts: null,
+    thread_ts: null,
+    _webhook: { eventType: 'message.created' },
+    raw_event: rawEvent,
+  };
+  assert.deepEqual(routeSlackRecord(record, channel, path), {
+    caseId: 'juniper-001',
+    source: 'relayfile_slack_record',
+    channelId: channel,
+    messageTs: ts,
+  });
+  for (const rawChange of [
+    { ts: '1796191200.000101' },
+    { user: 'UOTHER123' },
+    { edited: { ts } },
+    { thread_ts: ts },
+    { files: [{ id: 'FEXAMPLE01' }] },
+    { bot_id: 'BEXAMPLE01' },
+    { app_id: 'AEXAMPLE01' },
+    { subtype: 'bot_message' },
+  ]) {
+    assert.throws(() =>
+      routeSlackRecord({ ...record, raw_event: { ...rawEvent, ...rawChange } }, channel, path)
+    );
+  }
+  assert.throws(() => routeSlackRecord({ ...record, is_bot: true }, channel, path));
+  assert.throws(() => routeSlackRecord({ ...record, has_files: true }, channel, path));
+  assert.throws(() =>
+    routeSlackRecord({ ...record, _webhook: { eventType: 'message.updated' } }, channel, path)
+  );
+});
+
 test('review excludes an uncorroborated phone and recomputes CRM dedupe from the fixture', async () => {
   const [{ sources }, { contacts }] = await Promise.all([fixture('sources'), fixture('crm')]);
   const packet = research(sources);

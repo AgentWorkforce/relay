@@ -33,7 +33,7 @@ jq '{event, sharedReview, status: .review.status, dedupe: .review.dedupe, phone:
 
 The expected draft targets `mock-crm-042` after comparing case-insensitive, trimmed email addresses. The independent reviewer rejects the candidate phone because its only source is an unattributed note. The result records the field as `unverifiable`, leaves it out of the draft, and records zero CRM writes.
 
-To rehearse the Relayfile adapter locally, construct a synthetic Slack record and use the canonical timestamp format in its path. Relayfile's Slack message record already supplies `channel`, `ts`, `text`, `user_is_bot`, `edited_ts`, `thread_ts`, and `has_files`.
+To rehearse the Relayfile adapter locally, construct a synthetic Slack record and use the canonical timestamp format in its path. The adapter reads synchronized message metadata and the `is_bot` and `raw_event` fields that Relayfile includes for live Slack webhook messages.
 
 ```sh
 jq '.event | {channel:"CEXAMPLE01",ts,text,user_is_bot:false,edited_ts:null,thread_ts:null,has_files:false}' \
@@ -70,6 +70,8 @@ relayfile read "${UC2_RELAYFILE_WORKSPACE:?Set the connected Relayfile workspace
     --slack-record "$UC2_APPROVED_CHANNEL" "$UC2_MESSAGE_PATH" > .tmp/nabis-intake/test-slack.json
 ```
 
+If `relayfile workspace current` already reports the intended connected workspace, run `relayfile read "$UC2_MESSAGE_PATH"` on the left side of the same pipeline.
+
 The adapter checks the channel, timestamp, new human-authored message, and exact trigger before starting the local run. The report retains the channel ID and message timestamp for correlation. Other Slack fields are discarded before the agent handoff. Capture the provider receipt separately from the local JSON to establish Slack delivery. Unsubscribe from the two resources after the rehearsal using the same loop with `--method DELETE`.
 
 ## Verification from linuyc
@@ -85,4 +87,6 @@ The Node 22.14 replay on 2026-12-02 UTC produced the following local Relay recor
 
 Both viewers read post `253780925291065344`. Relay returned thread replies `253780925433671680` from `uc2-presenter` and `253780925471420416` from `uc2-teammate`. The review confirmed `update_existing_draft` for `mock-crm-042`, flagged the phone as `unverifiable`, and recorded zero writes.
 
-The synthetic Relayfile adapter run used the canonical Slack record path and got four acknowledged handoffs and shared post `253780924941824000`. Live Slack delivery awaits an approved test channel and provider receipt.
+The synthetic Relayfile adapter run used the canonical Slack record path and got four acknowledged handoffs and shared post `253780924941824000`.
+
+On 2026-12-04 UTC, an authorized test-channel post delivered one synthetic Slack message to the local Relay session. The resulting run recorded four acknowledged handoffs, two viewer replies to the same draft, and zero CRM writes. A second local run used the same stored webhook record to verify direct ingestion of the live record format.
