@@ -92,10 +92,14 @@ pub(super) fn threads(
             if !seen.insert(native.clone()) {
                 ambiguous.insert(native.clone());
             }
-            let mut holders = held.iter().filter(|holder| holder.thread == native);
-            let first = holders.next();
+            // A tool spawned by Codex may appear as a caller-authorizing
+            // process for this thread. Only the app-server holds its lock.
+            let mut writers = held
+                .iter()
+                .filter(|holder| holder.thread == native && !holder.authorizes_callers);
+            let first = writers.next();
             if first.is_some_and(|holder| !servers.contains(&holder.pid))
-                || holders.any(|holder| !servers.contains(&holder.pid))
+                || writers.any(|holder| !servers.contains(&holder.pid))
             {
                 continue;
             }
@@ -104,7 +108,9 @@ pub(super) fn threads(
                     .get_or_insert_with(|| codex_runtime_proofs(table, uid, &config.home))
                     .iter()
                     .any(|proof| {
-                        proof.thread() == native && proof.current(table, uid, &config.home)
+                        proof.thread() == native
+                            && servers.contains(&proof.process_id())
+                            && proof.current(table, uid, &config.home)
                     })
             {
                 continue;
@@ -196,6 +202,8 @@ fn bindings(path: &Path, ids: &BTreeSet<String>) -> Option<Vec<(String, String, 
          JOIN orchestration_v2_projection_provider_threads p
            ON p.provider_thread_id = t.active_provider_thread_id AND p.thread_id = t.thread_id
          WHERE p.driver = 'codex' AND p.status IN ('active', 'idle', 'not_loaded')
+           AND json_extract(p.payload_json, '$.nativeThreadRef.driver') = 'codex'
+           AND json_extract(p.payload_json, '$.nativeThreadRef.strength') = 'strong'
            AND t.archived_at IS NULL AND t.deleted_at IS NULL
            AND lower(json_extract(p.payload_json, '$.nativeThreadRef.nativeId'))
                IN (SELECT value FROM json_each(?1))",
@@ -371,7 +379,7 @@ mod tests {
                     [app, provider],
                 )
                 .unwrap();
-                let payload = serde_json::json!({"nativeThreadRef":{"nativeId":id}});
+                let payload = serde_json::json!({"nativeThreadRef":{"driver":"codex","nativeId":id,"strength":"strong"}});
                 db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1,?2,'codex','idle',?3)",
                     [provider, app, &payload.to_string()]).unwrap();
             }
@@ -502,7 +510,15 @@ mod tests {
             crate::relay::process::codex_locked_threads(&fixture.table, 12),
             BTreeSet::from([NATIVE.into()])
         );
-        let active = fixture.targets();
+        let ids = BTreeSet::from([NATIVE.into(), SIBLING.into()]);
+        let mut held = processes::process_sessions(&fixture.table, 42, &ids);
+        held.push(CodexProcessSession {
+            thread: NATIVE.into(),
+            pid: 13,
+            start: 13,
+            authorizes_callers: true,
+        });
+        let active = threads(&fixture.config, &fixture.table, 42, &ids, &held);
         assert_eq!(active[NATIVE].id, "thread:mcp:one");
         assert_eq!(active[SIBLING].id, "thread:two");
 
