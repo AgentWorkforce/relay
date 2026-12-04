@@ -2596,7 +2596,11 @@ impl Store {
                 attempt.destination == reply.destination
                     && !self.automatic_reply_releases.0.iter().any(|r| {
                         r.attempt == *attempt
-                            && r.recovery == AutomaticReplyRecovery::FinishTerminal
+                            && matches!(
+                                r.recovery,
+                                AutomaticReplyRecovery::FinishTerminal
+                                    | AutomaticReplyRecovery::CancelRequester(_)
+                            )
                     })
                     && (!attempt.may_have_sent
                         || self.automatic_reply_releases.0.iter().any(|r| {
@@ -2705,6 +2709,7 @@ impl Store {
     }
 
     fn prune_reply_routes(&mut self) {
+        self.remember_reply_channel_evidence(&[]);
         if let Some(mut routes) = self.reply_routes.take() {
             let current: HashSet<&str> = self
                 .registrations
@@ -3238,6 +3243,26 @@ impl StoreFile {
         })
     }
 
+    /// Calls a finite read-only decision against the actual decoded file
+    /// while retaining its physical writer lock. Never quarantines, merges
+    /// cached edits, writes the Store, or adopts volatile handle authority.
+    fn read_current<T>(&mut self, read: impl FnOnce(&Store) -> T) -> Result<T, StoreError> {
+        if let Some(blocked) = &self.blocked {
+            return Err(blocked.clone());
+        }
+        self.with_lock(|file| match file.read() {
+            Contents::Missing => Ok(read(&Store::default())),
+            Contents::Store(decoded) => Ok(read(&decoded.store)),
+            Contents::Undecodable => Err(StoreError::ChangedUnreadable {
+                path: file.path.clone(),
+            }),
+            Contents::Unreadable(reason) => Err(StoreError::Unreadable {
+                path: file.path.clone(),
+                reason,
+            }),
+        })
+    }
+
     /// [`StoreFile::save`], but `change` decides against the current file
     /// contents (what any other handle or process wrote, merged in) under
     /// the file lock, and its result is saved before the lock is released:
@@ -3438,6 +3463,8 @@ fn keep_private(directory: &Path) {
 /// through, and the file it is saved to.
 pub struct StoreHandle {
     inner: std::sync::Mutex<HandleState>,
+    #[cfg(test)]
+    automatic_lock_waits: std::sync::atomic::AtomicUsize,
     /// The store file's path, fixed at open: read without `inner`, so an
     /// async caller never waits behind a save.
     path: PathBuf,
@@ -3496,7 +3523,10 @@ impl StoreHandle {
     /// protected send's answer claim must be durable before it sends).
     pub fn settle_durable(&self) -> std::io::Result<()> {
         blocking(|| {
+            #[cfg(not(test))]
             let _guard = self.inner.lock().unwrap();
+            #[cfg(test)]
+            let _guard = self.observed_automatic_lock();
             let mut file = fs::OpenOptions::new();
             file.read(true);
             #[cfg(windows)]
@@ -3688,6 +3718,8 @@ impl StoreHandle {
         let (store, load_error) = file.load();
         StoreHandle {
             path,
+            #[cfg(test)]
+            automatic_lock_waits: std::sync::atomic::AtomicUsize::new(0),
             inner: std::sync::Mutex::new(HandleState {
                 store,
                 file,
@@ -3719,6 +3751,17 @@ impl StoreHandle {
 
     pub fn snapshot(&self) -> Store {
         self.read(Store::clone)
+    }
+
+    /// A fallible current-file read whose finite callback runs under the
+    /// same physical lock as Store writers. The cached Store is unchanged.
+    /// The callback must not reenter Store or wait for another mutex: callers
+    /// coupling a second state use a nonwaiting lock and defer on contention.
+    pub(crate) fn try_read_current<T>(
+        &self,
+        read: impl FnOnce(&Store) -> T,
+    ) -> Result<T, StoreError> {
+        blocking(|| self.inner.lock().unwrap().file.read_current(read))
     }
 
     /// Applies `change` and saves, adopting what another process wrote
@@ -3832,7 +3875,28 @@ impl StoreHandle {
         &self,
         change: impl FnOnce(&mut AutomaticReplyReleases) -> T,
     ) -> T {
-        blocking(|| change(&mut self.inner.lock().unwrap().store.automatic_reply_releases))
+        blocking(|| {
+            #[cfg(not(test))]
+            let mut state = self.inner.lock().unwrap();
+            #[cfg(test)]
+            let mut state = self.observed_automatic_lock();
+            change(&mut state.store.automatic_reply_releases)
+        })
+    }
+
+    #[cfg(test)]
+    fn observed_automatic_lock(&self) -> std::sync::MutexGuard<'_, HandleState> {
+        match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // This is an actual attempt on THIS handle's mutex, inside
+                // the accessor's normal blocking boundary, not task entry.
+                self.automatic_lock_waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.lock().unwrap()
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("poisoned Store mutex"),
+        }
     }
 
     /// Why the store could not be saved last time, or could not be read.

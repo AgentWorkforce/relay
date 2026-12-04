@@ -26,10 +26,16 @@ struct PhaseBudget {
     load_deadline: Option<Instant>,
 }
 impl PhaseBudget {
-    fn loading_observed(&mut self, present: bool, observed: Instant) {
+    fn loading_observed(&mut self, present: bool, observed: Instant) -> bool {
         if self.load_deadline.is_none() && present && observed < self.startup_deadline {
+            // This budget is installed BEFORE the parent writes its ACK.
             self.load_deadline = Some(observed + self.scenario_budget);
+            return true;
         }
+        false
+    }
+    fn completed_on_time(&self, observed: Instant) -> bool {
+        self.load_deadline.is_some() && !self.expired(observed)
     }
     fn expired(&self, observed: Instant) -> bool {
         observed >= self.load_deadline.unwrap_or(self.startup_deadline)
@@ -54,7 +60,7 @@ pub(crate) fn home_with_budget(full_name: &str, scenario_budget: Duration) -> Op
     // Spawn preparation has no live child and retains ordinary RAII cleanup.
     let owned_home = tempfile::tempdir().unwrap();
     let home = owned_home.path().to_path_buf();
-    let output = tempfile::tempfile().unwrap();
+    let mut output = tempfile::tempfile().unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
@@ -74,12 +80,18 @@ pub(crate) fn home_with_budget(full_name: &str, scenario_budget: Duration) -> Op
         load_deadline: None,
     };
     let mut expired = false;
+    let mut acknowledged = false;
     let status = loop {
-        let loading = home.join("fifo-loading").exists();
-        budget.loading_observed(loading, Instant::now());
+        let loading =
+            std::fs::read(home.join("fifo-loading")).ok().as_deref() == Some(b"loading\n");
+        if budget.loading_observed(loading, Instant::now()) {
+            std::fs::write(home.join("fifo-start-ack"), b"start\n")
+                .expect("acknowledge only after installing the owned scenario deadline");
+            acknowledged = true;
+        }
         match owned.0.as_mut().unwrap().try_wait() {
             Ok(Some(status)) => {
-                expired = budget.expired(Instant::now());
+                expired = !acknowledged || !budget.completed_on_time(Instant::now());
                 break status;
             }
             Ok(None) => {}
@@ -105,20 +117,112 @@ pub(crate) fn home_with_budget(full_name: &str, scenario_budget: Duration) -> Op
     // try_wait(Some) or wait returned a real exit status; no live writer remains.
     owned.0.take();
     let started = std::fs::read(home.join("fifo-loading")).ok().as_deref() == Some(b"loading\n");
+    let child_started =
+        std::fs::read(home.join("fifo-started")).ok().as_deref() == Some(b"started\n");
     let completed =
         std::fs::read(home.join("fifo-completed")).ok().as_deref() == Some(b"complete\n");
+    let passed =
+        !expired && status.success() && started && acknowledged && child_started && completed;
+    // Read only after try_wait(Some)/wait has reaped this exact owned child.
+    // Successful runs remain quiet; arbitrary output size cannot grow memory.
+    let diagnostics = if passed {
+        String::new()
+    } else {
+        failure_diagnostics(&mut output)
+    };
     std::fs::remove_dir_all(&home).expect("remove only reaped child's owned home");
-    assert!(!expired && status.success() && started && completed,
-        "owned FIFO reader did not finish its actual assertions: expired={expired}, status={status}, started={started}, completed={completed}");
+    assert!(passed,
+        "owned FIFO reader did not finish its actual assertions: expired={expired}, status={status}, started={started}, acknowledged={acknowledged}, child_started={child_started}, completed={completed}\n{diagnostics}");
     None
 }
 
 pub(crate) fn loading(home: &Path) {
     std::fs::write(home.join("fifo-loading"), b"loading\n").unwrap();
+    // A descheduled parent cannot let the child consume an unmeasured scenario
+    // budget. It installs that budget, then acknowledges this exact owned home.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let acknowledged =
+            std::fs::read(home.join("fifo-start-ack")).ok().as_deref() == Some(b"start\n");
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "owned FIFO parent did not acknowledge scenario start"
+        );
+        if acknowledged {
+            std::fs::write(home.join("fifo-started"), b"started\n").unwrap();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 pub(crate) fn complete(home: &Path) {
+    assert_eq!(
+        std::fs::read(home.join("fifo-started")).unwrap(),
+        b"started\n",
+        "completion requires a child-observed parent ACK"
+    );
     std::fs::write(home.join("fifo-completed"), b"complete\n").unwrap();
+}
+
+fn failure_diagnostics(output: &mut std::fs::File) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const LIMIT: u64 = 16_384;
+    let mut read = || -> std::io::Result<String> {
+        let length = output.metadata()?.len();
+        output.seek(SeekFrom::Start(length.saturating_sub(LIMIT)))?;
+        let mut bytes = Vec::new();
+        output.take(LIMIT).read_to_end(&mut bytes)?;
+        // Never expose the suffix of a credential whose prefix was outside
+        // the bounded tail. Drop the first incomplete line before redaction.
+        if length > LIMIT {
+            if let Some(newline) = bytes.iter().position(|b| *b == b'\n') {
+                bytes.drain(..=newline);
+            } else {
+                bytes.clear();
+            }
+        }
+        Ok(redacted_excerpt(&String::from_utf8_lossy(&bytes)))
+    };
+    read().unwrap_or_else(|_| "[owned child diagnostics unavailable]".into())
+}
+
+fn redacted_excerpt(captured: &str) -> String {
+    let mut safe = String::new();
+    let mut at = 0;
+    while at < captured.len() {
+        let rest = &captured[at..];
+        // Keep prefix, boundary and full credential alphabet aligned with the
+        // frozen owned-process helper's TOKEN scrubber. A slash/plus/equals or
+        // tilde is part of a token, never a safe point to expose its suffix.
+        let boundary = at == 0 || !captured.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let token_byte = |b: u8| b.is_ascii_alphanumeric() || b"._~+/=-".contains(&b);
+        if boundary
+            && [
+                "sh_at_", "sh_wk_", "sh_lt_", "ar_ws_", "rg_", "rgn_", "at_", "rk_",
+            ]
+            .iter()
+            .any(|prefix| {
+                rest.starts_with(prefix)
+                    && rest
+                        .as_bytes()
+                        .get(prefix.len())
+                        .is_some_and(|b| token_byte(*b))
+            })
+        {
+            let length = rest.bytes().take_while(|b| token_byte(*b)).count();
+            safe.push_str("[REDACTED_TEST_BEARER]");
+            at += length;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            safe.push(ch);
+            at += ch.len_utf8();
+        }
+    }
+    let mut tail: Vec<char> = safe.chars().rev().take(4096).collect();
+    tail.reverse();
+    tail.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -154,6 +258,123 @@ mod phase_budget_tests {
         assert!(
             exact_startup.load_deadline.is_none()
                 && exact_startup.expired(epoch + Duration::from_secs(10))
+        );
+    }
+    #[test]
+    fn completion_requires_parent_acknowledged_scenario_not_the_startup_budget() {
+        let epoch = Instant::now();
+        let mut budget = PhaseBudget {
+            startup_deadline: epoch + Duration::from_secs(10),
+            scenario_budget: Duration::from_secs(2),
+            load_deadline: None,
+        };
+        assert!(
+            !budget.completed_on_time(epoch + Duration::from_secs(3)),
+            "a child finishing before the startup timeout without a measured scenario must fail"
+        );
+        assert!(budget.loading_observed(true, epoch + Duration::from_secs(4)));
+        assert!(budget.completed_on_time(epoch + Duration::from_secs(5)));
+        assert!(!budget.completed_on_time(epoch + Duration::from_secs(6)));
+        assert!(
+            !budget.loading_observed(true, epoch + Duration::from_secs(7)),
+            "no second budget"
+        );
+        assert!(!budget.completed_on_time(epoch + Duration::from_secs(7)));
+    }
+    #[test]
+    fn actual_loading_waits_for_parent_ack_before_scenario_completion() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                loading(path);
+                done_tx.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !path.join("fifo-loading").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let announced = std::fs::read(path.join("fifo-loading")).ok();
+            let before = done_rx.try_recv();
+            // The parent always releases its exact worker, then joins before
+            // assertions or TempDir cleanup, including a missing-marker failure.
+            std::fs::write(path.join("fifo-start-ack"), b"start\n").unwrap();
+            let after = done_rx.recv_timeout(Duration::from_secs(1));
+            let joined = worker.join();
+            assert_eq!(announced.as_deref(), Some(b"loading\n".as_slice()));
+            assert_eq!(before, Err(std::sync::mpsc::TryRecvError::Empty));
+            assert!(after.is_ok() && joined.is_ok());
+            complete(path);
+            assert_eq!(
+                std::fs::read(path.join("fifo-started")).unwrap(),
+                b"started\n"
+            );
+        });
+    }
+    #[test]
+    fn bounded_failure_excerpt_preserves_assertion_and_redacts_test_credentials() {
+        use std::io::Write as _;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"prefix rg_hidden_credential").unwrap();
+        file.write_all(&vec![b'x'; 20_000]).unwrap();
+        file.write_all(b"\nassert fixture.rs:42 expected=7 actual=9 rg_fake at_other sh_at_device sh_wk_workspace rk_request\n").unwrap();
+        let text = failure_diagnostics(&mut file);
+        assert!(text.contains("fixture.rs:42 expected=7 actual=9"));
+        for raw in [
+            "rg_hidden_credential",
+            "rg_fake",
+            "at_other",
+            "sh_at_device",
+            "sh_wk_workspace",
+            "rk_request",
+        ] {
+            assert!(!text.contains(raw));
+        }
+        assert_eq!(text.matches("[REDACTED_TEST_BEARER]").count(), 5);
+        assert!(text.chars().count() <= 4096);
+    }
+
+    #[test]
+    fn failure_excerpt_covers_full_owned_token_alphabet_and_truncated_utf8_boundaries() {
+        use std::io::Write as _;
+        let tokens = [
+            "sh_at_abc/def+ghi=~._-",
+            "sh_wk_abc/def+ghi=~._-",
+            "sh_lt_abc/def+ghi=~._-",
+            "ar_ws_abc/def+ghi=~._-",
+            "rg_abc/def+ghi=~._-",
+            "rgn_abc/def+ghi=~._-",
+            "at_abc/def+ghi=~._-",
+            "rk_abc/def+ghi=~._-",
+        ];
+        let text = redacted_excerpt(&format!("assert café.rs:42 [{}] prefix_rg_nested/secret+tail== wordrg_identifier 1rg_identifier", tokens.join(" ")));
+        assert!(text.contains("café.rs:42"));
+        assert!(text.contains("wordrg_identifier 1rg_identifier"));
+        assert_eq!(text.matches("[REDACTED_TEST_BEARER]").count(), 9);
+        for raw in tokens {
+            assert!(!text.contains(raw));
+        }
+        for suffix in ["def+ghi", "secret+tail", "abc/", "=~._-"] {
+            assert!(!text.contains(suffix));
+        }
+        let mut captured = tempfile::tempfile().unwrap();
+        captured.write_all(b"rg_outside_prefix/").unwrap();
+        captured.write_all(&vec![b'x'; 20_000]).unwrap();
+        captured.write_all(b"/must-not-leak+suffix==\nassert caf\xc3\xa9.rs:8 expected=1 actual=2 rgn_inside/secret+tail==\n").unwrap();
+        let text = failure_diagnostics(&mut captured);
+        assert!(text.contains("café.rs:8 expected=1 actual=2"));
+        assert!(!text.contains("must-not-leak") && !text.contains("secret+tail"));
+        assert_eq!(text.matches("[REDACTED_TEST_BEARER]").count(), 1);
+        assert!(text.chars().count() <= 4096);
+        let mut one_line = tempfile::tempfile().unwrap();
+        one_line.write_all(b"rg_unseen_prefix/").unwrap();
+        one_line.write_all(&vec![b'y'; 20_000]).unwrap();
+        one_line.write_all(b"/also-must-not-leak+suffix==").unwrap();
+        assert_eq!(
+            failure_diagnostics(&mut one_line),
+            "",
+            "an unbounded partial credential line has no safe excerpt"
         );
     }
 }

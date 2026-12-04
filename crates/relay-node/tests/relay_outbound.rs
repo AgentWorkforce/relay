@@ -7347,3 +7347,73 @@ async fn default_fake_dm_keeps_its_private_parent_when_a_plain_send_answers_it()
         "plain named DM stays a plain DM while consuming its own opportunity"
     );
 }
+
+#[tokio::test]
+async fn n32_ordinary_keyed_retry_keeps_earlier_uncertainty_and_healthy_recovery() {
+    if gate_identity_clean_roots(concat!(
+        module_path!(),
+        "::",
+        "n32_ordinary_keyed_retry_keeps_earlier_uncertainty_and_healthy_recovery"
+    )) {
+        return;
+    }
+    for mode in [
+        "server-then-auth",
+        "all-server",
+        "server-then-success",
+        "admission-then-auth",
+    ] {
+        let h = Harness::start().await;
+        h.register(IN_CODEX, json!({"name":"codex-api"})).await;
+        h.fake.seed_agent("alice", "agent", json!({}));
+        let errors: &[(u16, &str)] = match mode {
+            "server-then-auth" => &[(503, "internal_error"), (401, "unauthorized")],
+            "all-server" => &[
+                (503, "internal_error"),
+                (502, "internal_error"),
+                (500, "internal_error"),
+            ],
+            "server-then-success" => &[(503, "internal_error")],
+            _ => &[(429, "workspace_busy"), (401, "unauthorized")],
+        };
+        h.fake.set_api_error_sequence("POST /v1/dm", errors);
+        let before = h.fake.calls("POST", "/v1/dm").len();
+        let key = "n32-ordinary-fixed-key";
+        let request = json!({"to":"alice","text":"retry-history-fixture"});
+        let result = h
+            .call_with_key(IN_CODEX, "POST", "/send", request.clone(), key)
+            .await;
+        let calls = h.fake.calls("POST", "/v1/dm")[before..].to_vec();
+        h.stop().await;
+        assert_eq!(
+            calls.len(),
+            if mode == "all-server" { 3 } else { 2 },
+            "{mode}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.idempotency_key.as_deref() == Some(key)),
+            "{mode}: exact key survives each real HTTP retry"
+        );
+        assert!(
+            calls.windows(2).all(|pair| pair[0].body == pair[1].body),
+            "{mode}: same body on every actual attempt"
+        );
+        match mode {
+            "server-then-success" => {
+                assert!(result.unwrap()["message_id"].is_string());
+            }
+            "admission-then-auth" => {
+                let error = result.unwrap_err();
+                assert_eq!((error.status, error.code.as_str()), (401, "unauthorized"));
+            }
+            _ => {
+                let error = result.unwrap_err();
+                assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+                assert!(error.message.contains("same Idempotency-Key"));
+                assert!(!error.message.contains("retry-history-fixture"));
+            }
+        }
+    }
+}

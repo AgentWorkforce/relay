@@ -2679,6 +2679,7 @@ impl Outbound {
         // Preserve the pinned SDK's finite live-request retry policy (three
         // total attempts): keyed 5xx or a known pre-handler admission denial.
         // Only this still-live request owns retries, never the retained owner.
+        let mut earlier_ordinary_uncertain = false;
         if !was_protected && endpoint.is_some() {
             for (attempt, backoff_ms) in [200, 400].into_iter().enumerate() {
                 let delay_ms = match &first {
@@ -2697,6 +2698,12 @@ impl Outbound {
                     }
                     _ => break,
                 };
+                // A later rejection only describes that later attempt. Keep
+                // any earlier keyed 5xx whose commit was never confirmed.
+                earlier_ordinary_uncertain |= idempotency_key.is_some()
+                    && first.as_ref().is_err_and(|error| matches!(error,
+                        relaycast::RelayError::Api { status: 500..=599, code, .. }
+                            if !matches!(code.as_str(), "workspace_busy" | "workspace_admission_unavailable")));
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 first = client::send_ordinary_once(
                     base,
@@ -2751,6 +2758,10 @@ impl Outbound {
             result => result,
         };
         send_trace::mark(send_trace::Stage::Receipt);
+        if earlier_ordinary_uncertain && sent.is_err() {
+            return Err(OutboundError::new(504, "send_in_doubt",
+                "An earlier send attempt may have been accepted. Retry with the same Idempotency-Key, recipient, parent and text to recover its outcome."));
+        }
         let sent = self.settle(sent, registration, endpoint).await?;
         let reply_binding = if was_protected {
             verified_route.map(|route| (route, true))

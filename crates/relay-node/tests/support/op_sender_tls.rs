@@ -283,8 +283,10 @@ fn read_request_observed(
 /// connection without answering (a lost response).
 pub type Responder = Box<dyn Fn(&Seen) -> Option<(u16, String)> + Send>;
 
-/// A running fake. Dropping it stops its listener thread (bounded by the
-/// connection timeouts) and withdraws its origin's trust.
+/// A running fake. Dropping it stops and joins its listener worker, then
+/// withdraws its origin's trust. Connection I/O deadlines do not bound a
+/// responder callback: callers must bound or release a blocking responder
+/// before dropping the fake.
 pub struct Fake {
     pub url: String,
     pub seen: Arc<Mutex<Vec<Seen>>>,
@@ -582,7 +584,11 @@ pub struct GateModel {
 
 #[derive(Default)]
 pub struct GateState {
+    /// Gate-local registration ID; never an upstream participant ID.
     pub agent_id: String,
+    /// Optional upstream self-ID override. The default matches enrollment's
+    /// upstream actor and the default private conversation participants.
+    pub upstream_agent_id: Option<String>,
     /// Tokens relaygate currently accepts.
     pub valid: std::collections::HashSet<String>,
     /// Token → the incarnation it is bound to.
@@ -773,7 +779,7 @@ impl GateModel {
             "/v1/agent" => g
                 .conversation_self_response
                 .clone()
-                .or_else(|| ok(serde_json::json!({"id": g.agent_id}))),
+                .or_else(|| ok(serde_json::json!({"id": g.upstream_agent_id.as_deref().unwrap_or("300000000000000001")}))),
             // Authenticated fault injection: only a bearer relaygate accepts
             // reaches (or consumes) these.
             "/v1/dm/conversations" if r.method != "GET" => fail(405, "method_not_allowed"),
@@ -798,7 +804,14 @@ impl GateModel {
                         hook();
                     }
                 }
-                g.conversations.clone().and_then(ok)
+                let listing = g.conversations.clone().unwrap_or_else(|| serde_json::json!([{
+                    "id": "dm_kpair", "type": "1:1", "unread_count": 0,
+                    "participants": [
+                        {"agent_id": g.upstream_agent_id.as_deref().unwrap_or("300000000000000001"), "agent_name": "codex-api"},
+                        {"agent_id": "agent-alice", "agent_name": "alice"}
+                    ]
+                }]));
+                ok(listing)
             }
             "/v1/agent/sender-incarnation/challenge" => enrollment(r),
             "/v1/agent/sender-incarnation/enroll" if g.refuse_binding.contains(&bearer) => {
@@ -2097,5 +2110,60 @@ mod contract_tests {
             assert_eq!(got.method, method);
             assert_eq!(got.path, "/fixture");
         }
+    }
+    #[test]
+    fn gate_registration_and_upstream_self_participants_use_distinct_default_domains() {
+        let model = GateModel::default();
+        {
+            let mut g = model.state.lock().unwrap();
+            g.agent_id = "gate-local-distinct".into();
+            g.valid.insert("rg_domain_fixture".into());
+        }
+        let request = |method: &str, path: &str, bearer: &str| Seen {
+            method: method.into(),
+            path: path.into(),
+            headers: vec![("Authorization".into(), format!("Bearer {bearer}"))],
+            body: vec![],
+        };
+        let decode = |response: Option<(u16, String)>| {
+            let (status, text) = response.unwrap();
+            assert_eq!(status, 200);
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["data"].clone()
+        };
+        let registration =
+            decode(model.answer(&request("POST", "/v1/register", "sh_at_domain_fixture")));
+        assert_eq!(registration["agent_id"], "gate-local-distinct");
+        let own = decode(model.answer(&request("GET", "/v1/agent", "rg_domain_fixture")));
+        assert_eq!(own["id"], "300000000000000001");
+        assert_ne!(own["id"], registration["agent_id"]);
+        let listing =
+            decode(model.answer(&request("GET", "/v1/dm/conversations", "rg_domain_fixture")));
+        assert_eq!(listing[0]["participants"][0]["agent_id"], own["id"]);
+        assert_eq!(listing[0]["participants"][1]["agent_id"], "agent-alice");
+        model.state.lock().unwrap().upstream_agent_id = Some("another-upstream-self".into());
+        let own = decode(model.answer(&request("GET", "/v1/agent", "rg_domain_fixture")));
+        let listing =
+            decode(model.answer(&request("GET", "/v1/dm/conversations", "rg_domain_fixture")));
+        assert_eq!(own["id"], "another-upstream-self");
+        assert_eq!(listing[0]["participants"][0]["agent_id"], own["id"]);
+        // Malformed/wrong-ID identity tests still control the complete answer.
+        for response in [
+            (200, r#"{"ok":true,"data":{"id":null}}"#.into()),
+            (200, r#"{"ok":true,"data":{"id":"wrong-domain"}}"#.into()),
+            (503, "unavailable".into()),
+        ] {
+            model.state.lock().unwrap().conversation_self_response = Some(response.clone());
+            assert_eq!(
+                model.answer(&request("GET", "/v1/agent", "rg_domain_fixture")),
+                Some(response)
+            );
+        }
+        assert_eq!(
+            model
+                .answer(&request("GET", "/v1/agent", "rg_not_valid"))
+                .unwrap()
+                .0,
+            401
+        );
     }
 }

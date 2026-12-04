@@ -985,3 +985,86 @@ async fn native_takeover_shutdown_drains_admitted_stop_and_persists_handover() {
         drop(retained.0.take().unwrap());
     }
 }
+
+#[tokio::test]
+async fn n31_followed_takeover_retires_only_the_exact_reclaimed_process_binding() {
+    for foreign_reclaimed in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let claude = FakeClaude::new(false);
+        let (core, _) = core(home.path(), claude.clone());
+        spawned(&core, "c1", SessionKind::ClaudeTerminal, claude::ID);
+        core.store
+            .update_current(|store| {
+                let row = store
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.name == "c1")
+                    .unwrap();
+                row.base_url = "http://localhost:9".into();
+                row.spawn.as_mut().unwrap().taken_over_at =
+                    Some((Utc::now() - OPENING_GRACE - chrono::Duration::seconds(1)).to_rfc3339());
+            })
+            .unwrap();
+        core.observe_spawned().await;
+        claude.headless.store(false, Ordering::SeqCst);
+        core.observe_spawned().await;
+        let before = named(&core, "c1");
+        let old_scope = super::super::SpawnStopScope::of(&before).unwrap();
+        let actually_reclaimed = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            state.reclaimed.iter().any(|r| r.name == "c1")
+                && state.reclaimed_spawn_scopes.get("c1") == Some(&old_scope)
+        };
+        let mut foreign = old_scope.clone();
+        foreign.process = Some(SpawnedProcess {
+            pid: 999,
+            start: 99,
+        });
+        if foreign_reclaimed {
+            core.ledger()
+                .lock()
+                .reclaimed_spawn_scopes
+                .insert("c1".into(), foreign.clone());
+        }
+        // The real follow_sessions callback discovers RESUMED; the actual
+        // deciding Store save and advance_observation handoff run unchanged.
+        claude.resume();
+        core.observe_spawned().await;
+        let followed = named(&core, "c1");
+        let new_scope = super::super::SpawnStopScope::of(&followed).unwrap();
+        let (binding, reclaimed, reclaimed_binding) = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            (
+                state.record_spawn_scopes.get("c1").cloned(),
+                state.reclaimed.iter().any(|r| r.name == "c1"),
+                state.reclaimed_spawn_scopes.get("c1").cloned(),
+            )
+        };
+        let other = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+        other.update_current(|store| store.remove("c1")).unwrap();
+        let cleanup = core.stop_absent_spawned(&followed);
+        let stops = claude.stops.load(Ordering::SeqCst);
+        core.stop().await;
+
+        assert!(actually_reclaimed);
+        assert_eq!(followed.spawn.as_ref().unwrap().process, Some(RESUMED));
+        assert_eq!(binding, Some(new_scope));
+        assert_eq!(stops, 0, "a taken-over client's process is left running");
+        if foreign_reclaimed {
+            assert!(reclaimed);
+            assert_eq!(reclaimed_binding, Some(foreign));
+            assert!(
+                matches!(cleanup, Ok(false)),
+                "foreign process evidence still vetoes cleanup"
+            );
+        } else {
+            assert!(!reclaimed && reclaimed_binding.is_none());
+            assert!(
+                matches!(cleanup, Ok(true)),
+                "actual revived process can retire its absent scope"
+            );
+        }
+    }
+}

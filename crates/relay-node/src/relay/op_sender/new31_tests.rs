@@ -670,19 +670,57 @@ async fn terminal_cleanup_recovers_without_reopening_or_replaying_finished_autom
             })
             .unwrap();
         seed_unclaimed(&h, &agent, "4824");
+        let (activity_agent, reply_ref) = h.core.store.read(|s| {
+            let registration = s
+                .registrations
+                .iter()
+                .find(|r| r.agent_id == agent)
+                .unwrap();
+            let reply = s
+                .replies
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|r| r.agent_id == agent && r.message_id == "4824")
+                .unwrap();
+            (registration.name.clone(), reply.message_ref())
+        });
         h.injector
             .answers
             .lock()
             .unwrap()
             .insert(MessageRef::of("4824"), "terminal answer".into());
         h.core.check_replies().await;
+        let expected_outcome = if status == 201 {
+            crate::relay::delivery::DeliveryOutcome::Answered
+        } else {
+            crate::relay::delivery::DeliveryOutcome::InDoubt
+        };
+        let expected_preview = if status == 201 {
+            "terminal answer".to_string()
+        } else {
+            format!("Reply ref {reply_ref}")
+        };
+        let expected_detail = if status == 201 {
+            "Final answer sent"
+        } else {
+            "Reply may have arrived; not resent."
+        };
+        assert!(h.core.activity_list(None).iter().any(|activity| {
+            activity.agent == activity_agent
+                && activity.outcome == expected_outcome
+                && activity.preview == expected_preview
+                && activity.detail.as_deref() == Some(expected_detail)
+        }), "{phase}/{status}: require the matching owner and actual Answered or privacy-safe InDoubt reference, never absence or generic failure");
         assert_eq!(
-            h.core.activity_list(None).iter().any(|a| {
-                a.outcome == crate::relay::delivery::DeliveryOutcome::Answered
-                    && a.preview == "terminal answer"
-            }),
+            h.core
+                .activity_list(None)
+                .iter()
+                .any(|activity| activity.agent == activity_agent
+                    && activity.outcome == crate::relay::delivery::DeliveryOutcome::Answered
+                    && activity.preview == "terminal answer"),
             status == 201,
-            "{phase}/{status}: confirmed SDK success, not only a POST counter; 503 stays uncertain",
+            "preserve the original no-Answered assertion for the503 branch"
         );
         let dispatched_posts = posts.load(Ordering::SeqCst);
         assert_eq!(
@@ -1147,9 +1185,22 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
     }
     let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let response_order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let claim_wait_order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Serialize the observable release boundary with the response stamp;
     // neither side may be descheduled between the event and its ordinal.
     let release_stamp = Arc::new(Mutex::new(()));
+    let wait_order = order.clone();
+    let wait_stamp = release_stamp.clone();
+    let wait_seen = claim_wait_order.clone();
+    let _wait_probe =
+        crate::relay::outbound::ordinary_claim_probe::arm_store_wait(&path, move || {
+            let _stamp = wait_stamp.lock().unwrap();
+            wait_seen.store(
+                wait_order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        });
+    let controller_claim_wait_order = claim_wait_order.clone();
     let controller_release_stamp = release_stamp.clone();
     let controller_order = order.clone();
     let controller_response_order = response_order.clone();
@@ -1205,9 +1256,12 @@ async fn ordinary_claim_wait_yields_deadline_and_keeps_real_guards_until_store_u
         // Expiry is only a failure/cleanup boundary, never an answer witness.
         let answered_while_held = controller_answered.load(std::sync::atomic::Ordering::SeqCst);
         let completed_order = controller_response_order.load(std::sync::atomic::Ordering::SeqCst);
+        let actual_wait_order =
+            controller_claim_wait_order.load(std::sync::atomic::Ordering::SeqCst);
         let ordered = acquired_order > 0
             && acquired_order < released_probe_order
-            && released_probe_order < completed_order;
+            && released_probe_order < actual_wait_order
+            && actual_wait_order < completed_order;
         let renewal_owned = controller_gate.try_lock().is_err();
         let actor_owned = matches!(
             super::super::SenderStates::new(&controller_private).lock(&controller_actor),
@@ -2344,6 +2398,16 @@ async fn n19_ordinary_socket_respects_live_protected_prequeue_and_only_releases_
             );
             assert!(posts[0].header("Relay-Sender-Proof").is_none());
             assert!(journal_after.is_none());
+            assert!(
+                !disk
+                    .0
+                    .iter()
+                    .flatten()
+                    .any(|intent| intent.agent_id == actor
+                        && intent.message_id == parent
+                        && intent.owner == "n19-protected-owner"),
+                "the reopened Store must release this exact obsolete protected intent"
+            );
         } else {
             let refusal = result.expect_err("a current protected reservation vetoes this attempt");
             assert_eq!(

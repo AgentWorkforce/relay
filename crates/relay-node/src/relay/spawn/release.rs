@@ -110,7 +110,11 @@ impl Core {
         }
         let spawner = self.plugins.spawner.clone();
         let (target, process) = (registration.target.clone(), spawn.process);
+        #[cfg(test)]
+        let probe_path = self.store.path();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _worker_completion = final_worker_probe::observe(&probe_path, &target);
             if check.as_ref().is_some_and(|check| !check()) {
                 return Ok(false);
             }
@@ -118,5 +122,95 @@ impl Core {
         })
         .await
         .unwrap_or_else(|_| Err("ending it stopped unexpectedly".into()))
+    }
+}
+
+// Test-only barrier at the actual final harness dispatch closure, before its
+// predicate and release. A separate preflight worker cannot satisfy this seam.
+#[cfg(test)]
+pub(super) mod final_worker_probe {
+    use crate::relay::store::Target;
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    type Waiter = (
+        PathBuf,
+        Target,
+        Arc<()>,
+        Box<dyn FnOnce() + Send>,
+        Arc<std::sync::atomic::AtomicBool>,
+    );
+    static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
+    pub(crate) struct Guard(PathBuf, Target, Arc<()>, Arc<std::sync::atomic::AtomicBool>);
+    impl Guard {
+        pub(crate) fn finished(&self) -> bool {
+            self.3.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+    pub(super) struct Completion(Option<Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Completion {
+        fn drop(&mut self) {
+            if let Some(finished) = &self.0 {
+                finished.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+    pub(crate) fn arm(
+        path: &Path,
+        target: &Target,
+        action: impl FnOnce() + Send + 'static,
+    ) -> Guard {
+        let mut waiters = WAITERS.lock().unwrap();
+        if waiters
+            .iter()
+            .any(|(p, t, _, _, _)| p == path && t == target)
+        {
+            drop(waiters);
+            panic!("duplicate final release worker probe");
+        }
+        let identity = Arc::new(());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        waiters.push((
+            path.into(),
+            target.clone(),
+            identity.clone(),
+            Box::new(action),
+            finished.clone(),
+        ));
+        Guard(path.into(), target.clone(), identity, finished)
+    }
+    pub(super) fn observe(path: &Path, target: &Target) -> Completion {
+        let observed = {
+            let mut waiters = WAITERS.lock().unwrap();
+            waiters
+                .iter()
+                .position(|(p, t, _, _, _)| p == path && t == target)
+                .map(|i| {
+                    let (_, _, _, action, finished) = waiters.remove(i);
+                    (action, finished)
+                })
+        };
+        if let Some((action, finished)) = observed {
+            let completion = Completion(Some(finished));
+            action();
+            completion
+        } else {
+            Completion(None)
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let removed = {
+                let mut waiters = WAITERS.lock().unwrap();
+                waiters
+                    .iter()
+                    .position(|(p, t, id, _, _)| {
+                        p == &self.0 && t == &self.1 && Arc::ptr_eq(id, &self.2)
+                    })
+                    .map(|i| waiters.remove(i))
+            };
+            drop(removed);
+        }
     }
 }

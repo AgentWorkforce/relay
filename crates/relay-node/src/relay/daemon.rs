@@ -1132,8 +1132,6 @@ async fn run_owned_with_replies(
     // A finished panic is not normal shutdown cancellation.
     let push_settled = stop_push_pump(pump).await;
 
-    #[cfg(test)]
-    lifecycle_probe::outbound_started(&core.store.path());
     let outbound_settled = if let Some(relay_send) = relay_send {
         relay_send.stop().await
     } else {
@@ -1231,7 +1229,11 @@ async fn stop_push_pump(pump: tokio::task::JoinHandle<()>) -> bool {
     }
     match pump.await {
         Ok(()) => true,
-        Err(error) => requested_abort && error.is_cancelled(),
+        Err(error) if error.is_cancelled() => requested_abort,
+        Err(error) => {
+            let _ = background_joined::<()>(Err(error));
+            false
+        }
     }
 }
 
@@ -1330,7 +1332,13 @@ fn serve_relay_send(core: &Arc<Core>) -> Option<RelaySocket> {
         &relay_send.pointer,
         relay_send.serving.clone(),
     ) {
-        Ok(socket) => Some(socket),
+        Ok(socket) => {
+            // The actual session listener/serving handle exists now. Shutdown
+            // entry is not evidence this optional service ever started.
+            #[cfg(test)]
+            lifecycle_probe::outbound_started(&core.store.path());
+            Some(socket)
+        }
         Err(message) => {
             core.hub.activity(Level::Warning, message);
             None

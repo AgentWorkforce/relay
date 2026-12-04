@@ -676,7 +676,10 @@ async fn an_opted_in_agent_sends_protected_dms_and_replies_through_send() {
     )
     .await
     .unwrap();
-    assert!(replied["message_id"].is_string());
+    assert_eq!(
+        replied["message_id"], "500000000000000002",
+        "the Engine's reply ID, distinct from the preceding DM"
+    );
     assert_eq!(count("/v1/messages/888/replies"), 1);
     let reply_req = seen
         .lock()
@@ -3574,7 +3577,7 @@ impl BridgeManifest {
             pins["publishedGate"],
             "b784293731b3c546d46c74a0887449db86726af0"
         );
-        assert_eq!(pins["engine"], "252725bf3a9846cbde99dfb3259dbc41681210f6");
+        assert_eq!(pins["engine"], "3c3a3792064c8589e9a892dbf08ee74982dae760");
         // This diagnostic uses the exact merged and qualified Gate source.
         assert_eq!(
             pins["gate"], pins["publishedGate"],
@@ -3932,7 +3935,7 @@ fn committed_send_audit_normalizes_ids_and_deduplicates_exact_successful_retries
 }
 
 /// Core (this successor) through the actual session socket against the
-/// actual relaygate b784293731b3c546d46c74a0887449db86726af0 and Engine 252725bf3a9846cbde99dfb3259dbc41681210f6 apps behind an external loopback
+/// actual relaygate b784293731b3c546d46c74a0887449db86726af0 and Engine 3c3a3792064c8589e9a892dbf08ee74982dae760 apps behind an external loopback
 /// HTTPS sidecar, with FAKE canonical Control and device introspection.
 /// Manual only:
 ///
@@ -9282,3 +9285,71 @@ async fn fixture_restart_cancelled_or_timed_out_wait_retains_join_before_same_ha
 
 #[path = "additional_reply_uncertainty_tests.rs"]
 mod additional_reply_uncertainty_regressions;
+
+#[tokio::test]
+async fn default_gate_model_protected_reply_uses_upstream_self_without_identity_overrides() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "default_gate_model_protected_reply_uses_upstream_self_without_identity_overrides"
+    )) {
+        return;
+    }
+    let (h, model, private, seen, actor, _fake) = gate_over_https().await;
+    let upstream = super::SenderStates::new(&private)
+        .load(&actor)
+        .unwrap()
+        .incarnation
+        .unwrap()
+        .agent_id;
+    assert_ne!(
+        actor, upstream,
+        "the actual Gate and enrolled Engine actors must differ"
+    );
+    {
+        let g = model.state.lock().unwrap();
+        assert!(g.upstream_agent_id.is_none());
+        assert!(
+            g.conversation_self_response.is_none() && g.conversations.is_none(),
+            "the positive must exercise model defaults, not a custom identity response"
+        );
+    }
+    h.core
+        .store
+        .update(|s| record_private_dm_route(s, &actor, "4655"))
+        .unwrap();
+    seed_unclaimed(&h, &actor, "4655");
+    let result = socket_send(
+        &h,
+        json!({"to":"alice", "text":"default domain reply", "reply_to":"4655"}),
+        "default-upstream-domain",
+    )
+    .await;
+    let claimed = claim_of(&h, "4655");
+    let posts = requests(
+        &seen,
+        "/v1/messages/4655/replies",
+        Some("default-upstream-domain"),
+    );
+    let selves = requests(&seen, "/v1/agent", None);
+    let listings = requests(&seen, "/v1/dm/conversations", None);
+    let local = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap()
+            .agent_id
+            .clone()
+    });
+    h.stop().await;
+    assert!(result.unwrap()["message_id"].is_string());
+    assert_eq!(claimed, Some(true));
+    assert_eq!(posts.len(), 1, "one actual protected reply");
+    assert_eq!(selves.len(), 1, "actual authenticated upstream self lookup");
+    assert_eq!(selves[0].method, "GET");
+    assert_eq!(listings.len(), 1);
+    assert_eq!(
+        local, actor,
+        "no rewriting the Gate-local Store identity to fit participant data"
+    );
+}

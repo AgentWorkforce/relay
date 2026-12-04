@@ -411,7 +411,9 @@ mod recovery_ownership_tests {
     }
 }
 
-#[cfg(test)]
+// These real-HTTP controls reuse the Unix-only protected sender fixture.
+// The platform-independent recovery ownership controls above remain universal.
+#[cfg(all(test, unix))]
 mod recovery_retry_tests {
     use super::*;
     use crate::relay::daemon::lifecycle_probe::{joined_within, within};

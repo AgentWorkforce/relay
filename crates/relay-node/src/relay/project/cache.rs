@@ -29,6 +29,8 @@ pub struct Names {
     capacity: usize,
     #[cfg(test)]
     lookup_completed: Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>,
+    #[cfg(test)]
+    lookup_waiting: Option<Arc<(std::sync::atomic::AtomicUsize, tokio::sync::Notify)>>,
 }
 
 #[derive(Default)]
@@ -49,6 +51,8 @@ impl Names {
             capacity: CAPACITY,
             #[cfg(test)]
             lookup_completed: None,
+            #[cfg(test)]
+            lookup_waiting: None,
         }
     }
 
@@ -109,10 +113,32 @@ impl Names {
         let relay_home = self.relay_home.clone();
         #[cfg(test)]
         let completed = self.lookup_completed.clone();
+        #[cfg(test)]
+        let waiting = self.lookup_waiting.clone();
         async move {
             let fallback = file_name(Path::new(&directory));
             let work = async move {
+                #[cfg(not(test))]
                 let permit = workers.acquire_owned().await.ok()?;
+                #[cfg(test)]
+                let permit = {
+                    let acquiring = workers.acquire_owned();
+                    tokio::pin!(acquiring);
+                    std::future::poll_fn(|context| {
+                        let result = std::future::Future::poll(acquiring.as_mut(), context);
+                        // Observe the actual semaphore acquire poll, after it
+                        // registered a waiter. Task/get entry is not this fact.
+                        if result.is_pending() {
+                            if let Some(waiting) = &waiting {
+                                waiting.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                waiting.1.notify_one();
+                            }
+                        }
+                        result
+                    })
+                    .await
+                    .ok()?
+                };
                 // A dropped/cancelled RPC may leave a shared lookup unpolled
                 // past its deadline. Never start stale filesystem work.
                 if Instant::now() >= deadline {

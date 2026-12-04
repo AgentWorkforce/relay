@@ -242,7 +242,12 @@ fn receipt(body: &[u8], recipient: &str) -> Result<Value> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
     });
-    if response["ok"] != true || !valid_id || !valid_sender || data["to"] != expected.value() {
+    if response["ok"] != true
+        || response.get("error").is_some()
+        || !valid_id
+        || !valid_sender
+        || data["to"] != expected.value()
+    {
         anyhow::bail!("Agent Relay did not return a valid send receipt");
     }
     // The authenticated socket determines the sender from kernel ancestry.

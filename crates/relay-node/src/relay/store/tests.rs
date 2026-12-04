@@ -7119,12 +7119,11 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
         handle
             .update_current(|s| s.auto_activate = Some(true))
             .unwrap();
-        let entered = Arc::new(AtomicUsize::new(0));
         let ticked = Arc::new(AtomicBool::new(false));
         let entered_at_tick = Arc::new(AtomicUsize::new(0));
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let owner = handle.clone();
-        let calls = entered.clone();
+        let calls = handle.clone();
         let tick = ticked.clone();
         struct Controller(Option<std::thread::JoinHandle<(bool, bool)>>);
         impl Drop for Controller {
@@ -7140,10 +7139,10 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
             let _lock = owner.inner.lock().unwrap();
             let _ = held_tx.send(());
             let until = Instant::now() + Duration::from_secs(3);
-            while calls.load(Ordering::SeqCst) < 2 && Instant::now() < until {
+            while calls.automatic_lock_waits.load(Ordering::SeqCst) < 2 && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let both = calls.load(Ordering::SeqCst) == 2;
+            let both = calls.automatic_lock_waits.load(Ordering::SeqCst) == 2;
             let until = Instant::now() + Duration::from_secs(2);
             while !tick.load(Ordering::SeqCst) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(1));
@@ -7154,11 +7153,9 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
         let mut workers = Vec::new();
         for _ in 0..2 {
             let h = handle.clone();
-            let seen = entered.clone();
             let fixture = dir.clone();
             workers.push(tokio::spawn(async move {
                 let _fixture = fixture;
-                seen.fetch_add(1, Ordering::SeqCst);
                 if settle {
                     h.settle_durable().unwrap();
                 } else {
@@ -7166,14 +7163,23 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
                 }
             }));
         }
-        let tick_calls = entered.clone();
+        let tick_calls = handle.clone();
         let tick_snapshot = entered_at_tick.clone();
+        let tick_deadline = Instant::now() + Duration::from_secs(6);
         let ticker = tokio::spawn(async move {
-            while tick_calls.load(Ordering::SeqCst) < 2 {
+            while tick_calls.automatic_lock_waits.load(Ordering::SeqCst) < 2
+                && Instant::now() < tick_deadline
+            {
                 tokio::task::yield_now().await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            tick_snapshot.store(tick_calls.load(Ordering::SeqCst), Ordering::SeqCst);
+            if tick_calls.automatic_lock_waits.load(Ordering::SeqCst) != 2 {
+                return; // missing real stage is a failed witness, never a hung controller
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            tick_snapshot.store(
+                tick_calls.automatic_lock_waits.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
             ticked.store(true, Ordering::SeqCst);
         });
         let mut outcomes = Vec::new();
@@ -7189,9 +7195,255 @@ async fn n10_automatic_store_accessors_yield_runtime_while_the_actual_inner_lock
         assert_eq!(
             entered_at_tick.load(Ordering::SeqCst),
             2,
-            "the timer ran after both accessors entered, while the real mutex was held"
+            "the timer ran after both actual accessor mutex attempts returned WouldBlock, while the owner still held it"
         );
         let witness = witness.unwrap();
         assert!(witness.0&&witness.1,"settle={settle}: runtime timer must run while both real accessor calls wait: {witness:?}");
+    }
+}
+
+#[test]
+fn n31_current_read_callback_holds_physical_lock_and_refuses_unreadable_disk_without_cache_adoption(
+) {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("store.json");
+    let handle = StoreHandle::open(path.clone(), PREFIX);
+    handle
+        .update_current(|s| s.accept_spawns = Some(true))
+        .unwrap();
+    let other = StoreHandle::open(path.clone(), PREFIX);
+    other
+        .update_current(|s| s.accept_spawns = Some(false))
+        .unwrap();
+    let current_bytes = std::fs::read(&path).unwrap();
+    let mut lock_path = path.clone().into_os_string();
+    lock_path.push(".lock");
+    let contender = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(PathBuf::from(lock_path))
+        .unwrap();
+    let observed = handle.try_read_current(|store| {
+        let conflict = match fs2::FileExt::try_lock_exclusive(&contender) {
+            Err(error) => error.raw_os_error() == fs2::lock_contended_error().raw_os_error(),
+            Ok(()) => {
+                let _ = fs2::FileExt::unlock(&contender);
+                false
+            }
+        };
+        (store.accept_spawns, conflict)
+    });
+    let unlocked_after_return = fs2::FileExt::try_lock_exclusive(&contender).is_ok();
+    let _ = fs2::FileExt::unlock(&contender);
+    let unchanged_bytes = std::fs::read(&path).unwrap() == current_bytes;
+    let cached = handle.read(|store| store.accept_spawns);
+    // Unlike StoreFile::load, a scoped current read must not quarantine an
+    // undecodable file or invoke publication against the last cached row.
+    std::fs::write(&path, b"not-json\n").unwrap();
+    let called = std::cell::Cell::new(false);
+    let refusal = handle.try_read_current(|_| called.set(true));
+    let invalid_bytes_preserved = std::fs::read(&path).unwrap() == b"not-json\n";
+    std::fs::write(&path, &current_bytes).unwrap();
+    drop(contender);
+
+    assert!(matches!(observed, Ok((Some(false), true))));
+    assert!(unlocked_after_return && unchanged_bytes);
+    assert_eq!(
+        cached,
+        Some(true),
+        "read does not manufacture cached/volatile progress"
+    );
+    assert!(refusal.is_err() && !called.get() && invalid_bytes_preserved);
+}
+
+#[test]
+fn n32_pending_exact_requester_cancellation_is_not_owed_and_keeps_cleanup() {
+    let mut owner = fresh("cancelled-worker");
+    owner.reply_with_final_answer = Some(true);
+    let reply = automatic_row(&owner, "42", true);
+    let attempt = frozen_automatic(&owner, "42", false);
+    let mut store = Store::default();
+    store.add(owner.clone(), token("at_owner"));
+    store.replies = Some(vec![reply.clone()]);
+    store.automatic_reply_attempts = Some(vec![attempt.clone()]);
+    assert!(
+        store.owes_automatic_reply(&owner.agent_id),
+        "known-unsent with no cancellation remains owed"
+    );
+    let recovery = AutomaticReplyRecovery::CancelRequester(Box::new(AutomaticReplyCancellation {
+        reply,
+        registration: owner.clone(),
+        sender_identity: (
+            attempt.sender_agent_id.clone(),
+            attempt.invocation_id.clone(),
+        ),
+    }));
+    store
+        .automatic_reply_releases
+        .0
+        .push(AutomaticReplyRelease {
+            attempt: attempt.clone(),
+            visible: false,
+            recovery,
+        });
+    let releases = |s: &Store| {
+        s.automatic_reply_releases
+            .0
+            .iter()
+            .map(|release| {
+                (
+                    release.attempt.clone(),
+                    release.visible,
+                    release.recovery.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let saved = releases(&store);
+    assert!(!store.owes_automatic_reply(&owner.agent_id));
+    assert_eq!(
+        releases(&store),
+        saved,
+        "owed checks never consume retryable cancellation cleanup"
+    );
+    assert_eq!(
+        store.automatic_reply_attempts.as_ref().unwrap(),
+        &[attempt.clone()]
+    );
+    store.automatic_reply_releases.0[0]
+        .attempt
+        .request_key
+        .push_str("-different");
+    assert!(
+        store.owes_automatic_reply(&owner.agent_id),
+        "a different frozen attempt cannot cancel this one"
+    );
+}
+
+#[test]
+fn n32_route_channel_fact_survives_late_completion_and_eviction_without_becoming_a_route() {
+    for foreign in [false, true] {
+        let mut owner = fresh("route-fact-owner");
+        owner.reply_with_final_answer = Some(true);
+        let mut store = Store::default();
+        store.add(owner.clone(), token("at_fixture"));
+        let other = fresh("route-fact-foreign");
+        store.add(other.clone(), token("at_other"));
+        store.replies = Some(vec![automatic_row(&owner, "parent", false)]);
+        let route_owner = if foreign { &other } else { &owner };
+        store.record_reply_route(&route_owner.agent_id, "parent");
+        assert!(store.owes_automatic_reply(&owner.agent_id));
+        store.upsert_reply_route(ReplyRoute {
+            agent_id: route_owner.agent_id.clone(),
+            message_id: "parent".into(),
+            kind: Some("dm".into()),
+            channel_id: Some("gdm_team".into()),
+            ..Default::default()
+        });
+        for i in 0..=REMEMBERED_REPLIES {
+            store.record_reply_route(&route_owner.agent_id, &format!("new-{i}"));
+        }
+        assert!(store.reply_route(&route_owner.agent_id, "parent").is_none());
+        assert!(store.replies.as_ref().unwrap()[0].channel_id.is_none());
+        assert_eq!(
+            store.socket_reply_parent(&owner.agent_id, &Endpoint::Name("alice".into()), None),
+            foreign.then(|| "parent".to_string())
+        );
+        assert_eq!(
+            store.socket_reply_parent(
+                &owner.agent_id,
+                &Endpoint::Name("alice".into()),
+                Some("parent")
+            ),
+            Some("parent".into()),
+            "channel facts never invent or erase an explicit parent route"
+        );
+        let facts: Vec<_> = store.reply_channel_evidence.iter().flatten().collect();
+        assert_eq!(facts.len(), if foreign { 0 } else { 1 });
+        let decoded = Store::decode(&store.encode(), PREFIX).unwrap().store;
+        assert_eq!(
+            decoded.socket_reply_parent(&owner.agent_id, &Endpoint::Name("alice".into()), None),
+            foreign.then(|| "parent".to_string())
+        );
+        for full in [false, true] {
+            let mut legacy = decoded.clone();
+            legacy.reply_channel_evidence = None;
+            let mut changed = decoded.clone();
+            if full {
+                legacy.show_relay_messages = Some(false);
+                changed.allow_self_registration = Some(false);
+            }
+            let merged = Store::merged(&decoded, &legacy, &changed);
+            assert_eq!(
+                merged.socket_reply_parent(&owner.agent_id, &Endpoint::Name("alice".into()), None),
+                foreign.then(|| "parent".to_string())
+            );
+        }
+        let mut retired = decoded.clone();
+        retired.replies = None;
+        let merged = Store::merged(&decoded, &retired, &decoded);
+        assert!(merged.replies.is_none() && merged.reply_channel_evidence.is_none());
+    }
+}
+
+#[test]
+fn n32_many_conflicted_parents_preserve_positions_occurrences_and_full_claim_tuples() {
+    let mut owner = fresh("many-conflicts");
+    owner.reply_with_final_answer = Some(true);
+    let mut base = Store::default();
+    base.add(owner.clone(), token("at_fixture"));
+    let mut attempts = Vec::new();
+    let mut claims = Vec::new();
+    let mut rows = Vec::new();
+    for i in 0..32 {
+        let parent = format!("parent-{i}");
+        rows.push(automatic_row(&owner, &parent, true));
+        let a = frozen_automatic(&owner, &parent, true);
+        let mut b = a.clone();
+        b.nonce = "B".into();
+        let mut c = a.clone();
+        c.nonce = "C".into();
+        attempts.extend([a.clone(), b, a, c]);
+        let first = ReplyClaim {
+            agent_id: owner.agent_id.clone(),
+            message_id: parent,
+            owner: "key".into(),
+            journal_actor_id: Some("actor".into()),
+        };
+        claims.extend([
+            first.clone(),
+            ReplyClaim {
+                journal_actor_id: None,
+                ..first
+            },
+        ]);
+    }
+    base.replies = Some(rows);
+    base.automatic_reply_attempts = Some(attempts.clone());
+    base.reply_claims = Some(claims.clone());
+    let mut legacy = base.clone();
+    legacy.automatic_reply_attempts = Some(attempts.iter().step_by(4).cloned().collect());
+    legacy.reply_claims = Some(claims.iter().step_by(2).cloned().collect());
+    for full in [false, true] {
+        let mut ours = legacy.clone();
+        let mut theirs = base.clone();
+        if full {
+            ours.show_relay_messages = Some(false);
+            theirs.allow_self_registration = Some(false);
+        }
+        let merged = Store::merged(&base, &ours, &theirs);
+        assert_eq!(merged.automatic_reply_attempts.as_ref(), Some(&attempts));
+        let expected_claims: Vec<_> = claims
+            .iter()
+            .step_by(2)
+            .chain(claims.iter().skip(1).step_by(2))
+            .cloned()
+            .collect();
+        assert_eq!(
+            merged.reply_claims.as_ref(),
+            Some(&expected_claims),
+            "retain existing first-owner positions; append missing witnesses in input order"
+        );
+        assert!(!merged.owes_automatic_reply(&owner.agent_id));
     }
 }

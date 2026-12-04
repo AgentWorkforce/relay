@@ -134,13 +134,20 @@ pub(super) fn start(
                 let admission = admission;
                 #[cfg(test)]
                 super::ordinary_claim_probe::observe(&claim_core.store.path());
-                let claimed = claim_core.claim_socket_reply_if_with_admission(
-                    &name,
-                    &endpoint,
-                    parent.as_deref(),
-                    admission.as_ref(),
-                    || claim_request.admit(),
-                );
+                let claim = || {
+                    claim_core.claim_socket_reply_if_with_admission(
+                        &name,
+                        &endpoint,
+                        parent.as_deref(),
+                        admission.as_ref(),
+                        || claim_request.admit(),
+                    )
+                };
+                #[cfg(test)]
+                let claimed =
+                    super::ordinary_claim_probe::within_claim(&claim_core.store.path(), claim);
+                #[cfg(not(test))]
+                let claimed = claim();
                 #[cfg(test)]
                 if matches!(&claimed, Ok(true)) {
                     super::ordinary_claim_probe::observe_after_claim(&claim_core.store.path());

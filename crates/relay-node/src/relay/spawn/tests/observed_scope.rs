@@ -244,6 +244,13 @@ async fn owned_release_invalidates_the_actual_held_observation_before_a_new_gene
     let started = tokio::time::timeout(Duration::from_secs(2), entered)
         .await
         .is_ok();
+    let held_ticket = core
+        .ledger()
+        .lock()
+        .current_observation_for_test(&SpawnStopScope::of(&old).unwrap());
+    let ticket_was_current = held_ticket
+        .as_ref()
+        .is_some_and(|ticket| core.ledger().lock().observation_current(ticket));
     let answer = core
         .clone()
         .answer_release(ReleaseRequest {
@@ -253,6 +260,11 @@ async fn owned_release_invalidates_the_actual_held_observation_before_a_new_gene
         })
         .await;
     CoreHost(Arc::downgrade(&core)).sent(&answer); // actual release-result handoff retires its inventory hold
+                                                   // Observe invalidation BEFORE any B persistence/observation can invalidate
+                                                   // A independently and mask a missing retirement edge.
+    let ticket_retired_before_b = held_ticket
+        .as_ref()
+        .is_some_and(|ticket| !core.ledger().lock().observation_current(ticket));
     let current = replacement(&old, false);
     persist_replacement(&core, &current);
     core.observe_spawned().await;
@@ -260,6 +272,10 @@ async fn owned_release_invalidates_the_actual_held_observation_before_a_new_gene
     let was_held = observer.held.load(Ordering::Acquire);
     release.release();
     let completed = tokio::time::timeout(Duration::from_secs(15), &mut pending).await;
+    if completed.is_err() {
+        pending.abort();
+        let _ = pending.await; // settle only the still-pending async supervisor
+    }
     let (record, scopes) = {
         let ledger = core.ledger();
         let state = ledger.lock();
@@ -274,6 +290,10 @@ async fn owned_release_invalidates_the_actual_held_observation_before_a_new_gene
     let stopped = spawner.stopped.lock().unwrap().clone();
     core.stop().await;
     assert!(started && was_held);
+    assert!(
+        ticket_was_current && ticket_retired_before_b,
+        "owned release must retire A's real held ticket before B can supersede it"
+    );
     assert_eq!(observer.wait_exit.load(Ordering::Acquire), 1);
     assert!(matches!(completed, Ok(Ok(()))));
     assert_eq!(
@@ -346,27 +366,84 @@ async fn observed_end_rechecks_its_predicate_inside_the_actual_harness_worker() 
     let current = named(&core, "w1");
     let caller = std::thread::current().id();
     let checked = Arc::new(Mutex::new(None));
+    let worker = Arc::new(Mutex::new(None));
+    let eligible = Arc::new(AtomicBool::new(true));
+    let expired = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let mut release = OpenObservation(Some(resume_tx));
+    let worker_seen = worker.clone();
+    let expiry_seen = expired.clone();
+    let probe = super::super::release::final_worker_probe::arm(
+        &core.store.path(),
+        &current.target,
+        move || {
+            *worker_seen.lock().unwrap() = Some(std::thread::current().id());
+            let _ = entered_tx.send(());
+            if resume_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                expiry_seen.store(true, Ordering::Release);
+            }
+        },
+    );
     let did_check = checked.clone();
-    let denied = core
-        .end_spawned_if(
-            &current,
-            Some(Arc::new(move || {
-                *did_check.lock().unwrap() = Some(std::thread::current().id());
-                false
-            })),
-        )
-        .await;
+    let check_eligible = eligible.clone();
+    let checking_core = core.clone();
+    let expected = current.clone();
+    let mut pending = tokio::spawn(async move {
+        checking_core
+            .end_spawned_if(
+                &expected,
+                Some(Arc::new(move || {
+                    *did_check.lock().unwrap() = Some(std::thread::current().id());
+                    check_eligible.load(Ordering::Acquire)
+                })),
+            )
+            .await
+    });
+    let entered = matches!(
+        tokio::time::timeout(Duration::from_secs(2), entered_rx).await,
+        Ok(Ok(()))
+    );
+    let unstarted_while_held = checked.lock().unwrap().is_none()
+        && spawner.stopped.lock().unwrap().is_empty()
+        && eligible.load(Ordering::Acquire);
+    // Revoke only after the actual final release worker has entered and is
+    // held. An earlier predicate in another worker cannot authorize release.
+    eligible.store(false, Ordering::Release);
+    release.release();
+    let denied = tokio::time::timeout(Duration::from_secs(5), &mut pending).await;
+    if denied.is_err() {
+        pending.abort();
+        let _ = pending.await;
+    }
+    // Aborting the async supervisor does not stop its plain blocking worker.
+    // Observe the guard at the END of that actual closure separately.
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !probe.finished() && std::time::Instant::now() < drain_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let worker_drained = probe.finished();
+    let primary_timely = matches!(denied, Ok(Ok(Ok(false))));
     let no_stop = spawner.stopped.lock().unwrap().is_empty();
-    let allowed = core.end_spawned_if(&current, Some(Arc::new(|| true))).await;
+    let predicate_worker = *checked.lock().unwrap();
+    let actual_worker = *worker.lock().unwrap();
+    let allowed = if primary_timely && worker_drained {
+        core.end_spawned_if(&current, Some(Arc::new(|| true))).await
+    } else {
+        Err("primary release worker did not settle successfully".to_string())
+    };
     let stopped = spawner.stopped.lock().unwrap().clone();
     core.stop().await;
-    assert!(matches!(denied, Ok(false)) && no_stop);
+    assert!(entered && unstarted_while_held && !expired.load(Ordering::Acquire));
     assert!(
-        checked
-            .lock()
-            .unwrap()
-            .is_some_and(|thread| thread != caller),
-        "the final check runs in the actual blocking harness closure"
+        primary_timely && worker_drained && no_stop,
+        "actual primary worker must settle before a fresh positive"
+    );
+    assert!(
+        predicate_worker.is_some()
+            && predicate_worker == actual_worker
+            && predicate_worker != Some(caller),
+        "the final predicate and dispatch barrier belong to the actual same harness worker"
     );
     assert!(matches!(allowed, Ok(true)));
     assert_eq!(stopped, vec![current.target]);
@@ -566,4 +643,433 @@ async fn old_forget_keeps_new_process_or_takeover_binding_of_the_same_invocation
         drop(core);
         drop(home.0.take());
     }
+}
+
+#[tokio::test]
+async fn n31_absent_observed_projection_keeps_exact_scope_and_rejects_changed_owners() {
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+    observed(&core);
+    spawn(&core, "w1").await;
+    core.observe_spawned().await;
+    let old = named(&core, "w1");
+    core.remember_absent_spawn_cleanup(&old);
+    let current = replacement(&old, false);
+    persist_replacement(&core, &current);
+    core.observe_spawned().await;
+    let scope = SpawnStopScope::of(&current).unwrap();
+    let (record, history) = {
+        let ledger = core.ledger();
+        let state = ledger.lock();
+        (
+            state.record_for(&current).cloned().unwrap(),
+            state.observed_spawn_scopes["w1"].clone(),
+        )
+    };
+    let expected = core.spawned_work();
+    let actual_observation = record.work.is_some() && expected.contains_key("w1");
+    let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+    other.update_current(|s| s.remove("w1")).unwrap();
+    // The same real maintenance path that refreshes the Store in the failing
+    // post-commit read-error journey must not stop A or erase observed B.
+    core.retry_absent_spawn_cleanups().await;
+    let absent_projection = core.spawned_work();
+    let (retained_record, retained_scope) = {
+        let ledger = core.ledger();
+        let state = ledger.lock();
+        (
+            state.agents.get("w1").cloned(),
+            state.record_spawn_scopes.get("w1").cloned(),
+        )
+    };
+    let disk_absent = other
+        .update_current(|s| s.registration_named("w1").is_none())
+        .unwrap();
+
+    // A present but not yet observed replacement cannot borrow B's turn.
+    let mut newer = replacement(&current, false);
+    newer.agent_id = "actor-next-observed-generation".into();
+    newer.spawn.as_mut().unwrap().invocation_id = "inv_next_observed_generation".into();
+    persist_replacement(&core, &newer);
+    let different_scope_hidden = core.spawned_work().is_empty();
+    let mut unspawned = newer.clone();
+    unspawned.spawn = None;
+    persist_replacement(&core, &unspawned);
+    let ordinary_row_hidden = core.spawned_work().is_empty();
+    let mut archived = current.clone();
+    archived.archived_at = Some("2026-12-03T00:00:00Z".into());
+    persist_replacement(&core, &archived);
+    let archived_row_hidden = core.spawned_work().is_empty();
+    other.update_current(|s| s.remove("w1")).unwrap();
+    core.store.update_current(|_| ()).unwrap();
+
+    // These negative controls remove one actual proof component at a time.
+    // They exercise projection only and never manufacture a stop authority.
+    core.ledger().lock().record_spawn_scopes.remove("w1");
+    let unbound_hidden = core.spawned_work().is_empty();
+    core.ledger()
+        .lock()
+        .record_spawn_scopes
+        .insert("w1".into(), scope.clone());
+    core.ledger().lock().observed_spawn_scopes.remove("w1");
+    let unobserved_hidden = core.spawned_work().is_empty();
+    core.ledger()
+        .lock()
+        .observed_spawn_scopes
+        .insert("w1".into(), history);
+    core.ledger().lock().agents.get_mut("w1").unwrap().work = None;
+    let missing_turn_hidden = core.spawned_work().is_empty();
+    core.ledger()
+        .lock()
+        .agents
+        .insert("w1".into(), record.clone());
+    let restored_projection = core.spawned_work();
+    core.ledger().lock().retire_observed_scope(&scope);
+    let retired_hidden = core.spawned_work().is_empty();
+    let stopped = spawner.stopped.lock().unwrap().clone();
+    core.stop().await;
+
+    assert!(actual_observation && disk_absent);
+    assert_eq!(retained_record, Some(record));
+    assert_eq!(retained_scope, Some(scope));
+    assert_eq!(absent_projection, expected);
+    assert_eq!(restored_projection, expected);
+    assert!(different_scope_hidden && ordinary_row_hidden && archived_row_hidden);
+    assert!(unbound_hidden && unobserved_hidden && missing_turn_hidden && retired_hidden);
+    assert!(
+        stopped.is_empty(),
+        "old A has no stop authority over observed B"
+    );
+    drop(core);
+    drop(home.0.take());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n31_scheduled_exit_keeps_observation_owned_until_real_queue_bookkeeping_finishes() {
+    use crate::relay::op_sender::http::tests::fake_engine;
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    let core = core(home.0.as_ref().unwrap().path(), spawner);
+    let observer = observed(&core);
+    spawn(&core, "w1").await;
+    observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+    core.observe_spawned().await;
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mut release = OpenObservation(Some(release_tx));
+    let gate = Arc::new(Mutex::new(Some((entered, release_rx))));
+    let exit = Arc::new(AtomicUsize::new(0));
+    let finished = exit.clone();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let gets = requests.clone();
+    let (base, server) = fake_engine(Box::new(move |request| {
+        if request.path.split('?').next() != Some("/v1/deliveries") {
+            return Some((404, "{\"ok\":false}".into()));
+        }
+        gets.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, release)) = gate.lock().unwrap().take() {
+            let _ = entered.send(());
+            let opened = release.recv_timeout(Duration::from_secs(10)).is_ok();
+            finished.store(if opened { 1 } else { 2 }, Ordering::Release);
+        }
+        Some((200, "{\"ok\":true,\"data\":[]}".into()))
+    }));
+    core.store
+        .update_current(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|r| r.name == "w1")
+                .unwrap()
+                .base_url = base;
+        })
+        .unwrap();
+    // Establish the actual current-origin Running observation before exit.
+    core.observe_spawned().await;
+    observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, true);
+    let mut events = core.hub.subscribe();
+    core.schedule_spawn_observation(true);
+    let entered = matches!(
+        tokio::time::timeout(Duration::from_secs(2), entered_rx).await,
+        Ok(Ok(()))
+    );
+    let owned_while_held = core.ledger().lock().observing;
+    // Forced scheduling is an even stronger due check than waiting15seconds.
+    // It must return without replacing the admitted pass's ticket.
+    core.schedule_spawn_observation(true);
+    let owned_after_second_request = core.ledger().lock().observing;
+    release.release();
+    let warning = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(event)
+                    if event.topic == crate::relay::protocol::Topic::Activity
+                        && event.data["message"].as_str().is_some_and(|line| {
+                            line.contains("Spawned agent @w1 is no longer running")
+                                && line.contains("middle of a turn")
+                        }) =>
+                {
+                    break Some(event)
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
+            }
+        }
+    })
+    .await;
+    let settled = tokio::time::timeout(Duration::from_secs(2), async {
+        while core.ledger().lock().observing {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let pending = core
+        .ledger()
+        .lock()
+        .agents
+        .get("w1")
+        .and_then(|record| record.unfinished.as_ref())
+        .and_then(|unfinished| unfinished.pending_deliveries);
+    let reclaimed_pending = core
+        .ledger()
+        .lock()
+        .reclaimed
+        .iter()
+        .find(|row| row.name == "w1")
+        .and_then(|row| row.unfinished.pending_deliveries);
+    core.stop().await;
+    drop(server); // joins the exact fake HTTP worker after explicit gate release
+
+    assert!(entered && owned_while_held && owned_after_second_request);
+    assert_eq!(
+        exit.load(Ordering::Acquire),
+        1,
+        "safety expiry is never a response witness"
+    );
+    assert!(matches!(warning, Ok(Some(_))) && settled);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(pending, Some(0));
+    assert_eq!(reclaimed_pending, Some(0));
+    drop(core);
+    drop(home.0.take());
+}
+
+#[tokio::test]
+async fn n31_unobserved_replacement_after_snapshot_refuses_old_publication_then_fresh_pass_progresses(
+) {
+    for same_actor in [false, true] {
+        let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+        let observer = observed(&core);
+        spawn(&core, "w1").await;
+        core.observe_spawned().await;
+        let old = named(&core, "w1");
+        let expected = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            (
+                state.agents.get("w1").cloned(),
+                state.record_spawn_scopes.get("w1").cloned(),
+                state.reclaimed.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, true);
+        let (mut release, entered) =
+            super::super::reconcile::publication_probe::arm(&core.store.path());
+        let watching = core.clone();
+        let mut pending = tokio::spawn(async move { watching.observe_spawned().await });
+        let snapshot_held = matches!(
+            tokio::time::timeout(Duration::from_secs(2), entered).await,
+            Ok(Ok(()))
+        );
+        let current = replacement(&old, same_actor);
+        // A distinct StoreHandle replaces the actual saved row. Deliberately
+        // do NOT observe B or invalidate A's ledger ticket in this interval.
+        let other = StoreHandle::open(core.store.path(), &core.machine_prefix);
+        other
+            .update_current(|s| {
+                s.remove("w1");
+                s.add(current.clone(), Secret::new("at_test_current"));
+            })
+            .unwrap();
+        let held_before_release = release.exited.load(Ordering::Acquire) == 0;
+        release.release();
+        let completed = tokio::time::timeout(Duration::from_secs(15), &mut pending).await;
+        let completed_in_time = matches!(&completed, Ok(Ok(())));
+        let timeout_cleanup = if completed.is_err() {
+            // The harness work completed before publication_probe. Reap only
+            // this still-pending observation before any subsequent fixture work.
+            pending.abort();
+            Some(pending.await)
+        } else {
+            None // a Ready JoinHandle was already consumed; never poll it again
+        };
+        let actual = {
+            let ledger = core.ledger();
+            let state = ledger.lock();
+            (
+                state.agents.get("w1").cloned(),
+                state.record_spawn_scopes.get("w1").cloned(),
+                state.reclaimed.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let (fresh_input_matches, fresh) = if completed_in_time {
+            // The locked publication read deliberately leaves the cached
+            // Store unchanged. Start the positive with a genuinely adopted B,
+            // not a second A observation that only discovers B afterward.
+            let adopted = core.store.update_current(|_| ()).is_ok();
+            let input_matches = adopted
+                && core.store.read(|store| {
+                    store.registration_named("w1").is_some_and(|row| {
+                        row.archived_at.is_none() && same_observed_spawn_scope(row, &current)
+                    })
+                });
+            let record = if input_matches {
+                observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+                core.observe_spawned().await;
+                core.ledger().lock().record_for(&current).cloned()
+            } else {
+                None
+            };
+            (input_matches, record)
+        } else {
+            (false, None) // cleanup never turns a failed timely witness into success
+        };
+        let stopped = spawner.stopped.lock().unwrap().clone();
+        core.stop().await;
+
+        assert!(snapshot_held && held_before_release);
+        assert_eq!(release.exited.load(Ordering::Acquire), 1);
+        assert!(
+            completed_in_time,
+            "observation missed its original bound: {timeout_cleanup:?}"
+        );
+        assert_eq!(
+            actual, expected,
+            "a stale same-name ticket alone cannot publish against changed disk"
+        );
+        assert!(
+            fresh_input_matches,
+            "the positive observes the actual adopted active B scope"
+        );
+        assert!(fresh.as_ref().is_some_and(|record| record
+            .process
+            .is_some_and(|seen| seen.state == ProcessLiveness::Running)
+            && record
+                .work
+                .is_some_and(|seen| seen.state == WorkState::Working)));
+        assert!(stopped.is_empty());
+        drop(core);
+        drop(home.0.take());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n31_publication_defers_under_real_ledger_contention_and_releases_the_store_fence() {
+    struct LedgerOwner {
+        release: OpenObservation,
+        thread: Option<std::thread::JoinHandle<bool>>,
+    }
+    impl LedgerOwner {
+        fn finish(&mut self) -> Option<std::thread::Result<bool>> {
+            self.release.release();
+            self.thread.take().map(|thread| thread.join())
+        }
+    }
+    impl Drop for LedgerOwner {
+        fn drop(&mut self) {
+            let _ = self.finish();
+        }
+    }
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+    let observer = observed(&core);
+    spawn(&core, "w1").await;
+    core.observe_spawned().await;
+    let before = core.ledger().lock().agents.get("w1").cloned();
+    observer.set("w1", ProcessLiveness::Exited, WorkState::Unknown, true);
+    let (mut publication, entered) =
+        super::super::reconcile::publication_probe::arm(&core.store.path());
+    let watching = core.clone();
+    let mut pending = tokio::spawn(async move { watching.observe_spawned().await });
+    let snapshot_held = matches!(
+        tokio::time::timeout(Duration::from_secs(2), entered).await,
+        Ok(Ok(()))
+    );
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holding = core.clone();
+    let mut owner = LedgerOwner {
+        release: OpenObservation(Some(release_tx)),
+        thread: Some(std::thread::spawn(move || {
+            let ledger = holding.ledger();
+            let state = ledger.lock();
+            let _ = locked_tx.send(());
+            let released = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(state);
+            released
+        })),
+    };
+    let ledger_held = matches!(
+        tokio::time::timeout(Duration::from_secs(2), locked_rx).await,
+        Ok(Ok(()))
+    );
+    publication.release();
+    let completed = tokio::time::timeout(Duration::from_secs(2), &mut pending).await;
+    let deferred_before_release = matches!(&completed, Ok(Ok(())));
+    let mut lock_path = core.store.path().into_os_string();
+    lock_path.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(std::path::PathBuf::from(lock_path))
+        .unwrap();
+    let writer_unblocked = fs2::FileExt::try_lock_exclusive(&file).is_ok();
+    let _ = fs2::FileExt::unlock(&file);
+    let joined = owner.finish();
+    // Reawait only a pending timeout; never repoll a consumed JoinHandle.
+    let mut timeout_cleanup = None;
+    let drained = if completed.is_err() {
+        let drain = tokio::time::timeout(Duration::from_secs(5), &mut pending).await;
+        let on_time = matches!(&drain, Ok(Ok(())));
+        if drain.is_err() {
+            // The real ledger owner is released/joined above. Abort and reap
+            // only the still-pending task, retaining this failed drain witness.
+            pending.abort();
+            timeout_cleanup = Some(pending.await);
+        }
+        on_time
+    } else {
+        deferred_before_release
+    };
+    let after = core.ledger().lock().agents.get("w1").cloned();
+    let retried = if deferred_before_release && drained {
+        core.observe_spawned().await;
+        core.ledger().lock().agents.get("w1").cloned()
+    } else {
+        None
+    };
+    let stopped = spawner.stopped.lock().unwrap().clone();
+    core.stop().await;
+
+    assert!(snapshot_held && ledger_held && deferred_before_release && writer_unblocked);
+    assert!(
+        matches!(joined, Some(Ok(true))) && drained,
+        "owned publication drain failed: {timeout_cleanup:?}"
+    );
+    assert_eq!(
+        after, before,
+        "a contended ledger admits no partial publication"
+    );
+    assert!(retried.as_ref().is_some_and(|record| record
+        .process
+        .is_some_and(|seen| seen.state == ProcessLiveness::Exited)));
+    assert!(stopped.is_empty());
+    drop(core);
+    drop(home.0.take());
 }

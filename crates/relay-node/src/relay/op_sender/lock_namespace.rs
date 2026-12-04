@@ -1,5 +1,5 @@
-//! Private, read-only namespace evidence attached to a real shared actor lock.
-//! It grants no exclusive/signing authority. This detects sequential path
+//! Private, read-only namespace evidence attached to a real actor lock.
+//! The surrounding shared/exclusive guard determines its authority. This detects sequential path
 //! rebinding; it does not claim atomicity against arbitrary hostile filesystem
 //! mutation between checks and use (the existing actor-lock custody boundary).
 
@@ -100,13 +100,15 @@ fn lock_file(path: &Path) -> io::Result<File> {
 }
 
 fn changed() -> io::Error {
-    io::Error::other("OP sender shared lock namespace changed")
+    io::Error::other("OP sender lock namespace changed")
 }
 
 pub(super) struct Namespace {
     canonical: PathBuf,
     _directory: File,
     directory_id: Identity,
+    _lock_directory: File,
+    lock_directory_id: Identity,
     lock_relative: PathBuf,
     lock_id: Identity,
 }
@@ -116,11 +118,16 @@ impl Namespace {
         let canonical = private.canonicalize()?;
         let directory = directory(&canonical)?;
         let directory_id = identity(&directory)?;
+        let lock_parent = lock_relative.parent().ok_or_else(changed)?;
+        let lock_directory = self::directory(&private.join(lock_parent))?;
+        let lock_directory_id = identity(&lock_directory)?;
         let lock_id = identity(held)?;
         let value = Self {
             canonical,
             _directory: directory,
             directory_id,
+            _lock_directory: lock_directory,
+            lock_directory_id,
             lock_relative,
             lock_id,
         };
@@ -137,6 +144,11 @@ impl Namespace {
             }
             let current = directory(private)?;
             if identity(&current)? != self.directory_id {
+                return Ok(false);
+            }
+            let lock_parent = self.lock_relative.parent().ok_or_else(changed)?;
+            let state = directory(&private.join(lock_parent))?;
+            if identity(&state)? != self.lock_directory_id {
                 return Ok(false);
             }
             let lock = lock_file(&private.join(&self.lock_relative))?;

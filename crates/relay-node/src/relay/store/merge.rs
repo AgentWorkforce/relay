@@ -469,33 +469,35 @@ impl Store {
         if wanted.is_empty() {
             return;
         }
+        // Index once, preserving each parent's occurrence order and the
+        // first-seen parent order used for previously omitted witnesses.
+        let mut by_parent: HashMap<_, Vec<_>> = HashMap::new();
+        let mut parent_order = Vec::new();
+        for attempt in wanted_order {
+            let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
+            by_parent
+                .entry(parent.clone())
+                .or_insert_with(|| {
+                    parent_order.push(parent);
+                    Vec::new()
+                })
+                .push(attempt);
+        }
         let list = self.automatic_reply_attempts.get_or_insert_with(Vec::new);
         let old = std::mem::take(list);
-        let mut emitted = HashSet::new();
         for attempt in old {
             if wanted.contains_key(&automatic_attempt_identity(&attempt)) {
                 let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
-                if emitted.insert(parent.clone()) {
-                    list.extend(
-                        wanted_order
-                            .iter()
-                            .filter(|a| a.agent_id == parent.0 && a.message_id == parent.1)
-                            .cloned(),
-                    );
+                if let Some(witnesses) = by_parent.remove(&parent) {
+                    list.extend(witnesses);
                 }
             } else {
                 list.push(attempt);
             }
         }
-        for attempt in &wanted_order {
-            let parent = (attempt.agent_id.clone(), attempt.message_id.clone());
-            if emitted.insert(parent.clone()) {
-                list.extend(
-                    wanted_order
-                        .iter()
-                        .filter(|a| a.agent_id == parent.0 && a.message_id == parent.1)
-                        .cloned(),
-                );
+        for parent in parent_order {
+            if let Some(witnesses) = by_parent.remove(&parent) {
+                list.extend(witnesses);
             }
         }
     }
@@ -515,6 +517,19 @@ impl Store {
             for fact in source.reply_channel_evidence.iter().flatten() {
                 if live.contains(&(fact.agent_id.as_str(), fact.message_id.as_str())) {
                     facts.insert(fact.clone());
+                }
+            }
+            // Routes can learn a channel after the primary reply was saved
+            // without one. Retain that non-routable fact before route eviction.
+            for route in source.reply_routes.iter().flatten() {
+                if live.contains(&(route.agent_id.as_str(), route.message_id.as_str())) {
+                    if let Some(channel) = &route.channel_id {
+                        facts.insert(ReplyChannelEvidence {
+                            agent_id: route.agent_id.clone(),
+                            message_id: route.message_id.clone(),
+                            channel_id: channel.clone(),
+                        });
+                    }
                 }
             }
             for row in source.replies.iter().flatten() {
@@ -647,24 +662,32 @@ impl Store {
                 })
                 .push(claim);
         }
+        let claim_identity = |claim: &ReplyClaim| {
+            (
+                claim.agent_id.clone(),
+                claim.message_id.clone(),
+                claim.owner.clone(),
+                claim.journal_actor_id.clone(),
+            )
+        };
+        let mut retained: HashSet<_> = self
+            .reply_claims
+            .iter()
+            .flatten()
+            .map(claim_identity)
+            .collect();
         for (agent, message) in order {
             let conflict = grouped.remove(&(agent, message)).unwrap();
             let distinct: HashSet<_> = conflict
                 .iter()
                 .map(|c| (c.owner.as_str(), c.journal_actor_id.as_deref()))
                 .collect();
-            if distinct.len() < 2
-                || !self
-                    .replies
-                    .iter()
-                    .flatten()
-                    .any(|r| r.agent_id == agent && r.message_id == message)
-            {
+            if distinct.len() < 2 || !live.contains(&(agent, message)) {
                 continue;
             }
             let claims = self.reply_claims.get_or_insert_with(Vec::new);
             for claim in conflict {
-                if !claims.contains(claim) {
+                if retained.insert(claim_identity(claim)) {
                     claims.push(claim.clone());
                 }
             }

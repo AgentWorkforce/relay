@@ -105,6 +105,14 @@ fn configured_core_with_settings(
     home: &Path,
     settings: Arc<dyn SettingsExtension>,
 ) -> (Arc<Core>, mpsc::UnboundedReceiver<PushSignal>) {
+    configured_core_with_settings_and_outbound(home, settings, None)
+}
+
+fn configured_core_with_settings_and_outbound(
+    home: &Path,
+    settings: Arc<dyn SettingsExtension>,
+    outbound: Option<crate::relay::outbound::RelaySend>,
+) -> (Arc<Core>, mpsc::UnboundedReceiver<PushSignal>) {
     let config = Config {
         paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
         home: home.into(),
@@ -120,7 +128,69 @@ fn configured_core_with_settings(
     // existing startup controls: refresh selects no provider/network client.
     let mut plugins = Plugins::default();
     plugins.settings.push(settings);
+    plugins.relay_send = outbound;
     Core::with_plugins(config, plugins)
+}
+
+struct ProbeDirect;
+impl crate::relay::setup::DirectDelivery for ProbeDirect {
+    fn delivers_directly(&self) -> bool {
+        false
+    }
+    fn managed_value(&self) -> Option<String> {
+        None
+    }
+    fn user_choice(&self) -> Option<String> {
+        None
+    }
+    fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+        panic!("startup probe never edits direct-delivery settings")
+    }
+}
+fn probe_outbound(home: &Path) -> crate::relay::outbound::RelaySend {
+    crate::relay::outbound::RelaySend {
+        socket: home.join("probe-send.sock"),
+        pointer: home.join("probe-send.pointer"),
+        direct_delivery: Arc::new(ProbeDirect),
+        serving: Default::default(),
+        agent_led_defaults_at_start: false,
+    }
+}
+
+#[tokio::test]
+async fn n32_outbound_start_probe_requires_an_actual_bound_optional_service() {
+    let home = tempfile::tempdir().unwrap();
+    let (absent, _) = super::lifecycle_probe::core(home.path(), Plugins::default());
+    let absent_probe = super::lifecycle_probe::SyncProbe::new(&absent.store.path());
+    let no_service = super::serve_relay_send(&absent).is_none();
+    let absent_marked = absent_probe.outbound_started();
+    absent.stop().await;
+    drop(absent_probe);
+    drop(absent);
+    let config = probe_outbound(home.path());
+    let serving = config.serving.clone();
+    let path = config.socket.clone();
+    let (actual, _) = super::lifecycle_probe::core(
+        home.path(),
+        Plugins {
+            relay_send: Some(config),
+            ..Default::default()
+        },
+    );
+    let actual_probe = super::lifecycle_probe::SyncProbe::new(&actual.store.path());
+    let service = super::serve_relay_send(&actual);
+    let started = actual_probe.outbound_started();
+    let advertised = serving.get() == Some(path);
+    let healthy = match service {
+        Some(service) => service.stop().await,
+        None => false,
+    };
+    actual.stop().await;
+    assert!(no_service && !absent_marked);
+    assert!(
+        started && advertised && healthy,
+        "probe observes a real successful RelaySocket::start, not a shutdown path"
+    );
 }
 
 #[tokio::test]
@@ -323,7 +393,20 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
     let marker = home.join("startup-refresh-completed");
     let gate = Arc::new(RefreshGate::default());
     let release = ReleaseRefresh(gate.clone());
-    let (core, _core_signals) = configured_refresh_core(&home, gate.clone(), marker.clone());
+    // A real optional outbound listener is configured: a false marker must
+    // mean startup was skipped, not merely that this fixture has no plugin.
+    let outbound = probe_outbound(&home);
+    let outbound_path = outbound.socket.clone();
+    let serving = outbound.serving.clone();
+    let (core, _core_signals) = configured_core_with_settings_and_outbound(
+        &home,
+        Arc::new(HeldRefreshSettings {
+            gate: gate.clone(),
+            marker: marker.clone(),
+            safety: Duration::from_secs(30),
+        }),
+        Some(outbound),
+    );
     let (tx, signals) = mpsc::unbounded_channel();
     let _stop_on_panic = StopOnDrop(core.clone());
     // Real sync_agents awaits Core::sync_push on this mutex. The pump and
@@ -390,7 +473,10 @@ async fn shutdown_during_actual_startup_sync_settles_started_workers_without_sta
         "healthy startup-stop settlement: {result:?}"
     );
     assert!(
-        !started_later_services && !service_probe.outbound_started(),
+        !started_later_services
+            && !service_probe.outbound_started()
+            && serving.get().is_none()
+            && !crate::relay::transport::is_served(&outbound_path),
         "stop after sync must not announce/start later services"
     );
     assert!(gate.finished.load(Ordering::SeqCst) && marker.exists());

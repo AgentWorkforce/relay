@@ -142,6 +142,19 @@ impl LedgerState {
         ticket
     }
 
+    #[cfg(test)]
+    pub(super) fn current_observation_for_test(
+        &self,
+        scope: &super::SpawnStopScope,
+    ) -> Option<ObservationTicket> {
+        // Read the actual in-flight identity. Unlike record_tickets, this
+        // accessor never mints/replaces publication authority.
+        self.observation_tickets
+            .iter()
+            .find(|ticket| &ticket.scope == scope)
+            .cloned()
+    }
+
     pub(super) fn observation_current(&self, ticket: &ObservationTicket) -> bool {
         self.observation_tickets
             .iter()
@@ -174,8 +187,13 @@ impl LedgerState {
                 *old = scope.clone();
             }
         }
-        if self.record_spawn_scopes.get(&ticket.scope.name) == Some(&ticket.scope) {
-            self.record_spawn_scopes.insert(scope.name.clone(), scope);
+        for binding in [
+            &mut self.record_spawn_scopes,
+            &mut self.reclaimed_spawn_scopes,
+        ] {
+            if binding.get(&ticket.scope.name) == Some(&ticket.scope) {
+                binding.insert(scope.name.clone(), scope.clone());
+            }
         }
         Some(next)
     }
@@ -390,6 +408,16 @@ impl Ledger {
     /// gives it, as every change to it is complete when made.
     pub(super) fn lock(&self) -> MutexGuard<'_, LedgerState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publication already holds the Store file lock. Never wait here:
+    /// another ledger owner may be waiting on that Store's cached mutex.
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, LedgerState>> {
+        match self.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// The claim, as `lock` gives the state.

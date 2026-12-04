@@ -52,6 +52,13 @@ fn wait_until(wait: Duration) -> Instant {
     now.checked_add(wait).unwrap_or(now)
 }
 
+/// The exact credential/immutable owner whose terminal refusal was observed.
+/// It is local suppression metadata, never permission to renew another owner.
+struct StoppedGateRenewal {
+    registration: Registration,
+    token: Secret,
+}
+
 /// What this run knows about renewals, by agent name. Nothing here is
 /// saved: after a restart every due agent is tried again.
 #[derive(Default)]
@@ -60,6 +67,9 @@ pub(crate) struct GateRenewals {
     not_before: HashMap<String, Instant>,
     /// Refused or name taken: not renewed again by itself.
     stopped: HashSet<String>,
+    /// Agent register refusals are bound to the bearer and owner actually sent.
+    /// Person/lost-launch stops retain their existing unscoped behavior.
+    stopped_subjects: HashMap<String, std::sync::Arc<StoppedGateRenewal>>,
     /// Why the last renewal failed, shown on the agent.
     errors: BTreeMap<String, String>,
     /// By gate origin: no agent `PATCH` is sent before then (a 429 or 503
@@ -372,6 +382,17 @@ impl Core {
         })
     }
 
+    #[cfg(test)]
+    pub(super) async fn retry_gate_alias_cleanup_for_test(&self, name: &str) {
+        {
+            let mut cleanups = self.gate_cleanups.lock().unwrap();
+            for cleanup in cleanups.iter_mut().filter(|cleanup| cleanup.name == name) {
+                cleanup.not_before = Instant::now();
+            }
+        }
+        self.retry_gate_cleanups().await;
+    }
+
     /// Retries retained absent-spawn teardown, including on installs without
     /// Gate, then retries each pending Gate-agent removal whose wait is over.
     /// Both resume the captured cleanup rather than adopting a new owner.
@@ -456,6 +477,7 @@ impl Core {
                             // Failed renewal describes A, not a bearer saved
                             // by another Store handle during that HTTP await.
                             if latest.as_ref().is_some_and(|saved| saved != &current) {
+                                self.forget_stale_gate_stop(name);
                                 return Err(RpcError::new(ErrorKind::Busy,
                                     "The Gate token changed during its failed renewal; the current registration and token were kept. Retry cleanup with the current credential."));
                             }
@@ -527,6 +549,7 @@ impl Core {
         let mut renewals = self.gate_renewals.lock().unwrap();
         renewals.not_before.remove(name);
         renewals.stopped.remove(name);
+        renewals.stopped_subjects.remove(name);
         renewals.errors.remove(name);
     }
 
@@ -638,7 +661,47 @@ impl Core {
         }
     }
 
+    /// Clear only a terminal stop proved to describe a different saved
+    /// credential/owner. Missing credentials or an unreadable file are unknown,
+    /// not evidence that the failed subject was replaced.
+    fn forget_stale_gate_stop(&self, name: &str) {
+        let subject = self
+            .gate_renewals
+            .lock()
+            .unwrap()
+            .stopped_subjects
+            .get(name)
+            .cloned();
+        let Some(subject) = subject else {
+            return;
+        };
+        let Ok(Some((current, token))) = self
+            .store
+            .update_current(|store| store.credential_named(name))
+        else {
+            return;
+        };
+        if token == subject.token
+            && super::removal::same_archived_removal_owner_scope(&current, &subject.registration)
+        {
+            return;
+        }
+        let mut renewals = self.gate_renewals.lock().unwrap();
+        // Do not clear a newer failure installed since the fresh file read.
+        if renewals
+            .stopped_subjects
+            .get(name)
+            .is_some_and(|held| std::sync::Arc::ptr_eq(held, &subject))
+        {
+            renewals.stopped_subjects.remove(name);
+            renewals.stopped.remove(name);
+            renewals.not_before.remove(name);
+            renewals.errors.remove(name);
+        }
+    }
+
     fn may_renew(&self, name: &str) -> bool {
+        self.forget_stale_gate_stop(name);
         let renewals = self.gate_renewals.lock().unwrap();
         !renewals.stopped.contains(name)
             && renewals
@@ -693,6 +756,9 @@ impl Core {
         attempted: &mut bool,
         before_dispatch: Option<&(dyn Fn() -> Result<bool, RpcError> + Sync)>,
     ) -> Result<Renewal, RpcError> {
+        // A new current credential must not inherit an old request's refusal.
+        // Refresh/clear before taking the renewal snapshot, never afterward.
+        self.forget_stale_gate_stop(name);
         let Some((registration, token, alias)) = self.store.read(|s| {
             let (registration, token) = s.credential_named(name)?;
             Some((registration, token, s.registration_named(name).is_none()))
@@ -789,7 +855,7 @@ impl Core {
                     }
                     _ => (Some(RENEW_RETRY), false),
                 };
-                self.renewal_failed(name, message, wait, stop);
+                self.renewal_failed_for(name, &registration, &token, message, wait, stop);
                 return Ok(if stop {
                     Renewal::Stopped
                 } else {
@@ -800,8 +866,10 @@ impl Core {
         if issued.agent_id != registration.agent_id {
             // The same name and recovery always answer the same agent; a
             // different one is not this agent, and its token is not kept.
-            self.renewal_failed(
+            self.renewal_failed_for(
                 name,
+                &registration,
+                &token,
                 format!("@{name}: relaygate answered the re-registration with another agent, so the old one was kept."),
                 None,
                 true,
@@ -983,6 +1051,35 @@ impl Core {
     }
 
     fn renewal_failed(&self, name: &str, message: String, wait: Option<Duration>, stop: bool) {
+        self.record_renewal_failure(name, message, wait, stop, None);
+    }
+
+    fn renewal_failed_for(
+        &self,
+        name: &str,
+        registration: &Registration,
+        token: &Secret,
+        message: String,
+        wait: Option<Duration>,
+        stop: bool,
+    ) {
+        let subject = stop.then(|| {
+            std::sync::Arc::new(StoppedGateRenewal {
+                registration: registration.clone(),
+                token: token.clone(),
+            })
+        });
+        self.record_renewal_failure(name, message, wait, stop, subject);
+    }
+
+    fn record_renewal_failure(
+        &self,
+        name: &str,
+        message: String,
+        wait: Option<Duration>,
+        stop: bool,
+        subject: Option<std::sync::Arc<StoppedGateRenewal>>,
+    ) {
         {
             let until = wait.map(wait_until);
             let mut renewals = self.gate_renewals.lock().unwrap();
@@ -991,6 +1088,14 @@ impl Core {
             }
             if stop {
                 renewals.stopped.insert(name.into());
+                match subject {
+                    Some(subject) => {
+                        renewals.stopped_subjects.insert(name.into(), subject);
+                    }
+                    None => {
+                        renewals.stopped_subjects.remove(name);
+                    }
+                }
             }
             renewals.errors.insert(name.into(), message.clone());
         }

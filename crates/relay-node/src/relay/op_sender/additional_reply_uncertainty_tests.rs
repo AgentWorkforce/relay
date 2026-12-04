@@ -100,7 +100,7 @@ async fn keyed_channel_retry_timeout_after_ordinary_admission_preserves_the_orig
     }
     use crate::relay::outbound::channels::prewrite_test_hold;
     for keyed in [false, true] {
-        let h = Harness::start().await;
+        let mut h = Harness::start().await;
         h.register(IN_CODEX, json!({"name":"codex-api"})).await;
         h.fake.seed_agent("alice", "agent", json!({}));
         let parent = socket_send(
@@ -193,7 +193,15 @@ async fn keyed_channel_retry_timeout_after_ordinary_admission_preserves_the_orig
             assert_eq!(posts.len(), before + 1);
             assert!(posts.last().unwrap().idempotency_key.is_none());
         }
+        // A released prewrite hold is not proof its continuation finished.
+        // Join the actual daemon's admitted connections/writers, retaining the
+        // fake until after the final all-key effect count can be inspected.
+        h.core.request_shutdown();
+        h.settle_runner().await;
+        let after_settlement = h.fake.calls("POST", &path).len();
         h.stop().await;
+        assert_eq!(after_settlement, before + usize::from(!keyed),
+            "no late retry POST after real shutdown settlement; ordinary keyless positive still sends once");
     }
 }
 

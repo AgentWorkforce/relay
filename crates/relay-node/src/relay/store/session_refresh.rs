@@ -152,6 +152,12 @@ pub(super) fn lock_file(path: &Path) -> std::io::Result<fs::File> {
             .truncate(false),
     )
     .open(path)?;
+    #[cfg(test)]
+    if let Some(result) = crate::relay::outbound::ordinary_claim_probe::try_store_lock(&file, path)
+    {
+        result?;
+        return Ok(file);
+    }
     loop {
         match file.lock_exclusive() {
             Ok(()) => return Ok(file),

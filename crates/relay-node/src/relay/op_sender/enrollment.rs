@@ -226,6 +226,7 @@ pub struct ActorLock {
     _file: OwnedActorFile,
     actor: String,
     state_dir: PathBuf,
+    namespace: super::lock_namespace::Namespace,
 }
 impl ActorLock {
     pub(crate) fn actor(&self) -> &str {
@@ -238,6 +239,10 @@ impl ActorLock {
                 .dir
                 .canonicalize()
                 .is_ok_and(|dir| dir == self.state_dir)
+            && states
+                .dir
+                .parent()
+                .is_some_and(|private| self.namespace.matches(private))
     }
 }
 
@@ -299,7 +304,9 @@ impl SenderStates {
             .dir
             .canonicalize()
             .map_err(|_| EnrollError::State("OP sender lock directory could not be resolved"))?;
+        let namespace = self.lock_namespace(agent, &file.0)?;
         Ok(ActorLock {
+            namespace,
             _file: file,
             actor: agent.to_string(),
             state_dir,
@@ -312,20 +319,30 @@ impl SenderStates {
     /// exclusive owner holds it.
     pub fn lock_shared(&self, agent: &str) -> Result<SharedActorLock, EnrollError> {
         let file = self.lock_mode(agent, false)?;
-        let private = self.dir.parent().ok_or(EnrollError::State(
-            "OP sender lock namespace is unavailable",
-        ))?;
-        let relative = PathBuf::from("op-sender-state").join(format!("{}.lock", local_id(agent)?));
-        // Capture while the successful shared lock is already owned. Any
-        // failure drops OwnedActorFile and explicitly releases that lock.
-        // Verify the current path is still the actual file we locked.
-        let namespace = super::lock_namespace::Namespace::capture(private, relative, &file.0)
-            .map_err(|_| EnrollError::State("OP sender lock namespace changed"))?;
+        let namespace = self.lock_namespace(agent, &file.0)?;
         Ok(SharedActorLock {
             _file: file,
             actor: agent.to_string(),
             namespace,
         })
+    }
+
+    // Called only after the actual shared or exclusive flock is owned.
+    // Failure still drops OwnedActorFile and explicitly releases that flock.
+    fn lock_namespace(
+        &self,
+        agent: &str,
+        held: &std::fs::File,
+    ) -> Result<super::lock_namespace::Namespace, EnrollError> {
+        let private = self.dir.parent().ok_or(EnrollError::State(
+            "OP sender lock namespace is unavailable",
+        ))?;
+        let state_name = self.dir.file_name().ok_or(EnrollError::State(
+            "OP sender lock namespace is unavailable",
+        ))?;
+        let relative = PathBuf::from(state_name).join(format!("{}.lock", local_id(agent)?));
+        super::lock_namespace::Namespace::capture(private, relative, held)
+            .map_err(|_| EnrollError::State("OP sender lock namespace changed"))
     }
 
     fn lock_mode(&self, agent: &str, exclusive: bool) -> Result<OwnedActorFile, EnrollError> {
@@ -2260,5 +2277,153 @@ mod state_fifo_boundary_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         drop(owner);
         super::super::fifo_test_child::complete(&home);
+    }
+}
+
+#[cfg(test)]
+mod physical_namespace_tests {
+    use super::*;
+    enum Guard {
+        Exclusive(ActorLock),
+        Shared(SharedActorLock),
+    }
+    impl Guard {
+        fn take(states: &SenderStates, shared: bool) -> Self {
+            if shared {
+                Self::Shared(states.lock_shared("actor").unwrap())
+            } else {
+                Self::Exclusive(states.lock("actor").unwrap())
+            }
+        }
+        fn owns(&self, states: &SenderStates, actor: &str) -> bool {
+            match self {
+                Self::Exclusive(owner) => owner.owns(states, actor),
+                Self::Shared(owner) => owner.owns_namespace(states.dir.parent().unwrap(), actor),
+            }
+        }
+        fn refuses_write(&self, states: &SenderStates, before: &[u8]) {
+            if let Self::Exclusive(owner) = self {
+                assert_eq!(
+                    states.status_locked("actor", owner),
+                    Err(EnrollError::Unconfigured)
+                );
+                assert_eq!(
+                    states.save("actor", &SenderState::default(), owner),
+                    Err(EnrollError::Unconfigured)
+                );
+                assert_eq!(
+                    std::fs::read(states.path("actor").unwrap()).unwrap(),
+                    before
+                );
+            }
+        }
+    }
+    fn states(private: &Path) -> SenderStates {
+        // Test-only directory sync keeps this physical-identity control portable;
+        // production's platform settlement policy is unchanged.
+        SenderStates::with_sync(private, |_| Ok(()))
+    }
+    #[test]
+    fn exclusive_and_shared_guards_bind_private_state_and_actual_lock_file_identity() {
+        for shared in [false, true] {
+            for changed in ["private", "state", "lock"] {
+                let home = tempfile::tempdir().unwrap();
+                let private = home.path().join("private");
+                let states = states(&private);
+                states.set_approved_ref("actor", Some("original")).unwrap();
+                let old = Guard::take(&states, shared);
+                assert!(old.owns(&states, "actor"));
+                assert!(!old.owns(&states, "other-actor"));
+                let same = super::physical_namespace_tests::states(&private);
+                assert!(old.owns(&same, "actor"));
+                match changed {
+                    "private" => {
+                        std::fs::rename(&private, home.path().join("old-private")).unwrap()
+                    }
+                    "state" => std::fs::rename(&states.dir, private.join("old-state")).unwrap(),
+                    "lock" => std::fs::rename(
+                        states.dir.join("actor.lock"),
+                        states.dir.join("old-actor.lock"),
+                    )
+                    .unwrap(),
+                    _ => unreachable!(),
+                }
+                let replacement = states.lock("actor").unwrap();
+                assert!(
+                    replacement.owns(&states, "actor"),
+                    "new owner: shared={shared}/change={changed}"
+                );
+                let mut current = SenderState::default();
+                current.approved_enrollment_ref = Some("replacement".into());
+                states.save("actor", &current, &replacement).unwrap();
+                let exact = std::fs::read(states.path("actor").unwrap()).unwrap();
+                assert!(
+                    !old.owns(&states, "actor"),
+                    "retired owner: shared={shared}/change={changed}"
+                );
+                old.refuses_write(&states, &exact);
+                assert_eq!(states.load("actor").unwrap(), current);
+                drop((replacement, old));
+            }
+        }
+    }
+    #[test]
+    fn replacing_state_directory_cannot_reuse_the_retained_lock_inode_as_namespace_proof() {
+        for shared in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let private = home.path().join("private");
+            let states = states(&private);
+            states.set_approved_ref("actor", Some("original")).unwrap();
+            let owner = Guard::take(&states, shared);
+            let previous = private.join("old-state");
+            std::fs::rename(&states.dir, &previous).unwrap();
+            std::fs::create_dir(&states.dir).unwrap();
+            std::fs::hard_link(previous.join("actor.lock"), states.dir.join("actor.lock")).unwrap();
+            std::fs::copy(previous.join("actor.json"), states.path("actor").unwrap()).unwrap();
+            assert!(
+                !owner.owns(&states, "actor"),
+                "unchanged lock inode does not authorize a replacement state directory"
+            );
+            assert!(
+                matches!(states.lock("actor"), Err(EnrollError::Busy)),
+                "the physically retained lock is still owned"
+            );
+            let exact = std::fs::read(states.path("actor").unwrap()).unwrap();
+            owner.refuses_write(&states, &exact);
+            std::fs::remove_dir_all(&states.dir).unwrap();
+            std::fs::rename(&previous, &states.dir).unwrap();
+            assert!(
+                owner.owns(&states, "actor"),
+                "restoring the exact directory and lock preserves ordinary ownership"
+            );
+            drop(owner);
+            assert!(states.lock("actor").unwrap().owns(&states, "actor"));
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_private_directory_alias_works_for_both_guards_but_repointed_alias_refuses() {
+        use std::os::unix::fs::symlink;
+        for shared in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let a = home.path().join("a");
+            let b = home.path().join("b");
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir(&b).unwrap();
+            let alias = home.path().join("private");
+            symlink(&a, &alias).unwrap();
+            let states = states(&alias);
+            states.set_approved_ref("actor", Some("original")).unwrap();
+            let owner = Guard::take(&states, shared);
+            assert!(owner.owns(&states, "actor"));
+            assert!(owner.owns(&super::physical_namespace_tests::states(&a), "actor"));
+            std::fs::remove_file(&alias).unwrap();
+            symlink(&b, &alias).unwrap();
+            assert!(!owner.owns(&states, "actor"));
+            std::fs::remove_file(&alias).unwrap();
+            symlink(&a, &alias).unwrap();
+            assert!(owner.owns(&states, "actor"));
+            drop(owner);
+        }
     }
 }

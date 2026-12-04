@@ -256,7 +256,7 @@ async fn sessions_list_deadline_and_other_rpcs_survive_blocked_filesystem() {
     assert_eq!(calls.load(Ordering::SeqCst), WORKERS);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
@@ -269,18 +269,33 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
         tokio::sync::Notify::new(),
     ));
     names.lookup_completed = Some(completed.clone());
+    let waiting = Arc::new((AtomicUsize::new(0), tokio::sync::Notify::new()));
+    names.lookup_waiting = Some(waiting.clone());
     let permits = names
         .workers
         .clone()
         .acquire_many_owned(WORKERS as u32)
         .await
         .unwrap();
-    // Queued behind the busy workers, then abandoned by its only caller.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), names.get("/abandoned"))
-            .await
-            .is_err()
-    );
+    // Keep the caller alive until its independent worker actually polls the
+    // unavailable semaphore to Pending. A caller watchdog firing first is not
+    // evidence that any lookup was queued before cancellation.
+    let mut lookup = Box::pin(names.get("/abandoned"));
+    let caller_pending = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(std::future::Future::poll(lookup.as_mut(), context).is_pending())
+    })
+    .await;
+    let actual_waiting = tokio::time::timeout(Duration::from_secs(1), waiting.1.notified())
+        .await
+        .is_ok();
+    let cancelled_while_live = caller_pending
+        && actual_waiting
+        && waiting.0.load(Ordering::Acquire) > 0
+        && !completed.0.load(Ordering::Acquire)
+        && names.workers.available_permits() == 0;
+    // This current-thread test has no await between the live observation and
+    // actual caller drop; only then do we await the independent deadline.
+    drop(lookup);
     // The independent task must actually time out WHILE no worker slot can
     // be acquired, not merely decline stale work after slots are released.
     let completed_while_held = tokio::time::timeout(Duration::from_secs(1), completed.1.notified())
@@ -288,23 +303,25 @@ async fn cancelled_lookup_does_not_keep_a_freed_worker_slot() {
         .is_ok();
     let timed_out = completed.0.load(Ordering::Acquire);
     let all_held = names.workers.available_permits() == 0;
-    assert!(
-        completed_while_held && timed_out && all_held,
-        "the abandoned waiter exited while every worker permit was still held"
-    );
     drop(permits);
-    let free = names
-        .workers
-        .clone()
-        .try_acquire_many_owned(WORKERS as u32)
-        .expect("the first acquisition after release must own every freed slot without yielding");
-    assert_eq!(free.num_permits(), WORKERS);
+    let free = names.workers.clone().try_acquire_many_owned(WORKERS as u32);
+    let owns_all_immediately = free
+        .as_ref()
+        .is_ok_and(|free| free.num_permits() == WORKERS);
+    let resolver_calls = calls.load(Ordering::SeqCst);
+    drop(free);
+    assert!(
+        cancelled_while_live,
+        "actual acquire Pending must precede caller cancellation"
+    );
+    assert!(
+        owns_all_immediately,
+        "the first acquisition owns all released slots without yielding"
+    );
     assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
+        resolver_calls, 0,
         "expired abandoned work never starts a resolver"
     );
-    drop(free);
     assert!(
         completed_while_held && timed_out && all_held,
         "abandoned waiter itself must exit at its deadline before any worker permit is freed"

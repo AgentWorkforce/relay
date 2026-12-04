@@ -108,3 +108,28 @@ async fn deliberate_push_shutdown_abort_and_normal_completion_are_healthy() {
     }
     assert!(!stop_push_pump(failed).await);
 }
+
+#[tokio::test]
+async fn n32_push_join_does_not_drop_an_arbitrary_panicking_payload() {
+    struct PanicOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            panic!("unknown pump payload destructor");
+        }
+    }
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = dropped.clone();
+    let failed = tokio::spawn(async move {
+        std::panic::panic_any(PanicOnDrop(observed));
+    });
+    let completed = within(Duration::from_secs(5), async {
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let healthy = stop_push_pump(failed).await;
+    assert!(completed && !healthy && !dropped.load(std::sync::atomic::Ordering::SeqCst));
+}

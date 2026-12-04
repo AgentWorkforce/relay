@@ -6,6 +6,22 @@ use crate::relay::contract::agents::Renamed;
 use crate::relay::store::RetiredAlias;
 use std::sync::PoisonError;
 
+/// A fresh name is excluded until its holder is saved. The local claim also
+/// settles on enrollment failure/cancellation; no remote outcome is inferred.
+struct AliasNameClaim<'a> {
+    core: &'a Core,
+    name: &'a str,
+}
+impl Drop for AliasNameClaim<'_> {
+    fn drop(&mut self) {
+        self.core
+            .claiming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.name);
+    }
+}
+
 /// A bounded native title is presentation metadata, never the agent's objective.
 pub(super) fn published_title(title: &str) -> String {
     title
@@ -175,14 +191,21 @@ impl Core {
         };
         let retired = registration.retired().find(|a| a.name == new_name).cloned();
         let fresh = retired.is_none() && new_name != registration.name;
-        let alias = if fresh {
+        let claim = if fresh {
             self.claim_name(&new_name)?;
+            Some(AliasNameClaim {
+                core: self,
+                name: &new_name,
+            })
+        } else {
+            None
+        };
+        let alias = if fresh {
             let result = if gate {
                 self.enrol_gate_alias(&registration, &new_name).await
             } else {
                 self.register_alias(&registration, &new_name, &key).await
             };
-            self.release_name(&new_name);
             Some(result?)
         } else {
             retired
@@ -199,13 +222,20 @@ impl Core {
                 }
             }
         };
+        #[cfg(test)]
+        rename_save_probe::run(&self.store.path(), &new_name).await;
         if expected.is_some_and(|expected| !expected.current(self)) {
+            drop(claim);
             if let Some(alias) = alias.clone().filter(|_| fresh) {
                 undo(alias).await;
             }
             return Err(busy());
         }
-        if let Err(error) = self.save_alias(&registration, alias.as_ref()) {
+        let saved = self.save_alias(&registration, alias.as_ref());
+        // Cleanup can claim this name only after its new holder is durable,
+        // or before the existing exact-credential undo of a known failed save.
+        drop(claim);
+        if let Err(error) = saved {
             if let Some(alias) = alias.clone().filter(|_| fresh) {
                 undo(alias).await;
             }
@@ -744,5 +774,52 @@ mod title_tests {
     fn published_titles_are_bounded_single_line_metadata() {
         assert_eq!(published_title("  Fix\n  delivery \t"), "Fix delivery");
         assert_eq!(published_title(&"é".repeat(210)).chars().count(), 200);
+    }
+}
+
+/// Exact private test hook after real enrollment, before holder persistence.
+#[cfg(test)]
+pub(super) mod rename_save_probe {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    type Callback = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
+    static NEXT: Mutex<Vec<(PathBuf, String, Arc<()>, Callback)>> = Mutex::new(Vec::new());
+    pub(in crate::relay::agents) struct Guard {
+        path: PathBuf,
+        name: String,
+        identity: Arc<()>,
+    }
+    pub(in crate::relay::agents) fn arm(path: &Path, name: &str, callback: Callback) -> Guard {
+        let identity = Arc::new(());
+        let mut next = NEXT.lock().unwrap();
+        assert!(!next.iter().any(|entry| entry.0 == path && entry.1 == name));
+        next.push((path.into(), name.into(), identity.clone(), callback));
+        Guard {
+            path: path.into(),
+            name: name.into(),
+            identity,
+        }
+    }
+    pub(super) async fn run(path: &Path, name: &str) {
+        let callback = {
+            let mut next = NEXT.lock().unwrap();
+            next.iter()
+                .position(|entry| entry.0 == path && entry.1 == name)
+                .map(|index| next.remove(index).3)
+        };
+        if let Some(callback) = callback {
+            callback().await;
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NEXT.lock().unwrap().retain(|entry| {
+                !(entry.0 == self.path
+                    && entry.1 == self.name
+                    && Arc::ptr_eq(&entry.2, &self.identity))
+            });
+        }
     }
 }

@@ -15,6 +15,15 @@ use std::time::Instant;
 /// How many reclaimed places the live advertisement lists.
 pub(super) const RECLAIMED_KEPT: usize = 8;
 
+/// One scheduled pass retains its admission until all asynchronous end and
+/// idle bookkeeping finishes. Direct scoped observations do not own this flag.
+struct ObservationPass(std::sync::Arc<super::ledger::Ledger>);
+impl Drop for ObservationPass {
+    fn drop(&mut self) {
+        self.0.lock().observing = false;
+    }
+}
+
 /// The activity line for an agent seen to have ended unreleased.
 pub fn ended_line(name: &str, turn_in_progress: bool, pending: Option<u32>) -> String {
     let mut line =
@@ -37,12 +46,43 @@ impl Core {
     pub(crate) fn spawned_work(
         &self,
     ) -> std::collections::HashMap<String, crate::relay::state::WorkState> {
-        let registrations = self.spawned_registrations();
+        let registrations = self.store.read(|store| {
+            store
+                .registrations
+                .iter()
+                .map(|registration| (registration.name.clone(), registration.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         let ledger = self.ledger();
         let state = ledger.lock();
-        registrations
+        state
+            .agents
             .iter()
-            .filter_map(|r| Some((r.name.clone(), state.record_for(r)?.work?.state)))
+            .filter_map(|(name, record)| {
+                // Work is last-observed evidence, not current stop authority.
+                // A removed row must not hide an otherwise retained binding.
+                // Unknown records cannot supply evidence by name alone.
+                let scope = state.record_spawn_scopes.get(name)?;
+                if scope.name != *name
+                    || !state
+                        .observed_spawn_scopes
+                        .get(name)
+                        .is_some_and(|observed| observed.contains(scope))
+                {
+                    return None;
+                }
+                if let Some(registration) = registrations.get(name) {
+                    // A present row still requires the exact active scope;
+                    // never project an old turn onto a replacement or an
+                    // ordinary registration that happens to reuse its name.
+                    if registration.archived_at.is_some()
+                        || state.record_for(registration).is_none()
+                    {
+                        return None;
+                    }
+                }
+                Some((name.clone(), record.work?.state))
+            })
             .collect()
     }
 
@@ -104,7 +144,13 @@ impl Core {
             }
             state.observing = true;
         }
-        tokio::spawn(async move { core.observe_spawned().await });
+        // Create ownership before spawn so cancellation before the first poll
+        // also clears the scheduler flag. Keep it through all exit/idle work.
+        let completion = ObservationPass(self.ledger());
+        tokio::spawn(async move {
+            let _completion = completion;
+            core.observe_spawned().await;
+        });
     }
 
     /// Looks at every spawned agent, records what was seen, and reclaims
@@ -182,13 +228,12 @@ impl Core {
             }
         }
         // Failed refresh cannot authorize publication or prune a record.
-        let current = match self
+        let _snapshot = match self
             .store
             .update_current(|store| store.registrations.clone())
         {
             Ok(current) => current,
             Err(_) => {
-                ledger.lock().observing = false;
                 return;
             }
         };
@@ -205,9 +250,15 @@ impl Core {
         let ledger = self.ledger();
         let (mut ended, mut idle_leaders, mut places, mut shown) =
             (Vec::new(), Vec::new(), false, false);
-        {
-            let mut state = ledger.lock();
-            state.observing = false;
+        // Couple fresh disk identity and finite ledger publication under the
+        // actual Store file lock. Tickets alone cannot fence another handle.
+        // Never wait for the ledger while retaining Store: existing inventory
+        // readers can hold the ledger while reading this handle's cache.
+        let published = self.store.try_read_current(|store| {
+            let current = &store.registrations;
+            let Some(mut state) = ledger.try_lock() else {
+                return false;
+            };
             state.observed = Some(Instant::now());
             if observed.len() == registrations.len() {
                 for (((registration, observation), sample), ticket) in registrations
@@ -323,6 +374,10 @@ impl Core {
                     state.record_spawn_scopes.remove(&ticket.scope.name);
                 }
             }
+            true
+        });
+        if !matches!(published, Ok(true)) {
+            return;
         }
         if places {
             self.spawn_places_changed();

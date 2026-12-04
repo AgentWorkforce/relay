@@ -354,6 +354,10 @@ fn remove(
         }
         #[cfg(test)]
         cleanup_busy_probe::before_delete(deadline);
+        #[cfg(test)]
+        if cleanup_busy_probe::install_controlled_busy(&mut connection).is_err() {
+            return;
+        }
         match connection.execute(delete, []) {
             Ok(_) => return,
             Err(rusqlite::Error::SqliteFailure(error, _))
@@ -381,6 +385,8 @@ mod cleanup_busy_probe {
         static LIMIT_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
         static VM_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
         static BUSY_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+        static CONTROLLED_BUSY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+        static BUSY_CALLBACK_HITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
         static BEFORE_DELETE:RefCell<Option<Box<dyn FnOnce(std::time::Instant)>>>=RefCell::new(None);
     }
     pub(super) fn vm_deadline_hit() {
@@ -416,6 +422,33 @@ mod cleanup_busy_probe {
         });
         Guard
     }
+    /// A real SQLite lock conflict returns BUSY immediately in these attempt/
+    /// retry tests. Do not spend the production busy timeout before exercising
+    /// the retry: its absolute VM deadline still runs unchanged. Arming is
+    /// scoped to this test thread and the actual DELETE connection only.
+    pub(super) fn arm_controlled_busy(callback: impl FnOnce() + 'static) -> Guard {
+        CONTROLLED_BUSY.with(|armed| assert!(!armed.get()));
+        let guard = arm(callback);
+        CONTROLLED_BUSY.with(|armed| armed.set(true));
+        guard
+    }
+    pub(super) fn install_controlled_busy(
+        connection: &mut rusqlite::Connection,
+    ) -> rusqlite::Result<()> {
+        if CONTROLLED_BUSY.with(std::cell::Cell::get) {
+            // cleanup_budget installs busy_timeout on each attempt. Override
+            // only this armed fixture, after that call, with SQLite's actual
+            // BUSY callback; never synthesize an execute error or change time.
+            connection.busy_handler(Some(|_| {
+                BUSY_CALLBACK_HITS.with(|hits| hits.set(hits.get() + 1));
+                false
+            }))?;
+        }
+        Ok(())
+    }
+    pub(super) fn busy_callback_hits() -> usize {
+        BUSY_CALLBACK_HITS.with(std::cell::Cell::get)
+    }
     pub(super) fn busy_hits() -> usize {
         BUSY_HITS.with(std::cell::Cell::get)
     }
@@ -428,6 +461,7 @@ mod cleanup_busy_probe {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
+            CONTROLLED_BUSY.with(|armed| armed.set(false));
             CALLBACK.with(|slot| {
                 slot.borrow_mut().take();
             });
@@ -757,51 +791,27 @@ fn expired_queue_cleanup_stops_after_one_contended_write_and_retries_later() {
     writer.execute("insert into queued_items values('fresh','01a0bcd4-0b35-7d42-8d7d-6375f7732587','[via Agent Relay — from @alice · ref abcdef123456]\n\nfresh',?1)", [now]).unwrap();
     // RESERVED permits the reader but prevents another connection's writes.
     writer.execute_batch("begin immediate").unwrap();
-    let (done, observed) = std::sync::mpsc::channel();
-    let cleanup_path = path.clone();
-    let retained = home.clone();
-    let worker = std::thread::spawn(move || {
-        let _home = retained;
-        let before_busy = cleanup_busy_probe::busy_hits();
-        cleanup_expired_at(&cleanup_path, now);
-        let _ = done.send(cleanup_busy_probe::busy_hits() - before_busy);
-    });
-    struct Owner {
-        writer: Option<Connection>,
-        worker: Option<std::thread::JoinHandle<()>>,
-    }
-    impl Drop for Owner {
-        fn drop(&mut self) {
-            if let Some(writer) = self.writer.take() {
-                let _ = writer.execute_batch("rollback");
-                drop(writer);
-            }
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
-            }
-        }
-    }
-    let mut owner = Owner {
-        writer: Some(writer),
-        worker: Some(worker),
-    };
-    let busy_observation = observed.recv_timeout(Duration::from_secs(4));
-    let completed_while_held = matches!(busy_observation, Ok(1));
-    let retained_while_held: i64 = owner
-        .writer
-        .as_ref()
-        .unwrap()
+    let before_busy = cleanup_busy_probe::busy_hits();
+    let before_callbacks = cleanup_busy_probe::busy_callback_hits();
+    let hook = cleanup_busy_probe::arm_controlled_busy(|| {});
+    // The separate connection retains its real RESERVED lock throughout this
+    // synchronous call. There is no observer timeout starting before a worker
+    // has even been scheduled, and SQLite itself must report the contention.
+    cleanup_expired_at(&path, now);
+    drop(hook);
+    let actual_busy = cleanup_busy_probe::busy_hits() - before_busy;
+    let actual_callbacks = cleanup_busy_probe::busy_callback_hits() - before_callbacks;
+    let retained_while_held: i64 = writer
         .query_row("select count(*) from queued_items", [], |row| row.get(0))
         .unwrap();
-    let release = owner.writer.take().unwrap();
-    let rolled_back = release.execute_batch("rollback");
-    drop(release);
-    let joined = owner.worker.take().unwrap().join();
-    // Release/join all real work before the regression assertions.
-    assert!(rolled_back.is_ok() && joined.is_ok());
-    assert!(
-        completed_while_held,
-        "one actual SQLite BUSY, not a schema/read/deadline early-return, must complete within the single expiry budget: {busy_observation:?}"
+    let rolled_back = writer.execute_batch("rollback");
+    drop(writer);
+    // Release the real owner before the regression assertions.
+    assert!(rolled_back.is_ok());
+    assert_eq!(actual_callbacks, 1, "actual SQLite lock-conflict callback");
+    assert_eq!(
+        actual_busy, 1,
+        "expiry finishes exactly one real BUSY attempt while the writer remains held"
     );
     assert_eq!(
         retained_while_held, 32,
@@ -1208,35 +1218,23 @@ mod one_shot_cleanup_tests {
         drop(db);
         let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let (release_tx, release_rx) = mpsc::channel();
-        let signal = release_tx.clone();
-        let (ack_tx, ack_rx) = mpsc::channel();
-        let retained = home.clone();
-        let mut controller = Controller {
-            release: Some(release_tx),
-            join: Some(std::thread::spawn(move || {
-                let _retained = retained;
-                let released = release_rx.recv_timeout(Duration::from_secs(6)).is_ok();
-                let changed = writer.execute("update queued_items set payload_json='person replacement, quoting ref abcdef123456]' where id='0000'", []).is_ok();
-                let committed = writer.execute_batch("COMMIT").is_ok();
-                let _ = ack_tx.send(committed);
-                released && changed && committed
-            })),
-        };
         let hit = Arc::new(AtomicBool::new(false));
         let seen = hit.clone();
         let acknowledged = Arc::new(AtomicBool::new(false));
         let ack = acknowledged.clone();
-        let hook = cleanup_busy_probe::arm(move || {
+        let hook = cleanup_busy_probe::arm_controlled_busy(move || {
+            // This runs only AFTER the actual DELETE returned SQLITE_BUSY.
+            // Rewrite/commit on the other real connection synchronously, so
+            // OS-thread handoff does not consume the remaining four-second
+            // selection/retry budget. The captured TEMP rows stay untouched.
             seen.store(true, Ordering::SeqCst);
-            let _ = signal.send(());
-            ack.store(
-                matches!(ack_rx.recv_timeout(Duration::from_secs(2)), Ok(true)),
-                Ordering::SeqCst,
-            );
+            let changed = writer.execute("update queued_items set payload_json='person replacement, quoting ref abcdef123456]' where id='0000'", []).is_ok();
+            let committed = writer.execute_batch("COMMIT").is_ok();
+            ack.store(changed && committed, Ordering::SeqCst);
         });
         let caps = cleanup_busy_probe::limit_hits();
         let busy = cleanup_busy_probe::busy_hits();
+        let callbacks = cleanup_busy_probe::busy_callback_hits();
         let start = std::time::Instant::now();
         // Deterministic fixture ordering proves4096 was NOT captured. The
         // same production remove primitive still owns the frozen selection.
@@ -1244,7 +1242,6 @@ mod one_shot_cleanup_tests {
             (THREAD, format!("ref {REF}]")), |r| r==REF, true);
         let elapsed = start.elapsed();
         drop(hook);
-        let joined = controller.finish();
         let check = Connection::open(&path).unwrap();
         let rows = || {
             check
@@ -1259,9 +1256,8 @@ mod one_shot_cleanup_tests {
         };
         let after = rows();
         assert!(
-            matches!(joined, Ok(true))
-                && hit.load(Ordering::SeqCst)
-                && acknowledged.load(Ordering::SeqCst)
+            hit.load(Ordering::SeqCst) && acknowledged.load(Ordering::SeqCst),
+            "real BUSY precedes the synchronous exact-row rewrite and commit"
         );
         assert_eq!(
             cleanup_busy_probe::limit_hits(),
@@ -1272,6 +1268,11 @@ mod one_shot_cleanup_tests {
             cleanup_busy_probe::busy_hits(),
             busy + 1,
             "one real BUSY, then retry same captured batch"
+        );
+        assert_eq!(
+            cleanup_busy_probe::busy_callback_hits(),
+            callbacks + 1,
+            "actual SQLite lock conflict, not a synthetic error or early return"
         );
         assert!(
             elapsed < Duration::from_secs(5),

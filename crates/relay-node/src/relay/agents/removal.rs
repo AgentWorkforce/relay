@@ -31,6 +31,9 @@ enum RemovalMode {
 // Result of only the final local decision. A retained registration is not
 // evidence that remote cleanup was rolled back or that its identity is healthy.
 enum RemovalFailure {
+    /// A fresh file decision found no canonical or related owner. No next
+    /// by-name DELETE is permitted; captured local teardown still must settle.
+    Absent,
     Local(RpcError),
     Remote(relaycast::RelayError),
 }
@@ -43,6 +46,11 @@ impl From<relaycast::RelayError> for RemovalFailure {
     fn from(error: relaycast::RelayError) -> Self {
         Self::Remote(error)
     }
+}
+
+enum KeyRemoval {
+    Current(Registration),
+    Absent(Registration),
 }
 
 enum RemovalCommit {
@@ -406,8 +414,13 @@ impl Core {
                 .await?;
             registration.clone()
         } else if !launched_at_gate {
-            self.remove_with_key(&registration, name, mode == RemovalMode::Archived)
+            match self
+                .remove_with_key(&registration, name, mode == RemovalMode::Archived)
                 .await?
+            {
+                KeyRemoval::Current(scope) => scope,
+                KeyRemoval::Absent(scope) => return self.finish_absent_removal(&scope).await,
+            }
         } else {
             registration.clone()
         };
@@ -748,7 +761,7 @@ impl Core {
         registration: &Registration,
         name: &str,
         archived: bool,
-    ) -> Result<Registration, RpcError> {
+    ) -> Result<KeyRemoval, RpcError> {
         // Return only the same immutable identity/aliases plus credential
         // scope actually proved by this removal, never a fresh arbitrary row.
         let mut verified = registration.clone();
@@ -775,11 +788,11 @@ impl Core {
                 KeyProof::Unknown => {}
             }
         }
-        removed.map_err(|failure| {
-                let error = match failure {
-                    RemovalFailure::Local(error) => return error,
-                    RemovalFailure::Remote(error) => error,
-                };
+        match removed {
+            Ok(()) => Ok(KeyRemoval::Current(verified)),
+            Err(RemovalFailure::Absent) => Ok(KeyRemoval::Absent(verified)),
+            Err(RemovalFailure::Local(error)) => Err(error),
+            Err(RemovalFailure::Remote(error)) => {
                 let mut mapped = RpcError::from_relaycast(&error);
                 let status = match &error {
                     relaycast::RelayError::Api { status, .. } => format!(" (HTTP {status})"),
@@ -789,9 +802,9 @@ impl Core {
                     "Could not remove @{name} from Agent Relay{status}. {} The registration was kept; retry when the connection is working.",
                     mapped.message,
                 );
-                mapped
-            })?;
-        Ok(verified)
+                Err(mapped)
+            }
+        }
     }
 
     /// Takes an agent whose saved key's workspace is out of reach off this
@@ -871,6 +884,19 @@ impl Core {
         archived: bool,
         read: impl FnOnce(&crate::relay::store::Store) -> T,
     ) -> Result<T, RpcError> {
+        self.removal_current_or_absent(expected, archived, read)?
+            .ok_or_else(|| RpcError::new(ErrorKind::Busy,
+                "Removal identity or alias roles changed before the next DELETE. Remote resources may already be removed; the current identity was kept."))
+    }
+
+    /// Used only by checked DELETE to transfer confirmed absence to captured
+    /// teardown. Existing callers of removal_current keep strict Busy behavior.
+    fn removal_current_or_absent<T>(
+        &self,
+        expected: &Registration,
+        archived: bool,
+        read: impl FnOnce(&crate::relay::store::Store) -> T,
+    ) -> Result<Option<T>, RpcError> {
         let ended = self.spawned_seen_ended();
         let now = chrono::Utc::now();
         self.store.update_current(|store| {
@@ -883,7 +909,15 @@ impl Core {
                     && current.integrations == expected.integrations
                     && (!archived || (!store.has_pending_refusal_for(current)
                         && super::roster_publication::current_removal_due(store, current, &ended, now))));
-            if valid { Ok(read(store)) } else {
+            if valid { Ok(Some(read(store))) }
+            else if archived && store.registration_named(&expected.name).is_none()
+                && !store.registrations.iter().any(|current|
+                    current.answers_to(&expected.name)
+                        || current.agent_id == expected.agent_id
+                        || current.target == expected.target)
+            {
+                Ok(None)
+            } else {
                 Err(RpcError::new(ErrorKind::Busy,
                     "Removal identity or alias roles changed before the next DELETE. Remote resources may already be removed; the current identity was kept."))
             }
@@ -939,7 +973,12 @@ impl Core {
         path: String,
         archived: bool,
     ) -> Result<(), RemovalFailure> {
-        self.removal_preflight(registration, archived)?;
+        if self
+            .removal_current_or_absent(registration, archived, |_| ())?
+            .is_none()
+        {
+            return Err(RemovalFailure::Absent);
+        }
         let result = delete_once(&registration.base_url, key, &path).await;
         self.observe_relaycast_write_result(
             &self.relaycast_scope(&registration.base_url, key),

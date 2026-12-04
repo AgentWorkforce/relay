@@ -161,6 +161,9 @@ pub struct StoredMessage {
     /// Canonical channel retained from the send/first queued delivery, so
     /// replies do not infer a private DM from their new sender/recipient pair.
     pub channel_id: Option<String>,
+    /// An explicit null-channel fixture override, distinct from an as-yet
+    /// unqueued message whose default conversation channel is not known.
+    pub null_channel: bool,
     pub sender: String,
     pub recipient: String,
     pub text: String,
@@ -255,6 +258,8 @@ struct Shared {
     held: BTreeMap<String, u32>,
     /// Explicit API errors for pacing tests; healthy routes are unchanged.
     api_errors: BTreeMap<String, (u16, String)>,
+    /// Finite per-request error sequence, consumed only by actual HTTP routing.
+    api_error_sequences: BTreeMap<String, std::collections::VecDeque<(u16, String)>>,
     /// The `Retry-After` every error from `api_errors` carries, if any.
     api_retry_after: Option<String>,
     /// Test-only Cloud answer for the post-send Skip voice attestation route.
@@ -286,6 +291,30 @@ fn delivery_by_id(world: &World, id: &str) -> Option<QueuedDelivery> {
         .flatten()
         .find(|delivery| delivery.item["id"] == id)
         .cloned()
+}
+
+// The public fixture override and handler regression use this same operation.
+// The exact canonical message must retain explicit null after delivery pruning.
+fn clear_message_delivery_channel(world: &mut World, id: &str) {
+    let message_id = {
+        let delivery = world
+            .deliveries
+            .values_mut()
+            .flatten()
+            .find(|d| d.item["id"] == id)
+            .expect("delivery exists");
+        let message_id = delivery.item["message_id"]
+            .as_str()
+            .expect("delivery message ID")
+            .to_string();
+        delivery.item["channel_id"] = Value::Null;
+        delivery.item["message"]["channel_id"] = Value::Null;
+        message_id
+    };
+    if let Some(message) = world.messages.iter_mut().find(|m| m.id == message_id) {
+        message.channel_id = None;
+        message.null_channel = true;
+    }
 }
 
 impl FakeRelaycast {
@@ -662,15 +691,7 @@ impl FakeRelaycast {
     /// Make a fixture a one-to-one DM, whose channel id is null in Relaycast.
     pub fn clear_delivery_channel(&self, id: &str) {
         let mut shared = self.shared.lock().unwrap();
-        let delivery = shared
-            .world
-            .deliveries
-            .values_mut()
-            .flatten()
-            .find(|d| d.item["id"] == id)
-            .expect("delivery exists");
-        delivery.item["channel_id"] = Value::Null;
-        delivery.item["message"]["channel_id"] = Value::Null;
+        clear_message_delivery_channel(&mut shared.world, id);
     }
 
     /// Removes Relaycast's authenticated sender attribution from a queued
@@ -792,6 +813,16 @@ impl FakeRelaycast {
     pub fn set_failing(&self, requests: &[&str]) {
         self.shared.lock().unwrap().world.failing =
             requests.iter().map(|n| n.to_string()).collect();
+    }
+
+    pub fn set_api_error_sequence(&self, request: &str, errors: &[(u16, &str)]) {
+        self.shared.lock().unwrap().api_error_sequences.insert(
+            request.into(),
+            errors
+                .iter()
+                .map(|(status, code)| (*status, (*code).into()))
+                .collect(),
+        );
     }
 
     pub fn set_api_error(&self, request: &str, error: Option<(u16, &str)>) {
@@ -1020,6 +1051,7 @@ fn store_message(
         id: format!("m_{}", world.next),
         conversation: conversation_id(sender, recipient),
         channel_id: None,
+        null_channel: false,
         sender: sender.into(),
         recipient: recipient.into(),
         text: text.into(),
@@ -1160,12 +1192,16 @@ fn queue(
         .then(|| message.conversation.strip_prefix("dm_"))
         .flatten()
         .map(|id| format!("dmch_{id}"));
-    let channel_id = channel_id.or(dm_channel.as_deref()).unwrap_or("dmch");
-    // Preserve the original message's route even after its delivery history
-    // is retired. A later explicit fixture override is delivery-local.
+    let channel_id = if channel_id.is_none() && message.null_channel {
+        None
+    } else {
+        Some(channel_id.or(dm_channel.as_deref()).unwrap_or("dmch"))
+    };
+    // Preserve the original message route, including an explicit null override,
+    // after delivery retirement. Queue-local non-null overrides stay local.
     if let Some(stored) = world.messages.iter_mut().find(|m| m.id == message.id) {
-        if stored.channel_id.is_none() {
-            stored.channel_id = Some(channel_id.to_string());
+        if stored.channel_id.is_none() && !stored.null_channel {
+            stored.channel_id = channel_id.map(str::to_string);
         }
     }
     let mut payload = message_json(world, message, true);
@@ -1374,6 +1410,13 @@ fn route(
         .collect();
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     let workspace_key = bearer == WORKSPACE_KEY;
+    if let Some((status, code)) = shared
+        .api_error_sequences
+        .get_mut(&format!("{method} {path}"))
+        .and_then(|responses| responses.pop_front())
+    {
+        return error(status, &code);
+    }
     if let Some((status, code)) = shared.api_errors.get(&format!("{method} {path}")) {
         return error(*status, code);
     }
@@ -1857,9 +1900,11 @@ fn route(
             );
             message.attachments = attachments;
             message.channel_id = root.channel_id.clone();
+            message.null_channel = root.null_channel;
             let stored = world.messages.last_mut().unwrap();
             stored.attachments = message.attachments.clone();
             stored.channel_id = message.channel_id.clone();
+            stored.null_channel = message.null_channel;
             queue(world, &recipient, &message, "thread-reply", root.channel_id.as_deref());
             ok(
                 json!({"id": message.id, "agent_name": sender.name, "agent_id": sender.id,
@@ -2365,6 +2410,94 @@ mod fixture_identity_tests {
                     shared.world.messages.last().unwrap().channel_id.as_deref(),
                     Some(root_channel.as_str())
                 );
+            }
+        }
+    }
+    #[test]
+    fn explicit_null_dm_reply_route_survives_delivery_retirement_without_changing_default_or_channel_routes(
+    ) {
+        for kind in ["null-dm", "default-dm", "channel"] {
+            for retire in [false, true] {
+                let mut shared = Shared::default();
+                let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+                let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+                shared.world.channels.insert(
+                    "general".into(),
+                    ("ch_general".into(), vec!["alice".into(), "bob".into()]),
+                );
+                let path = if kind == "channel" {
+                    "/v1/channels/general/messages"
+                } else {
+                    "/v1/dm"
+                };
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    path,
+                    "",
+                    &alice.token,
+                    &json!({"to":"bob", "text":"root"}),
+                );
+                assert_eq!(status, 200, "kind={kind}/retire={retire}: {answer}");
+                let parent = if kind == "channel" {
+                    &answer["data"]["id"]
+                } else {
+                    &answer["data"]["message"]["id"]
+                }
+                .as_str()
+                .unwrap()
+                .to_string();
+                let delivery_id = shared.world.deliveries["bob"][0].item["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                if kind == "null-dm" {
+                    clear_message_delivery_channel(&mut shared.world, &delivery_id);
+                }
+                let expected = match kind {
+                    "null-dm" => Value::Null,
+                    "default-dm" => json!("dmch_alice_bob"),
+                    _ => json!("ch_general"),
+                };
+                let root = shared
+                    .world
+                    .messages
+                    .iter()
+                    .find(|m| m.id == parent)
+                    .unwrap();
+                assert_eq!(json!(root.channel_id), expected);
+                assert_eq!(root.null_channel, kind == "null-dm");
+                assert_eq!(
+                    shared.world.deliveries["bob"][0].item["channel_id"],
+                    expected
+                );
+                assert_eq!(
+                    shared.world.deliveries["bob"][0].item["message"]["channel_id"],
+                    expected
+                );
+                if retire {
+                    shared.world.deliveries.get_mut("bob").unwrap().clear();
+                }
+                let (status, answer) = route(
+                    &mut shared,
+                    "POST",
+                    &format!("/v1/messages/{parent}/replies"),
+                    "",
+                    &bob.token,
+                    &json!({"text":"reply"}),
+                );
+                assert_eq!(status, 200, "kind={kind}/retire={retire}: {answer}");
+                let replies = &shared.world.deliveries["alice"];
+                assert_eq!(replies.len(), 1);
+                assert_eq!(
+                    replies[0].item["channel_id"], expected,
+                    "kind={kind}/retire={retire}"
+                );
+                assert_eq!(replies[0].item["message"]["channel_id"], expected);
+                assert_eq!(replies[0].item["message"]["thread_id"], parent);
+                let reply = shared.world.messages.last().unwrap();
+                assert_eq!(json!(reply.channel_id), expected);
+                assert_eq!(reply.null_channel, kind == "null-dm");
             }
         }
     }

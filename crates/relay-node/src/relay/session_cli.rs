@@ -556,6 +556,24 @@ pub(crate) fn run_with_idempotency_key(
     body: Option<&str>,
     idempotency_key: Option<&str>,
 ) -> Result<()> {
+    // Constructing the standard-input handle does not read or lock it. The
+    // shared implementation validates the command/key before invoking Read.
+    run_with_idempotency_key_and_reader(
+        socket,
+        command,
+        body,
+        idempotency_key,
+        &mut std::io::stdin(),
+    )
+}
+
+fn run_with_idempotency_key_and_reader(
+    socket: &Path,
+    command: &SessionCommand,
+    body: Option<&str>,
+    idempotency_key: Option<&str>,
+    reader: &mut dyn std::io::Read,
+) -> Result<()> {
     if let Some(key) = idempotency_key {
         if !matches!(command, SessionCommand::Send { .. }) {
             return Err(refuse("--idempotency-key belongs only to send."));
@@ -569,9 +587,8 @@ pub(crate) fn run_with_idempotency_key(
         }
         Some(body) => body.as_bytes().to_vec(),
         None if command.sends_body() => {
-            use std::io::Read;
             let mut body = Vec::new();
-            std::io::stdin().read_to_end(&mut body)?;
+            reader.read_to_end(&mut body)?;
             body
         }
         None => command.typed_body()?.unwrap_or_default(),
@@ -1053,6 +1070,14 @@ mod owner_approval_tests {
 
     #[test]
     fn an_explicit_send_key_is_bounded_before_stdin_or_socket_access() {
+        struct ObservedInput(usize);
+        impl std::io::Read for ObservedInput {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::Error::other("observed input read"))
+            }
+        }
+        let mut input = ObservedInput(0);
         let command = SessionCommand::Send {
             recipient: Recipient::To("alice".into()),
             reply_to: None,
@@ -1070,25 +1095,49 @@ mod owner_approval_tests {
             "é",
             &"x".repeat(256),
         ] {
-            let error =
-                run_with_idempotency_key(Path::new("/does-not-exist"), &command, None, Some(key))
-                    .unwrap_err();
+            let error = run_with_idempotency_key_and_reader(
+                Path::new("/does-not-exist"),
+                &command,
+                None,
+                Some(key),
+                &mut input,
+            )
+            .unwrap_err();
             assert!(error.to_string().contains("--idempotency-key"), "{key:?}");
+            assert_eq!(
+                input.0, 0,
+                "invalid key must refuse before any actual Read call"
+            );
         }
         for command in [
             SessionCommand::Agents,
             SessionCommand::ConnectSend { to: None },
         ] {
-            assert!(run_with_idempotency_key(
+            assert!(run_with_idempotency_key_and_reader(
                 Path::new("/does-not-exist"),
                 &command,
                 None,
                 Some("retry-1"),
+                &mut input,
             )
             .unwrap_err()
             .to_string()
             .contains("only to send"));
+            assert_eq!(input.0, 0, "non-Send key refuses before input");
         }
+        let valid = run_with_idempotency_key_and_reader(
+            Path::new("/does-not-exist"),
+            &command,
+            None,
+            Some("retry-1"),
+            &mut input,
+        )
+        .unwrap_err();
+        assert_eq!(
+            input.0, 1,
+            "the valid Send path must actually invoke the injected reader"
+        );
+        assert!(valid.to_string().contains("observed input read"));
         assert_eq!(parse_idempotency_key("!"), Ok("!".into()));
         assert_eq!(parse_idempotency_key(&"~".repeat(255)), Ok("~".repeat(255)));
     }

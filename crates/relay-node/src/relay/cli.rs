@@ -935,6 +935,11 @@ pub(crate) fn socket_send_response(
     socket_response_with(socket, "POST", path, body, timeout, &headers)
 }
 
+fn socket_connect_timeout(method: &str, path: &str, timeout: Duration) -> SafeError {
+    let route = path.split('?').next().unwrap_or(path);
+    SafeError(format!("Agent Relay could not connect for {method} {route} within {} seconds; this attempt did not submit a request. Check that the selected Agent Relay build is running.", timeout.as_secs()))
+}
+
 pub(crate) fn socket_send_exchange(
     socket: &Path,
     path: &str,
@@ -1032,7 +1037,7 @@ fn socket_response_with(
     let mut stream = BlockingCoreStream::connect_until(socket, deadline)
         .map_err(|error| {
             if timed_out(&error) {
-                timeout_error(method, path, timeout)
+                socket_connect_timeout(method, path, timeout)
             } else {
                 SafeError("Agent Relay's session socket is unavailable.".into())
             }
@@ -1097,7 +1102,14 @@ fn socket_response_with(
     for line in std::str::from_utf8(&response[..split])?.lines().skip(1) {
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
-                let length = value.trim().parse::<usize>().map_err(|_| {
+                let value = value.trim();
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(SafeError(
+                        "The session socket returned invalid response framing.".into(),
+                    )
+                    .into());
+                }
+                let length = value.parse::<usize>().map_err(|_| {
                     SafeError("The session socket returned invalid response framing.".into())
                 })?;
                 if declared.replace(length).is_some() {
@@ -1354,6 +1366,63 @@ mod tests {
     }
 
     #[test]
+    fn n32_signed_content_lengths_refuse_while_digits_and_eof_remain_supported() {
+        for framing in [
+            "Content-Length: +11\r\n",
+            "Content-Length: -11\r\n",
+            "Content-Length: \r\n",
+            "Content-Length: 11\r\n",
+            "",
+        ] {
+            let (_home, socket, worker) = serve_once(move |mut stream| async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 8192);
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                let mut text = [0; 2];
+                stream.read_exact(&mut text).await.unwrap();
+                assert_eq!(&text, b"hi");
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\n{framing}Connection: close\r\n\r\n{{\"ok\":true}}"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let result = socket_send_exchange(
+                &socket,
+                "/send?to=alice",
+                b"hi",
+                Duration::from_secs(2),
+                Some("same-key"),
+            );
+            worker.join().unwrap();
+            if framing == "Content-Length: 11\r\n" || framing.is_empty() {
+                assert!(result.is_ok());
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains("receipt was lost")
+                        && message.contains("same Idempotency-Key")
+                );
+            }
+        }
+        let message =
+            socket_connect_timeout("POST", "/send?to=private-address", Duration::from_secs(2))
+                .to_string();
+        assert!(
+            message.contains("did not submit a request")
+                && !message.contains("still running")
+                && !message.contains("private-address")
+        );
+    }
+
+    #[test]
     fn n19_cli_receipts_require_complete_content_length() {
         for keyed in [false, true] {
             for kind in ["truncated", "complete", "refused"] {
@@ -1367,11 +1436,10 @@ mod tests {
                     let mut text = [0; 2];
                     stream.read_exact(&mut text).await.unwrap();
                     assert_eq!(&text, b"hi");
-                    let body = if kind == "truncated" {
-                        "{\"ok\":"
-                    } else {
-                        "{\"ok\":true}"
-                    };
+                    // Valid success JSON isolates the Content-Length oracle:
+                    // removing the length check must no longer be hidden by
+                    // the separate malformed-JSON refusal.
+                    let body = "{\"ok\":true}";
                     let length = if kind == "truncated" { 40 } else { body.len() };
                     let status = if kind == "refused" { 409 } else { 200 };
                     let response=format!("HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");

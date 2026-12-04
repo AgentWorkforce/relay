@@ -12,7 +12,7 @@ async fn runtime5_restored_mismatched_key_cannot_start_binding_but_originals_rec
         return;
     }
     use super::super::{KeyStore, SenderStates};
-    let (h, model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
+    let (mut h, model, private, seen, actor, _fake) = gate_over_https_with_reply_driver(true).await;
     let accepted = json!({"to":"alice","text":"cached key independent original"});
     let first = socket_send(&h, accepted.clone(), "runtime5-key-cached")
         .await
@@ -45,6 +45,13 @@ async fn runtime5_restored_mismatched_key_cannot_start_binding_but_originals_rec
     );
     drop(owner);
     swap_in_unbound_token(&h, &model, "rg_runtime5_restored_key");
+    let all_dm_before = (
+        requests(&seen, "/v1/dm", None)
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        h.fake.calls("POST", "/v1/dm").len(),
+    );
     let challenges = requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len();
     let enrolls = requests(&seen, ENROLL, None).len();
     let refused = socket_send(
@@ -98,7 +105,22 @@ async fn runtime5_restored_mismatched_key_cannot_start_binding_but_originals_rec
         challenges
     );
     assert_eq!(requests(&seen, ENROLL, None).len(), enrolls);
+    // Settle the actual daemon/request owners before inspecting either origin;
+    // an extra initial send cannot hide behind a replacement or absent key.
+    h.core.request_shutdown();
+    h.settle_runner().await;
+    let all_dm_after = (
+        requests(&seen, "/v1/dm", None)
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        h.fake.calls("POST", "/v1/dm").len(),
+    );
     h.stop().await;
+    assert_eq!(
+        all_dm_after, all_dm_before,
+        "mismatch refusal and both recoveries emit no new DM at either origin under any key"
+    );
 }
 
 async fn runtime5_rate_gate(

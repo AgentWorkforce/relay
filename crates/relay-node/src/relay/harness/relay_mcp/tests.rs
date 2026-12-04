@@ -287,20 +287,21 @@ fn lost_socket_receipts_are_unknown_and_keyed_retries_keep_exact_wire_bytes() {
             }
         }
     }
-    for keyed in [false, true] {
-        let home = tempfile::tempdir().unwrap();
-        let socket = home.path().join("mcp-loss.sock");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut listener = {
-            let _entered = runtime.enter();
-            CoreListener::bind(&socket).unwrap()
-        };
-        let count = if keyed { 2 } else { 1 };
-        let worker = std::thread::spawn(move || {
-            runtime.block_on(async move {
+    for invalid_receipt in ["lost", "contradictory", "null-error"] {
+        for keyed in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let socket = home.path().join("mcp-loss.sock");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut listener = {
+                let _entered = runtime.enter();
+                CoreListener::bind(&socket).unwrap()
+            };
+            let count = if keyed { 2 } else { 1 };
+            let worker = std::thread::spawn(move || {
+                runtime.block_on(async move {
             tokio::time::timeout(std::time::Duration::from_secs(5), async move {
                 let mut requests = Vec::new();
                 for index in 0..count {
@@ -316,62 +317,70 @@ fn lost_socket_receipts_are_unknown_and_keyed_retries_keep_exact_wire_bytes() {
                     let mut body = vec![0; length];
                     stream.read_exact(&mut body).await.unwrap();
                     requests.push(format!("{head}{}", String::from_utf8(body).unwrap()));
-                    if index == 0 { continue; } // full request read, then peer closes without any receipt
-                    let body = r#"{"ok":true,"data":{"from":"mcp-worker","to":"alice@laptop","message_id":"123456"}}"#;
+                    if index == 0 && invalid_receipt == "lost" { continue; } // full request read, then receipt loss
+                    let body = if index == 0 && invalid_receipt == "contradictory" {
+                        r#"{"ok":true,"data":{"from":"mcp-worker","to":"alice@laptop","message_id":"123456"},"error":{"code":"refused","message":"private fixture response"}}"#
+                    } else if index == 0 && invalid_receipt == "null-error" {
+                        r#"{"ok":true,"data":{"from":"mcp-worker","to":"alice@laptop","message_id":"123456"},"error":null}"#
+                    } else { r#"{"ok":true,"data":{"from":"mcp-worker","to":"alice@laptop","message_id":"123456"}}"# };
                     let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     stream.write_all(response.as_bytes()).await.unwrap();
                 }
                 requests
             }).await.expect("owned MCP receipt-loss server must finish within5s")
         })
-        });
-        let mut owned = OwnedSocket {
-            socket,
-            worker: Some(worker),
-            _home: home,
-        };
-        let mut arguments =
-            json!({"to":"alice@laptop","text":"same frozen tool request","reply_to":"42"});
-        if keyed {
-            arguments["idempotency_key"] = json!("mcp-receipt-loss");
-        }
-        let request =
-            json!({"id":1,"method":"tools/call","params":{"name":TOOL,"arguments":arguments}});
-        let first = dispatch(&request, &mut |args| {
-            send_message_on_socket(args, &owned.socket)
-        });
-        assert_eq!(first["result"]["isError"], true);
-        let reason = first["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(reason.contains("delivery is unknown"));
-        assert!(!reason.contains("could not send this message"));
-        if keyed {
-            assert!(reason.contains("same idempotency_key"));
-            let retried = dispatch(&request, &mut |args| {
+            });
+            let mut owned = OwnedSocket {
+                socket,
+                worker: Some(worker),
+                _home: home,
+            };
+            let mut arguments =
+                json!({"to":"alice@laptop","text":"same frozen tool request","reply_to":"42"});
+            if keyed {
+                arguments["idempotency_key"] = json!("mcp-receipt-loss");
+            }
+            let request =
+                json!({"id":1,"method":"tools/call","params":{"name":TOOL,"arguments":arguments}});
+            let first = dispatch(&request, &mut |args| {
                 send_message_on_socket(args, &owned.socket)
             });
-            assert!(retried["result"].get("isError").is_none());
-            assert!(retried["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("123456"));
-        } else {
-            assert!(reason.contains("inspect the conversation"));
-            assert!(!reason.contains("reuse the same"));
-        }
-        let captured = owned.worker.take().unwrap().join().unwrap();
-        assert_eq!(captured.len(), count);
-        if keyed {
-            assert_eq!(captured[0], captured[1]);
-            assert_eq!(
-                captured[0]
-                    .matches("\r\nIdempotency-Key: mcp-receipt-loss\r\n")
-                    .count(),
-                1
+            assert_eq!(first["result"]["isError"], true);
+            let reason = first["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(reason.contains("delivery is unknown"));
+            assert!(
+                !reason.contains("could not send this message")
+                    && !reason.contains("private fixture response")
             );
-        } else {
-            assert!(!captured[0]
-                .to_ascii_lowercase()
-                .contains("idempotency-key:"));
+            if keyed {
+                assert!(reason.contains("same idempotency_key"));
+                let retried = dispatch(&request, &mut |args| {
+                    send_message_on_socket(args, &owned.socket)
+                });
+                assert!(retried["result"].get("isError").is_none());
+                assert!(retried["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("123456"));
+            } else {
+                assert!(reason.contains("inspect the conversation"));
+                assert!(!reason.contains("reuse the same"));
+            }
+            let captured = owned.worker.take().unwrap().join().unwrap();
+            assert_eq!(captured.len(), count);
+            if keyed {
+                assert_eq!(captured[0], captured[1]);
+                assert_eq!(
+                    captured[0]
+                        .matches("\r\nIdempotency-Key: mcp-receipt-loss\r\n")
+                        .count(),
+                    1
+                );
+            } else {
+                assert!(!captured[0]
+                    .to_ascii_lowercase()
+                    .contains("idempotency-key:"));
+            }
         }
     }
 }
