@@ -10,7 +10,7 @@
   },
   "status": "completed",
   "startedAt": "2026-12-02T06:54:04.565Z",
-  "completedAt": "2026-12-02T07:15:32.764Z",
+  "completedAt": "2026-12-04T08:43:55.069Z",
   "agents": [
     {
       "name": "nabis-demo-intake",
@@ -24,16 +24,18 @@
       "title": "Initial work",
       "agentName": "nabis-demo-intake",
       "startedAt": "2026-12-02T06:54:04.573Z",
-      "endedAt": "2026-12-02T07:15:32.764Z",
+      "endedAt": "2026-12-04T08:43:55.069Z",
       "events": []
     }
   ],
   "retrospective": {
-    "summary": "Built and verified the synthetic UC2 intake demo and addressed PR review. Live Slack verification awaits an approved test channel.",
-    "approach": "Ran the locked SDK against loopback Relaycast and verified sender IDs, recipient acknowledgments, and separate replies to one shared thread. Tested a clean demo install and the synthetic Relayfile record path.",
+    "summary": "Built and verified synthetic UC2 intake with four acknowledged Relay handoffs. A single Slack message in an internal test channel exercised the live provider path.",
+    "approach": "Ran the locked SDK against loopback Relaycast, checked two independent replies to the same review, and correlated the received Slack webhook with a local draft. Added regression coverage for the live Relayfile record shape.",
     "confidence": 0.95
   },
   "commits": [
+    "4de00c14a",
+    "0e68b8fc8",
     "130ec7789",
     "fdd187a32",
     "f0253baad",
@@ -60,6 +62,6 @@
   "tags": [],
   "_trace": {
     "startRef": "7d9ed98b6614598ff347119444ba4bff0f0f92bd",
-    "endRef": "130ec778956ed19667ac3f7c4f3b52c37f90aa05"
+    "endRef": "4de00c14a59d390583cee48ae7672ba1e67fca01"
   }
 }
