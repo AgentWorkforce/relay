@@ -29,6 +29,7 @@ pub mod router;
 pub mod runner;
 pub mod stall;
 pub mod stop_hook;
+mod t3;
 pub mod threads;
 pub mod turn_hook;
 // Exact-binding check for Cloud's post-send voice attestation.
@@ -632,6 +633,8 @@ fn discover_with_signals(
         app_router: Probe::NotAsked,
         live: 0,
     };
+    let t3_threads = t3::threads(config, table, uid, &ids, &process_sessions);
+    live.extend(t3_threads.into_keys());
     if live.len() < ids.len() {
         let held: Vec<_> = process_sessions
             .iter()
@@ -773,15 +776,27 @@ pub fn thread_is_live(
     processes::reply_capable(table, uid, thread)
 }
 
-/// The `threads` (lowercased) for which `thread_is_live` holds, from one
-/// pass over the process table.
+/// The `threads` (lowercased) that can still reply, including an unloaded
+/// Windows T3 chat whose backend can reopen the exact thread.
 pub fn live_threads<'a>(
-    _config: &CodexConfig,
+    config: &CodexConfig,
     table: &dyn ProcessTable,
     uid: u32,
     threads: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<String> {
-    processes::reply_capable_threads(table, uid, threads)
+    let threads: Vec<_> = threads.into_iter().collect();
+    let mut live = processes::reply_capable_threads(table, uid, threads.iter().copied());
+    if table.start_clock() == crate::relay::process::StartClock::Windows {
+        let remaining = threads
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .filter(|id| !live.contains(id) && crate::relay::store::is_uuid(id))
+            .collect();
+        let held = processes::process_sessions(table, uid, &remaining);
+        let t3 = t3::threads(config, table, uid, &remaining, &held);
+        live.extend(self::threads::catalog_ids(config, t3.into_keys()));
+    }
+    live
 }
 
 /// The person's most recently updated Codex threads, newest first (see

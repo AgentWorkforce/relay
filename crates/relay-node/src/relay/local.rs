@@ -1379,12 +1379,15 @@ impl LocalInjector {
 
     fn can_reply(&self, target: &Target) -> bool {
         match target.kind {
-            SessionKind::Codex => codex::thread_is_live(
+            // T3 reopens its exact thread before the reply command can run.
+            // When it runs, the socket still rechecks the caller's writer proof.
+            SessionKind::Codex => !codex::live_threads(
                 &self.config.codex,
                 &*self.table,
                 self.config.uid,
-                &target.id,
-            ),
+                [target.id.as_str()],
+            )
+            .is_empty(),
             SessionKind::ClaudeTerminal => {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())

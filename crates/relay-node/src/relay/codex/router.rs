@@ -57,6 +57,14 @@ impl std::fmt::Display for QueueError {
     }
 }
 
+/// Exact IDs returned by T3 after it persists a message and its run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct T3Handoff {
+    pub thread: String,
+    pub message: String,
+    pub run: String,
+}
+
 /// The routes into a thread and what the router reads about it.
 pub trait CodexRoutes: Send + Sync {
     /// An exact live desktop-window client, never merely a loaded thread.
@@ -209,6 +217,22 @@ pub trait CodexRoutes: Send + Sync {
     /// A turn through the Codex app window that owns the thread:
     /// `Ok(false)` when none does.
     fn window(&self, thread: &str, text: &str, message_id: &str) -> Result<bool, TurnError>;
+    /// The T3 desktop owns the native thread lifecycle and queues turns itself.
+    fn t3_supported(&self) -> bool {
+        false
+    }
+    fn t3_turn(
+        &self,
+        _thread: &str,
+        _text: &str,
+        _admit: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<T3Handoff>, TurnError> {
+        Ok(None)
+    }
+    /// Whether this exact T3 run ended without a confirmed Codex receipt.
+    fn t3_run_ended(&self, _thread: &str, _handoff: &T3Handoff) -> bool {
+        false
+    }
     /// Whether a terminal Codex that drains the queue runs the thread.
     fn terminal_live(&self, thread: &str) -> bool;
     /// Whether any live Codex runs the thread, and so its turns' hooks
@@ -514,6 +538,11 @@ impl CodexRouter {
                 return self.handoff_to_terminal(thread, message_id, text, pointer, queued)
             }
             None => return InjectOutcome::Waiting(QUEUE_UNREADABLE.into()),
+        }
+        if !spawned && routes.t3_supported() {
+            if let Some(outcome) = self.t3_turn(thread, message_id, text) {
+                return outcome;
+            }
         }
         // turn/start on a busy host can steer the existing turn. Keep the
         // message pending so it gets a turn of its own after that turn ends.

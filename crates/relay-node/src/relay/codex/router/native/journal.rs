@@ -9,6 +9,7 @@ pub(super) enum State {
     Unsent,
     /// This message had already entered a peer transport; observe it only.
     Peer,
+    T3Accepted(super::T3Handoff),
     InDoubt,
     Started,
     Refused,
@@ -20,6 +21,8 @@ pub(super) struct Entry {
     pub message_id: String,
     pub text_hash: String,
     pub owner: Option<String>,
+    #[serde(default)]
+    pub t3: bool,
     pub state: State,
 }
 
@@ -60,6 +63,7 @@ impl Journal {
             message_id: id.into(),
             text_hash: text_hash.into(),
             owner: None,
+            t3: false,
             state: State::Unsent,
         };
         self.entries.push(entry.clone());

@@ -4,6 +4,55 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const THREAD: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 #[test]
+fn windows_t3_uses_one_route_and_remembers_accepted_and_uncertain_handoffs() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(temp.path());
+    let receipt = T3Handoff {
+        thread: "t3-chat".into(),
+        message: "t3-message".into(),
+        run: "t3-run".into(),
+    };
+    *fake.t3.lock().unwrap() = Some(Ok(Some(receipt)));
+    let router = CodexRouter::new(fake.clone());
+    assert!(matches!(
+        router.inject(THREAD, "t3-invalid", ""),
+        InjectOutcome::Refused(_)
+    ));
+    assert!(matches!(
+        router.inject(THREAD, "t3-accepted", "hello"),
+        InjectOutcome::Accepted(_)
+    ));
+    assert!(!router.native_choice(THREAD, "t3-accepted"));
+    assert!(matches!(
+        router.observe(THREAD, "t3-accepted"),
+        InjectOutcome::Accepted(_)
+    ));
+
+    *fake.t3.lock().unwrap() = Some(Err(TurnError::InDoubt("lost T3 reply".into())));
+    assert!(matches!(
+        router.inject(THREAD, "t3-uncertain", "hello"),
+        InjectOutcome::InDoubt(_)
+    ));
+
+    let restarted = CodexRouter::new(fake.clone());
+    assert!(matches!(
+        restarted.inject(THREAD, "t3-accepted", "hello"),
+        InjectOutcome::Accepted(_)
+    ));
+    fake.peer_recorded.store(true, Ordering::SeqCst);
+    assert_eq!(
+        restarted.observe(THREAD, "t3-accepted"),
+        InjectOutcome::Delivered
+    );
+    assert!(matches!(
+        restarted.inject(THREAD, "t3-uncertain", "hello"),
+        InjectOutcome::InDoubt(_)
+    ));
+    assert_eq!(fake.t3_sends.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.peer.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn native_fast_tier_is_explicit_and_keeps_the_owner_receipt() {
     let temp = tempfile::tempdir().unwrap();
     let fake = Fake::new(temp.path());
@@ -153,6 +202,8 @@ struct Fake {
     fast_native: Mutex<Vec<(String, String, String)>>,
     fast_deadlines: Mutex<Vec<std::time::Instant>>,
     peer: AtomicUsize,
+    t3: Mutex<Option<Result<Option<T3Handoff>, TurnError>>>,
+    t3_sends: AtomicUsize,
 }
 
 impl Fake {
@@ -174,11 +225,28 @@ impl Fake {
             fast_native: Mutex::new(Vec::new()),
             fast_deadlines: Mutex::new(Vec::new()),
             peer: AtomicUsize::new(0),
+            t3: Mutex::new(None),
+            t3_sends: AtomicUsize::new(0),
         })
     }
 }
 
 impl CodexRoutes for Fake {
+    fn t3_supported(&self) -> bool {
+        self.t3.lock().unwrap().is_some()
+    }
+    fn t3_turn(
+        &self,
+        _: &str,
+        _: &str,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<T3Handoff>, TurnError> {
+        if !admit() {
+            return Ok(None);
+        }
+        self.t3_sends.fetch_add(1, Ordering::SeqCst);
+        self.t3.lock().unwrap().clone().unwrap()
+    }
     fn native_receipts(&self) -> Option<PathBuf> {
         Some(self.path.clone())
     }
