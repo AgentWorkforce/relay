@@ -1579,6 +1579,11 @@ async fn an_opted_in_agent_reports_storage_faults_by_phase() {
     assert_eq!(recovered["message_id"], "500000000000000001");
     h.stop().await;
     let original_post = original_post.expect("actual original protected DM was captured");
+    assert_eq!(
+        recovery_posts.len(),
+        1,
+        "this fixture must actually resend the exact protected request once"
+    );
     assert!(
         original_post.header("Relay-Sender-Proof").is_some()
             && original_post.header("Relay-Sender-Incarnation").is_some()
@@ -9132,7 +9137,7 @@ async fn fixture_timeout_preserves_late_writer_storage_for_restart_and_stop() {
         });
         tokio::time::sleep(Duration::from_secs(16)).await;
         tokio::time::resume();
-        let (_on_time, timed_out) = crate::relay::daemon::lifecycle_probe::joined_within(
+        let (on_time, timed_out) = crate::relay::daemon::lifecycle_probe::joined_within(
             Duration::from_secs(3),
             &mut attempted,
         )
@@ -9157,14 +9162,28 @@ async fn fixture_timeout_preserves_late_writer_storage_for_restart_and_stop() {
         if matches!(written, Ok(Ok(_))) {
             let _ = std::fs::remove_dir_all(&root);
         }
+        let expected_timeout = match result {
+            Some(Err(error)) if error.is_panic() => {
+                let payload = error.into_panic();
+                let expected = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&'static str>().copied())
+                    == Some("old daemon must finish before editing its state");
+                crate::relay::server::discard_panic_payload(payload);
+                expected
+            }
+            _ => false,
+        };
+        assert!(
+            on_time,
+            "the harness deadline must fail before the synthetic writer is released"
+        );
         assert!(
             retained_while_waiting && still_retained,
             "unconfirmed runner must retain its original storage"
         );
-        assert!(
-            matches!(result,Some(Err(error)) if error.is_panic()),
-            "harness timeout remains a failure"
-        );
+        assert!(expected_timeout, "harness timeout remains a failure");
         assert!(matches!(written, Ok(Ok(true))));
         assert_eq!(
             bytes.as_deref(),

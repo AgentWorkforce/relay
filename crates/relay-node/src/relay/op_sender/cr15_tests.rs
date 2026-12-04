@@ -322,9 +322,42 @@ async fn a_plain_403_after_ambiguity_queries_the_original_and_never_invents_fres
     let register_attempts_before = requests(&seen, "/v1/register", None).len();
     model.state.lock().unwrap().forbid.insert(key.into());
     let outcomes_before = requests(&seen, "/v1/agent/sender-incarnation/outcome", None).len();
+    let second_start = seen.lock().unwrap().len();
     assert_eq!(
         code(socket_send(&h, body.clone(), key).await),
         (504, "send_in_doubt".into())
+    );
+    let second_calls = seen.lock().unwrap()[second_start..].to_vec();
+    let retry_posts = second_calls
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.method == "POST" && r.path == "/v1/dm" && r.header("Idempotency-Key") == Some(key)
+        })
+        .collect::<Vec<_>>();
+    let original_lookups = second_calls
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.method == "POST" && r.path == "/v1/agent/sender-incarnation/outcome")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retry_posts.len(),
+        1,
+        "second call actually retries the original keyed POST"
+    );
+    assert_eq!(
+        original_lookups.len(),
+        1,
+        "second call looks up exactly one original outcome"
+    );
+    assert!(
+        retry_posts[0].0 < original_lookups[0].0,
+        "the plain403 retry precedes outcome recovery"
+    );
+    let lookup: Value = serde_json::from_slice(&original_lookups[0].1.body).unwrap();
+    assert_eq!(
+        lookup["request_key"], key,
+        "recovery uses the original request key"
     );
     assert_eq!(requests(&seen, "/v1/dm", Some(key)).len(), 2);
     assert_eq!(

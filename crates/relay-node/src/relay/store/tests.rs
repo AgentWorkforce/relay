@@ -7891,9 +7891,7 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
         }
         core.store
             .update_current(|s| {
-                if phase != "target-removed" {
-                    s.add(canonical.clone(), token("fixture"));
-                }
+                s.add(canonical.clone(), token("fixture"));
                 if phase == "explicit-intent" {
                     s.reply_routes = Some(vec![ReplyRoute {
                         agent_id: canonical.agent_id.clone(),
@@ -7920,6 +7918,17 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
                 Some("parent"),
             )
             .is_none();
+        if phase == "target-removed" {
+            // Keep the live registration in the Core handle's cache while
+            // another handle removes it from the actual current file.
+            let independent = StoreHandle::open(core.store.path(), &core.machine_prefix);
+            independent
+                .update_current(|s| s.remove(&canonical.name))
+                .unwrap();
+            assert!(core
+                .store
+                .read(|s| s.registration_named(&canonical.name).is_some()));
+        }
         let admitted = AtomicUsize::new(0);
         let result = core.claim_socket_reply_for_waiting_request(
             &captured,
@@ -7944,7 +7953,16 @@ async fn n35_actual_core_claim_checks_explicit_intent_and_live_target_before_adm
                 0,
                 "{phase}: no admission callback"
             );
-            assert_eq!(after, before, "{phase}: full Store unchanged");
+            if phase == "target-removed" {
+                let mut expected = before.clone();
+                expected.remove(&canonical.name);
+                assert_eq!(
+                    after, expected,
+                    "fresh refusal preserves the independently removed Store"
+                );
+            } else {
+                assert_eq!(after, before, "{phase}: full Store unchanged");
+            }
             assert!(
                 selector_absent,
                 "explicit parent must veto even when selector is absent"

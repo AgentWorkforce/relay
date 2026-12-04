@@ -155,6 +155,34 @@ fn home_owned(full_name: &str, scenario_budget: Duration, clean_tls: bool) -> Op
     None
 }
 
+// A one-shot observer on this exact test worker, never an artificial wait.
+// It reports the production loading loop actually observed a missing ACK.
+#[cfg(test)]
+mod missing_ack_probe {
+    thread_local! { static SIGNAL: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) }; }
+    pub struct Guard;
+    pub fn arm(sender: std::sync::mpsc::Sender<()>) -> Guard {
+        SIGNAL.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(sender);
+        });
+        Guard
+    }
+    pub fn observe() {
+        let sender = SIGNAL.with(|slot| slot.borrow_mut().take());
+        if let Some(sender) = sender {
+            let _ = sender.send(());
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SIGNAL.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+}
+
 pub(crate) fn loading(home: &Path) {
     std::fs::write(home.join("fifo-loading"), b"loading\n").unwrap();
     // A descheduled parent cannot let the child consume an unmeasured scenario
@@ -172,6 +200,8 @@ pub(crate) fn loading(home: &Path) {
             std::fs::write(home.join("fifo-started"), b"started\n").unwrap();
             return;
         }
+        #[cfg(test)]
+        missing_ack_probe::observe();
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -306,34 +336,36 @@ mod phase_budget_tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
+            let worker = scope.spawn(move || {
+                let _probe = missing_ack_probe::arm(waiting_tx);
                 loading(path);
-                done_tx.send(()).unwrap();
+                complete(path); // actual completion requires loading saw ACK
+                let _ = done_tx.send(());
             });
-            let deadline = Instant::now() + Duration::from_secs(1);
-            let announced = loop {
-                let observed = std::fs::read(path.join("fifo-loading")).ok();
-                if observed.as_deref() == Some(b"loading\n".as_slice())
-                    || Instant::now() >= deadline
-                {
-                    break observed;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            };
+            let observed_missing = waiting_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            let announced = std::fs::read(path.join("fifo-loading")).ok();
             let before = done_rx.try_recv();
-            // The parent always releases its exact worker, then joins before
-            // assertions or TempDir cleanup, including a missing-marker failure.
-            std::fs::write(path.join("fifo-start-ack"), b"start\n").unwrap();
+            // Always ACK and join the real worker before any assertion/home
+            // cleanup, even when the actual missing-ACK witness did not arrive.
+            let acknowledged = std::fs::write(path.join("fifo-start-ack"), b"start\n");
             let after = done_rx.recv_timeout(Duration::from_secs(1));
             let joined = worker.join();
+            assert!(
+                observed_missing,
+                "actual loading loop observed missing ACK, not just its pre-wait marker"
+            );
             assert_eq!(announced.as_deref(), Some(b"loading\n".as_slice()));
             assert_eq!(before, Err(std::sync::mpsc::TryRecvError::Empty));
-            assert!(after.is_ok() && joined.is_ok());
-            complete(path);
+            assert!(acknowledged.is_ok() && after.is_ok() && joined.is_ok());
             assert_eq!(
                 std::fs::read(path.join("fifo-started")).unwrap(),
                 b"started\n"
+            );
+            assert_eq!(
+                std::fs::read(path.join("fifo-completed")).unwrap(),
+                b"complete\n"
             );
         });
     }

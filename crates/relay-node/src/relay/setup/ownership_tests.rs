@@ -26,7 +26,9 @@ impl Gate {
             .changed
             .wait_timeout_while(held, Duration::from_secs(5), |v| !*v)
             .unwrap();
-        assert!(*held, "fixture safety expired without explicit release");
+        let released = *held;
+        drop(held);
+        assert!(released, "fixture safety expired without explicit release");
     }
 }
 struct Release {
@@ -196,22 +198,33 @@ async fn local_defaults_and_nested_bootstrap_keep_outer_lock_until_actual_writes
             let waiting = owned.blocking_writes_stopped();
             tokio::pin!(waiting);
             let first = futures_util::poll!(&mut waiting);
-            let _ = observed_tx.send(first.is_pending());
-            let health = match first {
-                std::task::Poll::Ready(health) => health,
-                std::task::Poll::Pending => waiting.await,
+            let read_before_unlock = || {
+                // Raw reads cannot wait behind the actual writer. In the
+                // Ready branch, observe BEFORE the parent is told to release.
+                let marker = std::fs::read(&owned_marker).ok().as_deref()
+                    == Some(b"actual defaults write".as_slice());
+                let bootstrap = !nested
+                    || std::fs::read(owned.store.path())
+                        .ok()
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<crate::relay::store::Store>(&bytes).ok()
+                        })
+                        .is_some_and(|store| store.agent_led_defaults_applied == Some(true));
+                (marker, bootstrap)
             };
-            // Read actual bytes without a StoreHandle/flock that could itself
-            // wait for the producer and mask an early fence completion.
-            let marker_before_unlock = std::fs::read(&owned_marker).ok().as_deref()
-                == Some(b"actual defaults write".as_slice());
-            let bootstrap_before_unlock = !nested
-                || std::fs::read(owned.store.path())
-                    .ok()
-                    .and_then(|bytes| {
-                        serde_json::from_slice::<crate::relay::store::Store>(&bytes).ok()
-                    })
-                    .is_some_and(|store| store.agent_led_defaults_applied == Some(true));
+            let (health, marker_before_unlock, bootstrap_before_unlock) = match first {
+                std::task::Poll::Ready(health) => {
+                    let (marker, bootstrap) = read_before_unlock();
+                    let _ = observed_tx.send(false);
+                    (health, marker, bootstrap)
+                }
+                std::task::Poll::Pending => {
+                    let _ = observed_tx.send(true);
+                    let health = waiting.await;
+                    let (marker, bootstrap) = read_before_unlock();
+                    (health, marker, bootstrap)
+                }
+            };
             drop(instance);
             (health, marker_before_unlock, bootstrap_before_unlock)
         });

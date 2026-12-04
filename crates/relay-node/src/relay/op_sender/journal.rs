@@ -20,7 +20,7 @@
 
 use super::enrollment::{Refusal, SenderStates};
 use super::http::{lock_actor, Client, ProtectedSend, Receipt, SendError};
-use super::{local_id, settle_dir, sha256_hex, sync_dir, write_private, Intent, KeyStore, SyncDir};
+use super::{local_id, settle_dir, sha256_hex, sync_dir, Intent, KeyStore, SyncDir};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -163,17 +163,30 @@ fn refusal_from(name: &str) -> Refusal {
 }
 
 fn runtime_key_matches(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
+    state.incarnation.is_some()
+        && keys.settle().is_ok()
+        && runtime_key_matches_settled(entry, state, keys)
+}
+
+// No user-supplied sync callback may run after the final witness reload.
+fn runtime_key_matches_settled(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
     state.incarnation.as_ref().is_some_and(|incarnation| {
-        keys.settle().is_ok()
-            && keys
-                .load(&entry.agent)
-                .ok()
-                .flatten()
-                .is_some_and(|key| key.public_key() == incarnation.runtime_public_key)
+        keys.load(&entry.agent)
+            .ok()
+            .flatten()
+            .is_some_and(|key| key.public_key() == incarnation.runtime_public_key)
     })
 }
 
 fn resend_authorized(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
+    resend_binding_matches(entry, state) && runtime_key_matches(entry, state, keys)
+}
+
+fn resend_authorized_settled(entry: &Entry, state: &super::SenderState, keys: &KeyStore) -> bool {
+    resend_binding_matches(entry, state) && runtime_key_matches_settled(entry, state, keys)
+}
+
+fn resend_binding_matches(entry: &Entry, state: &super::SenderState) -> bool {
     entry.dispatch_revision != Some(u64::MAX)
         && state.pending.is_none()
         && state.approved_enrollment_ref.as_deref() == Some(entry.approved_enrollment_ref.as_str())
@@ -183,7 +196,6 @@ fn resend_authorized(entry: &Entry, state: &super::SenderState, keys: &KeyStore)
                 && i.workspace_id == entry.intent.workspace_id
                 && i.agent_id == entry.intent.agent_id
         })
-        && runtime_key_matches(entry, state, keys)
 }
 
 impl Prepared {
@@ -388,8 +400,26 @@ impl Outbox {
             .map_err(|_| SendError::Storage)
     }
 
-    /// Durably replaces one entry; only then may the caller go on.
+    // Fixture-only direct edits still use a captured directory and conditional
+    // publication; production supplies its preparation's retained descriptor.
+    #[cfg(test)]
     fn save(&self, path: &Path, entry: &Entry) -> Result<(), SendError> {
+        super::private_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
+        let physical = super::lock_namespace::DirectoryIdentity::capture(&self.dir)
+            .map_err(|_| SendError::Storage)?;
+        let expected = self.load(path)?;
+        self.save_anchored(path, entry, expected.as_ref(), &physical)
+    }
+
+    /// Publish only in the originally captured directory, and never over a
+    /// journal changed by a reentrant pre-rename SyncDir callback.
+    fn save_anchored(
+        &self,
+        path: &Path,
+        entry: &Entry,
+        expected: Option<&Entry>,
+        physical: &super::lock_namespace::DirectoryIdentity,
+    ) -> Result<(), SendError> {
         #[cfg(test)]
         if matches!(&entry.status, Status::Accepted { .. }) {
             test_save_failure::panic_if_armed(&self.dir, &entry.intent.request_key);
@@ -398,18 +428,35 @@ impl Outbox {
         if test_save_failure::armed(&self.dir, &entry.intent.request_key) {
             return Err(SendError::Storage);
         }
-        let bytes = serde_json::to_vec(entry).expect("entry always serializes");
-        let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
-        if write_private(&self.dir, &temp, &bytes, self.sync).is_err() {
-            // The temporary copy holds the exact body: never left behind.
-            let _ = std::fs::remove_file(&temp);
+        if path.parent() != Some(self.dir.as_path()) || !physical.matches(&self.dir) {
             return Err(SendError::Storage);
         }
-        std::fs::rename(&temp, path).map_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-            SendError::Storage
-        })?;
-        (self.sync)(&self.dir).map_err(|_| SendError::Storage)
+        let name = path.file_name().ok_or(SendError::Storage)?;
+        let bytes = serde_json::to_vec(entry).expect("entry always serializes");
+        physical
+            .replace(name, &bytes, &self.dir, self.sync, &mut || {
+                if !physical.matches(&self.dir) {
+                    return Err(std::io::Error::other("journal directory changed"));
+                }
+                let current = self
+                    .load(path)
+                    .map_err(|_| std::io::Error::other("journal unavailable"))?;
+                if current.as_ref() != expected {
+                    return Err(std::io::Error::other("journal advanced before publish"));
+                }
+                #[cfg(test)]
+                test_before_replace::run(
+                    &self.dir,
+                    &entry.intent.request_key,
+                    matches!(entry.status, Status::Accepted { .. }),
+                );
+                Ok(())
+            })
+            .map_err(|_| SendError::Storage)?;
+        if !physical.matches(&self.dir) {
+            return Err(SendError::Storage);
+        }
+        Ok(())
     }
 
     /// Makes the journal directory's visible entries durable.
@@ -556,6 +603,11 @@ impl Outbox {
         if !owner.owns(states, agent) {
             return Err(SendError::Unconfigured);
         }
+        let preparation_lease = owner
+            .proof()
+            .lease(states, agent)
+            .ok_or(SendError::Unconfigured)?;
+        let _preparation_dispatch = preparation_lease.try_dispatch().ok_or(SendError::InDoubt)?;
         // Recovery reads state and journal, both durable. Runtime keys are
         // needed for new signing/binding/resend, never to learn an original.
         // First preparation has no outbox yet. Use the same checked 0700,
@@ -630,7 +682,7 @@ impl Outbox {
                 if !physical_outbox.matches(&self.dir) {
                     return Err(SendError::Storage);
                 }
-                self.save(&file, &entry)?;
+                self.save_anchored(&file, &entry, None, &physical_outbox)?;
                 entry
             }
         };
@@ -833,6 +885,7 @@ impl Outbox {
         let _actor_lease = physical_owner
             .lease(&states, &entry.agent)
             .ok_or(SendError::Unconfigured)?;
+        let _dispatch = _actor_lease.try_dispatch().ok_or(SendError::InDoubt)?;
         // The original guard can still lock a displaced file. Same logical
         // enrollment data in a restored path is not the captured namespace.
         if !physical_outbox.matches(&self.dir) {
@@ -1030,7 +1083,10 @@ impl Outbox {
                     Ok(()) => {
                         // Persist possible dispatch BEFORE HTTP. A crash or lost
                         // answer must never turn this operation into "unsent".
+                        #[cfg(test)]
+                        test_before_witness::run(&self.dir, &entry.intent.request_key);
                         let earlier_dispatch_possible = entry.may_have_sent != Some(false);
+                        let expected_witness = entry.clone();
                         entry.dispatch_revision = Some(
                             entry
                                 .dispatch_revision
@@ -1039,38 +1095,99 @@ impl Outbox {
                                 .ok_or(SendError::InDoubt)?,
                         );
                         entry.may_have_sent = Some(true);
-                        self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
+                        self.save_anchored(
+                            &file,
+                            &entry,
+                            Some(&expected_witness),
+                            &physical_outbox,
+                        )
+                        .map_err(|_| SendError::InDoubt)?;
                         if !physical_outbox.matches(&self.dir) {
                             return Err(SendError::InDoubt);
                         }
                         if !physical_owner.owns(&states, &entry.agent) {
                             return Err(SendError::InDoubt);
                         }
-                        match frozen.send(client) {
-                            Err(SendError::Refused(
-                                refusal @ (Refusal::Forbidden
-                                | Refusal::RateLimited
-                                | Refusal::Unauthorized
-                                | Refusal::Invalid
-                                | Refusal::Stale),
-                            )) if earlier_dispatch_possible => {
-                                // A present-bearer/proof refusal says nothing
-                                // about the earlier exact operation's acceptance.
-                                // Confirm its original receipt/deletion first.
-                                match frozen.outcome(client) {
-                                    accepted @ Ok(_) => accepted,
-                                    deleted @ Err(SendError::OriginalUnavailable) => deleted,
-                                    // Keep a failed current bearer available to
-                                    // Gate's one renewal path when lookup cannot
-                                    // settle the original. Never terminalize it.
-                                    Err(_) if refusal == Refusal::Unauthorized => {
-                                        Err(SendError::Refused(Refusal::Unauthorized))
-                                    }
-                                    Err(SendError::NotAccepted) => Err(SendError::InDoubt),
-                                    other => other,
-                                }
+                        // SyncDir is a public callback and may reenter dispatch
+                        // under this same thread/actor owner. Complete every sync
+                        // callback before the last raw state/key/journal reload.
+                        states.settle().map_err(|_| SendError::InDoubt)?;
+                        keys.settle().map_err(|_| SendError::InDoubt)?;
+                        self.settle().map_err(|_| SendError::InDoubt)?;
+                        let state_after_sync =
+                            states.load(&entry.agent).map_err(|_| SendError::InDoubt)?;
+                        let bound_after_sync = still_bound
+                            && resend_authorized_settled(&entry, &state_after_sync, &keys);
+                        let current = self
+                            .load(&file)
+                            .map_err(|_| SendError::InDoubt)?
+                            .ok_or(SendError::InDoubt)?;
+                        if !current.matches_frozen(&entry) {
+                            return Err(SendError::InDoubt);
+                        }
+                        if !physical_outbox.matches(&self.dir)
+                            || !physical_owner.owns(&states, &entry.agent)
+                        {
+                            return Err(SendError::InDoubt);
+                        }
+                        if state_after_sync.incarnation.as_ref().is_some_and(|i| {
+                            i.workspace_id != entry.intent.workspace_id
+                                || i.agent_id != entry.intent.agent_id
+                        }) {
+                            return Err(SendError::InDoubt);
+                        }
+                        let witness_changed = current != entry;
+                        revision_advanced |= current.dispatch_revision != entry.dispatch_revision;
+                        entry = current;
+                        if let Some(result) = entry.terminal_result() {
+                            return result;
+                        }
+                        if witness_changed || !bound_after_sync {
+                            if let Some(result) = self.observe_and_reload(
+                                &mut on_outcome_only,
+                                &file,
+                                &mut entry,
+                                &states,
+                                client,
+                                &mut revision_advanced,
+                                &physical_owner,
+                                &physical_outbox,
+                            )? {
+                                return result;
                             }
-                            other => other,
+                            // This invocation can learn the exact nested outcome,
+                            // never issue an outer POST after sync advanced it.
+                            match frozen.outcome(client) {
+                                Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                                other => other,
+                            }
+                        } else {
+                            match frozen.send(client) {
+                                Err(SendError::Refused(
+                                    refusal @ (Refusal::Forbidden
+                                    | Refusal::RateLimited
+                                    | Refusal::Unauthorized
+                                    | Refusal::Invalid
+                                    | Refusal::Stale),
+                                )) if earlier_dispatch_possible => {
+                                    // A present-bearer/proof refusal says nothing
+                                    // about the earlier exact operation's acceptance.
+                                    // Confirm its original receipt/deletion first.
+                                    match frozen.outcome(client) {
+                                        accepted @ Ok(_) => accepted,
+                                        deleted @ Err(SendError::OriginalUnavailable) => deleted,
+                                        // Keep a failed current bearer available to
+                                        // Gate's one renewal path when lookup cannot
+                                        // settle the original. Never terminalize it.
+                                        Err(_) if refusal == Refusal::Unauthorized => {
+                                            Err(SendError::Refused(Refusal::Unauthorized))
+                                        }
+                                        Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                                        other => other,
+                                    }
+                                }
+                                other => other,
+                            }
                         }
                     }
                     // A current foreign owner proves nothing about a prior send
@@ -1087,12 +1204,38 @@ impl Outbox {
                         SendError::AnswerTaken
                         | SendError::AnswerUnknown
                         | SendError::AnswerReserved,
-                    ) => match frozen.outcome(client) {
-                        Ok(receipt) => Ok(receipt),
-                        Err(SendError::NotAccepted) => Err(SendError::InDoubt),
-                        Err(other) => Err(other),
-                    },
+                    ) => {
+                        if let Some(result) = self.observe_and_reload(
+                            &mut on_outcome_only,
+                            &file,
+                            &mut entry,
+                            &states,
+                            client,
+                            &mut revision_advanced,
+                            &physical_owner,
+                            &physical_outbox,
+                        )? {
+                            return result;
+                        }
+                        match frozen.outcome(client) {
+                            Ok(receipt) => Ok(receipt),
+                            Err(SendError::NotAccepted) => Err(SendError::InDoubt),
+                            Err(other) => Err(other),
+                        }
+                    }
                     Err(SendError::ClaimNotSaved) if entry.may_have_sent != Some(false) => {
+                        if let Some(result) = self.observe_and_reload(
+                            &mut on_outcome_only,
+                            &file,
+                            &mut entry,
+                            &states,
+                            client,
+                            &mut revision_advanced,
+                            &physical_owner,
+                            &physical_outbox,
+                        )? {
+                            return result;
+                        }
                         match frozen.outcome(client) {
                             Err(SendError::NotAccepted) => Err(SendError::InDoubt),
                             other => other,
@@ -1122,6 +1265,7 @@ impl Outbox {
         if !physical_owner.owns(&states, &entry.agent) {
             return Err(SendError::InDoubt);
         }
+        let expected_terminal = entry.clone();
         match result {
             Ok(receipt) => {
                 entry.status = Status::Accepted {
@@ -1130,7 +1274,8 @@ impl Outbox {
                 // Accepted upstream: if this cannot be recorded, the caller
                 // must not be told nothing was sent. The Pending entry stays
                 // and the same key recovers the original receipt.
-                self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
+                self.save_anchored(&file, &entry, Some(&expected_terminal), &physical_outbox)
+                    .map_err(|_| SendError::InDoubt)?;
                 Ok(receipt)
             }
             // Rate limited, or the bearer refused or forbidden: this attempt
@@ -1146,14 +1291,16 @@ impl Outbox {
                 // Definitely not accepted. Only a recorded refusal is answered
                 // as one: unrecorded, the entry stays Pending and the same key
                 // would send again, so the caller must recover with it.
-                self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
+                self.save_anchored(&file, &entry, Some(&expected_terminal), &physical_outbox)
+                    .map_err(|_| SendError::InDoubt)?;
                 Err(SendError::Refused(refusal))
             }
             Err(SendError::OriginalUnavailable) => {
                 entry.status = Status::Refused {
                     refusal: refusal_name(Refusal::OriginalUnavailable).into(),
                 };
-                self.save(&file, &entry).map_err(|_| SendError::InDoubt)?;
+                self.save_anchored(&file, &entry, Some(&expected_terminal), &physical_outbox)
+                    .map_err(|_| SendError::InDoubt)?;
                 Err(SendError::OriginalUnavailable)
             }
             Err(SendError::AnswerTaken) => {
@@ -1162,12 +1309,90 @@ impl Outbox {
                 };
                 // Unrecorded, the operation could send later: this attempt
                 // sent nothing, but the caller is not told it is settled.
-                self.save(&file, &entry)
+                self.save_anchored(&file, &entry, Some(&expected_terminal), &physical_outbox)
                     .map_err(|_| SendError::ClaimNotSaved)?;
                 Err(SendError::AnswerTaken)
             }
             // No definite answer: the entry stays pending for an exact retry.
             Err(other) => Err(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_before_replace {
+    use super::*;
+    type Action = (PathBuf, String, bool, Box<dyn FnOnce()>);
+    thread_local! { static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) }; }
+    pub struct Guard;
+    pub fn arm(dir: PathBuf, key: String, accepted: bool, action: Box<dyn FnOnce()>) -> Guard {
+        ACTION.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some((dir, key, accepted, action));
+        });
+        Guard
+    }
+    pub fn run(dir: &Path, key: &str, accepted: bool) {
+        let action = ACTION.with(|slot| {
+            let matches = slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|(d, k, a, _)| d == dir && k == key && *a == accepted);
+            if matches {
+                slot.borrow_mut().take().map(|(_, _, _, action)| action)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            action();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTION.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_before_witness {
+    use super::*;
+    type Action = (PathBuf, String, Box<dyn FnOnce()>);
+    thread_local! {
+        static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) };
+    }
+    pub struct Guard;
+    pub fn arm(dir: PathBuf, key: String, action: Box<dyn FnOnce()>) -> Guard {
+        ACTION.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some((dir, key, action));
+        });
+        Guard
+    }
+    pub fn run(dir: &Path, key: &str) {
+        let action = ACTION.with(|slot| {
+            let matches = slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|(d, k, _)| d == dir && k == key);
+            if matches {
+                slot.borrow_mut().take().map(|(_, _, action)| action)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            action();
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTION.with(|slot| {
+                slot.borrow_mut().take();
+            });
         }
     }
 }
@@ -4785,5 +5010,553 @@ mod tests {
             }
         }
         super::super::fifo_test_child::complete(&child_home);
+    }
+    #[test]
+    fn n37_concurrent_snapshots_share_one_nonblocking_dispatch_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let posts = Arc::new(AtomicUsize::new(0));
+        let observed = posts.clone();
+        let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+            "/v1/dm" if observed.fetch_add(1, SeqCst) == 0 => Some((
+                201,
+                r#"{"ok":true,"data":{"id":"91","message":{"id":"91"}}}"#.into(),
+            )),
+            "/v1/dm" => fail(409, "sender_proof_invalid"),
+            _ => enrollment_answer(r),
+        }));
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::new(folder.path());
+        let owner = states.lock("local-1").unwrap();
+        let key = "concurrent-dispatch-owner";
+        let prepare = || {
+            outbox
+                .prepare_locked(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    key,
+                    &client,
+                    &owner,
+                )
+                .unwrap()
+        };
+        let first = prepare();
+        let second = prepare();
+        let before = seen.lock().unwrap().len();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_released = released.clone();
+        let worker_outbox = outbox.clone();
+        let worker_client = Client::loopback_for_tests(&url, "at_test");
+        let worker_dir = outbox.dir.clone();
+        let (entered, first_result, second_result) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let _probe = test_before_witness::arm(
+                    worker_dir,
+                    key.into(),
+                    Box::new(move || {
+                        let _ = entered_tx.send(());
+                        worker_released.store(
+                            release_rx
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .is_ok(),
+                            SeqCst,
+                        );
+                    }),
+                );
+                worker_outbox.dispatch(first, &worker_client)
+            });
+            let entered = entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
+            let second_result = entered.then(|| outbox.dispatch(second, &client));
+            let _ = release_tx.send(());
+            (entered, worker.join(), second_result)
+        });
+        let durable = outbox
+            .load(&outbox.path("local-1", key).unwrap())
+            .unwrap()
+            .unwrap();
+        let cached = outbox.dispatch(prepare(), &client);
+        let calls = seen.lock().unwrap()[before..].to_vec();
+        drop(seen); // owned HTTP worker settles before hard assertions
+        assert!(
+            entered && released.load(SeqCst),
+            "actual reload-to-witness interval held and released"
+        );
+        assert_eq!(
+            second_result,
+            Some(Err(SendError::InDoubt)),
+            "another thread cannot enter the same guard's dispatch interval"
+        );
+        let first_receipt = first_result.unwrap().unwrap();
+        assert_eq!(first_receipt.message_id, "91");
+        assert_eq!(cached, Ok(first_receipt));
+        assert_eq!(posts.load(SeqCst), 1);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].header("Idempotency-Key"), Some(key));
+        assert_eq!(durable.dispatch_revision, Some(1));
+        assert!(matches!(durable.status, Status::Accepted { .. }));
+    }
+
+    #[test]
+    fn n37_witness_sync_nested_dispatch_wins_before_any_outer_post() {
+        type Action = (PathBuf, u64, Box<dyn FnOnce()>);
+        thread_local! { static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) }; }
+        fn reentrant_sync(path: &Path) -> std::io::Result<()> {
+            sync_dir(path)?;
+            let action = ACTION.with(|slot| {
+                let run = slot.borrow().as_ref().is_some_and(|(file, revision, _)| {
+                    file.parent() == Some(path)
+                        && std::fs::read(file)
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<Entry>(&bytes).ok())
+                            .is_some_and(|e| {
+                                matches!(e.status, Status::Pending)
+                                    && e.may_have_sent == Some(true)
+                                    && e.dispatch_revision == Some(*revision)
+                            })
+                });
+                if run {
+                    slot.borrow_mut().take().map(|(_, _, action)| action)
+                } else {
+                    None
+                }
+            });
+            if let Some(action) = action {
+                action();
+            }
+            Ok(())
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTION.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        for prior in [false, true] {
+            for accepted in [false, true] {
+                let _reset = Reset;
+                let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let at_http = made.clone();
+                let (url, seen) = fake_engine(Box::new(move |r| match r.path.as_str() {
+                    "/v1/dm" => {
+                        let n = at_http.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if prior && n == 0 || !accepted {
+                            return None;
+                        }
+                        if n == usize::from(prior) {
+                            Some((
+                                201,
+                                r#"{"ok":true,"data":{"id":"92","message":{"id":"92"}}}"#.into(),
+                            ))
+                        } else {
+                            fail(409, "sender_proof_invalid")
+                        }
+                    }
+                    "/v1/agent/sender-incarnation/outcome" => {
+                        Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into()))
+                    }
+                    _ => enrollment_answer(r),
+                }));
+                let (folder, states, keys, client) = enrolled(&url);
+                let outbox = Outbox::with_sync(folder.path(), reentrant_sync);
+                let owner = states.lock("local-1").unwrap();
+                let key = "nested-witness-sync";
+                let prepare = || {
+                    outbox
+                        .prepare_locked(
+                            &states,
+                            &keys,
+                            "local-1",
+                            "/v1/dm",
+                            &dm(),
+                            key,
+                            &client,
+                            &owner,
+                        )
+                        .unwrap()
+                };
+                if prior {
+                    assert_eq!(
+                        outbox.dispatch(prepare(), &client),
+                        Err(SendError::NotAccepted)
+                    );
+                }
+                let outer = prepare();
+                let inner = prepare();
+                let file = outbox.path("local-1", key).unwrap();
+                let frozen_entry = outbox.load(&file).unwrap().unwrap();
+                let expected_lookup = serde_json::json!({
+                    "request_key": frozen_entry.intent.request_key,
+                    "incarnation_id": frozen_entry.intent.incarnation_id,
+                    "original_proof_sha256": frozen_entry.intent.digest(),
+                });
+                let nested_result = Arc::new(Mutex::new(None));
+                let observed = nested_result.clone();
+                let nested_box = outbox.clone();
+                let nested_client = Client::loopback_for_tests(&url, "at_test");
+                ACTION.with(|slot| {
+                    *slot.borrow_mut() = Some((
+                        file.clone(),
+                        if prior { 2 } else { 1 },
+                        Box::new(move || {
+                            let result = nested_box.dispatch(inner, &nested_client);
+                            *observed.lock().unwrap() = Some(result);
+                        }),
+                    ))
+                });
+                let before = seen.lock().unwrap().len();
+                let outer_result = outbox.dispatch(outer, &client);
+                let nested = nested_result.lock().unwrap().take();
+                let durable = outbox.load(&file).unwrap().unwrap();
+                let calls = seen.lock().unwrap()[before..].to_vec();
+                let cached = accepted.then(|| outbox.dispatch(prepare(), &client));
+                let count_after_cached = seen.lock().unwrap().len();
+                drop(seen);
+                assert_eq!(
+                    calls.iter().filter(|r| r.path == "/v1/dm").count(),
+                    1,
+                    "nested dispatch alone may POST; sync never authorizes an outer duplicate"
+                );
+                for call in &calls {
+                    if call.path == "/v1/dm" {
+                        assert_eq!(call.header("Idempotency-Key"), Some(key));
+                        assert_eq!(serde_json::from_slice::<Value>(&call.body).unwrap(), dm());
+                        assert_eq!(
+                            call.header("Relay-Sender-Proof"),
+                            Some(frozen_entry.proof_header.as_str())
+                        );
+                    } else {
+                        assert_eq!(call.path, "/v1/agent/sender-incarnation/outcome");
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&call.body).unwrap(),
+                            expected_lookup
+                        );
+                    }
+                }
+                assert_eq!(durable.dispatch_revision, Some(if prior { 3 } else { 2 }));
+                if accepted {
+                    assert_eq!(nested.as_ref().unwrap().as_ref().unwrap().message_id, "92");
+                    assert_eq!(outer_result, nested.unwrap());
+                    assert_eq!(cached.unwrap(), outer_result);
+                    assert!(matches!(durable.status, Status::Accepted { .. }));
+                    assert_eq!(
+                        count_after_cached,
+                        before + calls.len(),
+                        "terminal replay makes no HTTP"
+                    );
+                } else {
+                    assert_eq!(nested, Some(Err(SendError::NotAccepted)));
+                    assert_eq!(outer_result, Err(SendError::InDoubt));
+                    assert!(matches!(durable.status, Status::Pending));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn n37_claim_outcome_lookup_reports_downgrade_before_renewable_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        for unsaved in [false, true] {
+            for outcome in [0, 1, 2, 3] {
+                let mode = Arc::new(AtomicUsize::new(1)); // missing during prior-send setup
+                let answer = mode.clone();
+                let (url, seen) = fake_engine(Box::new(move |r| {
+                    match r.path.as_str() {
+                    "/v1/dm" => None,
+                    "/v1/agent/sender-incarnation/outcome" => match answer.load(SeqCst) {
+                        0 => fail(401, "unauthorized"),
+                        1 => Some((200, r#"{"ok":true,"data":{"status":"missing"}}"#.into())),
+                        2 => Some((200, r#"{"ok":true,"data":{"status":"accepted","message_id":"94","outcome":{"id":"94"}}}"#.into())),
+                        _ => fail(410, "sender_original_unavailable"),
+                    },
+                    _ => enrollment_answer(r),
+                }
+                }));
+                let (folder, states, keys, client) = enrolled(&url);
+                let outbox = Outbox::new(folder.path());
+                let owner = states.lock("local-1").unwrap();
+                let key = "claim-outcome-observer";
+                let prepare = || {
+                    outbox
+                        .prepare_locked(
+                            &states,
+                            &keys,
+                            "local-1",
+                            "/v1/dm",
+                            &dm(),
+                            key,
+                            &client,
+                            &owner,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(
+                    outbox.dispatch(prepare(), &client),
+                    Err(SendError::NotAccepted)
+                );
+                let entry = outbox
+                    .load(&outbox.path("local-1", key).unwrap())
+                    .unwrap()
+                    .unwrap();
+                let expected_lookup = serde_json::json!({"request_key":entry.intent.request_key,
+                    "incarnation_id":entry.intent.incarnation_id,"original_proof_sha256":entry.intent.digest()});
+                mode.store(outcome, SeqCst);
+                let before = seen.lock().unwrap().len();
+                let claims = std::cell::Cell::new(0);
+                let downgrades = std::cell::Cell::new(0);
+                let result = outbox.dispatch_observed(
+                    prepare(),
+                    &client,
+                    Some(&mut || {
+                        claims.set(claims.get() + 1);
+                        Err(if unsaved {
+                            SendError::ClaimNotSaved
+                        } else {
+                            SendError::AnswerUnknown
+                        })
+                    }),
+                    Some(&mut || {
+                        downgrades.set(downgrades.get() + 1);
+                    }),
+                );
+                let retained = outbox
+                    .load(&outbox.path("local-1", key).unwrap())
+                    .unwrap()
+                    .unwrap();
+                let calls = seen.lock().unwrap()[before..].to_vec();
+                let cached = (outcome >= 2).then(|| outbox.dispatch(prepare(), &client));
+                let final_count = seen.lock().unwrap().len();
+                drop(seen);
+                assert_eq!((claims.get(), downgrades.get()), (1, 1));
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "no DM POST or claim retry after outcome-only downgrade"
+                );
+                assert_eq!(calls[0].path, "/v1/agent/sender-incarnation/outcome");
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&calls[0].body).unwrap(),
+                    expected_lookup
+                );
+                match outcome {
+                    0 => assert_eq!(
+                        result,
+                        Err(SendError::OutcomeRefused(Refusal::Unauthorized))
+                    ),
+                    1 => assert_eq!(result, Err(SendError::InDoubt)),
+                    2 => assert_eq!(result.as_ref().unwrap().message_id, "94"),
+                    _ => assert_eq!(result, Err(SendError::OriginalUnavailable)),
+                }
+                assert_eq!(retained.dispatch_revision, entry.dispatch_revision);
+                assert_eq!(retained.may_have_sent, entry.may_have_sent);
+                if let Some(cached) = cached {
+                    assert_eq!(cached, result);
+                    assert_eq!(
+                        final_count,
+                        before + calls.len(),
+                        "exact accepted/deleted terminal replay is local"
+                    );
+                } else {
+                    assert!(matches!(retained.status, Status::Pending));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn n37_outbox_swap_on_actual_save_boundary_preserves_replacement_bytes() {
+        for accepted_save in [false, true] {
+            let (url, seen, _) = engine(Arc::new(Mutex::new(false)), false);
+            let (folder, states, keys, client) = enrolled(&url);
+            let outbox = Outbox::new(folder.path());
+            let owner = states.lock("local-1").unwrap();
+            let key = "descriptor-anchored-save";
+            let prepare = || {
+                outbox
+                    .prepare_locked(
+                        &states,
+                        &keys,
+                        "local-1",
+                        "/v1/dm",
+                        &dm(),
+                        key,
+                        &client,
+                        &owner,
+                    )
+                    .unwrap()
+            };
+            let prepared = prepare();
+            let file = outbox.path("local-1", key).unwrap();
+            let old = folder.path().join("captured-outbox");
+            let name = file.file_name().unwrap().to_owned();
+            let original = std::fs::read(&file).unwrap();
+            let replacement = [original.as_slice(), b"\n"].concat();
+            let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hit = swapped.clone();
+            let source = outbox.dir.clone();
+            let destination = old.clone();
+            let replacement_name = name.clone();
+            let injected = replacement.clone();
+            let probe = test_before_replace::arm(
+                outbox.dir.clone(),
+                key.into(),
+                accepted_save,
+                Box::new(move || {
+                    std::fs::rename(&source, &destination).unwrap();
+                    std::fs::create_dir(&source).unwrap();
+                    std::fs::write(source.join(replacement_name), injected).unwrap();
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                }),
+            );
+            let before = seen.lock().unwrap().len();
+            let result = outbox.dispatch(prepared, &client);
+            drop(probe);
+            let replacement_after = std::fs::read(&file);
+            let calls = seen.lock().unwrap()[before..].to_vec();
+            // Restore only this fixture's displaced directory after the sync
+            // call returned; no daemon or detached worker owns either path.
+            let restored = if old.exists() {
+                std::fs::remove_dir_all(&outbox.dir)
+                    .and_then(|()| std::fs::rename(&old, &outbox.dir))
+            } else {
+                Err(std::io::Error::other(
+                    "save boundary did not replace outbox",
+                ))
+            };
+            let recovered = restored
+                .as_ref()
+                .ok()
+                .map(|_| outbox.dispatch(prepare(), &client));
+            let final_entry = restored.as_ref().ok().map(|_| outbox.load(&file));
+            let all_dm = dm_requests(&seen);
+            drop(seen);
+            assert!(swapped.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(result, Err(SendError::InDoubt));
+            assert_eq!(
+                replacement_after.unwrap(),
+                replacement,
+                "even the final check-to-write window cannot redirect bytes"
+            );
+            assert!(restored.is_ok());
+            assert_eq!(
+                calls.iter().filter(|r| r.path == "/v1/dm").count(),
+                usize::from(accepted_save)
+            );
+            assert_eq!(recovered.unwrap().unwrap().message_id, "700000000000000001");
+            assert_eq!(
+                all_dm.len(),
+                1,
+                "restore recovers the same key, never an extra accepted effect"
+            );
+            assert!(matches!(
+                final_entry.unwrap().unwrap().unwrap().status,
+                Status::Accepted { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn n37_prerename_sync_cannot_overwrite_a_nested_accepted_receipt() {
+        type Action = (PathBuf, Box<dyn FnOnce()>);
+        thread_local! { static ACTION: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) }; }
+        fn before_rename_sync(path: &Path) -> std::io::Result<()> {
+            sync_dir(path)?;
+            let action = ACTION.with(|slot| {
+                let run = slot.borrow().as_ref().is_some_and(|(file, _)| {
+                    file.parent() == Some(path)
+                        && std::fs::read(file)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<Entry>(&b).ok())
+                            .is_some_and(|e| {
+                                matches!(e.status, Status::Pending) && e.dispatch_revision.is_none()
+                            })
+                });
+                if run {
+                    slot.borrow_mut().take().map(|(_, action)| action)
+                } else {
+                    None
+                }
+            });
+            if let Some(action) = action {
+                action();
+            }
+            Ok(())
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTION.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        let _reset = Reset;
+        let (url, seen, _) = engine(Arc::new(Mutex::new(false)), false);
+        let (folder, states, keys, client) = enrolled(&url);
+        let outbox = Outbox::with_sync(folder.path(), before_rename_sync);
+        let owner = states.lock("local-1").unwrap();
+        let key = "prepublish-nested-acceptance";
+        let prepare = || {
+            outbox
+                .prepare_locked(
+                    &states,
+                    &keys,
+                    "local-1",
+                    "/v1/dm",
+                    &dm(),
+                    key,
+                    &client,
+                    &owner,
+                )
+                .unwrap()
+        };
+        let outer = prepare();
+        let inner = prepare();
+        let file = outbox.path("local-1", key).unwrap();
+        let nested_result = Arc::new(Mutex::new(None));
+        let observed = nested_result.clone();
+        let nested_box = outbox.clone();
+        let nested_client = Client::loopback_for_tests(&url, "at_test");
+        let pending_file = file.clone();
+        let probe = test_before_witness::arm(
+            outbox.dir.clone(),
+            key.into(),
+            Box::new(move || {
+                ACTION.with(|slot| {
+                    *slot.borrow_mut() = Some((
+                        pending_file,
+                        Box::new(move || {
+                            *observed.lock().unwrap() =
+                                Some(nested_box.dispatch(inner, &nested_client));
+                        }),
+                    ))
+                });
+            }),
+        );
+        // The callback becomes available only at the ACTUAL witness save,
+        // after all outer reload/settlement callbacks already completed.
+        let before = seen.lock().unwrap().len();
+        let outer_result = outbox.dispatch(outer, &client);
+        drop(probe);
+        let nested = nested_result.lock().unwrap().take();
+        let durable = outbox.load(&file).unwrap().unwrap();
+        let calls = seen.lock().unwrap()[before..].to_vec();
+        drop(seen);
+        assert_eq!(
+            outer_result,
+            Err(SendError::InDoubt),
+            "exact expected-entry publish check refuses the stale outer rename"
+        );
+        assert!(nested.unwrap().is_ok());
+        assert_eq!(durable.dispatch_revision, Some(1));
+        assert_eq!(calls.iter().filter(|r| r.path == "/v1/dm").count(), 1);
+        assert!(matches!(durable.status, Status::Accepted { .. }));
     }
 }

@@ -129,6 +129,7 @@ async fn b609_ended_launch_adopts_other_handle_owed_work_and_keeps_unreadable_st
         h.core
             .release_ended_launch_gate("codex-api", invocation, &agent)
             .await;
+        let malformed_after_release = (phase == "malformed").then(|| std::fs::read(&path));
         let deletes = || {
             seen.lock()
                 .unwrap()
@@ -200,6 +201,10 @@ async fn b609_ended_launch_adopts_other_handle_owed_work_and_keeps_unreadable_st
             .await;
         assert_eq!(deletes(), 1);
         h.stop().await;
+        if let Some(bytes) = malformed_after_release {
+            assert_eq!(bytes.unwrap(), b"malformed test-owned Core store",
+                "unknown cleanup must not reconstruct the Store from stale cache before explicit fixture restore");
+        }
     }
 }
 

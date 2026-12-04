@@ -137,6 +137,102 @@ impl DirectoryIdentity {
         }
         Ok(value)
     }
+    /// All mutations target the retained descriptor, never a re-resolved path.
+    /// The callback runs before rename so reentrant writes can be refused by
+    /// the caller's exact expected-entry check. No user callback runs between
+    /// that check and rename; the post-rename sync callback remains observable.
+    pub(super) fn replace(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+        sync_path: &Path,
+        sync: super::SyncDir,
+        before_publish: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            use std::os::unix::ffi::OsStrExt as _;
+            if !matches!(
+                Path::new(name).components().next(),
+                Some(std::path::Component::Normal(_))
+            ) || Path::new(name).components().count() != 1
+            {
+                return Err(changed());
+            }
+            let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| changed())?;
+            let temp = std::ffi::CString::new(format!(
+                "journal-tmp-{}",
+                crate::relay::store::random_uuid()
+            ))
+            .map_err(|_| changed())?;
+            let fd = unsafe {
+                libc::openat(
+                    self._directory.as_raw_fd(),
+                    temp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            struct Temp<'a> {
+                directory: &'a File,
+                name: std::ffi::CString,
+                armed: bool,
+            }
+            impl Drop for Temp<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        unsafe {
+                            libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0);
+                        }
+                    }
+                }
+            }
+            let mut temp = Temp {
+                directory: &self._directory,
+                name: temp,
+                armed: true,
+            };
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            self._directory.sync_all()?;
+            sync(sync_path)?;
+            before_publish()?;
+            if unsafe {
+                libc::renameat(
+                    self._directory.as_raw_fd(),
+                    temp.name.as_ptr(),
+                    self._directory.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            temp.armed = false;
+            self._directory.sync_all()?;
+            sync(sync_path)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, bytes, sync_path, sync, before_publish);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "anchored protected journal writes are unsupported here",
+            ))
+        }
+    }
+
     pub(super) fn matches(&self, path: &Path) -> bool {
         let check = || -> io::Result<bool> {
             if path.canonicalize()? != self.canonical {

@@ -302,6 +302,48 @@ impl Core {
     /// memo; only a successful fresh absent stop retires it. No mutex spans
     /// harness stop or Gate I/O. This is not a cross-Core stop transaction.
     pub(crate) async fn retry_absent_spawn_cleanups(&self) {
+        if let Some(task) = self.start_absent_spawn_cleanups() {
+            if let Err(error) = task.await {
+                if error.is_panic() {
+                    crate::relay::server::discard_panic_payload(error.into_panic());
+                }
+            }
+        }
+    }
+
+    /// Poll maintenance starts, but never awaits, the tracked teardown pass.
+    pub(crate) fn schedule_absent_spawn_cleanups(&self) {
+        drop(self.start_absent_spawn_cleanups());
+    }
+
+    fn start_absent_spawn_cleanups(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if self.stopping() {
+            return None;
+        }
+        let core = self.arc()?;
+        let ledger = self.ledger();
+        {
+            let mut state = ledger.lock();
+            if state.cleaning_absent || state.absent_cleanups.is_empty() {
+                return None;
+            }
+            state.cleaning_absent = true;
+        }
+        struct Pass(std::sync::Arc<ledger::Ledger>);
+        impl Drop for Pass {
+            fn drop(&mut self) {
+                self.0.lock().cleaning_absent = false;
+            }
+        }
+        let pass = Pass(ledger);
+        let owned = core.clone();
+        Some(core.spawn_owned_write(async move {
+            let _pass = pass;
+            owned.retry_absent_spawn_cleanups_owned().await;
+        }))
+    }
+
+    async fn retry_absent_spawn_cleanups_owned(&self) {
         if self.stopping() {
             return;
         }
@@ -344,15 +386,34 @@ impl Core {
             }
             // The retained tuple is not an absence proof. This existing
             // boundary reads current disk + local launch identity every time.
-            if !matches!(self.stop_absent_spawned(&captured), Ok(true)) {
+            let Some(core) = self.arc() else { return };
+            let checked = captured.clone();
+            // Harness release may block. Its worker retains every guard and
+            // the exact ledger decision even if a caller drops its waiter.
+            let stopped = self
+                .spawn_blocking_write(move || {
+                    let (_action, _target, _delivery) = (_action, _target, _delivery);
+                    if core.stopping() || !matches!(core.stop_absent_spawned(&checked), Ok(true)) {
+                        return false;
+                    }
+                    core.forget_absent_spawn_cleanup(&checked);
+                    true
+                })
+                .await;
+            let stopped = match stopped {
+                Ok(stopped) => stopped,
+                Err(error) => {
+                    if error.is_panic() {
+                        crate::relay::server::discard_panic_payload(error.into_panic());
+                    }
+                    false
+                }
+            };
+            if !stopped {
                 continue;
             }
-            self.forget_absent_spawn_cleanup(&captured);
-            // The remote launch release owns its own name serialization.
-            // Never retain action/target/delivery guards across that await.
-            drop(_delivery);
-            drop(_target);
-            drop(_action);
+            // Worker completion released the local guards. The remote launch
+            // release owns its own name serialization and this tracked pass.
             if let (None, Some(spawn)) = (&captured.gate, &captured.spawn) {
                 self.release_launch_gate(&captured.name, &spawn.invocation_id)
                     .await;
@@ -381,9 +442,16 @@ impl Core {
         // The final ledger decision preserves a competing/unknown record.
         let spawn = registration.spawn.as_ref().expect("spawn checked above");
         if spawn.taken_over_at.is_none() {
-            self.plugins
+            if self
+                .plugins
                 .spawner
-                .stop(&registration.target, spawn.process.as_ref());
+                .release(&registration.target, spawn.process.as_ref())
+                .is_err()
+            {
+                // A failed archive/release is not a completed teardown. Keep
+                // this exact memo and ledger responsibility for a later pass.
+                return Ok(false);
+            }
         }
         #[cfg(test)]
         before_forget_probe::run(&self.store.path(), &registration.name);
@@ -607,6 +675,8 @@ mod tests {
     struct FakeSpawner {
         launched: Mutex<Vec<Launch>>,
         stopped: Mutex<Vec<Target>>,
+        /// Confirming release is distinct from an idempotent final stop.
+        releases: std::sync::atomic::AtomicUsize,
         /// Actual stop boundary held by one lifecycle regression only.
         stop_pause: Mutex<
             Option<(
@@ -627,6 +697,8 @@ mod tests {
         dead: bool,
         /// A release whose end the harness cannot confirm.
         unreleasable: bool,
+        /// A release panic payload whose Drop must never run in cleanup.
+        release_panic: Option<Arc<std::sync::atomic::AtomicUsize>>,
         /// A launch that starts its session, then panics.
         panics: bool,
         /// A launch that starts its session, then fails.
@@ -765,7 +837,19 @@ mod tests {
         }
 
         fn release(&self, target: &Target, process: Option<&SpawnedProcess>) -> Result<(), String> {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.stop(target, process);
+            if let Some(dropped) = &self.release_panic {
+                struct Payload(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for Payload {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        panic!("unknown release panic payload must not be dropped");
+                    }
+                }
+                std::panic::panic_any(Payload(dropped.clone()));
+            }
             match self.unreleasable {
                 true => Err("Codex did not archive its thread: timed out".into()),
                 false => Ok(()),

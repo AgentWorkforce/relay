@@ -29,7 +29,7 @@ pub(crate) enum EndedGateRelease {
 }
 impl EndedGateRelease {
     pub(crate) fn needs_retry(self) -> bool {
-        matches!(self, Self::RetryStore)
+        matches!(self, Self::Owed | Self::RetryStore)
     }
 }
 
@@ -82,8 +82,9 @@ impl Core {
 
     /// Like [`Core::release_launch_gate`] for a launch whose process ended,
     /// except while agent `agent_id` still owes an automatic answer: that
-    /// answer goes out with this registration, which is then kept until the
-    /// agent leaves. Decided under the gate lock an answer's send holds, so
+    /// answer goes out with this registration. End reconciliation retries
+    /// release after the answer settles (ordinary agent removal can release
+    /// it too). Decided under the gate lock an answer's send holds, so
     /// a send whose claim is then released (a refused token) is seen as
     /// still owed.
     pub(crate) async fn release_ended_launch_gate(

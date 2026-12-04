@@ -462,6 +462,22 @@ async fn begin_ordinary_fallback_history(
         }
     }
 }
+// Record the exact generated recovery identity before an owned Store writer
+// can outlive the request's wait. This helper itself never starts HTTP.
+async fn begin_generated_ordinary_fallback_history(
+    core: &Arc<Core>,
+    actor: &str,
+    origin: &str,
+    key: &str,
+    operation: &Value,
+) -> Result<Option<crate::relay::store::ordinary_fallbacks::Attempt>, OutboundError> {
+    send_trace::retry_key(key);
+    let result = begin_ordinary_fallback_history(core, actor, origin, key, operation, false).await;
+    if let Err(error) = &result {
+        send_trace::retry_not_written(error);
+    }
+    result
+}
 async fn finish_unwritten_fallback_history(
     core: &Arc<Core>,
     attempt: crate::relay::store::ordinary_fallbacks::Attempt,
@@ -2976,13 +2992,12 @@ impl Outbound {
                 ordinary_claim_probe::observe_after_connect_refusal(&self.core.store.path());
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
-                ordinary_history_attempt = match begin_ordinary_fallback_history(
+                ordinary_history_attempt = match begin_generated_ordinary_fallback_history(
                     &self.core,
                     &registration.agent_id,
                     base,
                     &key,
                     &ordinary_operation,
-                    false,
                 )
                 .await
                 {
@@ -2994,7 +3009,6 @@ impl Outbound {
                         return Err(storage);
                     }
                 };
-                send_trace::retry_key(&key);
                 generated_key = Some(key.clone());
                 ordinary_sdk_backed = true;
                 send(Some(key), token.clone()).await
@@ -5191,5 +5205,203 @@ mod current_attempt_guidance_tests {
             unknown.message.contains("may have been accepted"),
             "genuine unknown dispatch keeps original uncertainty"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod generated_history_store_deadline_tests {
+    use super::*;
+    use fs2::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct LockOwner {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        worker: Option<std::thread::JoinHandle<bool>>,
+    }
+    impl LockOwner {
+        fn settle(&mut self) -> bool {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            self.worker
+                .take()
+                .map_or(true, |worker| worker.join().unwrap_or(false))
+        }
+    }
+    impl Drop for LockOwner {
+        fn drop(&mut self) {
+            let _ = self.settle();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn generated_history_wait_returns_the_key_without_starting_http() {
+        use crate::relay::op_sender::{
+            fifo_test_child,
+            http::tests::{fake_engine, ok},
+        };
+        let Some(home) = fifo_test_child::home_with_clean_tls_budget(
+            concat!(
+                module_path!(),
+                "::",
+                "generated_history_wait_returns_the_key_without_starting_http"
+            ),
+            Duration::from_secs(20),
+        ) else {
+            return;
+        };
+        fifo_test_child::loading(&home);
+        for blocked in [false, true] {
+            let phase_home = home.join(if blocked { "blocked" } else { "healthy" });
+            std::fs::create_dir_all(&phase_home).unwrap();
+            let (core, _push) = crate::relay::daemon::lifecycle_probe::core(
+                &phase_home,
+                crate::relay::daemon::Plugins::default(),
+            );
+            core.store
+                .update_current(|s| s.auto_activate = Some(false))
+                .unwrap();
+            let (base, seen) = fake_engine(Box::new(|r| {
+                if r.path == "/v1/dm" {
+                    ok(json!({"id":"500000000000009712"}))
+                } else {
+                    None
+                }
+            }));
+            let held = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let lock_path = {
+                let mut path = core.store.path().into_os_string();
+                path.push(".lock");
+                std::path::PathBuf::from(path)
+            };
+            let active = held.clone();
+            let mut controller = if blocked {
+                Some(LockOwner {
+                    release: Some(release_tx),
+                    worker: Some(std::thread::spawn(move || {
+                        let result = (|| -> std::io::Result<()> {
+                            let file = std::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .create(true)
+                                .open(lock_path)?;
+                            file.lock_exclusive()?;
+                            active.store(true, Ordering::SeqCst);
+                            let _ = entered_tx.send(());
+                            // Independent wall-clock cleanup: starvation must fail
+                            // the deadline witness finitely rather than hang.
+                            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                            let released = FileExt::unlock(&file);
+                            active.store(false, Ordering::SeqCst);
+                            released
+                        })();
+                        result.is_ok()
+                    })),
+                })
+            } else {
+                None
+            };
+            let entered = !blocked || entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let key = "probe-send-v1-owned-store-deadline";
+            let operation = json!({"to":"peer","text":"owned prewrite deadline"});
+            let trace = send_trace::Trace::start(None);
+            let budget = if blocked {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            };
+            let result = trace
+                .run(budget, async {
+                    let _attempt = begin_generated_ordinary_fallback_history(
+                        &core,
+                        "fixture-actor",
+                        &base,
+                        key,
+                        &operation,
+                    )
+                    .await?;
+                    // Actual HTTP is reachable only after the SAME helper used
+                    // by the generated fallback returns to this live future.
+                    let sent = client::send_ordinary_once(
+                        &base,
+                        &Secret::new("fixture-agent-token"),
+                        &Endpoint::Name("peer".into()),
+                        None,
+                        "owned prewrite deadline",
+                        &[],
+                        None,
+                        Some(key.into()),
+                        false,
+                    )
+                    .await
+                    .map_err(|error| OutboundError::relaycast(&error))?;
+                    Ok(json!({"message_id":sent.message_id}))
+                })
+                .await;
+            let held_when_answered = held.load(Ordering::SeqCst);
+            let writer_waiting = if blocked {
+                tokio::time::timeout(Duration::from_millis(20), core.blocking_writes_stopped())
+                    .await
+                    .is_err()
+            } else {
+                false
+            };
+            let stopped_controller = controller.as_mut().map_or(true, LockOwner::settle);
+            let writer = crate::relay::daemon::lifecycle_probe::within(
+                Duration::from_secs(3),
+                core.blocking_writes_stopped(),
+            )
+            .await;
+            let reopened =
+                crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix);
+            let history = reopened.read(|s| s.ordinary_fallback_history.clone());
+            let posts: Vec<_> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/v1/dm")
+                .cloned()
+                .collect();
+            core.stop().await;
+            drop(seen); // joins the actual owned fake listener/worker
+            assert!(
+                entered && stopped_controller && matches!(writer, Ok(true)),
+                "all owned work settled"
+            );
+            assert_eq!(
+                history.as_ref().unwrap().prior("fixture-actor", key),
+                Ok(crate::relay::store::ordinary_fallbacks::Prior::PossiblySent)
+            );
+            if blocked {
+                let error = result.unwrap_err();
+                assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+                assert!(
+                    error.message.contains(&format!("Idempotency-Key: {key}"))
+                        && error.message.contains("same ordinary route/mode")
+                );
+                assert!(
+                    held_when_answered && writer_waiting,
+                    "answer before owned flock release while writer unsettled"
+                );
+                assert!(
+                    posts.is_empty(),
+                    "cancelled continuation cannot send, including after Store unlock"
+                );
+            } else {
+                assert_eq!(result.unwrap()["message_id"], "500000000000009712");
+                assert_eq!(
+                    posts.len(),
+                    1,
+                    "healthy helper reaches one actual HTTP send"
+                );
+                assert_eq!(posts[0].header("Idempotency-Key"), Some(key));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&posts[0].body).unwrap(),
+                    json!({"to":"peer","text":"owned prewrite deadline","mode":"wait"})
+                );
+            }
+        }
+        fifo_test_child::complete(&home);
     }
 }

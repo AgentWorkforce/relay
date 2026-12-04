@@ -138,15 +138,23 @@ async fn keyed_channel_retry_timeout_after_ordinary_admission_preserves_the_orig
             let first = socket_send(&h, body.clone(), key).await.unwrap();
             assert!(id_of(&first["message_id"]).is_some());
             assert_eq!(h.fake.calls("POST", &path).len(), 1);
-            crate::relay::outbound::send_trace::set_test_deadline(key, Duration::from_secs(2));
         }
+        let controlled_deadline =
+            keyed.then(|| crate::relay::outbound::send_trace::control_test_expiry(key));
         let store_path = h.core.store.path();
         let (hold, entered) = prewrite_test_hold::arm(&store_path);
         let before = h.fake.calls("POST", &path).len();
         if keyed {
             let sending = socket_send(&h, body.clone(), key);
-            let arrival =
-                crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), entered);
+            let arrival = async {
+                let reached =
+                    crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(5), entered)
+                        .await;
+                // Expire only after the actual prewrite boundary (or after a
+                // failed bounded arrival, to release the owned request).
+                controlled_deadline.as_ref().unwrap().expire();
+                reached
+            };
             let (result, arrival) = tokio::join!(sending, arrival);
             drop(hold);
             let error = result.unwrap_err();

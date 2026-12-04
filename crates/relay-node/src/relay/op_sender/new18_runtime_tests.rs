@@ -88,6 +88,7 @@ async fn new18_unsigned_renewal_guidance_preserves_signed_uncertainty_and_origin
             challenge_fault.store(true, Ordering::SeqCst);
         }
         let fresh_body = json!({"to":"alice","text":"renewal guidance"});
+        let before_failed_renewal = seen.lock().unwrap().len();
         let failure = socket_send(&h, fresh_body.clone(), "new18-renewal")
             .await
             .unwrap_err();
@@ -101,6 +102,12 @@ async fn new18_unsigned_renewal_guidance_preserves_signed_uncertainty_and_origin
         assert_eq!(pending.signature.is_some(), signed);
         assert!(!pending.terminal);
         assert!(requests(&seen, "/v1/dm", Some("new18-renewal")).is_empty());
+        assert!(
+            !seen.lock().unwrap()[before_failed_renewal..]
+                .iter()
+                .any(|request| request.method == "POST" && request.path == "/v1/dm"),
+            "failed renewal sends no DM under any key"
+        );
         let challenges = requests(&seen, "/v1/agent/sender-incarnation/challenge", None).len();
         let enrollments = requests(&seen, ENROLL, None).len();
         model.state.lock().unwrap().outcome_down = false;

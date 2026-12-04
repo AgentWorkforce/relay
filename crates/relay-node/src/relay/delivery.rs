@@ -1394,6 +1394,37 @@ impl Core {
         waiting: impl Fn() -> bool,
         admit: impl FnOnce() -> bool,
     ) -> Result<bool, RpcError> {
+        self.claim_socket_reply_with_history_for_waiting_request(
+            registration,
+            endpoint,
+            reply_to,
+            admission,
+            waiting,
+            admit,
+            None,
+        )
+        .map(|(claimed, _)| claimed)
+    }
+
+    /// Couple passive ordinary provenance and the answer claim in one fresh
+    /// decision/save. No staged history is assigned on refusal/cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_socket_reply_with_history_for_waiting_request(
+        &self,
+        registration: &Registration,
+        endpoint: &Endpoint,
+        reply_to: Option<&str>,
+        admission: Option<&crate::relay::op_sender::hook::Admission>,
+        waiting: impl Fn() -> bool,
+        admit: impl FnOnce() -> bool,
+        history_scope: Option<crate::relay::store::ordinary_fallbacks::Scope>,
+    ) -> Result<
+        (
+            bool,
+            Option<crate::relay::store::ordinary_fallbacks::Attempt>,
+        ),
+        RpcError,
+    > {
         // Tests only: this core's claim saves fail, as a full disk would.
         #[cfg(test)]
         if claim_save_failures::armed(&self.store.path()) {
@@ -1458,18 +1489,34 @@ impl Core {
                         }
                     }
                 }
+                // A deciding callback's Err/false does not roll back Store
+                // mutations. Validate on a private clone, before admission;
+                // assigning it must wait until every refusal can no longer win.
+                let (staged_history, history_attempt) = if let Some(scope) = history_scope {
+                    let mut staged = store.ordinary_fallback_history.clone();
+                    let attempt = match staged.as_mut() {
+                        Some(history) => history.begin(scope, true).map_err(|()|
+                            RpcError::new(crate::relay::protocol::ErrorKind::Conflict,
+                                "The ordinary key's recorded scope is unavailable or different. This attempt did not start a send; preserve the exact original key, route/mode, recipient, parent and text."))?,
+                        None => None,
+                    };
+                    (staged, attempt)
+                } else { (None, None) };
                 if !admit() {
-                    return Ok(false);
+                    return Ok((false, None));
                 }
                 store.claim_socket_reply(&owner, endpoint, reply_to);
-                Ok(true)
+                if history_attempt.is_some() {
+                    store.ordinary_fallback_history = staged_history;
+                }
+                Ok((true, history_attempt))
             })
             .map_err(|error| {
                 RpcError::new(
                     crate::relay::protocol::ErrorKind::StoreFailed,
                     format!("Could not save reply state. This attempt did not start a send. If an earlier attempt used an Idempotency-Key, its delivery remains uncertain; preserve the same key, recipient, parent and text for any retry. {error}"),
                 )
-            })?.unwrap_or(Ok(false))
+            })?.unwrap_or(Ok((false, None)))
     }
 
     /// [`crate::relay::store::Store::socket_reply_target`] for `agent`,
@@ -2572,6 +2619,13 @@ impl Core {
                     .await;
             }
         }
+    }
+
+    /// Fixture setup only: make the existing periodic scheduler eligible
+    /// after setup reads. Does not request a drain or change production time.
+    #[cfg(test)]
+    pub(crate) fn make_queue_due_for_lifecycle_fixture(&self, name: &str) {
+        self.delivery.lock().unwrap().last_queue_poll.remove(name);
     }
 
     /// One pass: auto-activation when its inputs changed, failed removals,

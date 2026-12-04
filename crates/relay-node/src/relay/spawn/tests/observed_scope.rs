@@ -1365,15 +1365,24 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             self.restore();
         }
     }
-    for phase in ["store-failed", "owed"] {
+    for phase in ["store-failed", "store-failed-unknown", "owed"] {
         let (base, seen) = fake_engine(Box::new(|r| {
             if r.path == "/v1/agent" {
+                assert_eq!(r.method, "DELETE");
                 assert_eq!(
                     r.header("Authorization"),
                     Some("Bearer rg_end_cleanup_fixture")
                 );
                 Some((204, String::new()))
             } else {
+                assert_eq!(r.method, "GET");
+                assert!(r.path == "/v1/deliveries" || r.path.starts_with("/v1/deliveries?"));
+                // The exact invocation holds a launch credential; queue reads
+                // use it too, rather than the persisted ordinary token.
+                assert_eq!(
+                    r.header("Authorization"),
+                    Some("Bearer rg_end_cleanup_fixture")
+                );
                 Some((200, "{\"ok\":true,\"data\":[]}".into()))
             }
         }));
@@ -1401,6 +1410,7 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
         core.observe_spawned().await;
         let owner = named(&core, "w1");
         let invocation = owner.spawn.as_ref().unwrap().invocation_id.clone();
+        let exact_scope = crate::relay::spawn::SpawnStopScope::of(&owner).unwrap();
         let now = chrono::Utc::now();
         core.store.launch_gates(|g| {
             g.0.insert(
@@ -1452,7 +1462,7 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             path: core.store.path(),
             old: core.store.path().with_extension("ended-gate-original"),
         };
-        if entered && phase == "store-failed" {
+        if entered && phase.starts_with("store-failed") {
             std::fs::rename(&restore.path, &restore.old).unwrap();
             std::fs::create_dir(&restore.path).unwrap();
         }
@@ -1463,7 +1473,12 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             pending.abort();
             let _ = pending.await;
         }
-        let retained = core.ledger().lock().unfinished_ends.contains_key("w1");
+        let retained = core
+            .ledger()
+            .lock()
+            .unfinished_ends
+            .get("w1")
+            .map(|(scope, _)| scope.clone());
         let no_delete = seen.lock().unwrap().iter().all(|r| r.path != "/v1/agent");
         let held_gate = core.store.launch_gates(|g| g.0.get("w1").cloned());
         let notices =
@@ -1482,19 +1497,36 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
             };
         let first_notices = notices(&mut events);
         restore.restore();
+        if phase == "store-failed-unknown" {
+            observer.set("w1", ProcessLiveness::Unknown, WorkState::Unknown, false);
+        }
         if normal {
             core.observe_spawned().await;
             core.observe_spawned().await;
         }
         let repeat_notices = notices(&mut events);
-        let final_pending = core.ledger().lock().unfinished_ends.contains_key("w1");
+        let waiting_scope = core
+            .ledger()
+            .lock()
+            .unfinished_ends
+            .get("w1")
+            .map(|(scope, _)| scope.clone());
+        let waiting_gate = core.store.launch_gates(|g| g.0.contains_key("w1"));
+        let deletes_before_settlement = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/v1/agent")
+            .count();
         if phase == "owed" && normal {
             core.store.update_current(|s| s.replies = None).unwrap();
-            let outcome = core
-                .release_ended_launch_gate("w1", &invocation, &owner.agent_id)
-                .await;
-            assert!(!outcome.needs_retry());
+            // The real unchanged Exited reconciliation must perform cleanup;
+            // no direct helper invocation may hide a lost retry marker.
+            core.observe_spawned().await;
+            core.observe_spawned().await;
         }
+        let settled_notices = notices(&mut events);
+        let final_pending = core.ledger().lock().unfinished_ends.contains_key("w1");
         let calls = seen.lock().unwrap().clone();
         let left = core.store.launch_gates(|g| g.0.contains_key("w1"));
         let saved = StoreHandle::open(core.store.path(), &core.machine_prefix)
@@ -1502,9 +1534,24 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
         core.stop().await;
         drop(seen);
         assert!(entered && normal && no_delete && held_gate.is_some());
-        assert_eq!(retained, phase == "store-failed");
+        assert_eq!(
+            retained,
+            Some(exact_scope.clone()),
+            "both owed and Store-unknown retain the exact captured end"
+        );
+        assert_eq!(waiting_scope, (phase == "owed").then_some(exact_scope));
+        assert_eq!(waiting_gate, phase == "owed");
+        assert_eq!(
+            deletes_before_settlement,
+            usize::from(phase != "owed"),
+            "no Gate DELETE while reply is still owed"
+        );
         assert_eq!(first_notices, 1);
         assert_eq!(repeat_notices, 0);
+        assert_eq!(
+            settled_notices, 0,
+            "later cleanup never repeats the ended notice"
+        );
         assert!(!final_pending && !left);
         let deletes: Vec<_> = calls.iter().filter(|r| r.path == "/v1/agent").collect();
         assert_eq!(deletes.len(), 1);
@@ -1516,5 +1563,342 @@ async fn n35_ended_gate_store_failure_retries_exact_cleanup_without_repeating_en
         drop(core);
         drop(home.0.take());
     }
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[tokio::test]
+async fn n37_absent_teardown_keeps_failed_release_and_retires_only_confirmed_or_taken_over() {
+    for phase in ["failed", "panic", "confirmed", "taken-over"] {
+        let home = tempfile::tempdir().unwrap();
+        let panic_dropped = Arc::new(AtomicUsize::new(0));
+        let spawner = Arc::new(FakeSpawner {
+            unreleasable: phase != "confirmed",
+            release_panic: (phase == "panic").then(|| panic_dropped.clone()),
+            ..Default::default()
+        });
+        let core = core(home.path(), spawner.clone());
+        observed(&core);
+        spawn(&core, "w1").await;
+        if phase == "taken-over" {
+            core.store
+                .update_current(|s| {
+                    s.registrations
+                        .iter_mut()
+                        .find(|r| r.name == "w1")
+                        .unwrap()
+                        .spawn
+                        .as_mut()
+                        .unwrap()
+                        .taken_over_at = Some(chrono::Utc::now().to_rfc3339());
+                })
+                .unwrap();
+        }
+        core.observe_spawned().await;
+        let captured = named(&core, "w1");
+        core.remember_absent_spawn_cleanup(&captured);
+        StoreHandle::open(core.store.path(), &core.machine_prefix)
+            .update_current(|s| s.remove("w1"))
+            .unwrap();
+        core.retry_absent_spawn_cleanups().await;
+        let memo = !core.ledger().lock().absent_cleanups.is_empty();
+        let retained = core.ledger().lock().record_spawn_scopes.contains_key("w1");
+        let stops = spawner.stopped.lock().unwrap().len();
+        core.stop().await;
+        assert_eq!(
+            memo,
+            matches!(phase, "failed" | "panic"),
+            "{phase}: release refusal or panic preserves responsibility"
+        );
+        assert_eq!(
+            retained,
+            matches!(phase, "failed" | "panic"),
+            "{phase}: no premature ledger retirement"
+        );
+        assert_eq!(
+            stops,
+            usize::from(phase != "taken-over"),
+            "the person's takeover is never stopped"
+        );
+        assert_eq!(
+            panic_dropped.load(Ordering::SeqCst),
+            0,
+            "unknown worker panic payload is safely retained instead of unwound"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n37_cancelled_idle_waiter_retains_action_until_release_and_final_bookkeeping() {
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within};
+    use crate::relay::op_sender::http::tests::fake_engine;
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n37_cancelled_idle_waiter_retains_action_until_release_and_final_bookkeeping"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    let (base, seen) = fake_engine(Box::new(|r| {
+        if r.method == "POST" && r.path == "/v1/agents/heartbeat" {
+            assert_eq!(r.header("Authorization"), Some("Bearer at_live_w1"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                serde_json::json!({})
+            );
+            Some((200, "{\"ok\":true,\"data\":{}}".into()))
+        } else if r.method == "DELETE" {
+            assert_eq!(r.path, "/v1/agents/w1");
+            assert_eq!(r.header("Authorization"), Some("Bearer rk_live_test0000"));
+            assert!(r.body.is_empty());
+            Some((204, String::new()))
+        } else {
+            assert_eq!(r.method, "GET", "unexpected idle fixture route: {}", r.path);
+            assert!(r.path == "/v1/deliveries" || r.path.starts_with("/v1/deliveries?"));
+            assert_eq!(r.header("Authorization"), Some("Bearer at_live_w1"));
+            Some((200, "{\"ok\":true,\"data\":[]}".into()))
+        }
+    }));
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    // Keep the account/node fixture offline; only the captured registration
+    // uses this loopback responder. Node provisioning is outside this case.
+    let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+    observed(&core);
+    spawn(&core, "w1").await;
+    core.store
+        .update_current(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "w1")
+                .unwrap()
+                .base_url = base.clone();
+        })
+        .unwrap();
+    core.observe_spawned().await;
+    let owner = named(&core, "w1");
+    let ledger_owned_before = core.ledger().lock().record_for(&owner).is_some();
+    let final_action_held = Arc::new(AtomicBool::new(false));
+    let final_observed = final_action_held.clone();
+    let final_core = core.clone();
+    let _final_ledger = super::super::before_forget_probe::once(
+        &core.store.path(),
+        "w1",
+        Box::new(move || {
+            final_observed.store(
+                final_core.try_lock_spawn_action("w1").is_none(),
+                Ordering::Release,
+            );
+        }),
+    );
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    *spawner.stop_pause.lock().unwrap() = Some((entered, blocked));
+    let mut release = OpenObservation(Some(release));
+    let owned = core.clone();
+    let mut caller = tokio::spawn(async move {
+        owned
+            .try_end_idle_grok_leader_checked(&owner, None, Arc::new(|| true))
+            .await
+    });
+    let reached = matches!(within(Duration::from_secs(5), waiting).await, Ok(Ok(())));
+    caller.abort();
+    let (aborted_on_time, aborted) = joined_within(Duration::from_secs(2), &mut caller).await;
+    let action_held = core.try_lock_spawn_action("w1").is_none();
+    let owned_before = {
+        let draining = core.blocking_writes_stopped();
+        tokio::pin!(draining);
+        futures_util::poll!(&mut draining).is_pending()
+    };
+    release.release();
+    let settled = matches!(
+        within(Duration::from_secs(10), core.blocking_writes_stopped()).await,
+        Ok(true)
+    );
+    let action_free = core.try_lock_spawn_action("w1").is_some();
+    let removed = core.store.read(|s| s.registration_named("w1").is_none());
+    let stops = spawner.stopped.lock().unwrap().len();
+    let releases = spawner.releases.load(Ordering::SeqCst);
+    let ledger_retired = !core.ledger().lock().record_spawn_scopes.contains_key("w1");
+    let final_held = final_action_held.load(Ordering::Acquire);
+    core.stop().await;
+    drop(seen);
+    assert!(reached && aborted_on_time && matches!(aborted, Ok(Err(ref e)) if e.is_cancelled()));
+    assert!(
+        action_held && owned_before,
+        "a dropped caller must not release the actual worker's action or writer ownership"
+    );
+    assert!(
+        settled && action_free && removed && ledger_owned_before && ledger_retired && final_held && releases == 1 && stops >= 1,
+        "one confirming release retains its action through the actual final ledger boundary; idempotent stop is allowed"
+    );
+    drop(core);
+    drop(home.0.take());
+    crate::relay::op_sender::fifo_test_child::complete(&child_home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n37_blocked_absent_teardown_does_not_block_healthy_queue_polling() {
+    use crate::relay::daemon::lifecycle_probe::within;
+    use crate::relay::op_sender::http::tests::fake_engine;
+    let Some(child_home) = crate::relay::op_sender::fifo_test_child::home_with_clean_tls_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n37_blocked_absent_teardown_does_not_block_healthy_queue_polling"
+        ),
+        Duration::from_secs(90),
+    ) else {
+        return;
+    };
+    crate::relay::op_sender::fifo_test_child::loading(&child_home);
+    let (base, seen) = fake_engine(Box::new(|r| {
+        if r.method == "POST" && r.path == "/v1/agents/heartbeat" {
+            assert!(
+                matches!(
+                    r.header("Authorization"),
+                    Some("Bearer at_live_w1") | Some("Bearer at_live_w2")
+                ),
+                "only the two actually spawned fixture identities"
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                serde_json::json!({})
+            );
+            Some((200, "{\"ok\":true,\"data\":{}}".into()))
+        } else if r.method == "PATCH"
+            && matches!(r.path.as_str(), "/v1/agents/w1" | "/v1/agents/w2")
+        {
+            // The real poll also publishes ordinary roster presence. Serve
+            // that documented operation without weakening the queue witness.
+            assert_eq!(r.header("Authorization"), Some("Bearer rk_live_test0000"));
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            let fields = body.as_object().expect("typed agent update object");
+            assert!(fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "status" | "metadata")));
+            let status = body["status"].as_str().expect("explicit roster status");
+            assert!(matches!(status, "active" | "idle"));
+            if let Some(metadata) = body.get("metadata") {
+                assert!(metadata.is_object());
+            }
+            let name = r.path.strip_prefix("/v1/agents/").unwrap();
+            Some((200, serde_json::json!({"ok": true, "data": {
+                "id": format!("agent_{name}"), "name": name, "type": "agent", "status": status,
+                "metadata": body.get("metadata").cloned().unwrap_or_else(|| serde_json::json!({}))
+            }}).to_string()))
+        } else {
+            assert_eq!(
+                r.method, "GET",
+                "unexpected healthy-poll fixture route: {}",
+                r.path
+            );
+            assert!(r.path == "/v1/deliveries" || r.path.starts_with("/v1/deliveries?"));
+            assert!(
+                matches!(
+                    r.header("Authorization"),
+                    Some("Bearer at_live_w1") | Some("Bearer at_live_w2")
+                ),
+                "only the two actually spawned fixture identities"
+            );
+            Some((200, "{\"ok\":true,\"data\":[]}".into()))
+        }
+    }));
+    let mut home = KeptHome(Some(tempfile::tempdir().unwrap()));
+    let spawner = Arc::new(FakeSpawner::default());
+    // Keep the account/node fixture offline; only the captured registration
+    // uses this loopback responder. Node provisioning is outside this case.
+    let core = core(home.0.as_ref().unwrap().path(), spawner.clone());
+    observed(&core);
+    spawn(&core, "w1").await;
+    spawn(&core, "w2").await;
+    core.store
+        .update_current(|s| {
+            for registration in &mut s.registrations {
+                registration.base_url = base.clone();
+            }
+        })
+        .unwrap();
+    core.observe_spawned().await;
+    let captured = named(&core, "w1");
+    core.remember_absent_spawn_cleanup(&captured);
+    StoreHandle::open(core.store.path(), &core.machine_prefix)
+        .update_current(|s| s.remove("w1"))
+        .unwrap();
+    let setup_drained = matches!(
+        within(Duration::from_secs(5), core.deliveries_stopped()).await,
+        Ok(true)
+    );
+    seen.lock().unwrap().clear();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    *spawner.stop_pause.lock().unwrap() = Some((entered, blocked));
+    let mut release = OpenObservation(Some(release));
+    let returned = within(Duration::from_secs(2), core.retry_gate_cleanups())
+        .await
+        .is_ok();
+    let reached = matches!(within(Duration::from_secs(5), waiting).await, Ok(Ok(())));
+    let still_held = core.try_lock_spawn_action("w1").is_none();
+    let before = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.method == "GET"
+                && r.path.starts_with("/v1/deliveries")
+                && r.header("Authorization") == Some("Bearer at_live_w2")
+        })
+        .count();
+    // A successful setup read satisfies the safety net. Make this one
+    // measured poll actually due; the production scheduler must issue it.
+    core.make_queue_due_for_lifecycle_fixture("w2");
+    let polled = within(Duration::from_secs(3), core.poll_once())
+        .await
+        .is_ok();
+    let healthy_read = within(Duration::from_secs(3), async {
+        loop {
+            let read = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r.method == "GET"
+                        && r.path.starts_with("/v1/deliveries")
+                        && r.header("Authorization") == Some("Bearer at_live_w2")
+                })
+                .count()
+                > before;
+            if read {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let one_pass = core.ledger().lock().cleaning_absent;
+    release.release();
+    let settled = matches!(
+        within(Duration::from_secs(10), core.blocking_writes_stopped()).await,
+        Ok(true)
+    );
+    core.stop().await;
+    drop(seen);
+    assert!(
+        returned && reached && still_held && one_pass,
+        "actual blocked release stays separately owned"
+    );
+    assert!(
+        setup_drained && polled && healthy_read,
+        "a due healthy queue gets a new read before teardown is released: setup_drained={setup_drained}, polled={polled}, healthy_read={healthy_read}, before={before}"
+    );
+    assert!(settled && core.ledger().lock().absent_cleanups.is_empty());
+    drop(core);
+    drop(home.0.take());
     crate::relay::op_sender::fifo_test_child::complete(&child_home);
 }

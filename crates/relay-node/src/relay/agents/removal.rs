@@ -114,6 +114,8 @@ fn same_archived_removal_after_alias_cleanup(
     expected: &Registration,
 ) -> bool {
     same_archived_removal_owner_scope(current, expected)
+        && current.spawn.as_ref().map(|s| &s.taken_over_at)
+            == expected.spawn.as_ref().map(|s| &s.taken_over_at)
         // Only deletion-only resource progress belongs to this cleanup.
         // Never forget resources acquired during the canonical DELETE.
         && current.webhook.as_ref().is_none_or(|w| expected.webhook.as_ref() == Some(w))
@@ -243,7 +245,7 @@ fn same_workspace_removal_scope(a: &Registration, b: &Registration) -> bool {
         && a.integrations == b.integrations
 }
 
-fn same_absent_gate_alias_scope(a: &Registration, b: &Registration) -> bool {
+pub(super) fn same_absent_gate_alias_scope(a: &Registration, b: &Registration) -> bool {
     same_archived_removal_owner_scope(a, b)
         && a.spawn.as_ref().map(|s| {
             (
@@ -302,11 +304,11 @@ impl Core {
         mark: Option<u64>,
     ) -> Result<(), RpcError> {
         let _agent = self.lock_spawn_action(name).await;
-        match self.registration_named(name) {
-            Ok(current) if current.agent_id == agent_id => {}
+        let expected = match self.registration_named(name) {
+            Ok(current) if current.agent_id == agent_id => current,
             _ => return Ok(()),
-        }
-        self.unregister_with_integrations(name, RemovalMode::IdleGrok { mark })
+        };
+        self.end_idle_grok_leader_owned(&expected, mark, std::sync::Arc::new(|| true), _agent)
             .await
     }
 
@@ -321,7 +323,8 @@ impl Core {
         let Some(_agent) = self.try_lock_spawn_action(&expected.name) else {
             return Ok(());
         };
-        self.end_idle_grok_leader_held(expected, mark, check).await
+        self.end_idle_grok_leader_owned(expected, mark, check, _agent)
+            .await
     }
 
     pub(crate) async fn end_idle_grok_leader_checked(
@@ -331,7 +334,48 @@ impl Core {
         check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(), RpcError> {
         let _agent = self.lock_spawn_action(&expected.name).await;
-        self.end_idle_grok_leader_held(expected, mark, check).await
+        self.end_idle_grok_leader_owned(expected, mark, check, _agent)
+            .await
+    }
+
+    /// Once admitted, the exact action and all final bookkeeping belong to
+    /// the owned task, through its blocking release worker and ledger commit.
+    /// Dropping the observation caller only drops its JoinHandle waiter.
+    async fn end_idle_grok_leader_owned(
+        &self,
+        expected: &Registration,
+        mark: Option<u64>,
+        check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+        action: impl Drop + Send + 'static,
+    ) -> Result<(), RpcError> {
+        let core = self.arc().ok_or_else(|| {
+            RpcError::new(
+                ErrorKind::Internal,
+                "The idle cleanup owner is unavailable.",
+            )
+        })?;
+        let owned = core.clone();
+        let expected = expected.clone();
+        match core
+            .spawn_owned_write(async move {
+                let _action = action;
+                owned
+                    .end_idle_grok_leader_held(&expected, mark, check)
+                    .await
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if error.is_panic() {
+                    crate::relay::server::discard_panic_payload(error.into_panic());
+                }
+                Err(RpcError::new(
+                    ErrorKind::Internal,
+                    "The owned idle cleanup stopped unexpectedly.",
+                ))
+            }
+        }
     }
 
     async fn end_idle_grok_leader_held(
@@ -569,7 +613,21 @@ impl Core {
                 }
             })
         } else {
-            self.store.update(|store| { store.remove(name); RemovalCommit::Removed })
+            // Explicit cleanup also awaited remote work. Only the captured
+            // owner/resources may be forgotten; archive due/refusal policy
+            // remains specific to the archived branch above.
+            self.store.update_current(|store| {
+                let Some(current) = store.registration_named(name) else {
+                    return RemovalCommit::AlreadyAbsent;
+                };
+                let same_owner = same_archived_removal_owner_scope(current, &cleanup_scope);
+                if same_archived_removal_after_alias_cleanup(current, &cleanup_scope) {
+                    store.remove(name);
+                    RemovalCommit::Removed
+                } else {
+                    RemovalCommit::Kept { same_owner }
+                }
+            })
         }.map_err(|error| {
             RpcError::new(
                 ErrorKind::StoreFailed,
@@ -840,7 +898,8 @@ impl Core {
                 return Err(RpcError::new(ErrorKind::Busy,
                 "A current registration, launch or observed owner holds this captured subject; its remaining aliases were kept."));
             }
-            self.delete_gate_alias(&registration.base_url, &alias).await;
+            self.delete_gate_alias_for_absent_owner(registration, &alias)
+                .await?;
             // This helper completed or transferred the exact alias to its
             // existing owned retry queue. Do not retry it from this memo too.
             let pair = (alias.name.clone(), alias.agent_id.clone());
@@ -1381,7 +1440,7 @@ impl Core {
         // later integration of this removal.
         let mut key_settled = false;
         let mut workspace_unreachable = false;
-        let before_delete = |pending: &Registration| {
+        let before_delete = |pending: &Registration, request_key: &Secret| {
             // The helper's pending snapshot was captured before effects and
             // may include only this call's already-proved credential progress.
             // Do not compare to the stale pre-rotation Control/key pair.
@@ -1397,11 +1456,11 @@ impl Core {
                                 && current.webhook == pending.webhook
                         })
                 })?;
-            if unchanged {
+            if unchanged && self.key_for(pending).as_ref() == Some(request_key) {
                 Ok(())
             } else {
                 Err(RpcError::new(ErrorKind::Busy,
-                    "The captured integration entry or resource routing changed before DELETE; current resources were kept."))
+                    "The captured integration entry, effective workspace key or resource routing changed before remote cleanup; current resources were kept."))
             }
         };
         for (provider, resource) in entries {

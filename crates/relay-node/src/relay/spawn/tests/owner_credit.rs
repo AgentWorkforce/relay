@@ -602,7 +602,7 @@ async fn credit_rereads_only_the_control_origin_returned_by_the_same_agent_key_p
                 || origin.as_deref().is_none_or(|origin|
                     ![cast, old.url.as_str(), current.url.as_str()].contains(&origin))
         }), "this fixture's unsupported node write is refused before metadata publication; unrelated test origins do not count");
-        core.store.read(|s| {
+        crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
             let kept = s.registration_named("w1").unwrap();
             assert_eq!(
                 kept.workspace_key.as_ref().unwrap().expose(),
@@ -870,7 +870,7 @@ async fn first_time_credit_never_promotes_a_retry_node_credential_to_patch_autho
             !node_retry,
             "unsupported retry stays Later with no owner bind"
         );
-        core.store.read(|s| {
+        crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix).read(|s| {
             let row = s.registration_named("w1").unwrap();
             assert_eq!(
                 row.workspace_key.as_ref().unwrap().expose(),
@@ -967,12 +967,13 @@ async fn credit_tracks_proved_key_progress_across_lookup_then_patch_rotations() 
     let calls = cast.seen.lock().unwrap().clone();
     let bodies = cast.bodies.lock().unwrap().clone();
     let expected = Value::Object(core.node_owner("node_desktop_1").unwrap().metadata());
-    let local = core.store.read(|s| {
-        (
-            s.registration_named("w1").unwrap().clone(),
-            s.agent_owners.contains_key("agent_w1"),
-        )
-    });
+    let local = crate::relay::store::StoreHandle::open(core.store.path(), &core.machine_prefix)
+        .read(|s| {
+            (
+                s.registration_named("w1").unwrap().clone(),
+                s.agent_owners.contains_key("agent_w1"),
+            )
+        });
     core.stop().await;
     assert_eq!(result, Credit::Credited);
     assert!(

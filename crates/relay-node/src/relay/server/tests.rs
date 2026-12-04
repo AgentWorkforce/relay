@@ -265,14 +265,40 @@ fn serve_with_preceding(mut extensions: Vec<Arc<dyn MethodExtension>>) -> Served
 
 impl Served {
     /// Settles, then stops the server with every connection's end reported.
-    async fn finish(self) -> Arc<Probe> {
+    async fn finish(mut self) -> Arc<Probe> {
+        use crate::relay::daemon::lifecycle_probe::joined_within;
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.core.request_shutdown();
-        self.stop.send(true).unwrap();
-        let healthy = tokio::time::timeout(Duration::from_secs(5), self.server)
-            .await
-            .expect("the server stops")
-            .unwrap();
+        let signalled = self.stop.send(true).is_ok();
+        let (on_time, first) = joined_within(Duration::from_secs(5), &mut self.server).await;
+        // Keep the actual JoinHandle and directory through a second bounded
+        // cleanup attempt. Late settlement does not change the first verdict.
+        let settled = match first {
+            Ok(result) => Some(result),
+            Err(_) => joined_within(Duration::from_secs(5), &mut self.server)
+                .await
+                .1
+                .ok(),
+        };
+        let joined = settled.is_some();
+        let healthy = match settled {
+            Some(Ok(healthy)) => healthy,
+            Some(Err(error)) => {
+                if error.is_panic() {
+                    discard_panic_payload(error.into_panic());
+                }
+                false
+            }
+            None => {
+                // An unjoined server may still access its fixture files.
+                let _retained = self._home.keep();
+                false
+            }
+        };
+        assert!(
+            on_time && joined && signalled,
+            "the owned server stopped before its original deadline"
+        );
         assert!(healthy, "native bridge child tasks settled without failure");
         self.probe
     }
@@ -1207,11 +1233,20 @@ async fn a_panicking_close_callback_still_wakes_later_admitted_owner_and_joins_i
 
 #[tokio::test]
 async fn a_forwarder_failure_preserves_an_admitted_reply_waiting_for_writer_capacity() {
-    for (failed_writer, stopping) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (failed_writer, stopping, failed_child) in [
+        (false, false, true),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+        // A normal shutdown reply must survive a full queue even when
+        // neither connection child has failed.
+        (false, true, false),
+        (true, true, false),
+    ] {
         let (lines, mut outgoing) = mpsc::channel(1);
         lines.send("occupied".to_string()).await.unwrap();
         let (_stop, mut stopped) = watch::channel(stopping);
-        let (_failure, mut failed) = watch::channel(true);
+        let (_failure, mut failed) = watch::channel(failed_child);
         let writer = AtomicBool::new(failed_writer);
         let response = Some(Response::err(
             json!(3),

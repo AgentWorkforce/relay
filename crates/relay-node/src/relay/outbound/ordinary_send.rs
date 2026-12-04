@@ -136,12 +136,23 @@ pub(super) fn start(
     let request_guard = RequestGuard(request.clone());
     let owned_request = request.clone();
     let owned_core = core.clone();
-    let history_actor = registration.agent_id.clone();
     let task = core.spawn_owned_write(async move {
         let claim_renewals = renewals.clone();
         let _renewals = renewals;
         let claim_core = owned_core.clone();
         let claim_request = owned_request.clone();
+        let history_scope = key
+            .as_deref()
+            .map(|key| {
+                crate::relay::store::ordinary_fallbacks::Scope::for_send(
+                    &registration.agent_id,
+                    &base,
+                    key,
+                    &history_operation,
+                )
+                .map_err(|()| super::ordinary_history_error(key, true, true))
+            })
+            .transpose()?;
         let (claimed, admission, endpoint, parent) = owned_core
             .spawn_blocking_write(move || {
                 // Even a queued closure retains both real guards continuously.
@@ -150,13 +161,14 @@ pub(super) fn start(
                 #[cfg(test)]
                 super::ordinary_claim_probe::observe(&claim_core.store.path());
                 let claim = || {
-                    claim_core.claim_socket_reply_for_waiting_request(
+                    claim_core.claim_socket_reply_with_history_for_waiting_request(
                         &registration,
                         &endpoint,
                         parent.as_deref(),
                         admission.as_ref(),
                         || claim_request.waiting(),
                         || claim_request.admit(),
+                        history_scope,
                     )
                 };
                 #[cfg(test)]
@@ -165,14 +177,15 @@ pub(super) fn start(
                 #[cfg(not(test))]
                 let claimed = claim();
                 #[cfg(test)]
-                if matches!(&claimed, Ok(true)) {
+                if matches!(&claimed, Ok((true, _))) {
                     super::ordinary_claim_probe::observe_after_claim(&claim_core.store.path());
                 }
                 (claimed, admission, endpoint, parent)
             })
             .await
             .map_err(|_| owner_failed())?;
-        if !claimed.map_err(|error| claim_error(error, key.clone()))? {
+        let (claimed, history) = claimed.map_err(|error| claim_error(error, key.clone()))?;
+        if !claimed {
             // The request is already gone. No dispatch and no claim occurred.
             return Err(OutboundError::new(
                 409,
@@ -184,19 +197,8 @@ pub(super) fn start(
         // the /send deadline. Admission is not proof that HTTP already began.
         // It performs ONE bounded HTTP attempt; outer live-request logic alone
         // may renew/retry. Never invoke SDK-hidden retries after cancellation.
-        let history = if let Some(key) = key.as_deref() {
-            super::begin_ordinary_fallback_history(
-                &owned_core,
-                &history_actor,
-                &base,
-                key,
-                &history_operation,
-                true,
-            )
-            .await?
-        } else {
-            None
-        };
+        // History Start and answer claim are already co-persisted. There is
+        // no second fallible Store operation before this initial HTTP attempt.
         if let Some(trace) = &owned_request.trace {
             trace.writing();
         }

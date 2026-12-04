@@ -91,8 +91,14 @@ fn send_message(arguments: &Value, build: &Build) -> Result<Value> {
     if !valid_arguments(arguments) {
         anyhow::bail!("Invalid Agent Relay send arguments");
     }
-    let socket = crate::relay::cli::pointed_socket(&crate::relay::paths::home()?, build)?;
+    let home = crate::relay::paths::home().map_err(|_| SocketUnavailable)?;
+    let socket = pointed_send_socket(&home, build)?;
     send_message_on_socket(arguments, &socket)
+}
+
+// Source-selected home/build only; MCP arguments cannot select a pointer.
+fn pointed_send_socket(home: &Path, build: &Build) -> Result<std::path::PathBuf> {
+    crate::relay::cli::pointed_socket(home, build).map_err(|_| SocketUnavailable.into())
 }
 
 /// Test seam only chooses the already-pinned socket internally; MCP arguments
@@ -144,17 +150,7 @@ fn send_message_on_socket(arguments: &Value, socket: &Path) -> Result<Value> {
         // it does not establish the key's earlier ordinary/protected history.
         // Preserve that current-attempt refusal with scoped keyed guidance.
         // A missing or otherwise unclassified 504 cannot prove non-delivery.
-        let known_unsent = status == 504
-            // A receipt or any extra top-level field contradicts the
-            // canonical error-only timeout. Preserve uncertainty instead.
-            && response.as_object().is_some_and(|fields| fields.len() == 2
-                && fields.contains_key("ok") && fields.contains_key("error"))
-            && response.get("ok") == Some(&Value::Bool(false))
-            && response["error"].is_object()
-            && code == Some("send_timed_out")
-            && response["error"]["message"]
-                .as_str()
-                .is_some_and(|message| !message.trim().is_empty());
+        let known_unsent = crate::relay::cli::known_unsent_socket_timeout(status, &response);
         if code == Some("send_in_doubt") || (status == 504 && !known_unsent) {
             return Err(UnknownDelivery {
                 keyed: arguments["idempotency_key"].as_str().is_some(),

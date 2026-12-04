@@ -439,6 +439,9 @@ fn socket_setup_and_known_unsent_timeouts_are_distinct_from_unknown_delivery() {
             (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"},"data":{"from":"devin-worker","to":"alice@laptop","message_id":"contradictory-receipt-id"}}"#, true),
             (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"},"data":null}"#, true),
             (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent"},"message_id":"contradictory-receipt-id"}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent","message_id":"contradictory-receipt-id"}}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent","data":null}}"#, true),
+            (504, r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing was sent","accepted":true}}"#, true),
             (504, r#"{"ok":true,"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
             (504, r#"{"error":{"code":"send_timed_out","message":"nothing was sent"}}"#, true),
             (504, r#"{"ok":false,"error":{"code":"send_timed_out"}}"#, true),
@@ -608,4 +611,38 @@ fn framed_maximum_key_and_text_fit_together_but_the_wire_reader_stays_bounded() 
         !called && output.is_empty(),
         "oversize refuses before dispatch/transport"
     );
+}
+
+#[test]
+fn a_missing_selected_build_pointer_is_setup_failure_before_any_send() {
+    for build in [
+        Build::Production,
+        Build::Development,
+        Build::Profile("fixture".into()),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let arguments = json!({"to":"alice","text":"pointer setup"});
+        let request =
+            json!({"id":1,"method":"tools/call","params":{"name":TOOL,"arguments":arguments}});
+        let reached_socket = std::cell::Cell::new(false);
+        let answer = dispatch(&request, &mut |args| {
+            let socket = pointed_send_socket(home.path(), &build)?;
+            reached_socket.set(true);
+            send_message_on_socket(args, &socket)
+        });
+        assert!(
+            !reached_socket.get(),
+            "missing pointer cannot reach transport"
+        );
+        assert_eq!(answer["result"]["isError"], true);
+        let message = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            message.contains("this attempt did not submit a send")
+                && message.contains("selected Agent Relay build")
+        );
+        assert!(
+            !message.contains("delivery is unknown")
+                && !message.contains(home.path().to_str().unwrap())
+        );
+    }
 }

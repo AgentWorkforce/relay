@@ -75,6 +75,8 @@ pub(super) struct LedgerState {
     /// fresh Store/launch decision. Never serialized or restored on restart;
     /// unreadable/reattached owners may retain these tuples for this Core's life.
     pub(super) absent_cleanups: Vec<Registration>,
+    /// One tracked absent-teardown producer; queue polling never waits for it.
+    pub(super) cleaning_absent: bool,
     /// Running agents a restart found whose registration the store could
     /// not take yet, by invocation: listed and holding their place until
     /// saved (`recover`).
@@ -190,19 +192,9 @@ impl LedgerState {
                 *old = scope.clone();
             }
         }
-        for binding in [
-            &mut self.record_spawn_scopes,
-            &mut self.reclaimed_spawn_scopes,
-        ] {
-            if binding.get(&ticket.scope.name) == Some(&ticket.scope) {
-                binding.insert(scope.name.clone(), scope.clone());
-            }
-        }
-        if let Some((held, _)) = self.unfinished_ends.get_mut(&ticket.scope.name) {
-            if *held == ticket.scope {
-                *held = scope;
-            }
-        }
+        // Advancing the in-flight ticket is not publication of a new
+        // process sample. Keep lifecycle, reclaimed and pending-end bindings
+        // on the old process until bind_observation publishes the new one.
         Some(next)
     }
 
@@ -230,6 +222,14 @@ impl LedgerState {
             return false;
         }
         if self.record_spawn_scopes.get(&ticket.scope.name) != Some(&ticket.scope) {
+            if let Some(old) = self.record_spawn_scopes.get(&ticket.scope.name) {
+                if old.same_invocation(&ticket.scope)
+                    && self.reclaimed_spawn_scopes.get(&ticket.scope.name) == Some(old)
+                {
+                    self.reclaimed.retain(|r| r.name != ticket.scope.name);
+                    self.reclaimed_spawn_scopes.remove(&ticket.scope.name);
+                }
+            }
             self.unfinished_ends.remove(&ticket.scope.name);
             self.agents
                 .insert(ticket.scope.name.clone(), AgentRecord::default());

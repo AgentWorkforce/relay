@@ -419,8 +419,9 @@ fn too_large() -> String {
 }
 
 /// Queues `response` for the client, if there is one. A client that does not
-/// read its responses stops being read, unless the core is stopping; then
-/// what does not fit is dropped. False when the connection should end.
+/// read its responses stops being read. During shutdown a healthy writer
+/// gets one bounded chance to flush the already admitted response. False
+/// when the connection should end.
 async fn answer_line(
     lines: &mpsc::Sender<String>,
     stop: &mut watch::Receiver<bool>,
@@ -438,9 +439,8 @@ async fn answer_line(
         biased;
         sent = &mut sending => sent.is_ok(),
         _ = async { drop(stop.wait_for(|stop| *stop).await); } => {
-            let child_already_failed=*child_failed.borrow();
             let writer_gone=writer_failed.load(Ordering::Acquire);
-            if child_already_failed && !writer_gone {
+            if !writer_gone {
                 matches!(tokio::time::timeout(CLOSE_FLUSH,&mut sending).await,Ok(Ok(())))
             } else {false}
         },
@@ -710,52 +710,61 @@ pub async fn call_from(
     name: &str,
     raw: Value,
 ) -> Result<Value, RpcError> {
-    if *core.shutdown_requested().borrow() {
-        return Err(RpcError::new(
-            ErrorKind::ShuttingDown,
-            "Agent Relay core is stopping.",
-        ));
-    }
-    if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
-        crate::relay::person_guard::admit_person_control(core, context).await?;
-    }
-    if core.plugins.account.is_none() && needs_account(core, name) {
-        return Err(no_such_method());
-    }
-    match name {
-        method::DiagnosticsRequests::NAME => {
-            answer::<method::DiagnosticsRequests, _>(raw, |_| async {
-                Ok(crate::relay::request_log::snapshot())
-            })
-            .await
+    // Keep the dispatch state machine indirect: setup calls RPC methods
+    // within another async route, and inline branch futures otherwise grow
+    // every caller's debug poll frame. This is still the same owned call.
+    Box::pin(async {
+        if *core.shutdown_requested().borrow() {
+            return Err(RpcError::new(
+                ErrorKind::ShuttingDown,
+                "Agent Relay core is stopping.",
+            ));
         }
-        method::StatusGet::NAME => {
-            answer::<method::StatusGet, _>(raw, |_| async { Ok(core.status()) }).await
+        if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
+            crate::relay::person_guard::admit_person_control(core, context).await?;
         }
-        method::WorkspaceRefresh::NAME => {
-            answer::<method::WorkspaceRefresh, _>(raw, |_| async {
-                Ok(core.refresh_workspace().await)
-            })
-            .await
+        if core.plugins.account.is_none() && needs_account(core, name) {
+            return Err(no_such_method());
         }
-        method::WorkspaceVerify::NAME => {
-            // Setup verifies the workspace; it is also when this build
-            // takes back a pointer or hook another build displaced.
-            let reclaim = core.clone();
-            let _ = tokio::task::spawn_blocking(move || reclaim.reclaim_own_integrations()).await;
-            answer::<method::WorkspaceVerify, _>(raw, |_| core.verify_workspace()).await
-        }
-        _ => {
-            let answer = match methods::call(core, context, name, raw.clone()).await {
-                Some(answer) => Some(answer),
-                None => match local_methods::call_from(core, context, name, raw.clone()).await {
+        match name {
+            method::DiagnosticsRequests::NAME => {
+                answer::<method::DiagnosticsRequests, _>(raw, |_| async {
+                    Ok(crate::relay::request_log::snapshot())
+                })
+                .await
+            }
+            method::StatusGet::NAME => {
+                answer::<method::StatusGet, _>(raw, |_| async { Ok(core.status()) }).await
+            }
+            method::WorkspaceRefresh::NAME => {
+                answer::<method::WorkspaceRefresh, _>(raw, |_| async {
+                    Ok(core.refresh_workspace().await)
+                })
+                .await
+            }
+            method::WorkspaceVerify::NAME => {
+                // Setup verifies the workspace; it is also when this build
+                // takes back a pointer or hook another build displaced.
+                let reclaim = core.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || reclaim.reclaim_own_integrations()).await;
+                answer::<method::WorkspaceVerify, _>(raw, |_| core.verify_workspace()).await
+            }
+            _ => {
+                let answer = match methods::call(core, context, name, raw.clone()).await {
                     Some(answer) => Some(answer),
-                    None => extension_call(core, context, name, raw).await,
-                },
-            };
-            answer.unwrap_or_else(|| Err(no_such_method()))
+                    None => {
+                        match local_methods::call_from(core, context, name, raw.clone()).await {
+                            Some(answer) => Some(answer),
+                            None => extension_call(core, context, name, raw).await,
+                        }
+                    }
+                };
+                answer.unwrap_or_else(|| Err(no_such_method()))
+            }
         }
-    }
+    })
+    .await
 }
 
 /// The core's methods and this build's extensions, as `hello` lists them.

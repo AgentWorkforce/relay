@@ -22,6 +22,26 @@ impl Drop for AliasNameClaim<'_> {
     }
 }
 
+// Enrollment may outlive a title/discovery refresh. Only the captured owner,
+// credential route, active mode and alias roles fence this save; fresh unrelated
+// metadata is preserved from the current row rather than copied from capture.
+fn same_alias_save_scope(current: &Registration, captured: &Registration) -> bool {
+    current.name == captured.name
+        && current.agent_id == captured.agent_id
+        && current.target == captured.target
+        && current.base_url == captured.base_url
+        && current.control_url == captured.control_url
+        && current.workspace_key == captured.workspace_key
+        && current.machine_prefix == captured.machine_prefix
+        && current.route_binding == captured.route_binding
+        && current.archived_at == captured.archived_at
+        && current.spawn.is_some() == captured.spawn.is_some()
+        && current.gate.as_ref().map(|gate| &gate.recovery)
+            == captured.gate.as_ref().map(|gate| &gate.recovery)
+        && current.alias == captured.alias
+        && current.retired_aliases == captured.retired_aliases
+}
+
 /// A bounded native title is presentation metadata, never the agent's objective.
 pub(super) fn published_title(title: &str) -> String {
     title
@@ -177,7 +197,7 @@ impl Core {
         // Another change may have finished between the read and the lock.
         let snapshot = registration;
         let registration = self.registration_named(&snapshot.name)?;
-        if registration != snapshot {
+        if !same_alias_save_scope(&registration, &snapshot) {
             return Err(busy());
         }
         // A gate agent has no workspace key: its alias enrols at relaygate
@@ -661,13 +681,12 @@ impl Core {
     ) -> Result<(), RpcError> {
         let saved = self.store.update_current(|store| {
             let Some(mut current) = store.registration_named(&registration.name).cloned() else {
-                return false;
+                return Err(not_registered(&registration.name));
             };
-            // Enrollment awaited: only the exact captured owner/route and
-            // prior alias state may accept this newly issued alias. A cached
-            // callback result cannot prove that a later merge kept its owner.
-            if current != *registration {
-                return false;
+            // Enrollment awaited: use fresh ownership/route/alias roles, not
+            // title or discovery freshness, to accept the issued credential.
+            if !same_alias_save_scope(&current, registration) {
+                return Err(busy());
             }
             let taken_up = alias.map(|a| a.name.as_str());
             let mut retired = current.retired_aliases.take().unwrap_or_default();
@@ -681,11 +700,10 @@ impl Core {
             current.retired_aliases = (!retired.is_empty()).then_some(retired);
             current.alias = alias.cloned();
             store.update(current);
-            true
+            Ok(())
         });
         match saved {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(not_registered(&registration.name)),
+            Ok(result) => result,
             Err(error) => Err(RpcError::store(&error)),
         }
     }
@@ -854,9 +872,23 @@ pub(super) mod rename_save_probe {
             called.load(Ordering::SeqCst),
             "original callback remains installed"
         );
-        let replacement = arm(&path, "alias", Box::new(|| Box::pin(async {})));
+        let replacement_called = Arc::new(AtomicBool::new(false));
+        let replacement_observed = replacement_called.clone();
+        let replacement = arm(
+            &path,
+            "alias",
+            Box::new(move || {
+                Box::pin(async move {
+                    replacement_observed.store(true, Ordering::SeqCst);
+                })
+            }),
+        );
         drop(first);
         run(&path, "alias").await;
+        assert!(
+            replacement_called.load(Ordering::SeqCst),
+            "dropping the consumed first guard cannot remove its replacement"
+        );
         drop(replacement);
         assert!(
             !NEXT.is_poisoned(),

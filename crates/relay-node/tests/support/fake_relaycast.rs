@@ -1920,10 +1920,14 @@ fn route(
                 Some(root.id.clone()),
             );
             message.attachments = attachments;
+            // A participant may reply to a seeded root that never had a
+            // delivery. Its route still belongs to the root conversation.
+            message.conversation = root.conversation.clone();
             message.channel_id = root.channel_id.clone();
             message.null_channel = root.null_channel;
             let stored = world.messages.last_mut().unwrap();
             stored.attachments = message.attachments.clone();
+            stored.conversation = message.conversation.clone();
             stored.channel_id = message.channel_id.clone();
             stored.null_channel = message.null_channel;
             queue(world, &recipient, &message, "thread-reply", root.channel_id.as_deref());
@@ -2253,6 +2257,48 @@ fn close_frame(code: u16) -> tokio_tungstenite::tungstenite::protocol::CloseFram
 #[cfg(test)]
 mod fixture_identity_tests {
     use super::*;
+
+    #[test]
+    fn a_seeded_dm_root_keeps_its_channel_when_a_third_participant_replies() {
+        for mode in ["default", "stored", "null"] {
+            let mut shared = Shared::default();
+            let alice = create_agent(&mut shared.world, "alice", "fixture", json!({}), "agent");
+            let bob = create_agent(&mut shared.world, "bob", "fixture", json!({}), "agent");
+            let carol = create_agent(&mut shared.world, "carol", "fixture", json!({}), "agent");
+            let root = store_message(&mut shared.world, "alice", "bob", "seeded", None);
+            shared.world.added_participants.insert(
+                root.conversation.clone(),
+                (
+                    (alice.name.clone(), bob.name.clone()),
+                    vec![(carol.name.clone(), carol.id.clone())],
+                ),
+            );
+            let root_record = shared.world.messages.last_mut().unwrap();
+            root_record.channel_id = (mode == "stored").then(|| "stored_channel".to_string());
+            root_record.null_channel = mode == "null";
+            let expected = match mode {
+                "default" => json!("dmch_alice_bob"),
+                "stored" => json!("stored_channel"),
+                _ => Value::Null,
+            };
+            let (status, answer) = route(
+                &mut shared,
+                "POST",
+                &format!("/v1/messages/{}/replies", root.id),
+                "",
+                &carol.token,
+                &json!({"text":"reply"}),
+            );
+            assert_eq!(status, 200, "{answer}");
+            let delivery = &shared.world.deliveries["alice"][0].item;
+            assert_eq!(delivery["channel_id"], expected);
+            assert_eq!(delivery["message"]["channel_id"], expected);
+            let reply = shared.world.messages.last().unwrap();
+            assert_eq!(reply.conversation, root.conversation);
+            assert_eq!(json!(reply.channel_id), expected);
+            assert_eq!(reply.null_channel, mode == "null");
+        }
+    }
 
     #[test]
     fn registration_override_is_name_scoped_and_recovery_stable() {

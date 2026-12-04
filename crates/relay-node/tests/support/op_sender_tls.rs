@@ -1949,18 +1949,28 @@ mod contract_tests {
             });
             // Release and join even when arrival/completion assertions fail.
             let arrived = hold.arrived(Duration::from_secs(5));
-            if arrived && revoke {
+            let revoked_binding = if arrived && revoke {
                 let mut g = model.state.lock().unwrap();
-                assert!(g.valid.remove("rg_fixture"));
-                assert_eq!(
-                    g.bindings["rg_fixture"], "si_fixture",
-                    "binding alone cannot authorize"
-                );
-            }
+                let removed = g.valid.remove("rg_fixture");
+                let binding_matches =
+                    g.bindings.get("rg_fixture").map(String::as_str) == Some("si_fixture");
+                Some((removed, binding_matches))
+            } else {
+                None
+            };
             drop(release);
             let answer = received.recv_timeout(Duration::from_secs(5));
-            worker.join().unwrap();
+            let joined = worker.join();
             assert!(arrived, "actual signed send reached unlocked hold");
+            assert!(
+                joined.is_ok(),
+                "actual held-send worker joined before assertions"
+            );
+            assert_eq!(
+                revoked_binding,
+                revoke.then_some((true, true)),
+                "actual bearer removal, with original binding retained, precedes release"
+            );
             let (status, _) = answer.unwrap().unwrap();
             assert_eq!(status, if revoke { 401 } else { 201 });
             let g = model.state.lock().unwrap();

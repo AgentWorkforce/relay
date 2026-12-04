@@ -1242,3 +1242,100 @@ async fn n35_busy_adoption_suppresses_only_its_sample_until_saved_and_ticket_adv
     assert_eq!(after.work.unwrap().state, WorkState::Working);
     crate::relay::op_sender::fifo_test_child::complete(&child_home);
 }
+
+#[tokio::test]
+async fn n37_followed_process_keeps_previous_exit_bound_until_actual_publication() {
+    use crate::relay::daemon::lifecycle_probe::{joined_within, within};
+    let mut home = tempfile::tempdir().unwrap();
+    let claude = FakeClaude::new(false);
+    let (core, _) = core(home.path(), claude.clone());
+    spawned(&core, "c1", SessionKind::ClaudeTerminal, claude::ID);
+    core.store
+        .update_current(|store| {
+            let row = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.name == "c1")
+                .unwrap();
+            row.base_url = "http://localhost:9".into();
+            row.spawn.as_mut().unwrap().taken_over_at =
+                Some((Utc::now() - OPENING_GRACE - chrono::Duration::seconds(1)).to_rfc3339());
+        })
+        .unwrap();
+    core.observe_spawned().await;
+    claude.headless.store(false, Ordering::SeqCst);
+    core.observe_spawned().await;
+    let previous = named(&core, "c1");
+    let old_scope = crate::relay::spawn::SpawnStopScope::of(&previous).unwrap();
+    let ended_before = core
+        .ledger()
+        .lock()
+        .record_for(&previous)
+        .is_some_and(|r| !r.holds_slot());
+    // Seed a retained exact pending-end episode before real adoption.
+    core.ledger()
+        .lock()
+        .unfinished_ends
+        .insert("c1".into(), (old_scope.clone(), true));
+    claude.resume();
+    let (mut publication, waiting) =
+        super::super::reconcile::publication_probe::arm(&core.store.path());
+    let owned = core.clone();
+    home.disable_cleanup(true);
+    let mut observing = tokio::spawn(async move { owned.observe_spawned().await });
+    let reached = matches!(within(Duration::from_secs(5), waiting).await, Ok(Ok(())));
+    let followed = named(&core, "c1");
+    let new_scope = crate::relay::spawn::SpawnStopScope::of(&followed).unwrap();
+    let deferred = {
+        let ledger = core.ledger();
+        let state = ledger.lock();
+        (
+            state.record_spawn_scopes.get("c1").cloned(),
+            state.record_for(&followed).cloned(),
+            state.unfinished_ends.get("c1").cloned(),
+        )
+    };
+    let inventory = core.spawn_advertisement_from(&[], &[], &[followed.clone()]);
+    // Refuse the actual locked publication after the real followed-process
+    // save/ticket advance, so the deferred state must remain conservative.
+    let bytes = std::fs::read(core.store.path()).unwrap();
+    if reached {
+        std::fs::write(core.store.path(), b"{ invalid publication fixture").unwrap();
+    }
+    publication.release();
+    let (on_time, result) = joined_within(Duration::from_secs(5), &mut observing).await;
+    if result.is_err() {
+        observing.abort();
+        let _ = observing.await;
+    }
+    let malformed_unchanged = std::fs::read(core.store.path()).ok().as_deref()
+        == Some(b"{ invalid publication fixture".as_slice());
+    std::fs::write(core.store.path(), bytes).unwrap();
+    core.store.update_current(|_| ()).unwrap();
+    let binding_after_deferral = core.ledger().lock().record_spawn_scopes.get("c1").cloned();
+    core.observe_spawned().await;
+    let healthy = core
+        .ledger()
+        .lock()
+        .record_for(&followed)
+        .is_some_and(|record| record.holds_slot());
+    core.stop().await;
+    if on_time && matches!(result, Ok(Ok(()))) {
+        home.disable_cleanup(false);
+    }
+    assert!(ended_before && reached && on_time && matches!(result, Ok(Ok(()))));
+    assert_eq!(followed.spawn.as_ref().unwrap().process, Some(RESUMED));
+    assert_ne!(old_scope, new_scope);
+    assert_eq!(deferred.0, Some(old_scope.clone()));
+    assert!(
+        deferred.1.is_none(),
+        "the replacement cannot inherit P0's lifecycle record"
+    );
+    assert_eq!(deferred.2, Some((old_scope.clone(), true)));
+    assert_eq!(binding_after_deferral, Some(old_scope));
+    assert!(inventory.live.agents[0].holds_slot && inventory.live.slots.held == 1);
+    assert!(
+        malformed_unchanged && healthy,
+        "failed publication keeps the old binding; a real later sample publishes P1"
+    );
+}

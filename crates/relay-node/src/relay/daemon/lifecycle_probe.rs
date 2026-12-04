@@ -201,8 +201,6 @@ async fn late_join_observation_retains_the_result_and_pending_observation_can_re
     assert!(on_time && matches!(result, Ok(Ok(23))));
 }
 
-// The refresh task records admission BEFORE submitting blocking work.
-// Callback execution time cannot distinguish early submission from pool delay.
 // Actual ended-Gate helper intake, after observation's fresh scope fence
 // and before its real Gate mutex wait. Existing exact-path probe registry.
 pub(crate) fn ended_gate_waiting(path: &Path) {
@@ -211,6 +209,8 @@ pub(crate) fn ended_gate_waiting(path: &Path) {
     }
 }
 
+// The refresh task records admission BEFORE submitting blocking work.
+// Callback execution time cannot distinguish early submission from pool delay.
 pub(crate) fn refresh_submitted(path: &Path) {
     if let Some(state) = registry().lock().unwrap().get(path).cloned() {
         state

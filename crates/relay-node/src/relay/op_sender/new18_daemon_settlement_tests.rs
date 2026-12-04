@@ -65,11 +65,12 @@ async fn wait_actual_injection(injector: &FakeInjector) -> bool {
     .is_ok()
 }
 
-async fn drain_actual_pump(core: &Core) -> bool {
-    // holding=false is earlier than the injection's Store/ack bookkeeping.
+async fn drain_actual_pump(core: &Core) -> Option<bool> {
+    // Some(false) completed unhealthy; None is still unfinished. Neither
+    // qualifies a healthy restart. Preserve the real pump's Boolean result.
     tokio::time::timeout(Duration::from_secs(5), core.deliveries_stopped())
         .await
-        .is_ok()
+        .ok()
 }
 
 #[tokio::test]
@@ -208,12 +209,17 @@ async fn real_daemon_failed_grace_retains_outer_lock_until_held_pump_bookkeeping
             .ok(),
     };
     let drained = drain_actual_pump(&core).await;
-    if result.is_none() || !drained {
+    if result.is_none() || drained.is_none() {
         panic!(
             "undrained actual pump retained at {}",
             retained_home.0.as_ref().unwrap().path().display()
         );
     }
+    assert_eq!(
+        drained,
+        Some(true),
+        "actual pump completed, but unhealthy completion is not a healthy drain"
+    );
     assert!(entered && armed.is_some() && warned);
     assert!(
         pending_while_held && lock_held && not_saved_while_held,
@@ -338,13 +344,18 @@ async fn real_daemon_healthy_settlement_drains_held_pump_before_restart_edit() {
     if replacement_settled {
         h._temp.disable_cleanup(false); // the spare used by restart_after is settled too
     }
-    if !drained || !replacement_settled {
+    if drained.is_none() || !replacement_settled {
         let preserved = retained_home.0.take().unwrap().keep();
         panic!(
             "healthy/replacement work did not settle; retained fixture state at {}",
             preserved.display()
         );
     }
+    assert_eq!(
+        drained,
+        Some(true),
+        "healthy restart requires the real pump health result"
+    );
     assert!(entered);
     assert!(
         saw_pending_drain,

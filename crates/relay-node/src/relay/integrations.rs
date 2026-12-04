@@ -55,7 +55,9 @@ pub(crate) struct IntegrationRemovalCheck<'a> {
     // Populated ONLY when an actual Relaycast request reports Unauthorized.
     // It never describes relayfile failures or a post-await current key.
     pub(crate) rejected_request_key: &'a mut Option<Secret>,
-    pub(crate) before_delete: &'a (dyn Fn(&Registration) -> Result<(), RpcError> + Sync),
+    // Captured request key accompanies the row at every remote boundary,
+    // including legacy workspace fallback keys not stored on that row.
+    pub(crate) before_delete: &'a (dyn Fn(&Registration, &Secret) -> Result<(), RpcError> + Sync),
 }
 
 fn removal_relaycast_error(
@@ -809,7 +811,7 @@ impl Core {
             }
             // Revalidate mode/due/refusal after waiting for integration_lock,
             // before any pending-entry metadata save or delegated credential.
-            (check.before_delete)(&registration)?;
+            (check.before_delete)(&registration, &key)?;
         }
         // The same subscription may be named another way than it was made:
         // `owner/repo#123` and that pull request's address are one resource.
@@ -874,12 +876,21 @@ impl Core {
             .clone()
             .unwrap_or_else(|| format!("agent-events-{agent_id}"));
         // Lists recover creates whose answer or local save was lost.
+        if let Some(check) = removal_check.as_ref() {
+            (check.before_delete)(&expected_current, &key)?;
+        }
         let cloud_rows = files.subscriptions().await?;
+        if let Some(check) = removal_check.as_ref() {
+            (check.before_delete)(&expected_current, &key)?;
+        }
         let http = sdk_gaps::http(base, &key)
             .map_err(|e| relaycast(&e, "Cleanup could not reach Agent Relay."))?;
         let hooks = sdk_gaps::list_webhooks(&http)
             .await
             .map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Cleanup could not read the workspace's webhooks."))?;
+        if let Some(check) = removal_check.as_ref() {
+            (check.before_delete)(&expected_current, &key)?;
+        }
         let outbound = client::list_subscriptions(base, &key)
             .await
             .map_err(|e| removal_relaycast_error(&mut removal_check, &key, &e, "Cleanup could not read the workspace's subscriptions."))?;
@@ -893,7 +904,7 @@ impl Core {
         cloud_ids.extend(entry.cloud_subscription_id.clone());
         for id in &cloud_ids {
             if let Some(check) = removal_check.as_ref() {
-                (check.before_delete)(&expected_current)?;
+                (check.before_delete)(&expected_current, &key)?;
             }
             may_have_effect = true; // BEFORE transport, including lost/failed responses
             files.delete_subscription(id).await?;
@@ -909,7 +920,7 @@ impl Core {
         outbound_ids.extend(entry.subscription_id.clone());
         for id in &outbound_ids {
             if let Some(check) = removal_check.as_ref() {
-                (check.before_delete)(&expected_current)?;
+                (check.before_delete)(&expected_current, &key)?;
             }
             may_have_effect = true; // BEFORE transport, including lost/failed responses
             let removed = if removal_check.is_some() {
@@ -934,7 +945,7 @@ impl Core {
         hook_ids.extend(entry.webhook_id.clone());
         for id in &hook_ids {
             if let Some(check) = removal_check.as_ref() {
-                (check.before_delete)(&expected_current)?;
+                (check.before_delete)(&expected_current, &key)?;
             }
             may_have_effect = true; // BEFORE transport, including lost/failed responses
             let removed = if removal_check.is_some() {

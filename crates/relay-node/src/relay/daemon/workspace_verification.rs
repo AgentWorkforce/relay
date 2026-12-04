@@ -81,7 +81,13 @@ impl Core {
             if let (Some(account), Some(expected_id)) = (&self.plugins.account, expected_id) {
                 match bounded_workspace_recovery(
                     self,
-                    account.recover_workspace_key(&workspace, &expected_id),
+                    // Construct the account callback only if recovery is
+                    // polled: construction itself may start owned work.
+                    async {
+                        account
+                            .recover_workspace_key(&workspace, &expected_id)
+                            .await
+                    },
                 )
                 .await
                 {
@@ -99,22 +105,17 @@ impl Core {
                 }
             }
         }
-        // The workspace may have changed while Relaycast answered; only the
-        // answer for the current key is recorded.
-        if self.workspace.lock().unwrap().as_ref() != Some(&workspace) {
-            return Ok(self.status().workspace);
-        }
         let checked_at_ms = Some(now_ms());
         match result {
             Ok(info) => {
-                let status = self.hub.update(|status| {
+                let status = self.update_current_workspace(Some(&workspace), |status| {
                     status.workspace.verification = Verification::Verified;
                     status.workspace.workspace_id = Some(info.id.clone());
                     status.workspace.workspace_name = Some(info.name.clone());
                     status.workspace.workspace_plan = info.plan.clone();
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
-                Ok(status.workspace)
+                Ok(status.unwrap_or_else(|| self.status()).workspace)
             }
             Err(error) => {
                 let (mapped, verification) = if recovery_interrupted {
@@ -131,10 +132,13 @@ impl Core {
                         verification_after(workspace.kind(), &error),
                     )
                 };
-                self.hub.update(|status| {
+                let published = self.update_current_workspace(Some(&workspace), |status| {
                     status.workspace.verification = verification;
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
+                if published.is_none() {
+                    return Ok(self.status().workspace);
+                }
                 self.hub.activity(Level::Warning, mapped.message.clone());
                 Err(mapped)
             }
@@ -152,9 +156,6 @@ impl Core {
         workspace: &crate::relay::workspace::Workspace,
     ) -> Result<WorkspaceStatus, RpcError> {
         let signed_in = self.device_token().await;
-        if self.workspace.lock().unwrap().as_ref() != Some(workspace) {
-            return Ok(self.status().workspace);
-        }
         let checked_at_ms = Some(now_ms());
         // Decided in the same update as it is written: a rediscovery (a
         // sign-out) published since is never overwritten with this answer.
@@ -163,7 +164,7 @@ impl Core {
         };
         match signed_in {
             Ok(_) => {
-                let status = self.hub.update(|status| {
+                let status = self.update_current_workspace(Some(workspace), |status| {
                     if !still_shown(status) {
                         return;
                     }
@@ -173,26 +174,44 @@ impl Core {
                     }
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
-                Ok(status.workspace)
+                Ok(status.unwrap_or_else(|| self.status()).workspace)
             }
             Err(error) => {
-                self.hub.update(|status| {
+                let published = self.update_current_workspace(Some(workspace), |status| {
                     if !still_shown(status) {
                         return;
                     }
                     status.workspace.verification = Verification::Pending;
                     status.workspace.checked_at_ms = checked_at_ms;
                 });
+                if published.is_none() {
+                    return Ok(self.status().workspace);
+                }
                 self.hub.activity(Level::Warning, error.message.clone());
                 Err(error)
             }
         }
     }
 
+    /// Serialize the captured-key check with publication. Workspace writers
+    /// take this same mutex; lock order is workspace, then Hub status, and no
+    /// await or account callback runs while either lock is retained.
+    fn update_current_workspace(
+        &self,
+        expected: Option<&Workspace>,
+        change: impl FnOnce(&mut crate::relay::state::Status),
+    ) -> Option<crate::relay::state::Status> {
+        let current = self.workspace.lock().unwrap();
+        if current.as_ref() != expected {
+            return None;
+        }
+        Some(self.hub.update(change))
+    }
+
     /// Records the workspace discovery found now, keeping the plan Cloud
     /// reported when it is still this workspace's.
     pub(crate) fn publish_rediscovered_workspace(&self, found: Option<&Workspace>) {
-        self.hub.update(|status| {
+        self.update_current_workspace(found, |status| {
             status.workspace = WorkspaceStatus::discovered(found).keeping_plan_of(&status.workspace)
         });
     }
@@ -215,7 +234,7 @@ impl Core {
         }) else {
             return;
         };
-        self.hub.update(|status| {
+        self.update_current_workspace(Some(&current), |status| {
             if status.workspace.base_url.as_deref() == Some(&current.base_url) {
                 status.workspace.verification = Verification::Pending;
             }
@@ -315,6 +334,16 @@ mod recovery_ownership_tests {
             let dropped = Arc::new(AtomicBool::new(false));
             let entered_by_callback = entered.clone();
             let was_dropped = dropped.clone();
+            // Prevent automatic virtual-time advancement from admission
+            // through the exact boundary observation below.
+            let keep_runnable = Arc::new(AtomicBool::new(true));
+            let runnable = keep_runnable.clone();
+            let observer = tokio::spawn(async move {
+                while runnable.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            });
+            let recovery_started_at = tokio::time::Instant::now();
             let owned = core.clone();
             let mut task = core.spawn_owned_write(async move {
                 bounded_workspace_recovery(&owned, async move {
@@ -341,6 +370,7 @@ mod recovery_ownership_tests {
             }
             let (on_time, result) =
                 joined_within(std::time::Duration::from_secs(1), &mut task).await;
+            let observed_at_boundary = tokio::time::Instant::now();
             // Only Err means still pending: a late observed value is already
             // consumed and must never be polled as a JoinHandle again.
             let cleanup_settled = if result.is_err() {
@@ -351,6 +381,8 @@ mod recovery_ownership_tests {
             } else {
                 true
             };
+            keep_runnable.store(false, Ordering::Release);
+            observer.await.unwrap();
             let health = within(
                 std::time::Duration::from_secs(1),
                 core.blocking_writes_stopped(),
@@ -362,6 +394,13 @@ mod recovery_ownership_tests {
                 on_time,
                 "owned recovery caller observed within its real wall deadline"
             );
+            if !stop {
+                assert_eq!(
+                    observed_at_boundary,
+                    recovery_started_at + WORKSPACE_RECOVERY_BUDGET,
+                    "completion was observed without advancing beyond the controlled deadline"
+                );
+            }
             assert!(
                 cleanup_settled,
                 "any still-pending async callback was joined"
@@ -587,6 +626,7 @@ mod recovery_retry_tests {
     fn fixture(pasted: bool, node: bool, refuse: bool) -> Fixture {
         let home = Arc::new(tempfile::tempdir().unwrap());
         let (url, seen) = fake_engine(Box::new(|request| {
+            assert_eq!(request.method, "GET");
             assert!(request.path == "/v1/workspace" || request.path == "/relay-node/v1/workspace");
             let authorization = request.header("authorization").unwrap_or_default();
             if authorization == format!("Bearer {NEW}") {
@@ -831,6 +871,81 @@ mod recovery_retry_tests {
         assert_eq!(f.account.calls.load(Ordering::Acquire), 1);
         assert_eq!(gets(&f, OLD), 1);
         finish(&f).await;
+    }
+    #[tokio::test]
+    async fn a_stopped_core_does_not_construct_account_recovery_after_a_real_refusal() {
+        let f = fixture(false, false, false);
+        f.core.request_shutdown();
+        let result = within(Duration::from_secs(2), f.core.verify_workspace()).await;
+        let calls = f.account.calls.load(Ordering::Acquire);
+        let old_gets = gets(&f, OLD);
+        finish(&f).await;
+        assert!(matches!(result, Ok(Err(ref error))
+            if error.data.kind == ErrorKind::RelaycastUnreachable));
+        assert_eq!(
+            old_gets, 1,
+            "the actual workspace refusal reached recovery admission"
+        );
+        assert_eq!(calls, 0, "the AccountPlugin constructor itself never ran");
+    }
+
+    #[tokio::test]
+    async fn workspace_publication_retains_the_credential_fence_through_hub_update() {
+        let f = fixture(false, false, true);
+        let mut replacement = f.workspace.clone();
+        replacement.key = Secret::new(NEW);
+        let replacement_for_writer = replacement.clone();
+        let owned = f.core.clone();
+        let (start, started) = std::sync::mpsc::channel();
+        let (checked, observed) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            if started.recv_timeout(Duration::from_secs(2)).is_err() {
+                return false;
+            }
+            let excluded = matches!(
+                owned.workspace.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            let _ = checked.send(excluded);
+            let mut current = owned.workspace.lock().unwrap();
+            *current = Some(replacement_for_writer);
+            owned.hub.update(|status| {
+                status.workspace.verification = Verification::Verified;
+                status.workspace.workspace_name = Some("Replacement".into());
+            });
+            true
+        });
+        let mut excluded = false;
+        let published = f
+            .core
+            .update_current_workspace(Some(&f.workspace), |status| {
+                // This is the actual publication callback, after the credential
+                // comparison and before the status write. The competing writer
+                // must still be excluded at this precise boundary.
+                let _ = start.send(());
+                excluded = observed
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or(false);
+                status.workspace.verification = Verification::Unreachable;
+            });
+        let writer_finished = writer.join().unwrap_or(false);
+        let status_after = f.core.status().workspace;
+        let current_after = f.core.workspace();
+        let stale = f
+            .core
+            .update_current_workspace(Some(&f.workspace), |status| {
+                status.workspace.verification = Verification::Rejected;
+            });
+        // A delayed discovery publication is fenced by the same key check.
+        f.core.publish_rediscovered_workspace(Some(&f.workspace));
+        let final_status = f.core.status().workspace;
+        finish(&f).await;
+        assert!(published.is_some() && excluded && writer_finished);
+        assert_eq!(current_after, Some(replacement));
+        assert_eq!(status_after.verification, Verification::Verified);
+        assert_eq!(status_after.workspace_name.as_deref(), Some("Replacement"));
+        assert!(stale.is_none());
+        assert_eq!(final_status, status_after);
     }
     #[cfg(feature = "relay-cli")]
     #[tokio::test]

@@ -259,6 +259,11 @@ describe('the bridge with refreshRepositories', () => {
     h.relay.deliverAssignment(made.assignment, made.digest);
     h.git.holdNextFetch = true;
     const first = h.bridge.tick();
+    // Observe failures immediately, but retain settlement until finally has
+    // released the actual fetch. Neither pass may outlive this fixture.
+    const firstSettled = Promise.allSettled([first]);
+    let secondSettled: Promise<PromiseSettledResult<void>[]> | undefined;
+    let overlapTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       // Observe the actual held fetch; a timer can expire while the first
       // pass still awaits filesystem work and let the second pass own it.
@@ -266,13 +271,29 @@ describe('the bridge with refreshRepositories', () => {
         .poll(() => h.git.commands().filter((c) => c.startsWith('fetch')).length, { timeout: 3_000 })
         .toBe(1);
       expect(h.relay.spawns).toHaveLength(0);
-      await h.bridge.tick();
+      const second = h.bridge.tick();
+      secondSettled = Promise.allSettled([second]);
+      await Promise.race([
+        second,
+        new Promise<never>((_, reject) => {
+          overlapTimer = setTimeout(
+            () => reject(new Error('overlapping tick waited for the held fetch')),
+            1_000
+          );
+        }),
+      ]);
       expect(h.relay.spawns).toHaveLength(0);
     } finally {
+      if (overlapTimer !== undefined) clearTimeout(overlapTimer);
       // Also prevent a late fetch from acquiring a hold after failed setup.
+      // Release before draining BOTH passes, including the regression where
+      // the second pass waits for the first instead of returning promptly.
       h.git.holdNextFetch = false;
       h.git.release();
-      await first;
+      const settled = await Promise.all([firstSettled, secondSettled ?? Promise.resolve([])]);
+      for (const result of settled.flat()) {
+        if (result.status === 'rejected') throw result.reason;
+      }
     }
     expect(h.git.commands().filter((c) => c.startsWith('fetch'))).toHaveLength(1);
     expect(h.relay.spawns).toHaveLength(1);

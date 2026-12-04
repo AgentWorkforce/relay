@@ -3,6 +3,17 @@ use super::*;
 // Uses the owned scoped TLS fixture from the parent socket_tests module.
 // No daemon/provider is started. Exact false saved tuples are explicit fixture
 // phase setup; automatic-cancellation-tests separately use actual reserve().
+fn requester_store_is_unreserved(core: &Core, expected: &crate::relay::store::Reply) -> bool {
+    core.store
+        .try_read_current(|s| {
+            s.replies.as_ref() == Some(&vec![expected.clone()])
+                && expected.claimed != Some(true)
+                && s.automatic_reply_attempts.iter().flatten().next().is_none()
+                && s.reply_claims.iter().flatten().next().is_none()
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
@@ -30,6 +41,7 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         "raced-protected",
         "raced-dispatch-witness",
     ] {
+        let home = tempfile::tempdir().unwrap();
         let mode = Arc::new(AtomicUsize::new(match phase {
             "missing" => 2,
             "transient" => 3,
@@ -87,7 +99,6 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
             support::op_sender_tls::fail(404, "unexpected_fixture_route")
         }));
         let seen = fake.seen.clone();
-        let home = tempfile::tempdir().unwrap();
         let config = Config {
             paths: CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
             home: home.path().into(),
@@ -191,7 +202,10 @@ async fn cr19_real_requester_lookup_cancels_only_permanent_exact_unsent_work() {
         );
         assert!(!requests(&seen, "/v1/agents/alice", None).is_empty());
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
-        assert!(requests(&seen, "/v1/dm", None).is_empty());
+        assert!(
+            !seen.lock().unwrap().iter().any(|r| r.method == "POST"),
+            "negative requester phase forbids every POST route, not only DM"
+        );
         let guidance: Vec<_> = std::iter::from_fn(|| warnings.try_recv().ok())
             .filter_map(|event| event.data["message"].as_str().map(str::to_string))
             .filter(|message| message.starts_with("@worker cannot send its final answer:"))
@@ -387,14 +401,16 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
     )) {
         return;
     }
-    use crate::relay::store::{GateEnrolment, SpawnRequester, StoreHandle};
+    use crate::relay::store::{GateEnrolment, SpawnRequester};
     use std::sync::atomic::{AtomicUsize, Ordering};
     for phase in ["reassigned", "unavailable", "unchanged"] {
+        let home = tempfile::tempdir().unwrap();
         let mode = Arc::new(AtomicUsize::new(1));
         let active = mode.clone();
         let posted = Arc::new(AtomicUsize::new(0));
         let accepted = posted.clone();
-        let inspect_store: Arc<Mutex<Option<(PathBuf, String)>>> = Arc::default();
+        let inspect_store: Arc<Mutex<Option<(Arc<Core>, crate::relay::store::Reply)>>> =
+            Arc::default();
         let inspection = inspect_store.clone();
         let get_count = Arc::new(AtomicUsize::new(0));
         let counted = get_count.clone();
@@ -408,13 +424,8 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
                 );
                 if counted.fetch_add(1, Ordering::SeqCst) >= 1 {
                     let location = inspection.lock().unwrap().clone();
-                    let unreserved = location.is_some_and(|(path, prefix)| {
-                        let fresh = StoreHandle::open(path, &prefix);
-                        fresh.read(|s| {
-                            s.automatic_reply_attempts.iter().flatten().next().is_none()
-                                && s.reply_claims.iter().flatten().next().is_none()
-                                && s.replies.iter().flatten().all(|r| r.claimed != Some(true))
-                        })
+                    let unreserved = location.is_some_and(|(core, expected)| {
+                        requester_store_is_unreserved(&core, &expected)
                     });
                     reservation_witness.fetch_and(unreserved, Ordering::SeqCst);
                 }
@@ -449,7 +460,6 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
             support::op_sender_tls::fail(404, "unexpected_fixture_route")
         }));
         let seen = fake.seen.clone();
-        let home = tempfile::tempdir().unwrap();
         let config = Config {
             paths: CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
             home: home.path().into(),
@@ -495,7 +505,18 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
                 s.replies = Some(vec![row.clone()]);
             })
             .unwrap();
-        *inspect_store.lock().unwrap() = Some((core.store.path(), core.machine_prefix.clone()));
+        let expected_reply = core
+            .store
+            .try_read_current(|s| {
+                s.replies
+                    .iter()
+                    .flatten()
+                    .find(|r| r.agent_id == owner.agent_id && r.message_id == "42")
+                    .cloned()
+            })
+            .unwrap()
+            .expect("canonical original reply exists before the Gate wait");
+        *inspect_store.lock().unwrap() = Some((core.clone(), expected_reply));
         let gate = core.gate_locks.get("worker");
         let held = gate.lock_owned().await;
         let (_probe, observed) =
@@ -531,6 +552,10 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
         let (witness, settled) = tokio::join!(actual_wait, checking);
         let posts_first = requests(&seen, "/v1/dm", None).len();
         let post_wait_calls = seen.lock().unwrap().clone();
+        let all_posts_first = post_wait_calls
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
         let second_get = post_wait_calls
             .iter()
             .enumerate()
@@ -540,19 +565,24 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
         let first_post = post_wait_calls
             .iter()
             .position(|r| r.method == "POST" && r.path == "/v1/dm");
-        let reopened = StoreHandle::open(core.store.path(), &core.machine_prefix);
-        let no_unfinished = reopened.read(|s| {
-            s.automatic_reply_attempts.iter().flatten().next().is_none()
-                && s.reply_claims.iter().flatten().next().is_none()
-        });
-        let no_or_owed = reopened.read(|s| {
-            if phase == "unavailable" {
-                s.replies.as_ref() == Some(&vec![row.clone()])
-                    && s.owes_automatic_reply(&owner.agent_id)
-            } else {
-                !s.owes_automatic_reply(&owner.agent_id)
-            }
-        });
+        let persisted = core
+            .store
+            .try_read_current(|s| {
+                let present_owner = s
+                    .registrations
+                    .iter()
+                    .any(|r| r.agent_id == owner.agent_id && r.target == owner.target);
+                let no_unfinished = s.automatic_reply_attempts.iter().flatten().next().is_none()
+                    && s.reply_claims.iter().flatten().next().is_none();
+                let no_or_owed = if phase == "unavailable" {
+                    s.replies.as_ref() == Some(&vec![row.clone()])
+                        && s.owes_automatic_reply(&owner.agent_id)
+                } else {
+                    !s.owes_automatic_reply(&owner.agent_id)
+                };
+                present_owner && no_unfinished && no_or_owed
+            })
+            .unwrap_or(false);
         let retry_start = seen.lock().unwrap().len();
         let retry = if phase == "unavailable" {
             mode.store(1, Ordering::SeqCst);
@@ -579,7 +609,11 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
         );
         assert!(get_count.load(Ordering::SeqCst) >= 2 && no_reservation_at_recheck.load(Ordering::SeqCst),
             "fresh persisted Store is still unreserved DURING the post-Gate requester lookup, not only after cleanup");
-        assert!(no_unfinished && no_or_owed && matches!(healthy, Ok(true)));
+        assert!(persisted && matches!(healthy, Ok(true)));
+        assert_eq!(
+            all_posts_first, posts_first,
+            "no unexpected POST route can hide behind the DM counter"
+        );
         if phase == "unchanged" {
             assert_eq!(posts_first, 1);
             assert!(second_get.unwrap() < first_post.unwrap());
@@ -602,8 +636,87 @@ async fn n10_actual_requester_gate_wait_rechecks_name_before_reserving_or_postin
                 .unwrap();
             assert!(get < post);
             assert_eq!(all_posts, 1, "normal separately rechecked retry completes");
+            assert_eq!(
+                retry_calls.iter().filter(|r| r.method == "POST").count(),
+                1,
+                "healthy retry contains exactly the one already-validated DM POST"
+            );
         } else {
             assert_eq!(all_posts, usize::from(phase == "unchanged"));
         }
+    }
+}
+
+#[tokio::test]
+async fn requester_readonly_witness_rejects_missing_malformed_or_replaced_reply_without_mutating_store(
+) {
+    for phase in [
+        "healthy",
+        "missing-file",
+        "malformed",
+        "missing-row",
+        "claimed",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _signals) =
+            crate::relay::daemon::lifecycle_probe::core(home.path(), Plugins::default());
+        let owner: crate::relay::store::Registration = serde_json::from_value(json!({
+            "name":"worker", "agentID":"readonly-owner", "baseURL":"https://unused.invalid",
+            "target":{"kind":"codex","id":"00000000-0000-4000-8000-000000000001"},
+            "registeredAt":"2026-12-04T00:00:00Z", "replyWithFinalAnswer":true
+        }))
+        .unwrap();
+        let row = crate::relay::spawn::report_back::owed(&owner.agent_id, "42", "alice");
+        core.store
+            .update_current(|s| {
+                s.add(owner, Secret::new("fixture-agent-token"));
+                s.replies = Some(vec![row]);
+            })
+            .unwrap();
+        let path = core.store.path();
+        let baseline = std::fs::read(&path).unwrap();
+        let expected = core
+            .store
+            .try_read_current(|s| s.replies.as_ref().unwrap()[0].clone())
+            .unwrap();
+        match phase {
+            "missing-file" => std::fs::remove_file(&path).unwrap(),
+            "malformed" => std::fs::write(&path, b"{broken fixture").unwrap(),
+            "missing-row" | "claimed" => {
+                let mut changed: crate::relay::store::Store =
+                    serde_json::from_slice(&baseline).unwrap();
+                if phase == "missing-row" {
+                    changed.replies = None;
+                } else {
+                    changed.replies.as_mut().unwrap()[0].claimed = Some(true);
+                }
+                std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            }
+            _ => {}
+        }
+        let before = std::fs::read(&path).ok();
+        let names = || {
+            let mut result: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            result.sort();
+            result
+        };
+        let before_names = names();
+        let unreserved = requester_store_is_unreserved(&core, &expected);
+        let unchanged = before == std::fs::read(&path).ok() && before_names == names();
+        // Restore only our intentional test corruption before Core settlement.
+        std::fs::write(&path, &baseline).unwrap();
+        core.stop().await;
+        assert_eq!(
+            unreserved,
+            phase == "healthy",
+            "positive exact-row read required: {phase}"
+        );
+        assert!(
+            unchanged,
+            "read-only witness cannot migrate, quarantine or recreate Store: {phase}"
+        );
     }
 }

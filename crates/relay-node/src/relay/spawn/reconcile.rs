@@ -379,7 +379,13 @@ impl Core {
                             places = true;
                         }
                         Transition::Unchanged => {
-                            if observation.process == ProcessLiveness::Exited {
+                            // Unknown retains a previously observed exit.
+                            // Its unfinished bookkeeping still needs retry.
+                            if state
+                                .agents
+                                .get(&registration.name)
+                                .is_some_and(|record| !record.holds_slot())
+                            {
                                 if let Some((scope, turn_in_progress)) =
                                     state.unfinished_ends.get(&registration.name)
                                 {
@@ -434,8 +440,8 @@ impl Core {
             // Its launch is over: so is its relaygate registration, and
             // only that launch's (a new launch may hold the name by now).
             // An answer it still owes goes out with that registration, so
-            // it is kept until the agent leaves (`unregister_archived`,
-            // after the answer or its wait), which releases it then.
+            // cleanup stays pending while owed and is reconsidered after
+            // that answer settles; removal may release it independently.
             if !self.spawn_observation_current(&registration, &ticket, true) {
                 continue;
             }
@@ -477,7 +483,8 @@ impl Core {
                     state.unfinished_ends.remove(&registration.name);
                 }
                 // Keep cleanup retry progress separately from the actual end
-                // notice. A Store outage cannot lose cleanup or repeat notices.
+                // notice. An owed answer or Store outage keeps cleanup
+                // pending without repeating the ended notice.
                 state
                     .agents
                     .get_mut(&registration.name)

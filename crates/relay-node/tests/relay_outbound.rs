@@ -2317,25 +2317,102 @@ async fn a_session_sends_as_itself_by_name_or_address() {
 
 #[tokio::test]
 async fn an_unkeyed_server_failure_is_not_retried_or_keyed() {
-    let h = Harness::start().await;
+    let mut h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
+    let token = h.fake.agent("codex-api").unwrap().token;
     h.fake.set_failing(&["POST /v1/dm"]);
 
-    let error = h
+    let result = h
         .call(
             IN_CODEX,
             "POST",
             "/send",
             json!({"to": "alice", "text": "Try once."}),
         )
-        .await
-        .unwrap_err();
-    assert_eq!(error.status, 503);
+        .await;
+    // Observe the actual retained send owner through daemon settlement, not
+    // a timer or an early request-log snapshot. No late retry may escape it.
+    h.core.request_shutdown();
+    h.settle_runner().await;
     let attempts = h.fake.calls("POST", "/v1/dm");
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].idempotency_key, None);
-    h.stop().await;
+    let message_posts: Vec<_> = h
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "POST"
+                && (request.path == "/v1/dm" || request.path.ends_with("/replies"))
+        })
+        .collect();
+    let other_origin_posts: Vec<_> = h
+        .connect_fake
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "POST"
+                && (request.path == "/v1/dm" || request.path.ends_with("/replies"))
+        })
+        .collect();
+    h.stop().await; // consumes the already-settled harness before hard assertions
+
+    let error = result.unwrap_err();
+    assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+    assert!(
+        error
+            .message
+            .contains("ordinary send may have been accepted")
+            && error.message.contains("No idempotency key was supplied")
+            && error
+                .message
+                .contains("inspect the conversation before deciding whether to send again"),
+        "a received generic503 cannot prove an unkeyed mutation was not accepted"
+    );
+    assert!(
+        !error.message.contains("Idempotency-Key:")
+            && !error.message.contains("Preserve the same Idempotency-Key")
+            && !error
+                .message
+                .to_ascii_lowercase()
+                .contains("nothing was sent")
+            && !error.message.to_ascii_lowercase().contains("new key"),
+        "no invented recovery key, never-sent verdict, or new-key retry advice"
+    );
+    assert_eq!(
+        attempts.len(),
+        1,
+        "one actual DM after the owned daemon settled"
+    );
+    assert_eq!(
+        message_posts.len(),
+        1,
+        "no hidden reply or additional-key POST"
+    );
+    assert!(
+        other_origin_posts.is_empty(),
+        "no retry through the other fixture origin"
+    );
+    let attempt = &attempts[0];
+    assert_eq!(
+        (
+            attempt.method.as_str(),
+            attempt.path.as_str(),
+            attempt.query.as_str()
+        ),
+        ("POST", "/v1/dm", "")
+    );
+    assert_eq!(
+        attempt.authorization.as_deref(),
+        Some(format!("Bearer {token}").as_str())
+    );
+    assert_eq!(
+        attempt.idempotency_key, None,
+        "no generated or hidden key on the actual wire"
+    );
+    assert_eq!(
+        attempt.body,
+        json!({"to":"alice","text":"Try once.","mode":"wait"})
+    );
 }
 
 #[tokio::test]

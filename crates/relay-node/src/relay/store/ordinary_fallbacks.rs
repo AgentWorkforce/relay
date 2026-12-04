@@ -5,6 +5,33 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Retain uncertainty evidence without an unsafe age-based eviction policy.
+// Refuse a new Start at capacity; reserve bytes for its later NoWrite proof.
+// Existing/legacy evidence is never deleted and exact terminals may still close.
+const MAX_HISTORY_STARTS: usize = 4096;
+const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+
+fn encoded_len_bounded(value: &impl Serialize) -> Result<usize, ()> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let next = self
+                .0
+                .checked_add(bytes.len())
+                .filter(|n| *n <= MAX_HISTORY_BYTES)
+                .ok_or_else(|| std::io::Error::other("ordinary history capacity"))?;
+            self.0 = next;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_err(|_| ())?;
+    Ok(count.0)
+}
+
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -123,6 +150,45 @@ impl History {
             Ok(Prior::PossiblySent)
         }
     }
+    fn reserve_start_capacity(&self, next: &Event) -> Result<(), ()> {
+        // Count without allocating an unbounded serialized legacy image.
+        let mut reserved = encoded_len_bounded(self)?;
+        let mut starts = 0usize;
+        for events in self.records.values() {
+            let terminals: BTreeSet<_> = events.iter().filter(|e| e.not_written).cloned().collect();
+            for start in events.iter().filter(|e| !e.not_written) {
+                starts = starts.checked_add(1).ok_or(())?;
+                if starts >= MAX_HISTORY_STARTS {
+                    return Err(());
+                }
+                let mut terminal = start.clone();
+                terminal.not_written = true;
+                if !terminals.contains(&terminal) {
+                    // true is no longer than false in JSON; one comma covers
+                    // the terminal's future array insertion.
+                    reserved = reserved
+                        .checked_add(encoded_len_bounded(start)?.checked_add(1).ok_or(())?)
+                        .filter(|n| *n <= MAX_HISTORY_BYTES)
+                        .ok_or(())?;
+                }
+            }
+        }
+        let event_bytes = encoded_len_bounded(next)?;
+        let key_bytes = encoded_len_bounded(&index(&next.scope.actor_id, &next.scope.key_sha256))?;
+        // Conservatively include a new map key, colon/brackets and separators
+        // even when that key already exists; both Start and future terminal fit.
+        let extra = event_bytes
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(key_bytes))
+            .and_then(|n| n.checked_add(5))
+            .ok_or(())?;
+        reserved
+            .checked_add(extra)
+            .filter(|n| *n <= MAX_HISTORY_BYTES)
+            .ok_or(())?;
+        Ok(())
+    }
+
     /// Later ordinary retries are recorded only for an already-generated key.
     /// Every live request gets a new generation, even if its scope is equal.
     pub(crate) fn begin(
@@ -149,6 +215,7 @@ impl History {
             generation: super::random_uuid(),
             not_written: false,
         };
+        self.reserve_start_capacity(&event)?;
         self.records
             .entry(index(&event.scope.actor_id, &event.scope.key_sha256))
             .or_default()
@@ -427,5 +494,125 @@ mod tests {
             .is_err());
         assert!(StoreHandle::open(path, "fixture")
             .read(|store| store.ordinary_fallback_history.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use serde_json::json;
+    fn scope(actor: &str) -> Scope {
+        Scope::for_send(
+            actor,
+            "https://history.invalid",
+            "capacity-fixture-key",
+            &json!({"text":"fixture"}),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn history_start_capacity_preserves_all_evidence_and_allows_exact_terminal() {
+        let mut history = History::default();
+        let current = scope("capacity-fixture-actor");
+        let first = history.begin(current.clone(), false).unwrap().unwrap();
+        let key = index(&first.0.scope.actor_id, &first.0.scope.key_sha256);
+        let start = first.0.clone();
+        // Seed valid independent generations directly, avoiding quadratic
+        // fixture setup. The measured refusal uses the real production API.
+        for n in 1..4095 {
+            let mut event = start.clone();
+            event.generation = format!("fixture-generation-{n}");
+            history.records.get_mut(&key).unwrap().push(event);
+        }
+        let last = history.begin(current.clone(), true).unwrap().unwrap();
+        assert!(
+            last.prior_possible(),
+            "the real 4096th Start preserves older unknown generations"
+        );
+        let baseline = history.clone();
+        assert!(history.begin(current, true).is_err());
+        assert!(
+            history == baseline,
+            "capacity never evicts or overwrites evidence"
+        );
+        history.not_written(&first).unwrap();
+        history.not_written(&last).unwrap();
+        assert_eq!(
+            history.prior("capacity-fixture-actor", "capacity-fixture-key"),
+            Ok(Prior::PossiblySent)
+        );
+        assert_eq!(history.records.get(&key).unwrap().len(), 4098);
+        assert!(encoded_len_bounded(&history).is_ok());
+        let closed = history.clone();
+        assert!(history
+            .begin(scope("another-fixture-actor"), false)
+            .is_err());
+        assert!(
+            history == closed,
+            "a new key cannot escape the global Start budget"
+        );
+    }
+    #[test]
+    fn history_byte_capacity_reserves_terminal_without_inventing_eviction() {
+        let actor = "x".repeat(1024 * 1024);
+        let mut history = History::default();
+        let current = scope(&actor);
+        let first = history.begin(current.clone(), false).unwrap().unwrap();
+        let baseline = history.clone();
+        assert!(
+            history.begin(current, true).is_err(),
+            "one large scope consumes byte headroom before the Start count limit"
+        );
+        assert!(history == baseline);
+        history.not_written(&first).unwrap();
+        assert_eq!(
+            history.prior(&actor, "capacity-fixture-key"),
+            Ok(Prior::KnownUnsent)
+        );
+        assert!(
+            encoded_len_bounded(&history).is_ok(),
+            "reserved exact terminal still fits the real byte budget"
+        );
+    }
+    #[test]
+    fn oversized_history_scope_is_refused_before_any_record_is_added() {
+        let mut history = History::default();
+        let baseline = history.clone();
+        let actor = "x".repeat(4 * 1024 * 1024);
+        assert!(history.begin(scope(&actor), false).is_err());
+        assert!(history == baseline);
+    }
+    #[test]
+    fn oversized_legacy_history_retains_exact_terminal_without_admitting_growth() {
+        let actor = "x".repeat(4 * 1024 * 1024);
+        let legacy = Event {
+            scope: scope(&actor),
+            generation: "legacy-capacity-fixture".into(),
+            not_written: false,
+        };
+        let key = index(&legacy.scope.actor_id, &legacy.scope.key_sha256);
+        let mut history = History {
+            records: BTreeMap::from([(key.clone(), vec![legacy.clone()])]),
+        };
+        assert!(
+            encoded_len_bounded(&history).is_err(),
+            "fixture really exceeds the new byte budget"
+        );
+        let baseline = history.clone();
+        assert!(history.begin(scope(&actor), true).is_err());
+        assert!(
+            history == baseline,
+            "legacy evidence is never silently evicted"
+        );
+        history.not_written(&Attempt(legacy, false)).unwrap();
+        assert_eq!(
+            history.prior(&actor, "capacity-fixture-key"),
+            Ok(Prior::KnownUnsent)
+        );
+        assert_eq!(history.records.get(&key).unwrap().len(), 2);
+        assert!(
+            encoded_len_bounded(&history).is_err(),
+            "terminal completion does not claim legacy shrinkage"
+        );
     }
 }

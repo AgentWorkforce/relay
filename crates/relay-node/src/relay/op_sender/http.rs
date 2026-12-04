@@ -558,6 +558,7 @@ pub(crate) mod tests {
 
     #[derive(Clone, Debug)]
     pub(crate) struct Seen {
+        pub(crate) method: String,
         pub(crate) path: String,
         pub(crate) headers: Vec<(String, String)>,
         pub(crate) body: Vec<u8>,
@@ -773,6 +774,7 @@ pub(crate) mod tests {
         // retain the normal finite response-write budget below.
         reader.get_mut().incoming_deadline = None;
         let request = Seen {
+            method: method.to_string(),
             path,
             headers,
             body,

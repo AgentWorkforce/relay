@@ -228,6 +228,7 @@ pub struct ActorLock {
     actor: String,
     state_dir: PathBuf,
     namespace: std::sync::Arc<super::lock_namespace::Namespace>,
+    dispatch: std::sync::Arc<DispatchGate>,
 }
 
 // A proof does not retain the flock. Dispatch must acquire a live lease;
@@ -240,11 +241,58 @@ pub(super) struct ActorLockProof {
     actor: String,
     state_dir: PathBuf,
     namespace: std::sync::Arc<super::lock_namespace::Namespace>,
+    dispatch: std::sync::Arc<DispatchGate>,
 }
 // The real OS lock stays owned across an admitted dispatch, even if a split
 // caller drops its original guard in a callback or another thread.
 pub(super) struct ActorLockLease {
     _file: std::sync::Arc<OwnedActorFile>,
+    dispatch: std::sync::Arc<DispatchGate>,
+}
+
+// One physical actor owner can prepare several snapshots. Serialize their
+// dispatches without blocking a thread or deadlocking a supported same-thread
+// callback reentry. The journal reloads after callbacks before an outer POST.
+#[derive(Default)]
+struct DispatchGate(std::sync::Mutex<Option<(std::thread::ThreadId, usize)>>);
+
+pub(super) struct ActorDispatchLease {
+    gate: std::sync::Arc<DispatchGate>,
+    thread: std::thread::ThreadId,
+}
+impl ActorLockLease {
+    pub(super) fn try_dispatch(&self) -> Option<ActorDispatchLease> {
+        let thread = std::thread::current().id();
+        let mut held = self.dispatch.0.try_lock().ok()?;
+        match held.as_mut() {
+            Some((owner, depth)) if *owner == thread => {
+                *depth = depth.checked_add(1)?;
+            }
+            Some(_) => return None,
+            None => *held = Some((thread, 1)),
+        }
+        Some(ActorDispatchLease {
+            gate: self.dispatch.clone(),
+            thread,
+        })
+    }
+}
+impl Drop for ActorDispatchLease {
+    fn drop(&mut self) {
+        let mut held = self
+            .gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((owner, depth)) = held.as_mut() {
+            if *owner == self.thread {
+                *depth -= 1;
+                if *depth == 0 {
+                    *held = None;
+                }
+            }
+        }
+    }
 }
 
 fn owns_actor_namespace(
@@ -279,7 +327,10 @@ impl ActorLockProof {
         if !self.live.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        Some(ActorLockLease { _file: file })
+        Some(ActorLockLease {
+            _file: file,
+            dispatch: self.dispatch.clone(),
+        })
     }
 }
 
@@ -297,6 +348,7 @@ impl ActorLock {
             actor: self.actor.clone(),
             state_dir: self.state_dir.clone(),
             namespace: self.namespace.clone(),
+            dispatch: self.dispatch.clone(),
         }
     }
 
@@ -371,6 +423,7 @@ impl SenderStates {
         let namespace = std::sync::Arc::new(self.lock_namespace(agent, &file.0)?);
         Ok(ActorLock {
             namespace,
+            dispatch: std::sync::Arc::new(DispatchGate::default()),
             _file: std::sync::Arc::new(file),
             live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             actor: agent.to_string(),

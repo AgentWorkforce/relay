@@ -108,6 +108,9 @@ pub(crate) struct GateCleanup {
     /// An alias's recovery proof: a refused token is replaced by
     /// registering the name again with it, then the delete is repeated.
     recovery: Option<Secret>,
+    // A captured absence precondition is retained through every retry. Queue
+    // membership never substitutes for this fresh Store/launch/ledger fence.
+    absent_owner: Option<Registration>,
     /// The gate refused `token` already: registered again before the
     /// next delete.
     refused: bool,
@@ -119,7 +122,9 @@ pub(crate) struct GateCleanup {
 #[derive(Default)]
 pub(crate) struct GateCleanups {
     queued: Vec<GateCleanup>,
-    in_flight: HashSet<(String, String, String)>,
+    // Serialize the resource, while remembering which credential owns the
+    // active responsibility. A later token is queued, never discarded.
+    in_flight: HashMap<(String, String, String), (Secret, Option<Registration>)>,
 }
 impl GateCleanups {
     #[cfg(test)]
@@ -129,9 +134,25 @@ impl GateCleanups {
 
     fn push(&mut self, cleanup: GateCleanup) {
         let identity = cleanup.identity();
-        if !self.in_flight.contains(&identity)
-            && !self.queued.iter().any(|held| held.identity() == identity)
+        if self
+            .in_flight
+            .get(&identity)
+            .is_some_and(|(token, owner)| token == &cleanup.token && cleanup.same_condition(owner))
         {
+            return;
+        }
+        if let Some(held) = self.queued.iter_mut().find(|held| {
+            held.identity() == identity
+                && held.token == cleanup.token
+                && held.same_condition(&cleanup.absent_owner)
+        }) {
+            // Repeated capture cannot reset a refusal or its retry deadline.
+            held.refused |= cleanup.refused;
+            held.not_before = held.not_before.max(cleanup.not_before);
+            if held.recovery.is_none() {
+                held.recovery = cleanup.recovery;
+            }
+        } else {
             self.queued.push(cleanup);
         }
     }
@@ -146,6 +167,7 @@ struct GateCleanupAttempt<'a> {
     identity: (String, String, String),
     owns_claim: bool,
     retry_scheduled: bool,
+    settled: bool,
     cleanup: Option<GateCleanup>,
 }
 impl GateCleanupAttempt<'_> {
@@ -153,15 +175,19 @@ impl GateCleanupAttempt<'_> {
         let identity = cleanup.identity();
         {
             let mut held = core.gate_cleanups.lock().unwrap();
-            if held.in_flight.contains(&identity)
+            if held.in_flight.contains_key(&identity)
                 || held
                     .queued
                     .iter()
                     .any(|queued| queued.identity() == identity)
             {
+                held.push(cleanup);
                 return None;
             }
-            held.in_flight.insert(identity.clone());
+            held.in_flight.insert(
+                identity.clone(),
+                (cleanup.token.clone(), cleanup.absent_owner.clone()),
+            );
         }
         Some(GateCleanupAttempt {
             core,
@@ -169,6 +195,7 @@ impl GateCleanupAttempt<'_> {
             identity,
             owns_claim: false,
             retry_scheduled: false,
+            settled: false,
             cleanup: Some(cleanup),
         })
     }
@@ -195,16 +222,34 @@ impl Drop for GateCleanupAttempt<'_> {
             }
             held.in_flight.remove(&self.identity);
             if let Some(mut cleanup) = self.cleanup.take() {
-                if !self.retry_scheduled {
-                    cleanup.not_before = Instant::now() + RENEW_RETRY;
+                if self.settled {
+                    // The credential actually used may have changed during
+                    // recovery. Settle only duplicate work for that token;
+                    // another captured token still owns separate work.
+                    held.queued.retain(|queued| {
+                        queued.identity() != self.identity
+                            || queued.token != cleanup.token
+                            || !queued.same_condition(&cleanup.absent_owner)
+                    });
+                } else {
+                    if !self.retry_scheduled {
+                        cleanup.not_before = Instant::now() + RENEW_RETRY;
+                    }
+                    held.push(cleanup);
                 }
-                held.push(cleanup);
             }
         }
     }
 }
 
 impl GateCleanup {
+    fn same_condition(&self, other: &Option<Registration>) -> bool {
+        match (&self.absent_owner, other) {
+            (None, None) => true,
+            (Some(a), Some(b)) => super::removal::same_absent_gate_alias_scope(a, b),
+            _ => false,
+        }
+    }
     fn identity(&self) -> (String, String, String) {
         (
             self.base_url.clone(),
@@ -317,6 +362,7 @@ impl Core {
                     name: name.to_owned(),
                     agent_id: agent_id.to_owned(),
                     recovery: None,
+                    absent_owner: None,
                     refused: false,
                     not_before: Instant::now(),
                 };
@@ -356,23 +402,46 @@ impl Core {
     /// ([`Core::retry_gate_cleanups`]); a gate that still refuses leaves an
     /// agent that expires with its token.
     pub(super) async fn delete_gate_alias(&self, base_url: &str, alias: &AgentAlias) {
+        let _ = self
+            .delete_gate_alias_conditionally(base_url, alias, None)
+            .await;
+    }
+
+    pub(super) async fn delete_gate_alias_for_absent_owner(
+        &self,
+        owner: &Registration,
+        alias: &AgentAlias,
+    ) -> Result<(), RpcError> {
+        self.delete_gate_alias_conditionally(&owner.base_url, alias, Some(owner.clone()))
+            .await
+    }
+
+    async fn delete_gate_alias_conditionally(
+        &self,
+        base_url: &str,
+        alias: &AgentAlias,
+        absent_owner: Option<Registration>,
+    ) -> Result<(), RpcError> {
         let recovery = self
             .store
             .read(|s| s.gate_recovery(base_url, &alias.name))
             .or_else(|| alias.gate.as_ref().and_then(|gate| gate.recovery.clone()));
-        self.run_gate_cleanup(GateCleanup {
-            base_url: base_url.to_owned(),
-            token: alias.token.clone(),
-            name: alias.name.clone(),
-            agent_id: alias.agent_id.clone(),
-            recovery,
-            refused: false,
-            not_before: Instant::now(),
-        })
-        .await;
+        let result = self
+            .run_gate_cleanup(GateCleanup {
+                base_url: base_url.to_owned(),
+                token: alias.token.clone(),
+                name: alias.name.clone(),
+                agent_id: alias.agent_id.clone(),
+                recovery,
+                absent_owner,
+                refused: false,
+                not_before: Instant::now(),
+            })
+            .await;
         if !self.gate_name_held(base_url, &alias.name, &alias.agent_id) {
             self.forget_gate_renewal(&alias.name);
         }
+        result
     }
 
     /// Deletes `cleanup`'s agent at relaygate, or queues it again on an
@@ -384,16 +453,20 @@ impl Core {
     /// out (the cleanup is queued), and none starts meanwhile. A name
     /// enrolled here again reaches the same agent (same recovery proof),
     /// so a registration that holds it keeps it and nothing is deleted.
-    async fn run_gate_cleanup(&self, cleanup: GateCleanup) {
+    async fn run_gate_cleanup(&self, cleanup: GateCleanup) -> Result<(), RpcError> {
         if let Some(attempt) = GateCleanupAttempt::admit(self, cleanup) {
-            self.run_gate_cleanup_attempt(attempt).await;
+            self.run_gate_cleanup_attempt(attempt).await?;
         }
+        Ok(()) // exact existing responsibility has completed or been retained
     }
 
-    async fn run_gate_cleanup_attempt(&self, mut attempt: GateCleanupAttempt<'_>) {
+    async fn run_gate_cleanup_attempt(
+        &self,
+        mut attempt: GateCleanupAttempt<'_>,
+    ) -> Result<(), RpcError> {
         let name = attempt.name.clone();
         if self.claim_name(&name).is_err() {
-            return; // Drop retains this exact work without releasing another claim.
+            return Ok(()); // Drop retains exact work without releasing another claim.
         }
         attempt.owns_claim = true;
         let failed = {
@@ -401,7 +474,7 @@ impl Core {
             let _removing = lock.lock().await;
             self.gate_cleanup_step(attempt.cleanup.as_mut().expect("owned cleanup"))
                 .await
-        };
+        }?;
         if let Some(error) = failed {
             attempt
                 .cleanup
@@ -417,9 +490,10 @@ impl Core {
             );
         } else {
             // Finished or currently held elsewhere: existing policy settles it.
-            attempt.cleanup.take();
+            attempt.settled = true;
         }
         // Drop releases the claim only after responsibility settled/transferred.
+        Ok(())
     }
 
     #[cfg(test)]
@@ -445,43 +519,73 @@ impl Core {
 
     /// One attempt at `cleanup`, under its name's claim and gate lock: the
     /// error to wait out and try again after, if any.
-    async fn gate_cleanup_step(&self, cleanup: &mut GateCleanup) -> Option<GateError> {
+    fn check_absent_gate_cleanup_owner(
+        &self,
+        owner: Option<&Registration>,
+    ) -> Result<(), RpcError> {
+        if let Some(owner) = owner {
+            let absent = self.absent_spawn_owner_current(owner).map_err(|_| RpcError::new(
+                ErrorKind::StoreFailed,
+                "The captured absent owner could not be checked; alias work remains retained without transport."))?;
+            if !absent {
+                return Err(RpcError::new(ErrorKind::Busy,
+                    "A current owner holds the captured subject; its alias cleanup remains deferred without transport."));
+            }
+        }
+        Ok(())
+    }
+
+    async fn gate_cleanup_step(
+        &self,
+        cleanup: &mut GateCleanup,
+    ) -> Result<Option<GateError>, RpcError> {
         let name = cleanup.name.clone();
         let mut renewed = false;
         loop {
+            // This is AFTER the actual Gate lock wait, and runs again after
+            // renewal before DELETE. Refusal leaves both queue/memo intact.
+            self.check_absent_gate_cleanup_owner(cleanup.absent_owner.as_ref())?;
             if self.gate_name_held(&cleanup.base_url, &name, &cleanup.agent_id) {
-                return None;
+                return Ok(None);
             }
             if cleanup.refused {
                 let Some(recovery) = cleanup.recovery.clone() else {
                     self.gate_left_behind(&name, &GateError::Unauthenticated);
-                    return None;
+                    return Ok(None);
                 };
                 match self
-                    .register_gate_name_again(&cleanup.base_url, &name, &recovery)
-                    .await
+                    .register_gate_name_again(
+                        &cleanup.base_url,
+                        &name,
+                        &recovery,
+                        cleanup.absent_owner.as_ref(),
+                    )
+                    .await?
                 {
                     Ok(token) => {
                         cleanup.token = token;
                         cleanup.refused = false;
                         renewed = true;
                     }
-                    Err(error) if gate_delete_retryable(&error) => return Some(error),
+                    Err(error) if gate_delete_retryable(&error) => return Ok(Some(error)),
                     Err(error) => {
                         self.gate_left_behind(&name, &error);
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
+            // Recovery HTTP awaited too: do not let a reattached canonical
+            // owner pass between that response and this alias DELETE.
+            self.check_absent_gate_cleanup_owner(cleanup.absent_owner.as_ref())?;
             match gate_delete_self(&cleanup.base_url, &cleanup.token).await {
-                Ok(()) => return None,
+                Ok(()) => return Ok(None),
                 Err(GateError::Unauthenticated) if !renewed && cleanup.recovery.is_some() => {
                     cleanup.refused = true;
                 }
-                Err(error) if gate_delete_retryable(&error) => return Some(error),
+                Err(error) if gate_delete_retryable(&error) => return Ok(Some(error)),
                 Err(error) => {
                     self.gate_left_behind(&name, &error);
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -494,13 +598,16 @@ impl Core {
         base_url: &str,
         name: &str,
         recovery: &Secret,
-    ) -> Result<Secret, GateError> {
-        let device = self
-            .device_token()
+        absent_owner: Option<&Registration>,
+    ) -> Result<Result<Secret, GateError>, RpcError> {
+        let device = match self.device_token().await {
+            Ok(device) => device,
+            Err(_) => return Ok(Err(GateError::Unauthenticated)),
+        };
+        self.check_absent_gate_cleanup_owner(absent_owner)?;
+        Ok(gate_register(base_url, &device, name, recovery.expose())
             .await
-            .map_err(|_| GateError::Unauthenticated)?;
-        let issued = gate_register(base_url, &device, name, recovery.expose()).await?;
-        Ok(issued.token)
+            .map(|issued| issued.token))
     }
 
     fn gate_agent_held(&self, agent_id: &str) -> bool {
@@ -541,7 +648,7 @@ impl Core {
         // spawn teardown, even on installs with no Gate cleanup to send.
         // Remote alias responsibility must transfer before local spawn stop.
         self.retry_absent_gate_alias_cleanups().await;
-        self.retry_absent_spawn_cleanups().await;
+        self.schedule_absent_spawn_cleanups();
         // Take only one owned attempt at a time. Unstarted siblings remain
         // queued, and admission becomes visible under the same short lock.
         let limit = self.gate_cleanups.lock().unwrap().queued.len();
@@ -549,13 +656,20 @@ impl Core {
             let attempt = {
                 let mut held = self.gate_cleanups.lock().unwrap();
                 let now = Instant::now();
-                let Some(index) = held.queued.iter().position(|c| c.not_before <= now) else {
+                let Some(index) = held.queued.iter().position(|c| {
+                    c.not_before <= now && !held.in_flight.contains_key(&c.identity())
+                }) else {
                     break;
                 };
                 let cleanup = held.queued.remove(index);
                 let identity = cleanup.identity();
                 assert!(
-                    held.in_flight.insert(identity.clone()),
+                    held.in_flight
+                        .insert(
+                            identity.clone(),
+                            (cleanup.token.clone(), cleanup.absent_owner.clone())
+                        )
+                        .is_none(),
                     "queued cleanup already in flight"
                 );
                 GateCleanupAttempt {
@@ -564,10 +678,11 @@ impl Core {
                     identity,
                     owns_claim: false,
                     retry_scheduled: false,
+                    settled: false,
                     cleanup: Some(cleanup),
                 }
             };
-            self.run_gate_cleanup_attempt(attempt).await;
+            let _ = self.run_gate_cleanup_attempt(attempt).await;
         }
     }
 

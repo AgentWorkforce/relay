@@ -68,13 +68,24 @@ async fn settle_actual_drain_owner_with_budget<T>(
         crate::relay::daemon::lifecycle_probe::joined_within(first, owner).await;
     match result {
         Ok(result) if on_time => Some(result),
-        Ok(_) => None, // consumed late result: never repoll, original failure stays
+        Ok(Err(error)) => {
+            if error.is_panic() {
+                crate::relay::server::discard_panic_payload(error.into_panic());
+            }
+            None // consumed late failure: never repoll or qualify it
+        }
+        Ok(Ok(_)) => None, // consumed late result: original failure stays
         Err(_) => {
             if let Some(release) = on_cleanup {
                 release();
             }
-            let _cleanup =
+            let (_, cleanup_result) =
                 crate::relay::daemon::lifecycle_probe::joined_within(cleanup, owner).await;
+            if let Ok(Err(error)) = cleanup_result {
+                if error.is_panic() {
+                    crate::relay::server::discard_panic_payload(error.into_panic());
+                }
+            }
             None // even a completed cleanup is not the original timely result
         }
     }
@@ -804,6 +815,10 @@ async fn timed_out_actual_channel_admission_keeps_outer_lock_until_the_real_call
     );
     assert_eq!(status, 504);
     assert_eq!(answer["ok"], false);
+    assert_eq!(
+        answer["error"]["code"], "send_in_doubt",
+        "no current POST does not prove an earlier use of this key was unsent"
+    );
     assert!(
         matches!(exit, Ok(Ok(Ok(Ok(()))))),
         "actual daemon settles only after held callback: {exit:?}"
@@ -898,4 +913,118 @@ async fn n35_drain_watchdog_retains_actual_join_and_never_qualifies_late_cleanup
         finished && dropped.load(Ordering::SeqCst) == 1,
         "actual pending join completed/consumed before cleanup ended"
     );
+}
+
+#[tokio::test]
+async fn n36_drain_watchdog_safely_consumes_late_and_cleanup_panic_payloads() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let Some(home) = super::super::fifo_test_child::home_with_budget(
+        concat!(
+            module_path!(),
+            "::",
+            "n36_drain_watchdog_safely_consumes_late_and_cleanup_panic_payloads"
+        ),
+        Duration::from_secs(30),
+    ) else {
+        return;
+    };
+    super::super::fifo_test_child::loading(&home);
+    struct DestructivePayload(Arc<AtomicUsize>);
+    impl Drop for DestructivePayload {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("fixture panic-payload destructor must never execute");
+        }
+    }
+    fn discard(error: tokio::task::JoinError) {
+        if error.is_panic() {
+            crate::relay::server::discard_panic_payload(error.into_panic());
+        }
+    }
+    for cleanup_phase in [false, true] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let payload_drops = drops.clone();
+        let panicked = Arc::new(AtomicBool::new(false));
+        let actual_panic = panicked.clone();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let mut owner: tokio::task::JoinHandle<()> = tokio::spawn(async move {
+            if cleanup_phase {
+                let _ = held.await;
+            }
+            actual_panic.store(true, Ordering::SeqCst);
+            std::panic::panic_any(DestructivePayload(payload_drops));
+        });
+        // The first case is actually completed before its zero-budget
+        // observation. The second remains pending until actual cleanup entry.
+        if !cleanup_phase {
+            let ready =
+                crate::relay::daemon::lifecycle_probe::within(Duration::from_secs(2), async {
+                    while !owner.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .is_ok();
+            if !ready {
+                owner.abort();
+                if let Err(error) = owner.await {
+                    discard(error);
+                }
+                assert!(
+                    ready,
+                    "owned panic task became ready before late observation"
+                );
+                return;
+            }
+        }
+        let cleanup_entered = Arc::new(AtomicUsize::new(0));
+        let hit = cleanup_entered.clone();
+        let on_cleanup: Option<Box<dyn FnOnce()>> = if cleanup_phase {
+            Some(Box::new(move || {
+                hit.fetch_add(1, Ordering::SeqCst);
+                let _ = release.send(());
+            }))
+        } else {
+            drop(release);
+            None
+        };
+        let result = settle_actual_drain_owner_with_budget(
+            &mut owner,
+            None,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            on_cleanup,
+        )
+        .await;
+        let still_failure = result.is_none();
+        if let Some(Err(error)) = result {
+            discard(error);
+        }
+        let finished = owner.is_finished();
+        if !finished {
+            owner.abort();
+            if let Err(error) = owner.await {
+                discard(error);
+            }
+        } else {
+            // Never poll a completed/consumed handle again. If the helper
+            // left a completed panic result behind, its destructive Drop
+            // makes this bounded owned child fail instead of a false PASS.
+            drop(owner);
+        }
+        assert!(
+            still_failure && finished && panicked.load(Ordering::SeqCst),
+            "late or cleanup panic is consumed without qualifying the original timeout"
+        );
+        assert_eq!(
+            cleanup_entered.load(Ordering::SeqCst),
+            usize::from(cleanup_phase)
+        );
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "arbitrary panic payload was safely discarded"
+        );
+    }
+    super::super::fifo_test_child::complete(&home);
 }

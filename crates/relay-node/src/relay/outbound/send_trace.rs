@@ -51,6 +51,71 @@ pub(crate) fn set_test_deadline(key: &str, deadline: Duration) {
         .insert(key.to_string(), deadline);
 }
 
+// Exact-key test-only expiry. Arrival and expiry are separate events;
+// production still uses the unchanged outer Tokio deadline.
+#[cfg(test)]
+struct ControlledExpiry(tokio::sync::watch::Sender<bool>);
+#[cfg(test)]
+impl ControlledExpiry {
+    fn new() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+    fn expire(&self) {
+        self.0.send_replace(true);
+    }
+    async fn wait(&self) {
+        let mut state = self.0.subscribe();
+        if *state.borrow() {
+            return;
+        }
+        while state.changed().await.is_ok() {
+            if *state.borrow_and_update() {
+                return;
+            }
+        }
+    }
+}
+#[cfg(test)]
+static CONTROLLED_EXPIRIES: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, Arc<ControlledExpiry>>>,
+> = std::sync::LazyLock::new(Mutex::default);
+#[cfg(test)]
+pub(crate) struct TestExpiry(String, Arc<ControlledExpiry>);
+#[cfg(test)]
+impl TestExpiry {
+    pub(crate) fn expire(&self) {
+        self.1.expire();
+    }
+}
+#[cfg(test)]
+impl Drop for TestExpiry {
+    fn drop(&mut self) {
+        self.1.expire();
+        let mut active = CONTROLLED_EXPIRIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if active
+            .get(&self.0)
+            .is_some_and(|state| Arc::ptr_eq(state, &self.1))
+        {
+            active.remove(&self.0);
+        }
+    }
+}
+#[cfg(test)]
+pub(crate) fn control_test_expiry(key: &str) -> TestExpiry {
+    let state = Arc::new(ControlledExpiry::new());
+    let mut active = CONTROLLED_EXPIRIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        !active.contains_key(key),
+        "duplicate controlled deadline key"
+    );
+    active.insert(key.into(), state.clone());
+    TestExpiry(key.into(), state)
+}
+
 /// Where a send is, in order. A send that never got further than
 /// `Accepting` or `Uploading` sent nothing; one that reached `Writing` may
 /// have been sent.
@@ -125,6 +190,38 @@ impl Trace {
         deadline: Duration,
         send: impl Future<Output = Result<Value, OutboundError>>,
     ) -> Result<Value, OutboundError> {
+        // The test expiry wrapper owns and pins its input. Keep that input
+        // indirect so its extra state machine does not embed the full send
+        // future again on debug test threads. Drop still owns the same send.
+        #[cfg(test)]
+        let send = Box::pin(send);
+        #[cfg(test)]
+        let send = {
+            let controlled = self.key.as_ref().and_then(|key| {
+                CONTROLLED_EXPIRIES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(key)
+                    .cloned()
+            });
+            let trace = self.clone();
+            async move {
+                if let Some(controlled) = controlled {
+                    // Match timeout's cancellation edge: dispose of the
+                    // losing send (and its RequestGuard) before observing marks.
+                    let outcome = {
+                        tokio::pin!(send);
+                        tokio::select! {
+                            result = &mut send => Some(result),
+                            _ = controlled.wait() => None,
+                        }
+                    };
+                    outcome.unwrap_or_else(|| Err(trace.timed_out(deadline)))
+                } else {
+                    send.await
+                }
+            }
+        };
         let outcome = match TRACE
             .scope(self.clone(), tokio::time::timeout(deadline, send))
             .await
@@ -164,10 +261,11 @@ impl Trace {
     /// long. If this attempt never began writing to Relaycast, this attempt
     /// sent nothing, but a keyed operation may still have been sent by an
     /// earlier attempt under its key (`earlier_attempt`): then it is in
-    /// doubt, and only a key with no earlier attempt is told nothing was
-    /// sent (an unkeyed request, with no earlier attempt possible, is told
-    /// nothing was sent too). Otherwise it may have been, and sending it
-    /// again with the same `Idempotency-Key` sends it once.
+    /// doubt. A prewrite no-send answer also requires that no retained
+    /// owner can still dispatch: keyless admitted work can outlive this wait.
+    /// A recorded current refusal establishes nothing about an earlier keyed
+    /// attempt. Otherwise the outcome is uncertain and the original key and
+    /// exact operation must be preserved for any retry.
     fn timed_out(&self, deadline: Duration) -> OutboundError {
         // The generated SDK operation can outlive this request's wait. It
         // must remain recoverable even when no SDK error reached this task.
@@ -184,7 +282,17 @@ impl Trace {
                 "Agent Relay did not finish within {seconds} seconds. The generated ordinary retry may have been accepted. Idempotency-Key: {key}\nRetry only with this exact key, recipient, parent and text on the same ordinary route/mode to recover its outcome; do not start a new unkeyed send."
             ));
         }
-        if let Some(refused) = self.marks().refused.clone() {
+        let refused = {
+            let marks = self.marks();
+            // This refusal describes only the current write, not an earlier
+            // possible acceptance under this caller's original key.
+            if marks.earlier_attempt {
+                None
+            } else {
+                marks.refused.clone()
+            }
+        };
+        if let Some(refused) = refused {
             return refused;
         }
         let seconds = deadline.as_secs();
@@ -589,5 +697,54 @@ mod generated_deadline_tests {
         assert_eq!((error.status, error.code.as_str()), (503, "save_failed"));
         assert!(!error.message.contains(key) && !error.message.contains("may have been accepted"));
         assert!(!trace.line(&result, Instant::now()).contains(key));
+    }
+}
+
+#[cfg(test)]
+mod keyed_refusal_deadline_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn current_refusal_preserves_earlier_keyed_uncertainty_but_known_fresh_refusal_stays_definite(
+    ) {
+        for retained in [false, true] {
+            for (key, earlier) in [
+                (None, false),
+                (Some("caller-private-key"), false),
+                (Some("caller-private-key"), true),
+            ] {
+                let trace = Trace::start(key);
+                if retained {
+                    trace.admit_retained();
+                }
+                let refusal =
+                    OutboundError::new(404, "agent_not_found", "Current recipient refused.");
+                let result = trace
+                    .clone()
+                    .run(Duration::from_secs(1), async {
+                        earlier_attempt(earlier);
+                        mark(Stage::Writing);
+                        mark(Stage::Receipt);
+                        refused(&refusal);
+                        std::future::pending::<Result<Value, OutboundError>>().await
+                    })
+                    .await;
+                let error = result.as_ref().unwrap_err();
+                if earlier {
+                    assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+                    assert!(!error.message.contains("nothing was sent"));
+                    assert!(
+                        error.message.contains("same key")
+                            || error.message.contains("same Idempotency-Key")
+                    );
+                } else {
+                    assert_eq!(error, &refusal);
+                }
+                let log = trace.line(&result, Instant::now());
+                assert!(
+                    !log.contains("caller-private-key")
+                        && !log.contains("Current recipient refused")
+                );
+            }
+        }
     }
 }

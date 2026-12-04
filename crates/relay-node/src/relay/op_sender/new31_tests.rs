@@ -3878,3 +3878,294 @@ async fn a_fresh_protected_caller_key_with_generated_spelling_has_no_invented_or
         assert_eq!(journaled, Ok(true));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_history_refusal_preserves_the_answer_and_success_copersists_before_http() {
+    if run_with_clean_tls_roots(concat!(
+        module_path!(),
+        "::",
+        "ordinary_history_refusal_preserves_the_answer_and_success_copersists_before_http"
+    )) {
+        return;
+    }
+    use crate::relay::outbound::ordinary_claim_probe;
+    use crate::relay::store::ordinary_fallbacks::{History, Prior, Scope};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const KEY: &str = "recorded-ordinary-atomic-claim";
+    const PARENT: &str = "ordinary-atomic-answer-parent";
+    const TEXT: &str = "atomic ordinary history claim";
+    for phase in [
+        "conflicting-history",
+        "capacity-history",
+        "before-write-fault",
+        "cancelled-admission",
+        "healthy-tracked",
+        "healthy-untracked",
+    ] {
+        let (h, private, seen, actor, fake) = n10_ordinary_fixture(Box::new(|r| {
+            if r.method == "POST" && r.path == "/v1/dm" {
+                return support::op_sender_tls::ok(json!({"id":"500000000000009711"}));
+            }
+            None
+        }))
+        .await;
+        seed_unclaimed(&h, &actor, PARENT);
+        // Build the exact captured ordinary operation from the same fixture
+        // registration and explicit no-parent/no-attachment request inputs.
+        // This is passive history setup, not an assertion of an earlier HTTP.
+        let registration = h.core.store.read(|s| {
+            s.registrations
+                .iter()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .clone()
+        });
+        let operation = json!({"sender_target":registration.target, "channel":null,
+            "endpoint":{"name":"alice"}, "parent":null, "verified_reply_route":null,
+            "text":TEXT, "attachments":[], "owner_approval":null});
+        let current_scope =
+            Scope::for_send(&actor, &registration.base_url, KEY, &operation).unwrap();
+        let staged_scope = current_scope.clone();
+        h.core
+            .store
+            .update_current(|s| {
+                record_private_dm_route(s, &actor, PARENT);
+                s.registrations
+                    .iter_mut()
+                    .find(|r| r.agent_id == actor)
+                    .unwrap()
+                    .reply_with_final_answer = Some(true);
+                if phase != "healthy-untracked" {
+                    let mut recorded = operation.clone();
+                    if phase == "conflicting-history" {
+                        recorded["text"] = json!("older frozen text");
+                    }
+                    s.ordinary_fallback_history
+                        .get_or_insert_with(History::default)
+                        .begin(
+                            Scope::for_send(&actor, &registration.base_url, KEY, &recorded)
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap()
+                        .expect("fixture has one tracked generation");
+                    if phase == "capacity-history" {
+                        // Seed valid immutable observations directly; the
+                        // actual socket call must hit the real production cap.
+                        let mut value =
+                            serde_json::to_value(s.ordinary_fallback_history.as_ref().unwrap())
+                                .unwrap();
+                        let entries = value["records"]
+                            .as_object_mut()
+                            .unwrap()
+                            .values_mut()
+                            .next()
+                            .unwrap()
+                            .as_array_mut()
+                            .unwrap();
+                        let first = entries[0].clone();
+                        for n in 1..4096 {
+                            let mut event = first.clone();
+                            event["generation"] = json!(format!("actual-capacity-generation-{n}"));
+                            entries.push(event);
+                        }
+                        s.ordinary_fallback_history = Some(serde_json::from_value(value).unwrap());
+                    }
+                }
+            })
+            .unwrap();
+        // Canonical persisted baseline, including normal decode projections.
+        let baseline =
+            crate::relay::store::StoreHandle::open(h.core.store.path(), &h.core.machine_prefix)
+                .snapshot();
+        let before_posts = requests(&seen, "/v1/dm", None).len();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_claim = entered.clone();
+        let marker_core = h.core.clone();
+        let fail_before_write = phase == "before-write-fault";
+        let preclaim = ordinary_claim_probe::arm(&h.core.store.path(), move || {
+            entered_claim.fetch_add(1, Ordering::SeqCst);
+            if fail_before_write {
+                marker_core.store.fail_writes(true);
+            }
+        });
+        let paired_observation = Arc::new(Mutex::new(None));
+        let observed = paired_observation.clone();
+        let observed_path = h.core.store.path();
+        let observed_prefix = h.core.machine_prefix.clone();
+        let observed_actor = actor.clone();
+        let observed_history = baseline.ordinary_fallback_history.clone();
+        let observed_seen = seen.clone();
+        let gate = h.core.gate_locks.get("codex-api");
+        let observed_private = private.clone();
+        let postclaim = ordinary_claim_probe::arm_after_claim(&h.core.store.path(), move || {
+            // The actual hook is after the fresh transaction returns and
+            // before send_ordinary_once. It opens disk, never cached state.
+            let disk = crate::relay::store::StoreHandle::open(observed_path, &observed_prefix);
+            let (claimed, history_changed, tracked) = disk.read(|s| {
+                (
+                    s.replies
+                        .iter()
+                        .flatten()
+                        .find(|r| r.agent_id == observed_actor && r.message_id == PARENT)
+                        .is_some_and(|r| r.claimed == Some(true)),
+                    s.ordinary_fallback_history != observed_history,
+                    s.ordinary_fallback_history.as_ref().is_some_and(|history| {
+                        history.prior(&observed_actor, KEY) == Ok(Prior::PossiblySent)
+                    }),
+                )
+            });
+            let no_post = requests(&observed_seen, "/v1/dm", None).len() == before_posts;
+            let guards_owned = gate.try_lock().is_err()
+                && matches!(
+                    super::super::SenderStates::new(&observed_private).lock(&observed_actor),
+                    Err(super::super::EnrollError::Busy)
+                );
+            *observed.lock().unwrap() =
+                Some((claimed, history_changed, tracked, no_post, guards_owned));
+        });
+        let admissions = AtomicUsize::new(0);
+        let cancelled = if phase == "cancelled-admission" {
+            // Exercise the actual fresh Core decision with a staged matching
+            // generation; false admission must discard that private clone.
+            Some(h.core.claim_socket_reply_with_history_for_waiting_request(
+                &registration,
+                &crate::relay::links::Endpoint::Name("alice".into()),
+                None,
+                None,
+                || true,
+                || {
+                    admissions.fetch_add(1, Ordering::SeqCst);
+                    false
+                },
+                Some(staged_scope),
+            ))
+        } else {
+            None
+        };
+        let sent = if cancelled.is_none() {
+            Some(socket_send(&h, json!({"to":"alice","text":TEXT}), KEY).await)
+        } else {
+            None
+        };
+        // Reset only the per-handle injected BEFORE-write fault. Never undo
+        // an answer or a marker after any possibly dispatched operation.
+        h.core.store.fail_writes(false);
+        let reset = h.core.store.update_current(|_| ());
+        let disk =
+            crate::relay::store::StoreHandle::open(h.core.store.path(), &h.core.machine_prefix);
+        let after = disk.snapshot();
+        let cached = h.core.store.snapshot();
+        let posts = requests(&seen, "/v1/dm", None);
+        let witness = *paired_observation.lock().unwrap();
+        let observed_entries = entered.load(Ordering::SeqCst);
+        drop(preclaim);
+        drop(postclaim);
+        h.stop().await;
+        drop(fake);
+
+        assert!(reset.is_ok(), "{phase}: owned seam reset before cleanup");
+        assert!(
+            baseline.owes_automatic_reply(&actor),
+            "{phase}: real live automatic opportunity"
+        );
+        let unchanged = |s: &crate::relay::store::Store| {
+            s.replies == baseline.replies
+                && s.reply_routes == baseline.reply_routes
+                && s.reply_claims == baseline.reply_claims
+                && s.automatic_reply_attempts == baseline.automatic_reply_attempts
+                && s.ordinary_fallback_history == baseline.ordinary_fallback_history
+        };
+        if phase == "conflicting-history"
+            || phase == "capacity-history"
+            || phase == "before-write-fault"
+            || phase == "cancelled-admission"
+        {
+            assert_eq!(
+                posts.len(),
+                before_posts,
+                "{phase}: zero new actual send POSTs"
+            );
+            assert!(unchanged(&after) && unchanged(&cached),
+                "{phase}: complete answer/route/claim/attempt/history state survives refusal on disk and current handle");
+            assert!(
+                after.owes_automatic_reply(&actor),
+                "{phase}: refusal does not consume the answer"
+            );
+            assert!(
+                witness.is_none(),
+                "{phase}: no successful saved admission callback"
+            );
+            if let Some(cancelled) = cancelled {
+                assert!(matches!(cancelled, Ok((false, None))));
+                assert_eq!(
+                    admissions.load(Ordering::SeqCst),
+                    1,
+                    "staged history reached actual false admission"
+                );
+                assert_eq!(
+                    observed_entries, 0,
+                    "direct Core transaction, not a socket-worker witness"
+                );
+            } else {
+                let error = sent.unwrap().unwrap_err();
+                assert_eq!(
+                    observed_entries, 1,
+                    "{phase}: actual socket worker reached claim"
+                );
+                if phase == "conflicting-history" || phase == "capacity-history" {
+                    assert_eq!((error.status, error.code.as_str()), (504, "send_in_doubt"));
+                    assert!(
+                        error.message.contains("This attempt did not start a send")
+                            && error
+                                .message
+                                .contains("same key, recipient, parent and text")
+                    );
+                } else {
+                    assert_eq!((error.status, error.code.as_str()), (500, "save_failed"));
+                }
+            }
+        } else {
+            assert_eq!(
+                sent.unwrap().unwrap()["message_id"],
+                "500000000000009711",
+                "{phase}"
+            );
+            assert_eq!(
+                posts.len(),
+                before_posts + 1,
+                "{phase}: one healthy initial send, no hidden retry"
+            );
+            let request = posts.last().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap(),
+                json!({"to":"alice","text":TEXT,"mode":"wait"})
+            );
+            assert_eq!(request.header("Idempotency-Key"), Some(KEY));
+            assert!(request.header("Relay-Sender-Proof").is_none());
+            let tracked = phase == "healthy-tracked";
+            assert_eq!(witness, Some((true, tracked, tracked, true, true)),
+                "{phase}: saved answer and own Start observed together before HTTP while actual guards remain held");
+            assert_eq!(observed_entries, 1);
+            assert!(after
+                .replies
+                .iter()
+                .flatten()
+                .find(|r| r.agent_id == actor && r.message_id == PARENT)
+                .is_some_and(|r| r.claimed == Some(true)));
+            if tracked {
+                assert!(after.ordinary_fallback_history != baseline.ordinary_fallback_history);
+                assert_eq!(
+                    after
+                        .ordinary_fallback_history
+                        .as_ref()
+                        .unwrap()
+                        .prior(&actor, KEY),
+                    Ok(Prior::PossiblySent)
+                );
+            } else {
+                assert!(after.ordinary_fallback_history.is_none());
+            }
+        }
+    }
+}

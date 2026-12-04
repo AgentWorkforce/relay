@@ -488,14 +488,23 @@ pub(super) fn reconcile_removal_cleanup(
                     }
                 }
                 if let Some(source) = revision {
-                    entry.removal_cleanup = source.removal_cleanup;
-                    // A newly completed rollback restores its own readiness.
-                    // An unchanged receipt is lineage, not a replay of old
-                    // readiness over a later ordinary unsubscribe/setup edit.
+                    // A newly completed rollback restores its marker and
+                    // readiness. An unchanged receipt is only lineage: it
+                    // cannot replay those old values over explicit unsubscribe.
                     if original.and_then(|i| i.removal_cleanup_revision.as_ref())
                         != source.removal_cleanup_revision.as_ref()
                     {
+                        entry.removal_cleanup = source.removal_cleanup;
                         entry.ready = source.ready;
+                    } else if let Some(unsubscribed) =
+                        side_entries.into_iter().flatten().find(|side| {
+                            side.removal_cleanup_revision.is_none()
+                                && side.removal_cleanup == Some(false)
+                                && side.ready == Some(false)
+                        })
+                    {
+                        entry.removal_cleanup = unsubscribed.removal_cleanup;
+                        entry.ready = unsubscribed.ready;
                     }
                     entry.removal_cleanup_revision = source.removal_cleanup_revision.clone();
                 } else {
@@ -1043,6 +1052,74 @@ mod n35_rollback_receipt_merge_tests {
                 Store::merged(&before, &cleared, &before)
             };
             assert_eq!(entry(&merged), entry(&cleared));
+        }
+    }
+
+    #[test]
+    fn n36_unchanged_rollback_receipt_cannot_erase_explicit_unsubscribe() {
+        for marker in [None, Some(false)] {
+            let initial = original(marker);
+            let mut held = initial.clone();
+            entry_mut(&mut held).hold_for_removal();
+            let mut rolled = held.clone();
+            *entry_mut(&mut rolled) = entry(&held).rolled_back_to(entry(&initial));
+            let receipt = entry(&rolled).removal_cleanup_revision.clone();
+            for reverse in [false, true] {
+                for full in [false, true] {
+                    let mut stale = rolled.clone();
+                    let mut unsubscribed = rolled.clone();
+                    entry_mut(&mut unsubscribed).removal_cleanup = Some(false);
+                    entry_mut(&mut unsubscribed).ready = Some(false);
+                    entry_mut(&mut unsubscribed).removal_cleanup_revision = None;
+                    if full {
+                        stale.registrations[0].title = "unrelated stale title".into();
+                        unsubscribed.show_relay_messages = Some(false);
+                    }
+                    let saved = if reverse {
+                        Store::merged(&rolled, &unsubscribed, &stale)
+                    } else {
+                        Store::merged(&rolled, &stale, &unsubscribed)
+                    };
+                    let mut expected = entry(&unsubscribed).clone();
+                    expected.removal_cleanup_revision = receipt.clone();
+                    assert_eq!(entry(&saved), &expected, "{marker:?}/{reverse}/{full}: current unsubscribe and old lineage are independent");
+                    assert_eq!(saved.tokens, rolled.tokens);
+                    // The retained receipt still suppresses the original hold.
+                    let replayed = Store::merged(&held, &held, &saved);
+                    assert_eq!(entry(&replayed), &expected);
+                    // A genuinely new removal hold has distinct positive lineage.
+                    let mut next = saved.clone();
+                    entry_mut(&mut next).hold_for_removal();
+                    assert_ne!(entry(&next).removal_cleanup_revision, receipt);
+                    let next_saved = Store::merged(&saved, &stale, &next);
+                    assert_eq!(entry(&next_saved), entry(&next));
+                }
+            }
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("store.json");
+            let current = StoreHandle::open(path.clone(), "fixture");
+            current.update_current(|s| *s = rolled.clone()).unwrap();
+            let stale = StoreHandle::open(path.clone(), "fixture");
+            current
+                .update_current(|s| {
+                    let entry = entry_mut(s);
+                    entry.ready = Some(false);
+                    entry.removal_cleanup = Some(false);
+                    entry.removal_cleanup_revision = None;
+                })
+                .unwrap();
+            stale
+                .update(|s| s.registrations[0].title = "real stale unrelated save".into())
+                .unwrap();
+            let saved = StoreHandle::open(path, "fixture").read(Clone::clone);
+            let mut expected = entry(&rolled).clone();
+            expected.ready = Some(false);
+            expected.removal_cleanup = Some(false);
+            assert_eq!(
+                entry(&saved),
+                &expected,
+                "actual independent stale save keeps retry admission and rollback history"
+            );
         }
     }
 }

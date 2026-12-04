@@ -892,8 +892,11 @@ pub(crate) fn socket_exchange(
 }
 
 fn print_socket_result(status: u16, response: &[u8]) -> Result<()> {
-    std::io::stdout().write_all(response)?;
-    std::io::stdout().write_all(b"\n")?;
+    print_socket_result_to(status, response, &mut std::io::stdout())
+}
+fn print_socket_result_to(status: u16, response: &[u8], output: &mut impl Write) -> Result<()> {
+    output.write_all(response)?;
+    output.write_all(b"\n")?;
     if !(200..300).contains(&status) {
         return Err(SafeError(format!(
             "The session socket refused this request ({status})."
@@ -917,6 +920,26 @@ fn validate_socket_send(path: &str, idempotency_key: Option<&str>) -> Result<()>
         return Err(anyhow::Error::new(SocketSetupFailure).context(SafeError(message)));
     }
     Ok(())
+}
+
+/// Canonical Core error-only envelope. Extra receipt-like fields at either
+/// level cannot establish a definite no-send result.
+pub(crate) fn canonical_socket_error(response: &Value) -> Option<(&str, &str)> {
+    let outer = response.as_object()?;
+    if outer.len() != 2 || outer.get("ok") != Some(&Value::Bool(false)) {
+        return None;
+    }
+    let error = outer.get("error")?.as_object()?;
+    if error.len() != 2 {
+        return None;
+    }
+    let code = error.get("code")?.as_str()?;
+    let message = error.get("message")?.as_str()?;
+    (!code.is_empty() && !message.trim().is_empty()).then_some((code, message))
+}
+pub(crate) fn known_unsent_socket_timeout(status: u16, response: &Value) -> bool {
+    status == 504
+        && canonical_socket_error(response).is_some_and(|(code, _)| code == "send_timed_out")
 }
 
 /// A self-limiting send: the only extra header is the validated caller key.
@@ -947,11 +970,28 @@ pub(crate) fn socket_send_exchange(
     timeout: Duration,
     idempotency_key: Option<&str>,
 ) -> Result<()> {
+    socket_send_exchange_to(
+        socket,
+        path,
+        body,
+        timeout,
+        idempotency_key,
+        &mut std::io::stdout(),
+    )
+}
+fn socket_send_exchange_to(
+    socket: &Path,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    idempotency_key: Option<&str>,
+    output: &mut impl Write,
+) -> Result<()> {
     // Local validation is known-unsent; only transport/response loss after
     // this boundary needs recovery advice. Never echo the secret key/body.
     let lost_receipt = || -> anyhow::Error {
         SafeError(if idempotency_key.is_some() {
-            "The send receipt was lost. Retry the exact original destination and message with the same Idempotency-Key; an earlier send may have been accepted."
+            "The send receipt was lost. Retry the exact original destination, parent and text on the same route/mode with the same Idempotency-Key; an earlier send may have been accepted."
         } else {
             "The send receipt was lost. Check the conversation before resending; the original send may have been accepted."
         }.into()).into()
@@ -979,7 +1019,26 @@ pub(crate) fn socket_send_exchange(
             return Err(lost_receipt());
         }
     }
-    print_socket_result(status, &response)
+    if !(200..300).contains(&status) {
+        let parsed: Value = serde_json::from_slice(&response).unwrap_or_default();
+        let known_unsent = known_unsent_socket_timeout(status, &parsed);
+        if parsed["error"]["code"].as_str() == Some("send_in_doubt") {
+            if canonical_socket_error(&parsed).is_some() {
+                // Preserve Core's existing structured outcome/generation key
+                // for the requester; the CLI result itself remains uncertain.
+                output.write_all(&response)?;
+                output.write_all(b"\n")?;
+            }
+            return Err(lost_receipt());
+        }
+        if status == 504 && !known_unsent {
+            return Err(lost_receipt());
+        }
+        if known_unsent && idempotency_key.is_some() {
+            return Err(SafeError("This attempt timed out before it started. Prior use of this Idempotency-Key may have delivered; preserve the exact destination, parent and text on the same route/mode and the same Idempotency-Key for any retry. Earlier delivery remains uncertain.".into()).into());
+        }
+    }
+    print_socket_result_to(status, &response, output)
 }
 
 pub fn socket_response(
@@ -1120,6 +1179,12 @@ fn socket_response_with(
             );
         }
         {
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(SafeError(
+                    "The session socket returned unsupported response framing.".into(),
+                )
+                .into());
+            }
             if name.eq_ignore_ascii_case("content-length") {
                 let value = value.trim();
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1368,6 +1433,133 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_send_responses_keep_uncertainty_and_only_canonical_errors_can_refuse() {
+        struct Worker(Option<std::thread::JoinHandle<String>>);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                if let Some(worker) = self.0.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+        for keyed in [false, true] {
+            for (kind, status, response) in [
+                ("plain", 504, "private unreadable timeout"),
+                ("empty", 504, "{}"),
+                (
+                    "inner-receipt",
+                    504,
+                    r#"{"ok":false,"error":{"code":"send_timed_out","message":"nothing sent","message_id":"private-receipt"}}"#,
+                ),
+                (
+                    "canonical",
+                    504,
+                    r#"{"ok":false,"error":{"code":"send_timed_out","message":"This attempt sent nothing."}}"#,
+                ),
+                (
+                    "in-doubt",
+                    503,
+                    r#"{"ok":false,"error":{"code":"send_in_doubt","message":"Core outcome remains uncertain."}}"#,
+                ),
+                (
+                    "generated-key",
+                    504,
+                    r#"{"ok":false,"error":{"code":"send_in_doubt","message":"Idempotency-Key: generated-fixture-recovery"}}"#,
+                ),
+                (
+                    "definite",
+                    403,
+                    r#"{"ok":false,"error":{"code":"sender_proof_invalid","message":"proof refused"}}"#,
+                ),
+                (
+                    "accepted",
+                    200,
+                    r#"{"ok":true,"data":{"message_id":"123"}}"#,
+                ),
+            ] {
+                if keyed && kind == "generated-key" {
+                    continue;
+                }
+                let (_home, socket, served) = serve_once(move |mut stream| async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        assert!(head.len() < 8192);
+                        head.push(stream.read_u8().await.unwrap());
+                    }
+                    let mut body = [0; 2];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(&body, b"hi");
+                    stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+                    String::from_utf8(head).unwrap()
+                });
+                let mut worker = Worker(Some(served));
+                let mut output = Vec::new();
+                let result = socket_send_exchange_to(
+                    &socket,
+                    "/send?to=alice&reply_to=123",
+                    b"hi",
+                    Duration::from_secs(2),
+                    keyed.then_some("private-original"),
+                    &mut output,
+                );
+                let captured = worker.0.take().unwrap().join().unwrap();
+                assert!(captured.starts_with("POST /send?to=alice&reply_to=123 HTTP/1.1\r\n"));
+                assert_eq!(
+                    captured
+                        .matches("Idempotency-Key: private-original")
+                        .count(),
+                    usize::from(keyed)
+                );
+                if kind == "accepted" {
+                    assert!(result.is_ok());
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    let uncertain = !matches!(kind, "canonical" | "definite");
+                    assert_eq!(
+                        error.contains("receipt was lost"),
+                        uncertain,
+                        "{kind}/{keyed}"
+                    );
+                    if uncertain {
+                        assert!(
+                            !error.contains("refused")
+                                && !error.contains("private")
+                                && !error.contains("generated-fixture-recovery")
+                        );
+                        assert_eq!(error.contains("same Idempotency-Key"), keyed);
+                        assert_eq!(error.contains("Check the conversation"), !keyed);
+                    } else if kind == "canonical" && keyed {
+                        assert!(
+                            error.contains("This attempt timed out before it started")
+                                && error.contains("Earlier delivery remains uncertain")
+                                && error.contains("same route/mode")
+                                && error.contains("parent and text")
+                        );
+                    } else {
+                        assert!(error.contains("refused"));
+                    }
+                }
+                let forwards =
+                    matches!(kind, "accepted" | "definite" | "in-doubt" | "generated-key")
+                        || (kind == "canonical" && !keyed);
+                assert_eq!(
+                    output,
+                    if forwards {
+                        format!("{response}\n").into_bytes()
+                    } else {
+                        Vec::new()
+                    }
+                );
+                if kind == "generated-key" {
+                    assert!(String::from_utf8(output).unwrap().contains("Idempotency-Key: generated-fixture-recovery"),
+                        "canonical Core recovery identity remains available to the requester, never logged as an inferred refusal");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn setup_context_preserves_the_safe_diagnostic_for_the_actual_cli_printer() {
         // anyhow's typed downcast already traverses its contexts; the outer
         // known-unsent marker does not hide the trusted SafeError from main.
@@ -1387,6 +1579,10 @@ mod tests {
     #[test]
     fn n32_signed_content_lengths_refuse_while_digits_and_eof_remain_supported() {
         for framing in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 11\r\n",
+            "transfer-encoding: identity\r\nContent-Length: 11\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: \r\n",
             "Content-Length: +11\r\n",
             "Content-Length: -11\r\n",
             "Content-Length 40\r\n",
