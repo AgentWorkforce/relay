@@ -1120,9 +1120,8 @@ pub(crate) mod tests {
         let address = url.strip_prefix("http://").unwrap().parse().unwrap();
         let mut socket =
             std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
-        socket
-            .write_all(b"POST /partial HTTP/1.1\r\nContent-Length:9\r\n\r\nx")
-            .unwrap();
+        let partial = b"POST /partial HTTP/1.1\r\nHost: localhost\r\nContent-Length:9\r\n\r\nx";
+        socket.write_all(partial).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while seen.server.last_exchange_error.lock().unwrap().is_none() {
             assert!(
@@ -1131,6 +1130,13 @@ pub(crate) mod tests {
             );
             std::thread::park_timeout(Duration::from_millis(1));
         }
+        assert_eq!(
+            seen.server
+                .received
+                .load(std::sync::atomic::Ordering::SeqCst),
+            partial.len(),
+            "the actual valid headers and partial body were read before timeout"
+        );
         assert_eq!(
             *seen.server.last_exchange_error.lock().unwrap(),
             Some(std::io::ErrorKind::TimedOut)

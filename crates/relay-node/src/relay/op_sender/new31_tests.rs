@@ -5247,7 +5247,7 @@ async fn n45_ordinary_dispatch_keeps_the_captured_agent_bearer_in_both_registrat
             } else {
                 "at_fixture_captured_sender"
             });
-            let workspace = Secret::new("rk_live_distinct_workspace_credential");
+            let workspace = Secret::new("rk_live_n45_fixture");
             h.core
                 .store
                 .update_current(|s| {

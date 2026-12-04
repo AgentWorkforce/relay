@@ -2052,6 +2052,7 @@ mod retained_prerun_stop_runner_tests {
         let reclaims = Arc::new(AtomicUsize::new(0));
         let core = core_at(home.path(), reclaims.clone());
         let _stop_on_panic = StopOnDrop(core.clone());
+        let startup = lifecycle_probe::SyncProbe::new(&core.store.path());
         let socket_path = core.config.paths.socket.clone();
         let socket = BoundSocket::bind(&core.config.paths).unwrap();
         assert!(
@@ -2085,10 +2086,13 @@ mod retained_prerun_stop_runner_tests {
         .unwrap();
 
         let snapshot = core.hub.snapshot();
-        assert_eq!(
-            snapshot.push.get("stale-startup-sentinel"),
-            Some(&PushState::Live),
-            "real startup sync_agents would remove an unregistered stale push entry"
+        assert!(
+            !startup.started(),
+            "the pre-stopped runner must skip the actual startup sync boundary"
+        );
+        assert!(
+            snapshot.push.is_empty(),
+            "normal stop cleanup clears stale push state without starting sync"
         );
         assert!(
             !snapshot.push.contains_key("queued-pump-sentinel"),
@@ -2134,6 +2138,7 @@ mod retained_prerun_stop_runner_tests {
         let reclaims = Arc::new(AtomicUsize::new(0));
         let core = core_at(home.path(), reclaims.clone());
         let _stop_on_panic = StopOnDrop(core.clone());
+        let startup = lifecycle_probe::SyncProbe::new(&core.store.path());
         let socket_path = core.config.paths.socket.clone();
         let socket = BoundSocket::bind(&core.config.paths).unwrap();
         core.hub.update(|s| {
@@ -2211,6 +2216,10 @@ mod retained_prerun_stop_runner_tests {
             "stopped push channels must not remain Live"
         );
         assert!(startup_seen, "ordinary real runner must reach startup");
+        assert!(
+            startup.started(),
+            "the ordinary runner must cross the actual startup sync boundary"
+        );
         assert!(
             startup_synced,
             "ordinary startup must still run real sync_agents"

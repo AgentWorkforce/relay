@@ -239,6 +239,13 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
 ) {
     use crate::relay::push::{PushSignal, PushState, PushTarget};
     use early_stop_relaycast::{Behaviour, FakeRelaycast};
+    #[cfg(unix)]
+    fn lock_entry_identity(path: &std::path::Path) -> Result<(u64, u64), std::io::ErrorKind> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map_err(|error| error.kind())
+    }
     // Both results retain actual callback/write ownership. A later writer
     // panic remains Err, even though every effect really completed first.
     for (writer_panics, native_first) in
@@ -330,6 +337,10 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         .await
         .is_ok();
         let outer = InstanceLock::acquire(&core.config.paths).unwrap();
+        #[cfg(unix)]
+        let lock_entry_before = lock_entry_identity(&core.config.paths.lock);
+        let outer_dropped = Arc::new(AtomicBool::new(false));
+        let observe_drop = outer_dropped.clone();
         let bound = BoundSocket::bind(&core.config.paths).unwrap();
         let socket = core.config.paths.socket.clone();
         #[cfg(windows)]
@@ -366,6 +377,7 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
                 Ordering::Release,
             );
             drop(outer);
+            observe_drop.store(true, Ordering::Release);
             result
         });
         // Old ordering waits on this live delivery BEFORE closing the actual
@@ -432,7 +444,61 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
         );
         let actual_finished =
             native.finished.load(Ordering::Acquire) && writer_gate.finished.load(Ordering::Acquire);
-        let lock_available = InstanceLock::acquire(&core.config.paths).is_ok();
+        // Only this FIRST real admission decides the existing lock oracle.
+        // Diagnostics below must never turn a later acquisition into success.
+        let lock_attempt = InstanceLock::acquire(&core.config.paths);
+        let lock_available = lock_attempt.is_ok();
+        let first_lock_refused = lock_attempt.as_ref().err().is_some_and(|error| {
+            error
+                .downcast_ref::<crate::relay::daemon::SafeError>()
+                .is_some_and(|error| {
+                    error.0 == "Agent Relay core is already running for this socket."
+                })
+        });
+        let first_lock_io = lock_attempt.as_ref().err().and_then(|error| {
+            error.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .map(|error| (error.kind(), error.raw_os_error()))
+            })
+        });
+        drop(lock_attempt); // release any successfully admitted diagnostic owner
+        let outer_drop_observed = outer_dropped.load(Ordering::Acquire);
+        #[cfg(unix)]
+        let lock_entry_diagnostic = {
+            let after = lock_entry_identity(&core.config.paths.lock);
+            (
+                lock_entry_before
+                    .as_ref()
+                    .ok()
+                    .zip(after.as_ref().ok())
+                    .map(|(before, after)| before == after),
+                lock_entry_before.err(),
+                after.err(),
+            )
+        };
+        #[cfg(not(unix))]
+        let lock_entry_diagnostic = "physical entry identity not observed on this platform";
+        let failed_lock_probe = if lock_available {
+            None
+        } else {
+            // Reopen only this fixture's existing lock path, without create
+            // or truncation. Its outcome is diagnostic and cannot rescue the
+            // first InstanceLock refusal or affect the assertion below.
+            Some(
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&core.config.paths.lock)
+                {
+                    Ok(file) => match fs2::FileExt::try_lock_exclusive(&file) {
+                        Ok(()) => ("acquired", None, None),
+                        Err(error) => ("lock-refused", Some(error.kind()), error.raw_os_error()),
+                    },
+                    Err(error) => ("open-refused", Some(error.kind()), error.raw_os_error()),
+                },
+            )
+        };
         assert!(live&&entered&&push_closed_while_held&&held,
             "live={live} entered={entered} push_closed_while_held={push_closed_while_held} held={held}");
         let expected_health = if writer_panics {
@@ -457,8 +523,8 @@ async fn early_stopped_runner_closes_actual_push_before_draining_healthy_effects
                 .await,
                 Ok(Err(_))
             );
-        assert!(actual_finished && exit_observed && lock_available && socket_gone,
-            "native_first={native_first} writer_panics={writer_panics} actual_finished={actual_finished} exit_observed={exit_observed} lock_available={lock_available} socket_gone={socket_gone}");
+        assert!(actual_finished && exit_observed && outer_drop_observed && lock_available && socket_gone,
+            "native_first={native_first} writer_panics={writer_panics} actual_finished={actual_finished} exit_observed={exit_observed} outer_drop_observed={outer_drop_observed} lock_available={lock_available} socket_gone={socket_gone} first_lock_refused={first_lock_refused} first_lock_io={first_lock_io:?} lock_entry={lock_entry_diagnostic:?} failed_lock_probe={failed_lock_probe:?}");
         assert_eq!(
             within(Duration::from_secs(5), core.blocking_writes_stopped())
                 .await

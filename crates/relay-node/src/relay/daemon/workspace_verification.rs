@@ -1067,6 +1067,26 @@ mod recovery_retry_tests {
             Duration::from_secs(60),
         ) else {return;};
         crate::relay::op_sender::fifo_test_child::loading(&containment);
+        // The owned child retains a bounded redacted output tail. Emit only
+        // static phase/checkpoint names during unwind, after the original
+        // panic backtrace, so that tail can identify the failing control.
+        struct PhaseDiagnostic {
+            phase: &'static str,
+            checkpoint: &'static str,
+        }
+        impl Drop for PhaseDiagnostic {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "recovery fixture failed: phase={} checkpoint={}",
+                        self.phase,
+                        self.checkpoint
+                    );
+                }
+            }
+        }
         for phase in [
             "same",
             "status-only",
@@ -1074,6 +1094,10 @@ mod recovery_retry_tests {
             "replaced",
             "status-mismatch",
         ] {
+            let mut diagnostic = PhaseDiagnostic {
+                phase,
+                checkpoint: "fixture-setup",
+            };
             let current = Arc::new(Mutex::new(Weak::<Core>::new()));
             let reading = current.clone();
             let changed = Arc::new(AtomicBool::new(false));
@@ -1105,6 +1129,7 @@ mod recovery_retry_tests {
                 }),
             );
             *current.lock().unwrap() = Arc::downgrade(&f.core);
+            diagnostic.checkpoint = "prepare-unknown-subject";
             if phase == "unknown" {
                 f.core
                     .store
@@ -1115,6 +1140,7 @@ mod recovery_retry_tests {
                     .hub
                     .update(|status| status.workspace.workspace_id = None);
             }
+            diagnostic.checkpoint = "capture-and-await-recovery-owner";
             let expected = f.core.workspace();
             let core = f.core.clone();
             let mut task = f
@@ -1140,40 +1166,54 @@ mod recovery_retry_tests {
                     None
                 }
             };
+            diagnostic.checkpoint = "snapshot-before-cleanup";
             let calls = f.account.calls.load(Ordering::Acquire);
             let actual = f.core.workspace();
             let status = f.core.status().workspace;
             let old_gets = gets(&f, OLD);
             let later_gets = gets(&f, LATER);
+            diagnostic.checkpoint = "owned-cleanup";
             finish(&f).await;
             drop(f); // Joins the actual HTTP fixture before changed assertions.
+            diagnostic.checkpoint = "assert-recovery-owner-settled";
             assert!(normal, "actual refused GET/recovery owner settled: {phase}");
+            diagnostic.checkpoint = "assert-original-get-count";
             assert_eq!(old_gets, 1);
+            diagnostic.checkpoint = "assert-no-replacement-get";
             assert_eq!(
                 later_gets, 0,
                 "no replacement credential lookup borrowed by refused A"
             );
+            diagnostic.checkpoint = "assert-captured-compatible-id-calls";
             assert_eq!(
                 calls,
                 usize::from(matches!(phase, "same" | "status-only")),
                 "constructor receives only A's captured compatible ID"
             );
             if phase == "replaced" {
+                diagnostic.checkpoint = "assert-replacement-callback";
                 assert!(changed.load(Ordering::Acquire));
+                diagnostic.checkpoint = "assert-replacement-current-identity";
                 assert!(actual.as_ref().is_some_and(|w| w.key == Secret::new(LATER)
                     && w.workspace_id.as_deref() == Some("rw_other_recovery_subject")));
+                diagnostic.checkpoint = "assert-replacement-refusal-result";
                 assert!(matches!(observed, Some(Ok((_, None)))));
+                diagnostic.checkpoint = "assert-replacement-status-pending";
                 assert_eq!(status.verification, Verification::Pending);
             } else {
+                diagnostic.checkpoint = "assert-current-workspace-unchanged";
                 assert_eq!(
                     actual, expected,
                     "refusal cannot install or relabel a workspace"
                 );
+                diagnostic.checkpoint = "assert-unauthorized-refusal";
                 assert!(
                     matches!(observed,Some(Err(ref error)) if error.data.kind==ErrorKind::Unauthorized)
                 );
                 if phase == "status-mismatch" {
+                    diagnostic.checkpoint = "assert-status-mismatch-callback";
                     assert!(changed.load(Ordering::Acquire));
+                    diagnostic.checkpoint = "assert-status-mismatch-identity";
                     assert_eq!(
                         status.workspace_id.as_deref(),
                         Some("rw_other_recovery_subject")
