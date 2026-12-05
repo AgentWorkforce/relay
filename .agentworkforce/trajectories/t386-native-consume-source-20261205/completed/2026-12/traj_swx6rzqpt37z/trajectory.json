@@ -9,8 +9,9 @@
       "url": "https://github.com/AgentWorkforce/relay/issues/2344"
     }
   },
-  "status": "active",
+  "status": "completed",
   "startedAt": "2026-12-05T09:47:52.782Z",
+  "completedAt": "2026-12-05T09:55:47.943Z",
   "agents": [
     {
       "name": "layered-owner-two",
@@ -24,6 +25,7 @@
       "title": "Initial work",
       "agentName": "layered-owner-two",
       "startedAt": "2026-12-05T09:47:52.819Z",
+      "endedAt": "2026-12-05T09:55:47.943Z",
       "events": [
         {
           "ts": 1796464537320,
@@ -40,12 +42,24 @@
       ]
     }
   ],
-  "commits": [],
-  "filesChanged": [],
+  "retrospective": {
+    "summary": "Concurrent selection/retirement source repairs implemented and verified. Replacement wins over same-scope refresh; scopes displaced by final name or target selection retire monotonically. All 309 relevant tests and locked no-default-features library check pass. Overall T386 remains pending for CI, formal review and native/Engine/reconnect/iPad proof.",
+    "approach": "Keep replacement registration and token together; subtract final retained scopes from all source registrations after selection, including fast branches and current process-local gate routes. Two regressions failed before repair, then pass in both merge orders alongside token/metadata refresh and retained gate cases.",
+    "confidence": 0.9
+  },
+  "commits": [
+    "b66267984"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_swx6rzqpt37z/trajectory.json",
+    "crates/relay-node/src/relay/native_consumption.rs",
+    "crates/relay-node/src/relay/store/merge.rs"
+  ],
   "projectId": "AgentWorkforce/relay",
   "tags": [],
   "_trace": {
     "startRef": "556e549ed0ec06b969d1f2402152eca492eba0cb",
-    "endRef": "556e549ed0ec06b969d1f2402152eca492eba0cb"
+    "endRef": "b6626798450523f88d16d78fca4947693c2787f8",
+    "traceId": "ddec1992-28aa-47d8-a3c5-3f774dbde89a"
   }
 }
