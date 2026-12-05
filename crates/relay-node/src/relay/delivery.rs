@@ -1473,7 +1473,8 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
-        if self.native_settlement_reservation(registration, &delivery.id)
+        if self
+            .native_settlement_reservation(registration, &delivery.id)
             .is_some_and(|attempt| !attempt.ready_to_submit)
         {
             // The independent settlement lane owns this attempt even if
@@ -2083,6 +2084,7 @@ impl Core {
     async fn retry_terminal_settlements(&self) {
         self.retry_refused_settlements().await;
         self.retry_native_settlements().await;
+        self.retry_native_consumptions().await;
     }
 
     #[cfg(test)]

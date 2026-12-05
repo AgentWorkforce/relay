@@ -154,6 +154,11 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 }
 
 impl Kept {
+    pub(crate) fn has_current_seal(&self) -> bool {
+        self.seal
+            .as_deref()
+            .is_some_and(|seal| authentic(&self.sealed_bytes(), seal))
+    }
     /// The bytes the seal covers: every field but the seal, as one JSON
     /// array, so no two different records share them.
     fn sealed_bytes(&self) -> Vec<u8> {
@@ -215,6 +220,28 @@ impl Kept {
         }
         as_peer(&self.text)
     }
+}
+
+/// Process-local authentication for a helper read ticket. The domain must
+/// be part of the serialized bytes; tickets never survive a Core restart.
+pub(crate) fn authenticate(bytes: &[u8]) -> Option<String> {
+    Some(
+        hmac_sha256(seal_key()?, bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+pub(crate) fn authentic(bytes: &[u8], mac: &str) -> bool {
+    authenticate(bytes).is_some_and(|expected| {
+        expected.len() == mac.len()
+            && expected
+                .bytes()
+                .zip(mac.bytes())
+                .fold(0u8, |d, (a, b)| d | (a ^ b))
+                == 0
+    })
 }
 
 /// `text` without the framing line right under its attribution

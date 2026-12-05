@@ -186,6 +186,7 @@ struct World {
     agents: BTreeMap<String, Agent>,
     next: u32,
     native_settlement: bool,
+    native_receipts: BTreeMap<(String, String, String), Value>,
     /// Queue items by agent name.
     deliveries: BTreeMap<String, Vec<QueuedDelivery>>,
     /// Channel name → (id, member names).
@@ -254,6 +255,7 @@ struct Shared {
     api_retry_after: Option<String>,
     /// Test-only Cloud answer for the post-send Skip voice attestation route.
     voice_attestation: Option<Value>,
+    drop_responses: std::collections::BTreeSet<String>,
 }
 
 enum SocketCommand {
@@ -275,6 +277,14 @@ impl Drop for FakeRelaycast {
 }
 
 impl FakeRelaycast {
+    pub fn drop_responses(&self, request: &str, drop: bool) {
+        let mut shared = self.shared.lock().unwrap();
+        if drop {
+            shared.drop_responses.insert(request.into());
+        } else {
+            shared.drop_responses.remove(request);
+        }
+    }
     pub async fn start(behaviour: Behaviour) -> FakeRelaycast {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -1251,7 +1261,7 @@ async fn http(
     if let Some(mut hold) = hold {
         let _ = hold.wait_for(|released| *released).await;
     }
-    let (status, payload, retry_after) = {
+    let (status, payload, retry_after, drop_response) = {
         let mut shared = shared.lock().unwrap();
         let retry_after = shared
             .api_errors
@@ -1272,8 +1282,16 @@ async fn http(
             body: body.clone(),
         });
         let (status, payload) = route(&mut shared, &method, &path, &query, &bearer, &body);
-        (status, payload, retry_after)
+        (
+            status,
+            payload,
+            retry_after,
+            shared.drop_responses.contains(&request),
+        )
     };
+    if drop_response {
+        return;
+    }
     let retry_after = retry_after
         .map(|value| format!("Retry-After: {value}\r\n"))
         .unwrap_or_default();
@@ -1551,10 +1569,12 @@ fn route(
         ("GET", ["v1", "deliveries", "capabilities"]) if world.native_settlement && caller.is_some() => {
             ok(json!({"capabilities": ["delivery.settle_without_read.v1"]}))
         }
-        ("POST", ["v1", "deliveries", id, "settle"]) if world.native_settlement => {
+        ("POST", ["v1", "deliveries", id, action @ ("settle" | "consume")]) if world.native_settlement => {
             let Some(recipient) = caller else {
                 return error(401, "unauthorized");
             };
+            let kind = if *action == "settle" { "native_accepted" } else { "explicit_consume" };
+            if body["kind"] != kind { return error(400, "invalid_evidence"); }
             let Some(delivery) = world
                 .deliveries
                 .get_mut(&recipient.name)
@@ -1567,11 +1587,24 @@ fn route(
             if delivery.item["message_id"] != body["message_id"] {
                 return error(404, "delivery_not_found");
             }
+            let key = (recipient.id.clone(), id.to_string(), kind.to_string());
+            if let Some(existing) = world.native_receipts.get(&key) {
+                let same = body.as_object().is_some_and(|body| body.iter().all(|(key, value)| existing.get(key) == Some(value)));
+                return if same { ok(existing.clone()) } else { error(409, "evidence_conflict") };
+            }
+            if *action == "consume" {
+                let original = world.native_receipts.get(&(recipient.id.clone(), id.to_string(), "native_accepted".into()));
+                let Some(original) = original else { return error(409, "settlement_required"); };
+                if ["adapter", "session_id", "turn_id"].iter().any(|key| original[*key] != body[*key]) {
+                    return error(409, "evidence_conflict");
+                }
+            }
             delivery.state = "settled".into();
             let mut record = body.clone();
             record["delivery_id"] = json!(id);
             record["recipient_agent_id"] = json!(recipient.id);
             record["recorded_at"] = json!(CREATED_AT);
+            world.native_receipts.insert(key, record.clone());
             ok(record)
         }
         // Served as relaygate serves it; recorded, never acted on.

@@ -20,8 +20,9 @@
 //! - `POST /v1/agents`: `CreateAgentRequest` has no `direct_machine_prefix`
 //!   or `auto_join_general`.
 //! - `GET /v1/agents` and `GET /v1/agents/{name}`: `Agent` has no `address`.
-//! - `GET /v1/deliveries/capabilities` and `POST /v1/deliveries/{id}/settle`
-//!   have no public methods for negotiated native acceptance without read.
+//! - `GET /v1/deliveries/capabilities`, `POST /v1/deliveries/{id}/settle`
+//!   and `/consume` have no public methods for negotiated native acceptance
+//!   and separate explicit consumption.
 //! - `GET /v1/deliveries`: `DeliveryMessage` has no `agent_address` or
 //!   `metadata` (the relayfile path), and requires fields older servers omit.
 //! - `POST /v1/agents/{name}/subscription-channel` and
@@ -125,7 +126,9 @@ pub async fn supports_delivery_settlement(http: &HttpClient) -> relaycast::Resul
         .await
     {
         Ok(data) => Ok(data.capabilities.iter().any(|name| name == SETTLEMENT_V1)),
-        Err(RelayError::Api { status: 404 | 501, .. }) => Ok(false),
+        Err(RelayError::Api {
+            status: 404 | 501, ..
+        }) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -143,6 +146,42 @@ pub struct NativeDeliveryAcceptance {
     pub observed_at: String,
 }
 
+/// A separate explicit helper action. Original acceptance scope is retained;
+/// the provider's later consuming turn is a distinct field.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct NativeDeliveryConsumption {
+    #[serde(flatten)]
+    pub evidence: NativeDeliveryAcceptance,
+    pub consume_turn_id: String,
+}
+
+pub async fn consume_native_delivery(
+    http: &HttpClient,
+    delivery_id: &str,
+    consumption: &NativeDeliveryConsumption,
+) -> relaycast::Result<Value> {
+    if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
+        return Err(RelayError::InvalidResponse(
+            "invalid delivery identifier".into(),
+        ));
+    }
+    #[derive(serde::Serialize)]
+    struct Consumption<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        consumption: &'a NativeDeliveryConsumption,
+    }
+    http.post(
+        &format!("/v1/deliveries/{delivery_id}/consume"),
+        Some(Consumption {
+            kind: "explicit_consume",
+            consumption,
+        }),
+        None,
+    )
+    .await
+}
+
 /// Settle one delivery as the recipient. The caller must replay the original
 /// saved evidence on retry. A failed response never authorizes a legacy ACK.
 pub async fn settle_native_delivery(
@@ -151,7 +190,9 @@ pub async fn settle_native_delivery(
     acceptance: &NativeDeliveryAcceptance,
 ) -> relaycast::Result<Value> {
     if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
-        return Err(RelayError::InvalidResponse("invalid delivery identifier".into()));
+        return Err(RelayError::InvalidResponse(
+            "invalid delivery identifier".into(),
+        ));
     }
     #[derive(serde::Serialize)]
     struct Settlement<'a> {

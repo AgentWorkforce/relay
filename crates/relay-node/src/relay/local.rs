@@ -46,6 +46,7 @@ use std::time::Duration;
 mod codex_router;
 mod directory_trait;
 mod native_continuation;
+mod native_read;
 mod paths;
 use paths::{expand_path, is_under};
 mod registered;
@@ -3326,6 +3327,107 @@ mod tests {
             world.sessions.caller(463),
             Err(CallerMiss::Unattributed)
         ));
+    }
+
+    #[test]
+    fn native_read_turn_requires_a_trusted_read_helper_and_provider_turn() {
+        let world = world_with_clock(StartClock::Micros);
+        let helper = PathBuf::from("/opt/relay/agent-relay-probe");
+        let message_ref = "0123456789ab";
+        let call = "exec-native-explicit-read-proof";
+        let turn = "019a0000-0000-7000-8000-0000000000c2";
+        let script = "/opt/relay/agent-relay-probe read 0123456789ab --socket /socket";
+        let target = Target::new(SessionKind::Codex, THREAD);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec![
+                    "codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix://".into(),
+                ],
+                ..process(1, 130)
+            },
+        );
+        let tool = |parent, argv: Vec<String>| FakeProcess {
+            environment: [
+                ("CODEX_THREAD_ID".into(), THREAD.into()),
+                ("CODEX_TOOL_CALL_ID".into(), call.into()),
+            ]
+            .into(),
+            arguments: argv,
+            ..process(parent, 5_020_000)
+        };
+        world.table.insert(
+            410,
+            tool(400, vec!["/bin/zsh".into(), "-c".into(), script.into()]),
+        );
+        let helper_process = || FakeProcess {
+            executable: Some(helper.clone()),
+            ..tool(
+                410,
+                vec![
+                    helper.to_string_lossy().into(),
+                    "read".into(),
+                    message_ref.into(),
+                    "--socket".into(),
+                    "/socket".into(),
+                ],
+            )
+        };
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed_turn(
+            THREAD,
+            call,
+            &["/bin/zsh", "-lc", script],
+            5_000,
+            turn,
+        );
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        let proven = world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .unwrap();
+        assert_eq!(proven.turn_id, turn);
+        assert_eq!(proven.session_id, THREAD);
+        assert_eq!(proven.pid, 411);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, "aaaaaaaaaaaa", &helper)
+            .is_none());
+        assert!(world
+            .sessions
+            .native_read_turn(
+                411,
+                &Target::new(SessionKind::Codex, turn),
+                message_ref,
+                &helper
+            )
+            .is_none());
+        let mut other = helper_process();
+        other.arguments = vec!["probe".into(), "relay".into(), "socket-request".into()];
+        world.table.insert(411, other);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", script], 5_000);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
     }
 
     // An app-server another program runs over stdio (the ChatGPT desktop

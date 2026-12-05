@@ -15,6 +15,9 @@ use std::time::Duration;
 #[path = "../../../tests/support/fake_relaycast.rs"]
 mod fake_relaycast;
 
+#[cfg(unix)]
+mod explicit_consume;
+
 struct SignedIn {
     base: String,
     owner: String,

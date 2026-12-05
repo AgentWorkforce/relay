@@ -129,6 +129,83 @@ impl Outbound {
             }
             false => None,
         };
-        Ok(message_pointer::render(&record, rechecked.as_ref()))
+        let mut rendered = message_pointer::render(&record, rechecked.as_ref());
+        if let Some(turn) = self
+            .native_read_turn(pid, &session.target, &record.message_ref)
+            .await
+        {
+            if let Some(ticket) = self.core.native_read_ticket(&registration, &record, &turn) {
+                rendered["consume_ticket"] = json!(ticket);
+            }
+        }
+        Ok(rendered)
+    }
+
+    async fn native_read_turn(
+        &self,
+        pid: i32,
+        target: &crate::relay::store::Target,
+        message_ref: &str,
+    ) -> Option<crate::relay::native_consumption::ReadTurn> {
+        let sessions = self.core.plugins.sessions.clone();
+        let helper = probe_executable()?;
+        let target = target.clone();
+        let message_ref = message_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            sessions.native_read_turn(pid, &target, &message_ref, &helper)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub(super) async fn consume_message(
+        &self,
+        pid: i32,
+        uid: u32,
+        fields: &Value,
+    ) -> Result<Value, OutboundError> {
+        let denied = || {
+            OutboundError::new(
+                409,
+                "consume_unverified",
+                "No verified helper read is available for this message.",
+            )
+        };
+        if !fields.as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "ref" | "ticket"))
+        }) {
+            return Err(denied());
+        }
+        let (Some(message_ref), Some(ticket)) = (fields["ref"].as_str(), fields["ticket"].as_str())
+        else {
+            return Err(denied());
+        };
+        if message_ref.len() != 12
+            || !message_ref.bytes().all(|b| b.is_ascii_hexdigit())
+            || ticket.len() != 64
+        {
+            return Err(denied());
+        }
+        let (session, registration, _) = self.authorize(pid, uid).await?;
+        let turn = self
+            .native_read_turn(pid, &session.target, message_ref)
+            .await
+            .ok_or_else(denied)?;
+        let kept = DeliveredTexts::under(&self.core.config.app_data_dir)
+            .read(&session.target.key(), message_ref, now_ms())
+            .ok_or_else(denied)?;
+        if !self
+            .core
+            .acknowledge_native_read(&registration, &kept, &turn, ticket)
+        {
+            return Err(denied());
+        }
+        // Local durable admission is not the sender's Read projection. The
+        // ordinary settlement loop submits this exact event to the Engine.
+        Ok(json!({"consume_queued": true}))
     }
 }

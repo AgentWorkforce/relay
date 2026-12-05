@@ -87,6 +87,38 @@ replace that inbox. A native submission refused after Stop or by a host limit
 is reported without automatic replay; unknown outcomes are never resubmitted.
 Native mobile continuation is unavailable on Windows.
 
+## Explicit native consumption
+
+Native input acceptance remains separate from verified consumption. For
+owner-native Codex inputs settled through v1, on an
+app-server proxy route with provider-confirmed command and turn metadata, the
+trusted built-in helper's `read <ref> --socket <socket>` is an explicit client
+action: it fetches the complete message, writes and flushes it, then acknowledges
+that action separately. An ordinary GET, socket request, linked reply, generic
+output, queue ACK, heartbeat or native turn acceptance cannot attest consumption.
+
+Core captures the original native ingress's delivery, message, immutable recipient,
+session/turn, account scope and text digest. The helper read must prove the same
+session, exact command, trusted executable and kernel process incarnation. A later
+provider-confirmed turn goes in `consume_turn_id`; the original accepted turn is
+unchanged. Current-process seals protect the kept text and original ingress binding.
+Older cached messages after a Core restart, stdio adapters, untrusted helpers and
+missing provider turn metadata keep consumption unknown. Previously admitted durable
+consumption events can still retry after restart.
+
+Only after the helper acknowledges complete output does Core durably create one
+stable consume evidence ID and observation time. The settlement loop sends it under
+the original recipient credential after positive capability discovery and confirmation
+of the original native settlement. It retries only that same evidence, never a native
+injection or legacy ACK. A local `consume_queued` response is admission to that outbox;
+the sender's Read state comes from the Engine's canonical snapshot after commit.
+
+Read bindings expire with the kept-message window. Admission is bounded to 1,000
+records, with confirmed records eligible for eviction and unfinished/conflicting
+evidence preserved. Saturation leaves new consumption unknown without blocking delivery.
+This source path needs separate qualification against an isolated actual Engine and
+an owned disposable native session before an end-to-end or SLA claim.
+
 ## Build and test
 
 ```sh

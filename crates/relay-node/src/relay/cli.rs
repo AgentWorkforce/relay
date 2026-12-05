@@ -92,18 +92,61 @@ pub fn call(
 /// session commands (`session_cli`), the session is told from this process,
 /// so it reads only its own messages.
 pub fn read_message(socket: &Path, message_ref: &str) -> Result<()> {
-    let (text, framing) = read_text(socket, message_ref)?;
+    read_message_to(socket, message_ref, &mut std::io::stdout().lock())
+}
+
+fn read_message_to(socket: &Path, message_ref: &str, output: &mut impl Write) -> Result<()> {
+    let (text, framing, ticket) = read_text_with_ticket(socket, message_ref)?;
+    show_read(&text, framing, output, || {
+        let Some(ticket) = ticket else {
+            return Ok(());
+        };
+        // Ticket stays in the authenticated socket body, never argv/output.
+        // A write/flush failure above cannot reach this acknowledgment.
+        let body = serde_json::to_vec(&json!({"ref": message_ref, "ticket": ticket}))?;
+        let (status, body) =
+            socket_response(socket, "POST", "/messages/consume", &body, SOCKET_TIMEOUT)?;
+        let answer: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if (200..300).contains(&status) && answer["data"]["consume_queued"] == true {
+            return Ok(());
+        }
+        Err(SafeError(
+            "Message text was shown, but its verified consumption could not be saved.".into(),
+        )
+        .into())
+    })
+}
+
+fn show_read(
+    text: &str,
+    framing: crate::relay::message_pointer::Framing,
+    output: &mut impl Write,
+    acknowledge: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let note = crate::relay::message_pointer::read_note(framing);
-    std::io::stdout().write_all(format!("{text}\n\n{note}\n").as_bytes())?;
-    Ok(())
+    output.write_all(format!("{text}\n\n{note}\n").as_bytes())?;
+    output.flush()?;
+    acknowledge()
 }
 
 /// The text of message `message_ref` kept for the calling session, and the
 /// framing the core proved for it (a peer's when the core names none).
+#[cfg(test)]
 fn read_text(
     socket: &Path,
     message_ref: &str,
 ) -> Result<(String, crate::relay::message_pointer::Framing)> {
+    read_text_with_ticket(socket, message_ref).map(|(text, framing, _)| (text, framing))
+}
+
+fn read_text_with_ticket(
+    socket: &Path,
+    message_ref: &str,
+) -> Result<(
+    String,
+    crate::relay::message_pointer::Framing,
+    Option<String>,
+)> {
     let request = crate::relay::session_cli::SessionCommand::Read {
         message_ref: message_ref.to_string(),
     }
@@ -115,6 +158,12 @@ fn read_text(
         Some(text) if (200..300).contains(&status) => Ok((
             text.to_string(),
             crate::relay::message_pointer::Framing::parse(answer["data"]["framing"].as_str()),
+            answer["data"]["consume_ticket"]
+                .as_str()
+                .filter(|ticket| {
+                    ticket.len() == 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(str::to_owned),
         )),
         _ => Err(SafeError(match answer["error"]["message"].as_str() {
             Some(message) => format!("Agent Relay could not read message {message_ref}: {message}"),
@@ -962,6 +1011,7 @@ fn socket_response_with(
             | "/copilot/mcp"
             | "/antigravity/hook"
             | "/settings"
+            | "/messages/consume"
     ) {
         "application/json"
     } else {
@@ -1264,6 +1314,104 @@ mod tests {
     }
 
     #[test]
+    fn native_read_acknowledges_only_after_complete_successful_output_and_flush() {
+        use crate::relay::message_pointer::Framing;
+        struct Sink {
+            fail_write: bool,
+            fail_flush: bool,
+            flushed: std::rc::Rc<std::cell::Cell<bool>>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.flushed.set(true);
+                Ok(())
+            }
+        }
+        for (fail_write, fail_flush) in [(true, false), (false, true), (false, false)] {
+            let flushed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let acknowledged = std::cell::Cell::new(false);
+            let mut output = Sink {
+                fail_write,
+                fail_flush,
+                flushed: flushed.clone(),
+            };
+            let result = show_read("complete message", Framing::Peer, &mut output, || {
+                assert!(flushed.get());
+                acknowledged.set(true);
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), !fail_write && !fail_flush);
+            assert_eq!(acknowledged.get(), result.is_ok());
+        }
+    }
+
+    #[test]
+    fn native_read_helper_round_trip_keeps_ticket_out_of_output_and_posts_json() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("s.sock");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut listener = {
+            let _entered = runtime.enter();
+            CoreListener::bind(&socket).unwrap()
+        };
+        let ticket = "b".repeat(64);
+        let expected_ticket = ticket.clone();
+        let served = std::thread::spawn(move || {
+            runtime.block_on(async move {
+            let mut requests = Vec::new();
+            for step in 0..2 {
+                let stream = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut read = tokio::io::BufReader::new(read);
+                let mut head = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(read.read_line(&mut line).await.unwrap() > 0);
+                    if let Some(value) = line.strip_prefix("Content-Length: ") { length = value.trim().parse().unwrap(); }
+                    head.push_str(&line);
+                    if line == "\r\n" { break; }
+                }
+                let mut body = vec![0; length]; read.read_exact(&mut body).await.unwrap();
+                requests.push((head, body));
+                let response = if step == 0 { json!({"ok": true, "data": {"text": "synthetic whole message", "framing": "peer", "consume_ticket": ticket}}) }
+                    else { json!({"ok": true, "data": {"consume_queued": true}}) }.to_string();
+                write.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+            }
+            requests
+        })
+        });
+        let mut output = Vec::new();
+        read_message_to(&socket, "0123456789ab", &mut output).unwrap();
+        let requests = served.join().unwrap();
+        assert!(requests[0].0.starts_with("GET /messages?ref=0123456789ab "));
+        assert!(requests[1].0.starts_with("POST /messages/consume "));
+        assert!(requests[1]
+            .0
+            .contains("\r\nContent-Type: application/json\r\n"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&requests[1].1).unwrap(),
+            json!({"ref": "0123456789ab", "ticket": expected_ticket})
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.starts_with("synthetic whole message\n\n"));
+        assert!(!output.contains(&expected_ticket));
+    }
+
+    #[test]
     fn the_socket_client_waits_longer_than_the_core_bounds_its_upstreams() {
         assert!(SOCKET_TIMEOUT >= Duration::from_secs(60));
     }
@@ -1313,7 +1461,10 @@ mod tests {
             ("POST", "/attachments/fetch"),
             ("GET", "/messages"),
             ("GET", "/messages?sent_message_id=.."),
-            ("GET", "/messages?sent_message_id=message_123&ref=0123456789ab"),
+            (
+                "GET",
+                "/messages?sent_message_id=message_123&ref=0123456789ab",
+            ),
             ("POST", "/messages?sent_message_id=message_123"),
             ("POST", "/messages?ref=0123456789ab"),
             ("POST", "/connect/join"),

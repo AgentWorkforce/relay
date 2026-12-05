@@ -15,6 +15,7 @@ pub const SESSION_ROUTES: &[(&str, &str)] = &[
     ("GET", "/agents"),
     ("POST", "/attachments/fetch"),
     ("GET", "/messages"),
+    ("POST", "/messages/consume"),
     ("POST", "/send"),
     ("POST", "/delegation/redeem"),
     ("POST", "/delegation/withdraw"),

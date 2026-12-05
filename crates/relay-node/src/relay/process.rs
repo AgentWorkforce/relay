@@ -159,6 +159,11 @@ pub trait ProcessTable: Send + Sync {
     fn is_trusted_relay_helper(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
+    /// Trusted built-in explicit-read helper. Kept separate so adding a
+    /// platform proof here cannot enable unrelated native hook authorities.
+    fn is_trusted_native_read_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.is_trusted_relay_helper(pid, executable)
+    }
     /// The process's arguments and environment, from one read of it.
     fn command_line(&self, pid: i32) -> CommandLine;
     fn arguments(&self, pid: i32) -> Vec<String> {
