@@ -489,6 +489,10 @@ impl Outbound {
             ("GET", "/agents") => self.agents(pid, uid, &request.query).await,
             ("POST", "/attachments/fetch") => self.fetch_attachment(pid, uid, &request.query).await,
             ("GET", "/messages") => self.read_message(pid, uid, &request.query).await,
+            ("POST", "/messages/consume") => {
+                let fields = payload(request, Purpose::Json)?;
+                self.consume_message(pid, uid, &Value::Object(fields)).await
+            }
             ("POST", "/send") => self.send_route(pid, uid, request).await,
             ("POST", "/delegation/withdraw") => {
                 self.withdraw_delegation_route(pid, uid, &request.query)

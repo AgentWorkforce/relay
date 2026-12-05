@@ -23,9 +23,7 @@ fn setup_fake_antigravity(
             birth_ns: birth,
         });
     }
-    let app_main = PathBuf::from("/Applications/Antigravity.app/Contents/MacOS/Antigravity");
-    let ls_bin =
-        PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/language_server");
+    let (app_main, ls_bin, root) = install_paths(proof::PLATFORM);
     let table = FakeProcesses::default();
     table
         .trusted_antigravity
@@ -41,15 +39,15 @@ fn setup_fake_antigravity(
         .trusted_antigravity_bundles
         .lock()
         .unwrap()
-        .insert(PathBuf::from("/Applications/Antigravity.app"));
+        .insert(root);
     table.insert(
         100,
         FakeProcess {
             parent: 1,
             uid: 501,
             start: 10,
-            executable: Some(app_main),
-            arguments: vec!["/Applications/Antigravity.app/Contents/MacOS/Antigravity".into()],
+            executable: Some(app_main.clone()),
+            arguments: vec![app_main.to_string_lossy().into_owned()],
             ..Default::default()
         },
     );
@@ -72,6 +70,75 @@ fn setup_fake_antigravity(
     (config, table, 101)
 }
 
+/// Where Google's packages install Antigravity on `platform`: its main
+/// executable, its bundled `language_server` and the install folder.
+fn install_paths(platform: proof::Platform) -> (PathBuf, PathBuf, PathBuf) {
+    let (main, runtime, root) = match platform {
+        proof::Platform::Linux => (
+            "/opt/Antigravity/antigravity",
+            "/opt/Antigravity/resources/bin/language_server",
+            "/opt/Antigravity",
+        ),
+        proof::Platform::Windows => (
+            r"C:\Users\me\AppData\Local\Programs\antigravity\Antigravity.exe",
+            r"C:\Users\me\AppData\Local\Programs\antigravity\resources\bin\language_server.exe",
+            r"C:\Users\me\AppData\Local\Programs\antigravity",
+        ),
+        _ => (
+            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            "/Applications/Antigravity.app",
+        ),
+    };
+    (main.into(), runtime.into(), root.into())
+}
+
+/// A helper path the managed command accepts on this platform.
+fn helper_at(name: &str) -> PathBuf {
+    if proof::PLATFORM == proof::Platform::Windows {
+        PathBuf::from(format!(r"C:\Program Files\Agent Relay\{name}.exe"))
+    } else {
+        PathBuf::from(format!("/opt/{name}"))
+    }
+}
+
+/// The process Antigravity starts the managed `event` hook under: its
+/// `language_server` itself on macOS and Linux (the command `exec`s), and on
+/// Windows a `cmd /s /c "<command>"` child of it.
+fn hook_launcher(
+    platform: proof::Platform,
+    config: &AntigravityConfig,
+    table: &FakeProcesses,
+    ls_pid: i32,
+    event: &str,
+) -> i32 {
+    if platform != proof::Platform::Windows {
+        return ls_pid;
+    }
+    let command = settings::installed_command(config, event).expect("managed hook installed");
+    let pid = 9000
+        + ["start", "pre", "post", "stop"]
+            .iter()
+            .position(|e| *e == event)
+            .unwrap() as i32;
+    let mut environment = std::collections::HashMap::new();
+    environment.insert("PATH".into(), r"C:\Windows\System32".into());
+    table.insert(
+        pid,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 30,
+            executable: proof::windows_cmd(),
+            arguments: proof::windows_argv(&format!("cmd /s /c \"{command}\"")),
+            environment,
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    pid
+}
+
 #[test]
 fn settings_install_and_remove_preserves_other_hooks() {
     let home = tempfile::tempdir().unwrap();
@@ -87,7 +154,7 @@ fn settings_install_and_remove_preserves_other_hooks() {
         .unwrap(),
     )
     .unwrap();
-    let settings = AntigravitySettings::new(&config, PathBuf::from("/opt/agent-relay-probe"));
+    let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     if !proof::SUPPORTED {
         assert!(settings.set_enabled(true).is_err());
         return;
@@ -219,7 +286,7 @@ fn hook_delivery_claims_offers_and_settles_from_transcript() {
     table.insert(
         200,
         FakeProcess {
-            parent: ls_pid,
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
             uid: 501,
             start: 40,
             executable: Some(helper),
@@ -413,6 +480,7 @@ fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
         .unwrap()
         .insert(helper.clone());
 
+    let stop_launcher = hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop");
     let args = vec![
         "agent-relay-probe".into(),
         "antigravity-hook".into(),
@@ -458,7 +526,7 @@ fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     table.insert(
         152,
         FakeProcess {
-            parent: ls_pid,
+            parent: stop_launcher,
             uid: 501,
             start: 37,
             executable: Some(helper.clone()),
@@ -476,7 +544,7 @@ fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     table.insert(
         153,
         FakeProcess {
-            parent: ls_pid,
+            parent: stop_launcher,
             uid: 501,
             start: 38,
             executable: Some(helper.clone()),
@@ -492,7 +560,7 @@ fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     table.insert(
         154,
         FakeProcess {
-            parent: ls_pid,
+            parent: stop_launcher,
             uid: 501,
             start: 39,
             executable: Some(helper.clone()),
@@ -507,7 +575,7 @@ fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     table.insert(
         155,
         FakeProcess {
-            parent: ls_pid,
+            parent: stop_launcher,
             uid: 501,
             start: 40,
             executable: Some(helper.clone()),
@@ -524,7 +592,7 @@ fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     table.insert(
         156,
         FakeProcess {
-            parent: ls_pid,
+            parent: stop_launcher,
             uid: 501,
             start: 41,
             executable: Some(helper.clone()),
@@ -609,46 +677,49 @@ fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     std::fs::remove_file(logs_a.join("transcript_full.jsonl")).unwrap();
 
     // 7) A hook process attached to a terminal (either stdin PTY or an open /dev/tty* descriptor) must be rejected.
-    table.insert(
-        157,
-        FakeProcess {
-            parent: ls_pid,
-            uid: 501,
-            start: 42,
-            executable: Some(helper.clone()),
-            arguments: vec![
-                "agent-relay-probe".into(),
-                "antigravity-hook".into(),
-                "--event".into(),
-                "stop".into(),
-            ],
-            cwd: Some(config.config_dir.clone()),
-            has_terminal: true,
-            ..Default::default()
-        },
-    );
-    assert!(hook_answer(&config, &table, 501, 157, &payload, &|| true).is_none());
+    // Windows cannot see a console from outside; its `cmd` parent is checked instead.
+    if proof::PLATFORM != proof::Platform::Windows {
+        table.insert(
+            157,
+            FakeProcess {
+                parent: stop_launcher,
+                uid: 501,
+                start: 42,
+                executable: Some(helper.clone()),
+                arguments: vec![
+                    "agent-relay-probe".into(),
+                    "antigravity-hook".into(),
+                    "--event".into(),
+                    "stop".into(),
+                ],
+                cwd: Some(config.config_dir.clone()),
+                has_terminal: true,
+                ..Default::default()
+            },
+        );
+        assert!(hook_answer(&config, &table, 501, 157, &payload, &|| true).is_none());
 
-    table.insert(
-        158,
-        FakeProcess {
-            parent: ls_pid,
-            uid: 501,
-            start: 43,
-            executable: Some(helper),
-            arguments: vec![
-                "agent-relay-probe".into(),
-                "antigravity-hook".into(),
-                "--event".into(),
-                "stop".into(),
-            ],
-            cwd: Some(config.config_dir.clone()),
-            has_terminal: false,
-            open_files: vec![PathBuf::from("/dev/ttys004")],
-            ..Default::default()
-        },
-    );
-    assert!(hook_answer(&config, &table, 501, 158, &payload, &|| true).is_none());
+        table.insert(
+            158,
+            FakeProcess {
+                parent: stop_launcher,
+                uid: 501,
+                start: 43,
+                executable: Some(helper),
+                arguments: vec![
+                    "agent-relay-probe".into(),
+                    "antigravity-hook".into(),
+                    "--event".into(),
+                    "stop".into(),
+                ],
+                cwd: Some(config.config_dir.clone()),
+                has_terminal: false,
+                open_files: vec![PathBuf::from("/dev/ttys004")],
+                ..Default::default()
+            },
+        );
+        assert!(hook_answer(&config, &table, 501, 158, &payload, &|| true).is_none());
+    }
 
     // 8) A payload naming a transcriptPath outside the target conversation's brain dir is rejected.
     let bad_transcript = json!({
@@ -717,7 +788,7 @@ fn unregistered_stop_signals_no_wait_and_stale_fence_does_not_strand_offers() {
     table.insert(
         200,
         FakeProcess {
-            parent: ls_pid,
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
             uid: 501,
             start: 40,
             executable: Some(helper),
@@ -1127,7 +1198,7 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
     let cfg = AntigravityConfig::from_env(&|_| None, home.path());
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
 
-    let prod = AntigravitySettings::new(&cfg, PathBuf::from("/opt/old-helper"));
+    let prod = AntigravitySettings::new(&cfg, helper_at("old-helper"));
     if !proof::SUPPORTED {
         assert!(prod.get().is_empty());
         assert!(prod.refuse(DIRECT_DELIVERY_SETTING, &json!(true)).is_some());
@@ -1141,7 +1212,7 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
     assert!(prod.enabled());
 
     // Refresh updates an already-installed entry to a new helper path.
-    let updated = AntigravitySettings::new(&cfg, PathBuf::from("/opt/new-helper"));
+    let updated = AntigravitySettings::new(&cfg, helper_at("new-helper"));
     assert!(!updated.enabled());
     updated.refresh().unwrap();
     assert!(updated.enabled());
@@ -1150,11 +1221,13 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
     // verify disabling cleans up both while preserving user entries.
     let mut doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    let dev_helper = helper_at("dev-helper");
+    let dev = |flag| settings::hook_command(proof::PLATFORM, &dev_helper, flag, true);
     let legacy_dev = json!({
-        "SessionStart": [{"type": "command", "command": "exec /opt/dev-helper antigravity-hook --event start --dev", "timeout": 20}],
-        "PreInvocation": [{"type": "command", "command": "exec /opt/dev-helper antigravity-hook --event pre --dev", "timeout": 10}],
-        "PostInvocation": [{"type": "command", "command": "exec /opt/dev-helper antigravity-hook --event post --dev", "timeout": 10}],
-        "Stop": [{"type": "command", "command": "exec /opt/dev-helper antigravity-hook --event stop --dev", "timeout": 3600}],
+        "SessionStart": [{"type": "command", "command": dev("start"), "timeout": 20}],
+        "PreInvocation": [{"type": "command", "command": dev("pre"), "timeout": 10}],
+        "PostInvocation": [{"type": "command", "command": dev("post"), "timeout": 10}],
+        "Stop": [{"type": "command", "command": dev("stop"), "timeout": 3600}],
     });
     doc.as_object_mut()
         .unwrap()
@@ -1214,7 +1287,7 @@ fn hooks_lock_times_out_cleanly_without_modifying_hooks_json() {
         .join(".agentworkforce/desktop/.antigravity-hooks.lock");
     let holder = crate::platform::fs::lock_exclusive(&lock_path).unwrap();
 
-    let settings = AntigravitySettings::new(&config, PathBuf::from("/opt/agent-relay-probe"));
+    let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     assert!(settings.set_enabled(true).is_err());
     assert!(settings.refresh().is_err());
     assert_eq!(std::fs::read(config.hooks_file()).unwrap(), initial);
@@ -1245,4 +1318,566 @@ fn discover_and_session_read_last_modified_time_from_summaries_db() {
     assert_eq!(rows[0].updated_at_ms, Some(expected_ms));
     let single = session(&config, &table, 501, SID_A).unwrap();
     assert_eq!(single.updated_at_ms, Some(expected_ms));
+}
+
+#[test]
+fn install_layouts_follow_each_platforms_packages() {
+    use proof::{install_of, Install, Platform};
+    let install = |main: &str, root: &str| {
+        Some(Install {
+            root: root.into(),
+            main: main.into(),
+        })
+    };
+    for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
+        let (main, runtime, root) = install_paths(platform);
+        assert_eq!(
+            install_of(platform, &runtime),
+            install(&main.to_string_lossy(), &root.to_string_lossy()),
+            "{platform:?}"
+        );
+        assert_eq!(install_of(platform, &main), None, "{platform:?}");
+        assert_eq!(install_of(Platform::Unsupported, &runtime), None);
+    }
+    for (platform, other) in [
+        (
+            Platform::MacOs,
+            "/Applications/Antigravity.app/Contents/MacOS/language_server",
+        ),
+        (
+            Platform::MacOs,
+            "/Applications/Other.app/Contents/Resources/bin/language_server",
+        ),
+        (Platform::Linux, "/opt/Antigravity/language_server"),
+        (
+            Platform::Linux,
+            "/opt/Antigravity/resources/language_server",
+        ),
+        (
+            Platform::Windows,
+            r"C:\Programs\antigravity\resources\bin\language_server",
+        ),
+        (Platform::Windows, r"\resources\bin\language_server.exe"),
+        (
+            Platform::Windows,
+            r"C:\Programs\antigravity\resources\language_server.exe",
+        ),
+    ] {
+        assert_eq!(install_of(platform, Path::new(other)), None, "{other}");
+    }
+    // Windows paths compare without case and with either separator.
+    assert_eq!(
+        install_of(
+            Platform::Windows,
+            Path::new(
+                r"c:/Users/me/AppData/Local/Programs/Antigravity/Resources/Bin/LANGUAGE_SERVER.EXE"
+            )
+        ),
+        install(
+            r"c:\Users\me\AppData\Local\Programs\Antigravity\Antigravity.exe",
+            r"c:\Users\me\AppData\Local\Programs\Antigravity",
+        )
+    );
+}
+
+#[test]
+fn windows_paths_compare_without_case_separators_or_verbatim_prefix() {
+    use proof::{same_path, windows_in_install, Platform};
+    assert!(same_path(
+        Platform::Windows,
+        Path::new(r"\\?\C:\Users\Me\.gemini\config\"),
+        Path::new("c:/users/me/.gemini/config"),
+    ));
+    assert!(!same_path(
+        Platform::Linux,
+        Path::new("/home/me/.gemini/config"),
+        Path::new("/home/me/.gemini/Config"),
+    ));
+    let roots = [PathBuf::from(
+        r"C:\Users\me\AppData\Local\Programs\antigravity",
+    )];
+    for inside in [
+        r"C:\Users\me\AppData\Local\Programs\antigravity\Antigravity.exe",
+        r"c:\users\ME\appdata\local\programs\Antigravity\resources\bin\language_server.exe",
+        r"\\?\C:\Users\me\AppData\Local\Programs\antigravity\Antigravity.exe",
+    ] {
+        assert!(windows_in_install(Path::new(inside), &roots), "{inside}");
+    }
+    for outside in [
+        r"C:\Users\me\AppData\Local\Programs\antigravity",
+        r"C:\Users\me\AppData\Local\Programs\antigravity-copy\Antigravity.exe",
+        r"C:\Users\me\AppData\Local\Programs\antigravity\..\evil\Antigravity.exe",
+        r"C:\Users\me\Downloads\Antigravity.exe",
+    ] {
+        assert!(!windows_in_install(Path::new(outside), &roots), "{outside}");
+    }
+    assert!(!windows_in_install(
+        Path::new(r"C:\Antigravity.exe"),
+        &[PathBuf::new()]
+    ));
+}
+
+#[test]
+fn windows_argv_splits_as_command_line_to_argv_w() {
+    use proof::windows_argv;
+    let split = |line: &str| windows_argv(line);
+    // The documented examples that do not depend on a tripled quote.
+    assert_eq!(split(r#"p "a b c" d e"#), ["p", "a b c", "d", "e"]);
+    assert_eq!(split(r#"p "ab\"c" "\\" d"#), ["p", "ab\"c", "\\", "d"]);
+    assert_eq!(split(r#"p a\\\b d"e f"g h"#), ["p", r"a\\\b", "de fg", "h"]);
+    assert_eq!(split(r#"p a\\\"b c d"#), ["p", "a\\\"b", "c", "d"]);
+    assert_eq!(split(r#"p a\\\\"b c" d e"#), ["p", r"a\\b c", "d", "e"]);
+    // The program name ends at its closing quote, backslashes and all.
+    assert_eq!(
+        split(r#""C:\Program Files\x\" y"#),
+        [r"C:\Program Files\x\", "y"]
+    );
+    assert_eq!(split("p  a  "), ["p", "a"]);
+    assert_eq!(split("p"), ["p"]);
+    // What Antigravity starts a managed Windows hook as.
+    assert_eq!(
+        split(r#"cmd /s /c ""C:\Users\Jo Doe\agent-relay-node.exe" antigravity-hook --event pre""#),
+        [
+            "cmd",
+            "/s",
+            "/c",
+            r"C:\Users\Jo",
+            r"Doe\agent-relay-node.exe antigravity-hook --event pre",
+        ]
+    );
+}
+
+/// A fake table with an Antigravity install of `platform`'s layout.
+fn platform_table(platform: proof::Platform) -> (FakeProcesses, i32) {
+    let (main, runtime, root) = install_paths(platform);
+    let table = FakeProcesses::default();
+    table
+        .trusted_antigravity
+        .lock()
+        .unwrap()
+        .insert(main.clone());
+    table
+        .trusted_antigravity
+        .lock()
+        .unwrap()
+        .insert(runtime.clone());
+    table
+        .trusted_antigravity_bundles
+        .lock()
+        .unwrap()
+        .insert(root);
+    let mut environment = std::collections::HashMap::new();
+    environment.insert("HOME".to_string(), "/home/me".to_string());
+    table.insert(
+        100,
+        FakeProcess {
+            parent: 1,
+            uid: 501,
+            start: 10,
+            executable: Some(main.clone()),
+            arguments: vec![main.to_string_lossy().into_owned()],
+            environment,
+            ..Default::default()
+        },
+    );
+    table.insert(
+        101,
+        FakeProcess {
+            parent: 100,
+            uid: 501,
+            start: 20,
+            executable: Some(runtime),
+            arguments: vec![
+                "language_server".into(),
+                "--override_ide_name".into(),
+                "antigravity".into(),
+                "--app_data_dir".into(),
+                "antigravity".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    (table, 101)
+}
+
+#[test]
+fn linux_runtime_needs_the_package_layout_trusted_files_and_main() {
+    use proof::{runtime_on, Platform};
+    let (table, ls) = platform_table(Platform::Linux);
+    assert!(runtime_on(Platform::Linux, &table, ls, 501).is_some());
+    assert!(runtime_on(Platform::Linux, &table, ls, 502).is_none());
+    // The macOS or Windows rules never accept the Linux layout.
+    assert!(runtime_on(Platform::MacOs, &table, ls, 501).is_none());
+    assert!(runtime_on(Platform::Windows, &table, ls, 501).is_none());
+
+    // An untrusted install folder, runtime or main executable fails.
+    let (table, ls) = platform_table(Platform::Linux);
+    table.trusted_antigravity_bundles.lock().unwrap().clear();
+    assert!(runtime_on(Platform::Linux, &table, ls, 501).is_none());
+    let (table, ls) = platform_table(Platform::Linux);
+    table
+        .trusted_antigravity
+        .lock()
+        .unwrap()
+        .remove(Path::new("/opt/Antigravity/antigravity"));
+    assert!(runtime_on(Platform::Linux, &table, ls, 501).is_none());
+
+    // A copy run from elsewhere, or under Electron's Node mode, fails.
+    let (table, ls) = platform_table(Platform::Linux);
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&100)
+        .unwrap()
+        .executable = Some("/home/me/Antigravity/antigravity".into());
+    assert!(runtime_on(Platform::Linux, &table, ls, 501).is_none());
+    let (table, ls) = platform_table(Platform::Linux);
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&100)
+        .unwrap()
+        .environment
+        .insert("ELECTRON_RUN_AS_NODE".into(), "1".into());
+    assert!(runtime_on(Platform::Linux, &table, ls, 501).is_none());
+}
+
+#[test]
+fn windows_runtime_compares_paths_as_windows_does() {
+    use proof::{runtime_on, Platform};
+    let (table, ls) = platform_table(Platform::Windows);
+    assert!(runtime_on(Platform::Windows, &table, ls, 501).is_some());
+    assert!(runtime_on(Platform::Linux, &table, ls, 501).is_none());
+    // The kernel may report the main executable in another case.
+    let upper = r"C:\USERS\ME\APPDATA\LOCAL\PROGRAMS\ANTIGRAVITY\ANTIGRAVITY.EXE";
+    table
+        .trusted_antigravity
+        .lock()
+        .unwrap()
+        .insert(upper.into());
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&100)
+        .unwrap()
+        .executable = Some(upper.into());
+    assert!(runtime_on(Platform::Windows, &table, ls, 501).is_some());
+    // A main executable outside the install fails.
+    let elsewhere = r"C:\Users\me\Downloads\Antigravity.exe";
+    table
+        .trusted_antigravity
+        .lock()
+        .unwrap()
+        .insert(elsewhere.into());
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&100)
+        .unwrap()
+        .executable = Some(elsewhere.into());
+    assert!(runtime_on(Platform::Windows, &table, ls, 501).is_none());
+}
+
+#[test]
+fn windows_hook_runs_only_under_the_managed_cmd_command_line() {
+    use proof::{hook_environment_ok_on, hook_runtime_on, Platform};
+    let home = tempfile::tempdir().unwrap();
+    let config = AntigravityConfig::from_env(&|_| None, home.path());
+    std::fs::create_dir_all(&config.data_dir).unwrap();
+    let helper = home.path().join("agent-relay-node");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    let (table, ls) = platform_table(Platform::Windows);
+    let hook = |pid: i32, parent: i32| {
+        table.insert(
+            pid,
+            FakeProcess {
+                parent,
+                uid: 501,
+                start: 50 + pid as u64,
+                executable: Some(helper.clone()),
+                arguments: vec![
+                    helper.to_string_lossy().into_owned(),
+                    "antigravity-hook".into(),
+                    "--event".into(),
+                    "stop".into(),
+                ],
+                cwd: Some(config.config_dir.clone()),
+                // Every Windows process reads as attached to a console.
+                has_terminal: true,
+                ..Default::default()
+            },
+        );
+    };
+    let runs = |pid: i32, event: &str| {
+        hook_runtime_on(Platform::Windows, &config, &table, pid, 501, event).map(|rt| rt.pid)
+    };
+
+    // Genuine: helper → cmd /s /c "<managed stop command>" → language_server.
+    let stop_cmd = hook_launcher(Platform::Windows, &config, &table, ls, "stop");
+    hook(160, stop_cmd);
+    assert_eq!(runs(160, "stop"), Some(ls));
+    assert!(hook_environment_ok_on(
+        Platform::Windows,
+        &config,
+        &table,
+        160,
+        SID_A
+    ));
+    // The same chain claiming another event's hook fails.
+    assert_eq!(runs(160, "pre"), None);
+
+    // Directly under language_server (no cmd): not how Windows runs a hook.
+    hook(161, ls);
+    assert_eq!(runs(161, "stop"), None);
+
+    // A run_command shell, and a managed-looking cmd started inside one.
+    let mut tool_env = std::collections::HashMap::new();
+    tool_env.insert("_AGY_CMD".to_string(), "whatever".to_string());
+    table.insert(
+        170,
+        FakeProcess {
+            parent: ls,
+            uid: 501,
+            start: 70,
+            executable: proof::windows_cmd(),
+            arguments: proof::windows_argv("cmd /d /v:off /c %_AGY_CMD%"),
+            environment: tool_env.clone(),
+            ..Default::default()
+        },
+    );
+    hook(162, 170);
+    assert_eq!(runs(162, "stop"), None);
+    let managed = table.processes.lock().unwrap()[&stop_cmd].clone();
+    table.insert(
+        171,
+        FakeProcess {
+            parent: 170,
+            ..managed.clone()
+        },
+    );
+    hook(163, 171);
+    assert_eq!(runs(163, "stop"), None);
+
+    // The managed command line with run_command's variable, another cmd.exe,
+    // or an environment that cannot be read, fails.
+    for (pid, process, unreadable) in [
+        (
+            172,
+            FakeProcess {
+                environment: tool_env,
+                ..managed.clone()
+            },
+            false,
+        ),
+        (
+            173,
+            FakeProcess {
+                executable: Some(r"C:\Users\me\cmd.exe".into()),
+                ..managed.clone()
+            },
+            false,
+        ),
+        (174, managed.clone(), true),
+    ] {
+        table.insert(pid, process);
+        if unreadable {
+            table.unreadable_environment.lock().unwrap().insert(pid);
+        }
+        hook(pid + 20, pid);
+        assert_eq!(runs(pid + 20, "stop"), None, "{pid}");
+    }
+
+    // Turning the hooks off withdraws the managed command line itself.
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(false)
+        .unwrap();
+    assert_eq!(runs(160, "stop"), None);
+
+    // The helper's own environment: run_command's variable or tool metadata fails.
+    let mut env = std::collections::HashMap::new();
+    env.insert("_AGY_CMD".to_string(), "x".to_string());
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&160)
+        .unwrap()
+        .environment = env;
+    assert!(!hook_environment_ok_on(
+        Platform::Windows,
+        &config,
+        &table,
+        160,
+        SID_A
+    ));
+}
+
+#[test]
+fn windows_tool_shells_name_no_chat_while_several_are_held() {
+    // A Windows tool command runs inside its witness shell and can rewrite
+    // it (`set _AGY_CMD=…` under cmd, its own command line under
+    // PowerShell), so with several chats held no shell names one, even one
+    // whose command matches a single chat's active turn.
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A, SID_B]);
+    let cmd = "agent-relay-probe send --to layered-relay-app";
+    for (sid, command) in [(SID_A, cmd), (SID_B, "dir")] {
+        let logs = config.brain().join(sid).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"go"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":command}}]}),
+            ),
+        )
+        .unwrap();
+    }
+    let mut env = std::collections::HashMap::new();
+    env.insert("_AGY_CMD".to_string(), cmd.to_string());
+    table.insert(
+        102,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 30,
+            executable: Some(r"C:\Windows\System32\cmd.exe".into()),
+            arguments: proof::windows_argv("cmd /d /v:off /c %_AGY_CMD%"),
+            environment: env,
+            ..Default::default()
+        },
+    );
+    table.insert(
+        103,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 31,
+            executable: Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into()),
+            arguments: vec![
+                "powershell.exe".into(),
+                "-Command".into(),
+                format!("try {{ $OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {cmd}"),
+            ],
+            ..Default::default()
+        },
+    );
+    table.insert(
+        104,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 32,
+            executable: Some("/bin/zsh".into()),
+            arguments: vec!["/bin/zsh".into(), "-c".into(), cmd.into()],
+            ..Default::default()
+        },
+    );
+    let host = table.process(ls_pid).unwrap();
+    for shell in [102, 103, 104] {
+        assert!(caller::identify_on(
+            proof::Platform::Windows,
+            &config,
+            &table,
+            501,
+            shell,
+            host.clone(),
+            table.process(shell),
+        )
+        .is_none());
+    }
+    // The same transcripts still name the chat through a Unix shell.
+    assert_eq!(
+        caller::identify_on(
+            proof::Platform::MacOs,
+            &config,
+            &table,
+            501,
+            104,
+            host,
+            table.process(104),
+        )
+        .as_deref(),
+        Some(SID_A)
+    );
+}
+
+#[test]
+fn windows_tool_shell_names_the_only_held_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let host = table.process(ls_pid).unwrap();
+    assert_eq!(
+        caller::identify_on(
+            proof::Platform::Windows,
+            &config,
+            &table,
+            501,
+            0,
+            host,
+            None
+        )
+        .as_deref(),
+        Some(SID_A)
+    );
+}
+
+#[test]
+fn windows_workspace_uris_become_windows_paths() {
+    use proof::Platform;
+    let decode = |uri| sessions::decode_file_uri_on(Platform::Windows, uri);
+    assert_eq!(
+        decode("file:///C:/work/my%20repo").as_deref(),
+        Some(r"C:\work\my repo")
+    );
+    assert_eq!(decode("file:///c%3A/work").as_deref(), Some(r"c:\work"));
+    assert_eq!(decode("file://localhost/D:/x").as_deref(), Some(r"D:\x"));
+    assert_eq!(
+        decode("file://server/share/repo").as_deref(),
+        Some(r"\\server\share\repo")
+    );
+    assert_eq!(decode("file:///work/repo"), None);
+    assert_eq!(decode("file://localhost/share"), None);
+    assert_eq!(
+        sessions::decode_file_uri_on(Platform::MacOs, "file:///Users/jo/my%20repo").as_deref(),
+        Some("/Users/jo/my repo")
+    );
+}
+
+#[test]
+fn windows_managed_command_quotes_the_helper_and_refuses_cmd_metacharacters() {
+    use proof::Platform;
+    let helper = Path::new(r"C:\Users\Jo Doe\AppData\Local\Agent Relay\agent-relay-node.exe");
+    assert_eq!(
+        settings::hook_command(Platform::Windows, helper, "pre", false),
+        r#""C:\Users\Jo Doe\AppData\Local\Agent Relay\agent-relay-node.exe" antigravity-hook --event pre"#
+    );
+    assert!(settings::helper_usable(Platform::Windows, helper));
+    for bad in [
+        r"C:\Users\100%\agent-relay-node.exe",
+        r#"C:\Users\x"y\agent-relay-node.exe"#,
+        r"agent-relay-node.exe",
+        r"\Users\agent-relay-node.exe",
+    ] {
+        assert!(
+            !settings::helper_usable(Platform::Windows, Path::new(bad)),
+            "{bad}"
+        );
+    }
+    assert!(settings::helper_usable(
+        Platform::Windows,
+        Path::new(r"\\server\share\agent-relay-node.exe")
+    ));
+    assert_eq!(
+        settings::hook_command(Platform::Linux, Path::new("/opt/a b/node"), "stop", true),
+        "exec '/opt/a b/node' antigravity-hook --event stop --dev"
+    );
 }

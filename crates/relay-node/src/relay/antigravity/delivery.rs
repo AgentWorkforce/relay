@@ -16,9 +16,7 @@ pub fn send(
     text: &str,
 ) -> InjectOutcome {
     if !super::proof::SUPPORTED {
-        return InjectOutcome::Refused(
-            "Antigravity live delivery is currently available only on macOS.".into(),
-        );
+        return InjectOutcome::Refused(super::proof::UNSUPPORTED.into());
     }
     if !crate::relay::store::is_uuid(sid) {
         return InjectOutcome::Refused("Invalid Antigravity conversation id.".into());

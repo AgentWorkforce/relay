@@ -136,6 +136,15 @@ pub struct SettingsValues {
     /// it is released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_max_agents: Option<u32>,
+    /// The name Agent Relay lists this computer's spawn node under, and the
+    /// machine half of every spawned agent's address (`name@<node name>`):
+    /// lowercase letters, digits and dashes, at most 63 characters. Empty
+    /// means the computer's own (`<machine prefix>-desktop`). The node is
+    /// renamed under its own id, so its claim and agents stay with it; a
+    /// name another node holds is refused and the node keeps its name
+    /// (`spawn.name_note`). Absent in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_node_name: Option<String>,
     /// How spawned Codex is paid for, as advertised to requesters:
     /// `unspecified`, `subscription` or `api`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,6 +610,15 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "u32")]
     pub spawn_max_agents: Option<u32>,
+    /// A new name for this computer's spawn node, or `""` for the
+    /// computer's own.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub spawn_node_name: Option<String>,
     #[serde(
         default,
         deserialize_with = "given",

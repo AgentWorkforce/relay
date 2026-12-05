@@ -4473,6 +4473,9 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     public let spawnLeaderApprovals: Bool?
     public let spawnMaxAgents: Int?
     public let spawnNativeInput: Bool?
+    /// A new name for this computer's spawn node, or `""` for the
+    /// computer's own.
+    public let spawnNodeName: String?
     public let spawnRepositories: [String]?
     public let spawnRequesterApprovals: Bool?
     public let spawnShareUsage: Bool?
@@ -4482,7 +4485,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Replaces the relay senders trusted like the person.
     public let trustedRelaySenders: [String]?
 
-    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
+    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.allowSelfRegistration = allowSelfRegistration
         self.analyticsEnabled = analyticsEnabled
@@ -4526,6 +4529,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.spawnLeaderApprovals = spawnLeaderApprovals
         self.spawnMaxAgents = spawnMaxAgents
         self.spawnNativeInput = spawnNativeInput
+        self.spawnNodeName = spawnNodeName
         self.spawnRepositories = spawnRepositories
         self.spawnRequesterApprovals = spawnRequesterApprovals
         self.spawnShareUsage = spawnShareUsage
@@ -4578,6 +4582,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         case spawnLeaderApprovals = "spawn_leader_approvals"
         case spawnMaxAgents = "spawn_max_agents"
         case spawnNativeInput = "spawn_native_input"
+        case spawnNodeName = "spawn_node_name"
         case spawnRepositories = "spawn_repositories"
         case spawnRequesterApprovals = "spawn_requester_approvals"
         case spawnShareUsage = "spawn_share_usage"
@@ -4631,6 +4636,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.spawnLeaderApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnLeaderApprovals)
         self.spawnMaxAgents = try c.decodeIfPresent(Int.self, forKey: .spawnMaxAgents)
         self.spawnNativeInput = try c.decodeIfPresent(Bool.self, forKey: .spawnNativeInput)
+        self.spawnNodeName = try c.decodeIfPresent(String.self, forKey: .spawnNodeName)
         self.spawnRepositories = try c.decodeIfPresent([String].self, forKey: .spawnRepositories)
         self.spawnRequesterApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnRequesterApprovals)
         self.spawnShareUsage = try c.decodeIfPresent(Bool.self, forKey: .spawnShareUsage)
@@ -4684,6 +4690,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.spawnLeaderApprovals, forKey: .spawnLeaderApprovals)
         try c.encodeIfPresent(self.spawnMaxAgents, forKey: .spawnMaxAgents)
         try c.encodeIfPresent(self.spawnNativeInput, forKey: .spawnNativeInput)
+        try c.encodeIfPresent(self.spawnNodeName, forKey: .spawnNodeName)
         try c.encodeIfPresent(self.spawnRepositories, forKey: .spawnRepositories)
         try c.encodeIfPresent(self.spawnRequesterApprovals, forKey: .spawnRequesterApprovals)
         try c.encodeIfPresent(self.spawnShareUsage, forKey: .spawnShareUsage)
@@ -4916,6 +4923,14 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// a session then directs it with the person's authority, changes to
     /// permissions, instructions and configuration included.
     public let spawnNativeInput: Bool?
+    /// The name Agent Relay lists this computer's spawn node under, and the
+    /// machine half of every spawned agent's address (`name@<node name>`):
+    /// lowercase letters, digits and dashes, at most 63 characters. Empty
+    /// means the computer's own (`<machine prefix>-desktop`). The node is
+    /// renamed under its own id, so its claim and agents stay with it; a
+    /// name another node holds is refused and the node keeps its name
+    /// (`spawn.name_note`). Absent in older cores.
+    public let spawnNodeName: String?
     /// Owner/name keys of the repositories this computer offers spawned
     /// agents for, advertised as the node's `repo_keys`.
     public let spawnRepositories: [String]?
@@ -4957,7 +4972,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// off, signed out, or Cloud's list has not been read lately.
     public let workspaceMembers: [TrustedWorkspaceMember]?
 
-    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
+    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.agentChanges = agentChanges
         self.allowSelfRegistration = allowSelfRegistration
@@ -5008,6 +5023,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.spawnLeaderApprovals = spawnLeaderApprovals
         self.spawnMaxAgents = spawnMaxAgents
         self.spawnNativeInput = spawnNativeInput
+        self.spawnNodeName = spawnNodeName
         self.spawnRepositories = spawnRepositories
         self.spawnRequesterApprovals = spawnRequesterApprovals
         self.spawnShareUsage = spawnShareUsage
@@ -5069,6 +5085,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case spawnLeaderApprovals = "spawn_leader_approvals"
         case spawnMaxAgents = "spawn_max_agents"
         case spawnNativeInput = "spawn_native_input"
+        case spawnNodeName = "spawn_node_name"
         case spawnRepositories = "spawn_repositories"
         case spawnRequesterApprovals = "spawn_requester_approvals"
         case spawnShareUsage = "spawn_share_usage"
@@ -5131,6 +5148,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.spawnLeaderApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnLeaderApprovals)
         self.spawnMaxAgents = try c.decodeIfPresent(Int.self, forKey: .spawnMaxAgents)
         self.spawnNativeInput = try c.decodeIfPresent(Bool.self, forKey: .spawnNativeInput)
+        self.spawnNodeName = try c.decodeIfPresent(String.self, forKey: .spawnNodeName)
         self.spawnRepositories = try c.decodeIfPresent([String].self, forKey: .spawnRepositories)
         self.spawnRequesterApprovals = try c.decodeIfPresent(Bool.self, forKey: .spawnRequesterApprovals)
         self.spawnShareUsage = try c.decodeIfPresent(Bool.self, forKey: .spawnShareUsage)
@@ -5193,6 +5211,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.spawnLeaderApprovals, forKey: .spawnLeaderApprovals)
         try c.encodeIfPresent(self.spawnMaxAgents, forKey: .spawnMaxAgents)
         try c.encodeIfPresent(self.spawnNativeInput, forKey: .spawnNativeInput)
+        try c.encodeIfPresent(self.spawnNodeName, forKey: .spawnNodeName)
         try c.encodeIfPresent(self.spawnRepositories, forKey: .spawnRepositories)
         try c.encodeIfPresent(self.spawnRequesterApprovals, forKey: .spawnRequesterApprovals)
         try c.encodeIfPresent(self.spawnShareUsage, forKey: .spawnShareUsage)
@@ -5833,6 +5852,11 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
     public let harnessDescriptors: [HarnessDescriptor]?
     /// The harnesses it offers, such as `codex` and `claude`.
     public let harnesses: [String]
+    /// Why the node is not under the name chosen in Settings
+    /// (`spawn_node_name`): another node holds it, or renaming is not
+    /// available on this install. The node keeps `node_name`. Absent
+    /// otherwise, and in older cores.
+    public let nameNote: String?
     /// The name Agent Relay lists as the spawn target; spawned agents are
     /// addressed `name@<node name>`.
     public let nodeName: String?
@@ -5844,12 +5868,13 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
     public let slots: SpawnSlots?
     public let state: SpawnState
 
-    public init(claim: SpawnClaim? = nil, credentialRefused: Bool? = nil, error: String? = nil, harnessDescriptors: [HarnessDescriptor]? = nil, harnesses: [String], nodeName: String? = nil, planLimit: PlanLimitExceeded? = nil, slots: SpawnSlots? = nil, state: SpawnState) {
+    public init(claim: SpawnClaim? = nil, credentialRefused: Bool? = nil, error: String? = nil, harnessDescriptors: [HarnessDescriptor]? = nil, harnesses: [String], nameNote: String? = nil, nodeName: String? = nil, planLimit: PlanLimitExceeded? = nil, slots: SpawnSlots? = nil, state: SpawnState) {
         self.claim = claim
         self.credentialRefused = credentialRefused
         self.error = error
         self.harnessDescriptors = harnessDescriptors
         self.harnesses = harnesses
+        self.nameNote = nameNote
         self.nodeName = nodeName
         self.planLimit = planLimit
         self.slots = slots
@@ -5862,6 +5887,7 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
         case error
         case harnessDescriptors = "harness_descriptors"
         case harnesses
+        case nameNote = "name_note"
         case nodeName = "node_name"
         case planLimit = "plan_limit"
         case slots
@@ -5875,6 +5901,7 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
         self.harnessDescriptors = try c.decodeIfPresent([HarnessDescriptor].self, forKey: .harnessDescriptors)
         self.harnesses = try c.decode([String].self, forKey: .harnesses)
+        self.nameNote = try c.decodeIfPresent(String.self, forKey: .nameNote)
         self.nodeName = try c.decodeIfPresent(String.self, forKey: .nodeName)
         self.planLimit = try c.decodeIfPresent(PlanLimitExceeded.self, forKey: .planLimit)
         self.slots = try c.decodeIfPresent(SpawnSlots.self, forKey: .slots)
@@ -5888,6 +5915,7 @@ public struct SpawnStatus: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.error, forKey: .error)
         try c.encodeIfPresent(self.harnessDescriptors, forKey: .harnessDescriptors)
         try c.encode(self.harnesses, forKey: .harnesses)
+        try c.encodeIfPresent(self.nameNote, forKey: .nameNote)
         try c.encode(self.nodeName, forKey: .nodeName)
         try c.encodeIfPresent(self.planLimit, forKey: .planLimit)
         try c.encodeIfPresent(self.slots, forKey: .slots)

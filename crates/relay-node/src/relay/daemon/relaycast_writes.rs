@@ -56,6 +56,45 @@ impl Core {
             .agent_locks
             .get(&format!("settlements:{}", workspace.key()));
         let _settling = lock.lock().await;
+        self.relaycast_fail_while_locked(workspace, base, token, id, reason, retryable)
+            .await
+    }
+
+    /// A durable terminal outcome can wait for another pass. Do not let a
+    /// busy workspace suspend scans of unrelated pending outcomes.
+    pub(crate) async fn try_relaycast_fail(
+        &self,
+        workspace: &WorkspaceScope,
+        base: &str,
+        token: &Secret,
+        id: &str,
+        reason: &str,
+        retryable: bool,
+    ) -> bool {
+        let lock = self
+            .agent_locks
+            .get(&format!("settlements:{}", workspace.key()));
+        #[cfg(test)]
+        self.reached_retry_checkpoint(
+            id,
+            crate::relay::delivery::RetryCheckpoint::RefusalWorkspace,
+        );
+        let Ok(_settling) = lock.try_lock() else {
+            return false;
+        };
+        self.relaycast_fail_while_locked(workspace, base, token, id, reason, retryable)
+            .await
+    }
+
+    async fn relaycast_fail_while_locked(
+        &self,
+        workspace: &WorkspaceScope,
+        base: &str,
+        token: &Secret,
+        id: &str,
+        reason: &str,
+        retryable: bool,
+    ) -> bool {
         if !self.relaycast_write_allowed(workspace) {
             return false;
         }

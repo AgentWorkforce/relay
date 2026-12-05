@@ -390,6 +390,16 @@ impl Line {
     }
 }
 
+/// Lock attempt observed by retry-ordering regressions.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryCheckpoint {
+    AcceptanceAgent,
+    AcceptanceWorkspace,
+    RefusalAgent,
+    RefusalWorkspace,
+}
+
 /// The delivery runtime's memory. Nothing here needs to survive a
 /// restart: what must is in the store.
 #[derive(Default)]
@@ -438,6 +448,9 @@ pub struct DeliveryState {
     /// its pin save, while both hold the delivery lock.
     #[cfg(test)]
     between_check_and_pin: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) retry_checkpoint:
+        Option<(String, RetryCheckpoint, std::sync::Arc<tokio::sync::Notify>)>,
     /// Terminal Claude Code sessions holding relay messages not yet seen
     /// read, by agent name (`inbox_watch`).
     inbox: inbox_watch::Inboxes,
@@ -1475,7 +1488,8 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
-        if self.native_settlement_reservation(registration, &delivery.id)
+        if self
+            .native_settlement_reservation(registration, &delivery.id)
             .is_some_and(|attempt| !attempt.ready_to_submit)
         {
             // The independent settlement lane owns this attempt even if
@@ -2079,7 +2093,7 @@ impl Core {
                 .unwrap_or_else(|| "refused by the session, not resent".into())
         });
         if self
-            .relaycast_fail(
+            .try_relaycast_fail(
                 &workspace,
                 &registration.base_url,
                 token,
@@ -2099,6 +2113,25 @@ impl Core {
     async fn retry_terminal_settlements(&self) {
         self.retry_refused_settlements().await;
         self.retry_native_settlements().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reached_retry_checkpoint(&self, id: &str, stage: RetryCheckpoint) {
+        let notify = {
+            let mut state = self.delivery.lock().unwrap();
+            if state
+                .retry_checkpoint
+                .as_ref()
+                .is_some_and(|(target, expected, _)| target == id && *expected == stage)
+            {
+                state.retry_checkpoint.take().map(|(_, _, notify)| notify)
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 
     #[cfg(test)]
@@ -2141,7 +2174,11 @@ impl Core {
                 continue;
             };
             let lock = self.agent_locks.get(&registration.name);
-            let _delivering = lock.lock().await;
+            #[cfg(test)]
+            self.reached_retry_checkpoint(&pending.delivery_id, RetryCheckpoint::RefusalAgent);
+            let Ok(_delivering) = lock.try_lock() else {
+                continue;
+            };
             if self.store.read(|s| {
                 s.pending_refusal_settlements
                     .as_deref()
@@ -2193,6 +2230,11 @@ impl Core {
             Box::pin(self.poll_registration_heartbeats(present.clone()));
         let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_terminal_settlements());
         let mut refusals_finished = false;
+        // Independent from refusal/acceptance passes: one slow consume
+        // backlog must not hold their next pass. Never cancel an in-flight
+        // evidence write merely because the other lanes finished.
+        let mut consumptions: BoxFuture<'_, ()> = Box::pin(self.retry_native_consumptions());
+        let mut consumptions_finished = false;
         let cadence = self.config.delivery_timing.fast_poll;
         let mut polls = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
         polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2205,19 +2247,23 @@ impl Core {
             tokio::select! {
                 _ = &mut heartbeats, if !heartbeat_finished => {
                     heartbeat_finished = true;
-                    if !connect_polling && refusals_finished {
+                    if !connect_polling && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut connect_poll, if connect_polling => {
                     connect_polling = false;
-                    if heartbeat_finished && refusals_finished {
+                    if heartbeat_finished && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut refusals, if !refusals_finished => {
                     refusals_finished = true;
-                    if heartbeat_finished && !connect_polling { break; }
+                    if heartbeat_finished && !connect_polling && consumptions_finished { break; }
+                },
+                _ = &mut consumptions, if !consumptions_finished => {
+                    consumptions_finished = true;
+                    if heartbeat_finished && !connect_polling && refusals_finished { break; }
                 },
                 _ = polls.tick() => {
                     let present = self.present_registrations();
@@ -2233,11 +2279,15 @@ impl Core {
                         refusals = Box::pin(self.retry_terminal_settlements());
                         refusals_finished = false;
                     }
+                    if consumptions_finished {
+                        consumptions = Box::pin(self.retry_native_consumptions());
+                        consumptions_finished = false;
+                    }
                     // Keep one Connect pass in flight without suspending
                     // heartbeats or agent queues on a slow inbox. Retain
                     // its per-Connect lock, and finish any settlement pass
                     // before leaving rather than canceling it midway.
-                    if !connect_polling && !(heartbeat_finished && refusals_finished) {
+                    if !connect_polling && !(heartbeat_finished && refusals_finished && consumptions_finished) {
                         connect_poll = Box::pin(self.poll_connects());
                         connect_polling = true;
                     }

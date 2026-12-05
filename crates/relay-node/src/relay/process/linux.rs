@@ -8,6 +8,28 @@ fn proc(pid: i32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
 }
 
+#[cfg(test)]
+mod native_read_helper_tests {
+    use super::*;
+
+    #[test]
+    fn native_read_helper_requires_the_actual_running_core_image_without_enabling_other_hooks() {
+        let table = SystemProcesses::default();
+        let pid = std::process::id() as i32;
+        let own = std::env::current_exe().unwrap();
+        assert!(table.is_trusted_native_read_helper(pid, &own));
+        let other = tempfile::NamedTempFile::new().unwrap();
+        assert!(!table.is_trusted_native_read_helper(pid, other.path()));
+        assert!(!table.is_trusted_native_read_helper(-1, &own));
+        // Copilot trust did not gain a Linux proof; the Antigravity hook
+        // helper's is the same running-image proof.
+        assert!(!table.is_trusted_relay_helper(pid, &own));
+        assert!(table.is_trusted_antigravity_helper(pid, &own));
+        assert!(!table.is_trusted_antigravity_helper(pid, other.path()));
+        assert!(!table.is_trusted_antigravity_helper(-1, &own));
+    }
+}
+
 /// The fields of `/proc/<pid>/stat` after the command name, which may
 /// itself contain spaces and parentheses.
 pub fn stat_fields(stat: &str) -> Vec<&str> {
@@ -58,6 +80,31 @@ impl ProcessTable for SystemProcesses {
 
     fn executable(&self, pid: i32) -> Option<PathBuf> {
         fs::canonicalize(proc(pid).join("exe")).ok()
+    }
+
+    fn is_trusted_native_read_helper(&self, pid: i32, executable: &Path) -> bool {
+        runs_this_core(pid, executable)
+    }
+
+    fn is_trusted_antigravity_helper(&self, pid: i32, executable: &Path) -> bool {
+        runs_this_core(pid, executable)
+    }
+
+    fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        in_antigravity_install(executable)
+            && fs::metadata(executable).is_ok_and(|m| {
+                m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+            })
+            && runs_image(pid, executable)
+    }
+
+    fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        bundle == Path::new(ANTIGRAVITY_INSTALL)
+            && fs::symlink_metadata(bundle).is_ok_and(|m| {
+                m.is_dir() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+            })
     }
 
     fn is_trusted_codex(&self, executable: &Path) -> bool {
@@ -210,6 +257,38 @@ impl ProcessTable for SystemProcesses {
     fn start_clock(&self) -> StartClock {
         StartClock::Ticks
     }
+}
+
+/// Whether `pid`'s running image is the file at `executable`: the inode
+/// the kernel runs, not argv[0] or a pathname readlink returns (which may
+/// have been replaced since exec).
+fn runs_image(pid: i32, executable: &Path) -> bool {
+    match (
+        fs::metadata(proc(pid).join("exe")),
+        fs::metadata(executable),
+    ) {
+        (Ok(running), Ok(file)) => running.dev() == file.dev() && running.ino() == file.ino(),
+        _ => false,
+    }
+}
+
+/// Whether `pid` runs this core's own image, which is also the file at
+/// `executable`.
+fn runs_this_core(pid: i32, executable: &Path) -> bool {
+    runs_image(pid, executable) && runs_image(std::process::id() as i32, executable)
+}
+
+/// Where Google's Antigravity `.deb` installs: `/opt/Antigravity`, with the
+/// app at `antigravity` and its runtime at `resources/bin/language_server`.
+/// No other Linux package is published; an AppImage's mount is not
+/// trusted, since its layout has not been verified.
+const ANTIGRAVITY_INSTALL: &str = "/opt/Antigravity";
+
+pub fn in_antigravity_install(executable: &Path) -> bool {
+    executable.starts_with(ANTIGRAVITY_INSTALL)
+        && executable
+            .components()
+            .all(|part| !matches!(part, std::path::Component::ParentDir))
 }
 
 /// Where Cursor's Linux packages put it: the `.deb`/`.rpm` and snap roots,
@@ -433,6 +512,30 @@ mod tests {
         let stray = other.join("codex");
         fs::write(&stray, "").unwrap();
         assert!(!codex_location_trusted(&stray, Some(home), None));
+    }
+
+    #[test]
+    fn antigravity_is_trusted_only_in_its_deb_install_folder() {
+        for trusted in [
+            "/opt/Antigravity/antigravity",
+            "/opt/Antigravity/resources/bin/language_server",
+        ] {
+            assert!(in_antigravity_install(Path::new(trusted)), "{trusted}");
+        }
+        for untrusted in [
+            "/opt/antigravity/antigravity",
+            "/opt/AntigravityX/antigravity",
+            "/opt/Antigravity/../tmp/language_server",
+            "/tmp/.mount_AntigrXYZ/resources/bin/language_server",
+            "/home/me/Antigravity/antigravity",
+        ] {
+            assert!(!in_antigravity_install(Path::new(untrusted)), "{untrusted}");
+        }
+        // A file this process can write is never a trusted install.
+        let table = SystemProcesses::default();
+        let me = std::process::id() as i32;
+        assert!(!table.is_trusted_antigravity(me, &std::env::current_exe().unwrap()));
+        assert!(!table.is_trusted_antigravity_bundle(Path::new("/opt/AntigravityX")));
     }
 
     #[test]

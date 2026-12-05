@@ -328,6 +328,17 @@ impl Core {
                 );
             }
             let saved = std::sync::atomic::AtomicBool::new(false);
+            // Exact native input for an optional later helper read. Keeping
+            // text is not consumption; a cache failure leaves Read unknown.
+            let read_ref =
+                crate::relay::message_pointer::DeliveredTexts::under(&core.config.app_data_dir)
+                    .keep(
+                        &canonical.target.key(),
+                        &delivery.message_id,
+                        &text,
+                        crate::relay::state::now_ms(),
+                    )
+                    .ok();
             let accepted = |receipt: crate::relay::codex::TurnReceipt| {
                 if receipt.thread_id != canonical.target.id
                     || receipt.client_message_id != delivery.message_id
@@ -347,9 +358,24 @@ impl Core {
                     observed_at: chrono::Utc::now()
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
+                let binding = read_ref.clone().and_then(|message_ref| {
+                    crate::relay::native_consumption::ReadBinding::from_acceptance(
+                        &attempt,
+                        &account,
+                        message_ref,
+                        &text,
+                    )
+                });
                 if matches!(
-                    core.store
-                        .remember(|store| store.record_native_settlement(attempt)),
+                    core.store.remember(|store| {
+                        if !store.record_native_settlement(attempt) {
+                            return false;
+                        }
+                        if let Some(binding) = binding {
+                            store.bind_native_read(binding);
+                        }
+                        true
+                    }),
                     Ok(true)
                 ) {
                     saved.store(true, std::sync::atomic::Ordering::Relaxed);
