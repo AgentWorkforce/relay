@@ -60,6 +60,30 @@ impl crate::relay::setup::DirectDelivery for NoDirect {
 
 #[tokio::test]
 async fn native_consumption_backlog_does_not_delay_later_independent_refusal() {
+    held_consumption_with_later_refusal(None).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InterveningRetry {
+    AcceptanceWorkspace,
+    AcceptanceAgent,
+    RefusalWorkspace,
+    RefusalAgent,
+}
+
+#[tokio::test]
+async fn native_consumption_contended_terminal_retry_does_not_delay_another_workspace() {
+    for retry in [
+        InterveningRetry::AcceptanceWorkspace,
+        InterveningRetry::AcceptanceAgent,
+        InterveningRetry::RefusalWorkspace,
+        InterveningRetry::RefusalAgent,
+    ] {
+        held_consumption_with_later_refusal(Some(retry)).await;
+    }
+}
+
+async fn held_consumption_with_later_refusal(intervening: Option<InterveningRetry>) {
     let (_home, server, core, native, registration, mut delivery, _cloud) =
         fixture_with_poll("codex", Some(Duration::from_millis(30))).await;
     server.set_native_settlement(true);
@@ -101,16 +125,79 @@ async fn native_consumption_backlog_does_not_delay_later_independent_refusal() {
         .wait_for("held consumption", |server| server.held(&request) > 0)
         .await;
 
+    let mut held_agent = None;
+    let mut blocked = None;
+    if let Some(retry) = intervening {
+        let agent = server.seed_agent("blocked-native", "agent", json!({}));
+        let mut recipient = registration.clone();
+        recipient.name = agent.name.clone();
+        recipient.agent_id = agent.id.clone();
+        recipient.target.id = "blocked-session".into();
+        recipient.missing_since = Some(chrono::Utc::now().to_rfc3339());
+        let (blocked_id, message_id) =
+            server.send_dm("owner", "blocked-native", "intervening retry");
+        if matches!(
+            retry,
+            InterveningRetry::AcceptanceAgent | InterveningRetry::RefusalAgent
+        ) {
+            held_agent = Some(core.agent_locks.get(&recipient.name).lock_owned().await);
+        }
+        let acceptance = matches!(
+            retry,
+            InterveningRetry::AcceptanceWorkspace | InterveningRetry::AcceptanceAgent
+        );
+        core.store
+            .update_latest(|s| {
+                s.add(recipient.clone(), Secret::new(agent.token));
+                if acceptance {
+                    let mut evidence = binding.accepted.clone();
+                    evidence.message_id = message_id.clone();
+                    evidence.session_id = recipient.target.id.clone();
+                    evidence.evidence_id = "intervening-acceptance".into();
+                    assert!(s.record_native_settlement(
+                        crate::relay::store::PendingNativeSettlement {
+                            delivery_id: blocked_id.clone(),
+                            recipient_id: recipient.agent_id,
+                            base_url: recipient.base_url,
+                            session_id: recipient.target.id,
+                            message_id,
+                            acceptance: Some(evidence),
+                            confirmed: false,
+                            ready_to_submit: false,
+                        }
+                    ));
+                } else {
+                    s.queue_refusal(&blocked_id, &agent.id);
+                }
+            })
+            .unwrap();
+        blocked = Some((blocked_id, acceptance));
+        // Give the intervening pass several short polling cadences before
+        // introducing unrelated work. Its agent/workspace lock stays held.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
     // Different workspace: writes within one workspace intentionally share
     // a settlement lock, but its backlog must not suspend the next global pass.
     let late_server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     late_server.seed_agent("owner", "human", json!({}));
-    let agent = late_server.seed_agent("late-native", "agent", json!({}));
+    // Each fake server numbers IDs from one. Keep unrelated recipients
+    // distinct so this test isolates scheduling rather than ID lookup.
+    let mut agent = late_server.seed_agent("late-native", "agent", json!({}));
+    while core
+        .store
+        .read(|s| s.credential_for_agent_id(&agent.id).is_some())
+    {
+        agent = late_server.seed_agent("late-native", "agent", json!({}));
+    }
     let mut late = registration.clone();
     late.name = agent.name.clone();
     late.agent_id = agent.id.clone();
     late.target.id = "late-session".into();
     late.base_url = late_server.base_url.clone();
+    // An absent session has no queue drainer: only the terminal retry pass
+    // can settle this refusal, so ordinary delivery cannot mask starvation.
+    late.missing_since = Some(chrono::Utc::now().to_rfc3339());
     let (late_id, _) = late_server.send_dm("owner", "late-native", "synthetic refusal");
     core.store
         .update_latest(|s| {
@@ -127,6 +214,7 @@ async fn native_consumption_backlog_does_not_delay_later_independent_refusal() {
         }
     })
     .await;
+    drop(held_agent);
     release.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(5), polling)
         .await
@@ -134,12 +222,40 @@ async fn native_consumption_backlog_does_not_delay_later_independent_refusal() {
         .unwrap();
     assert!(
         refusal.is_ok(),
-        "held consumption delayed a new refusal pass"
+        "held consumption and {intervening:?} delayed a new refusal pass"
     );
     assert!(core
         .store
         .read(|s| s.native_reads.as_ref().unwrap()[0].confirmed));
     assert_eq!(native.calls.lock().unwrap().len(), 1);
+    if let Some((blocked_id, acceptance)) = blocked {
+        // A skipped busy row stays durable and completes on a later pass.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                core.poll_once().await;
+                let done = if acceptance {
+                    core.store.read(|s| {
+                        s.pending_native_settlements
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .any(|a| a.delivery_id == blocked_id && a.confirmed)
+                    })
+                } else {
+                    server
+                        .delivery_state(&blocked_id)
+                        .is_some_and(|d| d.state == "failed")
+                };
+                if done {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(native.calls.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

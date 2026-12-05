@@ -2064,7 +2064,7 @@ impl Core {
                 .unwrap_or_else(|| "refused by the session, not resent".into())
         });
         if self
-            .relaycast_fail(
+            .try_relaycast_fail(
                 &workspace,
                 &registration.base_url,
                 token,
@@ -2126,7 +2126,9 @@ impl Core {
                 continue;
             };
             let lock = self.agent_locks.get(&registration.name);
-            let _delivering = lock.lock().await;
+            let Ok(_delivering) = lock.try_lock() else {
+                continue;
+            };
             if self.store.read(|s| {
                 s.pending_refusal_settlements
                     .as_deref()

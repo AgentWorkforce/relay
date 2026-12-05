@@ -118,6 +118,8 @@ Consumption retries run alongside refusal and acceptance retries, so one slow
 consumption backlog cannot suspend their next global pass. Each workspace's
 writes remain serialized, and each consumption still waits for its own original
 acceptance to be confirmed.
+Terminal retry scans skip busy agent/workspace locks and retain pending outcomes
+for a later pass, so lock contention cannot suspend unrelated workspace work.
 
 Read bindings expire with the kept-message window. Admission is bounded to 1,000
 records, with confirmed records eligible for eviction and unfinished/conflicting

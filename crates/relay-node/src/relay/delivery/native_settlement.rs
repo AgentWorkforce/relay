@@ -72,7 +72,10 @@ impl Core {
                 continue;
             }
             let lock = self.agent_locks.get(&registration.name);
-            let _agent = lock.lock().await;
+            // Keep busy evidence queued; do not suspend the global pass.
+            let Ok(_agent) = lock.try_lock() else {
+                continue;
+            };
             if !self.has_pending_native_settlement(&registration, &attempt.delivery_id)
                 || self.store.flush().is_err()
             {
@@ -80,7 +83,9 @@ impl Core {
             }
             let scope = self.relaycast_registration_scope(&registration, &token);
             let lock = self.agent_locks.get(&format!("settlements:{}", scope.key()));
-            let _settlement = lock.lock().await;
+            let Ok(_settlement) = lock.try_lock() else {
+                continue;
+            };
             if !self.relaycast_write_allowed(&scope) {
                 continue;
             }
