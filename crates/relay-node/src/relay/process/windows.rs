@@ -370,6 +370,12 @@ impl SystemProcesses {
         system.process(pid).map(read)
     }
 
+    /// Whether the kernel's image path for `pid` is `executable`.
+    fn runs(&self, pid: i32, executable: &Path) -> bool {
+        self.executable(pid)
+            .is_some_and(|image| super::windows_signing::same_path(&image, executable))
+    }
+
     /// When `pid` started, in microseconds since the epoch: the kernel's
     /// creation time, else sysinfo's whole seconds.
     fn start_micros(&self, pid: u32) -> Option<u64> {
@@ -496,6 +502,29 @@ impl ProcessTable for SystemProcesses {
                         && in_windows_apps(executable)
                 }
             }
+    }
+
+    /// VS Code (`Code.exe`, signed by Microsoft) or the Copilot SDK runtime
+    /// it bundles (signed by GitHub), still the image `pid` runs. See
+    /// `windows_signing` for what this does and does not prove on Windows.
+    fn is_trusted_vscode(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_vscode(executable)
+    }
+
+    /// A VS Code install folder: the one holding its signed `Code.exe`.
+    fn is_trusted_vscode_bundle(&self, bundle: &Path) -> bool {
+        self.windows_signatures
+            .trusted_vscode(&bundle.join("Code.exe"))
+    }
+
+    /// A copy of this program: unsigned on Windows, so the same file or the
+    /// same bytes as the running core's own executable.
+    fn is_trusted_relay_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_helper(executable)
+    }
+
+    fn is_trusted_hook_shell(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_shell(executable)
     }
 
     fn command_line(&self, pid: i32) -> CommandLine {

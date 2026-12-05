@@ -30,8 +30,10 @@ pub(crate) use codex_runtime::{codex_runtime_proofs, trusted_codex_host, CodexRu
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
 pub use snapshot::ProcessSnapshot;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 mod signature_cache;
+#[cfg(windows)]
+mod windows_signing;
 
 /// How far up a process tree a caller is followed.
 pub const MAX_ANCESTRY: usize = 64;
@@ -157,6 +159,13 @@ pub trait ProcessTable: Send + Sync {
             && self.executable(pid).as_deref() == Some(executable)
     }
     fn is_trusted_relay_helper(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// The shell a hook runner starts a hook command with, where the runner
+    /// cannot start the command itself: Copilot on Windows runs each hook as
+    /// `powershell.exe -nop -nol -c <command>`. Unix runners `exec` the
+    /// command, so no Unix table trusts a shell in between.
+    fn is_trusted_hook_shell(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
     /// The process's arguments and environment, from one read of it.
@@ -959,6 +968,8 @@ pub struct SystemProcesses {
     antigravity_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
     windows: windows::Cache,
+    #[cfg(windows)]
+    windows_signatures: windows_signing::SignatureCache,
 }
 
 #[cfg(target_os = "linux")]

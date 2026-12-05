@@ -35,6 +35,7 @@ pub struct FakeProcesses {
     pub processes: std::sync::Mutex<HashMap<i32, FakeProcess>>,
     pub trusted_codex: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_relay_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_vscode_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_vscode: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -146,6 +147,12 @@ impl ProcessTable for FakeProcesses {
     }
     fn is_trusted_relay_helper(&self, _pid: i32, executable: &Path) -> bool {
         self.trusted_relay_helpers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(executable)
+    }
+    fn is_trusted_hook_shell(&self, _pid: i32, executable: &Path) -> bool {
+        self.trusted_hook_shells
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(executable)

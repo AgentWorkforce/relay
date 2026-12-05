@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: VS Code Copilot chats on Windows can prove their Relay identity and receive messages, as on macOS. The proof checks the Authenticode signatures of VS Code (Microsoft) and its bundled Copilot runtime (GitHub), VS Code's install layout and process chain, and the session the runtime holds open. Hooks run through Windows PowerShell, which is how Copilot starts hook commands on Windows. The managed hook file uses Copilot's `powershell` field there. The stop wait now identifies Copilot's journal by its NTFS file index, because NTFS keeps a replaced file's creation time. Windows cannot protect one of a person's processes from another, so this proof does not defend against other code already running as that person.
+
 - `agent-relay-node`: a Skip voice message can start a native Codex turn with the Fast service tier when Cloud attests the exact delivered message, request and session for the signed-in person. An unavailable or expired attestation uses the ordinary tier. Activation requires the paired Skip client and an updated serving host.
 - `agent-relay-node`: a Claude Code on the web session can approve its own device sign-in with `approve_relay_device`, so a person no longer approves each new container. `DeviceLogin::begin_with` names the session and the workspace wanted when the sign-in starts, and the sign-in link, `/setup/sign-in` and `/setup/status` report which session it is bound to (`web_session`, a hash, never the id). Sign-in works as before on Cloud without this support; `DeviceLogin::begin` is unchanged.
 

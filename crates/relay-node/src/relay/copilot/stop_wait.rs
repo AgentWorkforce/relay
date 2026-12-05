@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const LIMIT: u64 = 64 << 10;
 // Startup may find a stop behind an already-flushed model batch. Subsequent
@@ -18,28 +18,56 @@ fn path(config: &CopilotConfig, sid: &str) -> Option<PathBuf> {
     crate::relay::store::is_uuid(sid).then(|| config.sessions().join(sid).join("events.jsonl"))
 }
 
+/// The journal file's incarnation: its device and inode. `held` is the file
+/// already open, when there is one; the path is looked up otherwise.
 #[cfg(unix)]
-fn identity(metadata: &Metadata) -> Option<Value> {
+fn identity(_path: &Path, _held: Option<&File>, metadata: &Metadata) -> Option<Value> {
     use std::os::unix::fs::MetadataExt;
     Some(json!([metadata.dev(), metadata.ino()]))
 }
 
-// Messaging is unavailable on Windows today. Keep the control reader portable;
-// creation time is its file incarnation, as for the Codex rollout reader.
+/// The journal file's incarnation: its volume and NTFS file index. Not its
+/// creation time: NTFS "tunnels" a deleted or renamed file's creation time
+/// to a file created under the same name moments later, so a replaced
+/// journal would keep the old one's.
 #[cfg(windows)]
-fn identity(metadata: &Metadata) -> Option<Value> {
-    let created = metadata
-        .created()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some(json!([created.as_secs(), created.subsec_nanos()]))
+fn identity(path: &Path, held: Option<&File>, _metadata: &Metadata) -> Option<Value> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let opened;
+    let file = match held {
+        Some(file) => file,
+        None => {
+            // Any sharing, so Copilot's writer is never refused; a reparse
+            // point is opened as itself.
+            opened = OpenOptions::new()
+                .read(true)
+                .share_mode(0x7)
+                .custom_flags(0x0020_0000)
+                .open(path)
+                .ok()?;
+            &opened
+        }
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is open for this call and `info` is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return None;
+    }
+    Some(json!([
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)
+    ]))
 }
 
 pub(crate) fn snapshot(config: &CopilotConfig, sid: &str) -> Option<Value> {
-    let metadata = std::fs::symlink_metadata(path(config, sid)?).ok()?;
+    let path = path(config, sid)?;
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
     metadata.is_file().then_some(())?;
-    Some(json!({"identity":identity(&metadata)?,"length":metadata.len()}))
+    Some(json!({"identity":identity(&path, None, &metadata)?,"length":metadata.len()}))
 }
 
 /// Copilot queues hook lifecycle records for asynchronous persistence. Its
@@ -110,7 +138,7 @@ fn bytes(config: &CopilotConfig, sid: &str, stamp: &Value) -> Option<(u64, Vec<u
     let mut file = open(&path)?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file()
-        || identity(&metadata)? != stamp["identity"]
+        || identity(&path, Some(&file), &metadata)? != stamp["identity"]
         || metadata.len() < stamp["length"].as_u64()?
     {
         return None;
@@ -120,8 +148,11 @@ fn bytes(config: &CopilotConfig, sid: &str, stamp: &Value) -> Option<(u64, Vec<u
         None => read_tail_at(&mut file, metadata.len())?,
     };
     let offset = metadata.len().checked_sub(bytes.len() as u64)?;
-    let after = std::fs::symlink_metadata(path).ok()?;
-    if !after.is_file() || identity(&after)? != stamp["identity"] || after.len() < metadata.len() {
+    let after = std::fs::symlink_metadata(&path).ok()?;
+    if !after.is_file()
+        || identity(&path, None, &after)? != stamp["identity"]
+        || after.len() < metadata.len()
+    {
         return None;
     }
     Some((offset, bytes))
