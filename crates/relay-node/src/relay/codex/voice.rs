@@ -330,3 +330,7 @@ mod tests {
         server.join().unwrap();
     }
 }
+
+// Held until a publisher running outside the model's trust boundary exists.
+#[allow(dead_code)]
+mod outbox;
