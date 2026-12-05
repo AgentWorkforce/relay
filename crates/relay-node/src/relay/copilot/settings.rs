@@ -95,9 +95,22 @@ fn hook_command(executable: &Path, flag: &str, legacy_dev: bool) -> String {
     }
 }
 
-/// A PowerShell single-quoted string: only `'` is special, written twice.
+/// The characters PowerShell treats as a single quote: the ASCII one and the
+/// typographic ones (U+2018, U+2019, U+201A, U+201B).
+const POWERSHELL_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
+/// A PowerShell single-quoted string: every single-quote character inside
+/// it is written twice.
 fn powershell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if POWERSHELL_QUOTES.contains(&c) {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The words of a managed hook command: the operator (`exec` or `&`), the
@@ -112,11 +125,11 @@ fn command_words(command: &str) -> Option<Vec<String>> {
     let mut chars = rest.chars().peekable();
     loop {
         match chars.next()? {
-            '\'' if chars.peek() == Some(&'\'') => {
+            c if POWERSHELL_QUOTES.contains(&c) && chars.peek() == Some(&c) => {
                 chars.next();
-                helper.push('\'');
+                helper.push(c);
             }
-            '\'' => break,
+            c if POWERSHELL_QUOTES.contains(&c) => break,
             c => helper.push(c),
         }
     }
@@ -313,6 +326,16 @@ mod windows_tests {
             command_words(&command).unwrap(),
             ["&", odd, "copilot-hook", "--event", "stop"]
         );
+        // PowerShell also ends a single-quoted string at a typographic quote.
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let odd = format!(r"C:\Users\o{quote}brien\agent-relay-probe.exe");
+            let command = hook_command(Path::new(&odd), "stop", false);
+            assert!(
+                command.contains(&format!("o{quote}{quote}brien")),
+                "{command}"
+            );
+            assert_eq!(command_words(&command).unwrap()[1], odd);
+        }
         for wrong in [
             "exec /opt/helper copilot-hook --event start",
             r"& 'C:\helper.exe'copilot-hook",
