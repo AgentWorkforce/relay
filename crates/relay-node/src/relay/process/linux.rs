@@ -8,6 +8,24 @@ fn proc(pid: i32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
 }
 
+#[cfg(test)]
+mod native_read_helper_tests {
+    use super::*;
+
+    #[test]
+    fn native_read_helper_requires_the_actual_running_core_image_without_enabling_other_hooks() {
+        let table = SystemProcesses::default();
+        let pid = std::process::id() as i32;
+        let own = std::env::current_exe().unwrap();
+        assert!(table.is_trusted_native_read_helper(pid, &own));
+        let other = tempfile::NamedTempFile::new().unwrap();
+        assert!(!table.is_trusted_native_read_helper(pid, other.path()));
+        assert!(!table.is_trusted_native_read_helper(-1, &own));
+        // Existing Copilot/Antigravity trust did not gain a Linux proof.
+        assert!(!table.is_trusted_relay_helper(pid, &own));
+    }
+}
+
 /// The fields of `/proc/<pid>/stat` after the command name, which may
 /// itself contain spaces and parentheses.
 pub fn stat_fields(stat: &str) -> Vec<&str> {
@@ -58,6 +76,20 @@ impl ProcessTable for SystemProcesses {
 
     fn executable(&self, pid: i32) -> Option<PathBuf> {
         fs::canonicalize(proc(pid).join("exe")).ok()
+    }
+
+    fn is_trusted_native_read_helper(&self, pid: i32, executable: &Path) -> bool {
+        // Compare the actual running images, not argv[0] or the pathname
+        // returned by readlink (which may have been replaced since exec).
+        let same = |a: &fs::Metadata, b: &fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+        let (Ok(caller), Ok(core), Ok(configured)) = (
+            fs::metadata(proc(pid).join("exe")),
+            fs::metadata("/proc/self/exe"),
+            fs::metadata(executable),
+        ) else {
+            return false;
+        };
+        same(&caller, &core) && same(&core, &configured)
     }
 
     fn is_trusted_codex(&self, executable: &Path) -> bool {

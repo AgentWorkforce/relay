@@ -87,6 +87,52 @@ replace that inbox. A native submission refused after Stop or by a host limit
 is reported without automatic replay; unknown outcomes are never resubmitted.
 Native mobile continuation is unavailable on Windows.
 
+## Explicit native consumption
+
+Native input acceptance remains separate from verified consumption. For
+owner-native Codex inputs accepted through the
+[`delivery.settle_without_read.v1` protocol](https://github.com/AgentWorkforce/relaycast/blob/c1bcf455/docs/delivery-settlement-v1.md), on an
+app-server proxy route with provider-confirmed command and turn metadata, the
+trusted built-in helper's `read <ref> --socket <socket>` is an explicit client
+action: it fetches the complete message, writes and flushes it, then acknowledges
+that action separately. An ordinary GET, socket request, linked reply, generic
+output, queue ACK, heartbeat or native turn acceptance cannot attest consumption.
+
+Core captures the original native ingress's delivery, message, immutable recipient,
+session/turn, account scope and text digest. The helper read must prove the same
+session, exact command, trusted executable and process PID plus kernel start time. A later
+provider-confirmed turn goes in `consume_turn_id`; the original accepted turn is
+unchanged. A private authentication key held only in the running Core protects
+the kept text and original ingress binding from changes; it is discarded when Core stops.
+Older cached messages after a Core restart, stdio adapters, untrusted helpers and
+missing provider turn metadata keep consumption unknown. Previously admitted durable
+consumption events can still retry after restart.
+
+Only after the helper acknowledges complete output does Core durably create one
+stable consume evidence ID and observation time. The settlement loop sends it under
+the original recipient credential after positive capability discovery and confirmation
+of the original native settlement. It retries only that same evidence, never a native
+injection or legacy ACK. A local `consume_queued` response is admission to that outbox;
+the sender's Read state comes from the Engine's canonical snapshot after commit.
+Consumption retries run alongside refusal and acceptance retries, so one slow
+consumption backlog cannot suspend their next global pass. Each workspace's
+writes remain serialized, and each consumption still waits for its own original
+acceptance to be confirmed.
+Terminal retry scans skip busy agent/workspace locks and retain pending outcomes
+for a later pass, so lock contention cannot suspend unrelated workspace work.
+
+Read bindings expire with the kept-message window. Admission is bounded to 1,000
+records, with confirmed records eligible for eviction and unfinished/conflicting
+evidence preserved. Saturation leaves new consumption unknown without blocking delivery.
+Permanent local recipient removal, replacement or final alias release retires its
+Read records without claiming consumption. Compact recipient/session retirement
+keys merge monotonically, so stale writers cannot resurrect those records. A new
+recipient ID or origin can admit new evidence; missing credentials or an offline session
+alone never retire evidence. Unconfirmed evidence for live recipients still counts
+toward the cap.
+This source path needs separate qualification against an isolated actual Engine and
+an owned disposable native session before an end-to-end or SLA claim.
+
 ## Build and test
 
 ```sh

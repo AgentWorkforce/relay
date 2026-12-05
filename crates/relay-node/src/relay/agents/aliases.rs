@@ -246,10 +246,18 @@ impl Core {
     /// Drops an alias Relaycast has removed from the agent `name`, so a later
     /// failure removing the agent itself never leaves a stale alias.
     pub(super) fn forget_removed_alias(&self, name: &str, alias: &str) {
-        let _ = self.store.update(|store| {
+        let _ = self.store.update_latest(|store| {
             let Some(mut current) = store.registration_named(name).cloned() else {
                 return;
             };
+            let removed: Vec<_> = current
+                .alias
+                .iter()
+                .chain(current.retired())
+                .filter(|record| record.name == alias)
+                .map(|record| record.agent_id.clone())
+                .collect();
+            store.retire_native_read_recipients(&current, &removed);
             if current.alias_name() == Some(alias) {
                 current.alias = None;
             }
@@ -548,7 +556,7 @@ impl Core {
         };
         let _delivering = self.agent_locks.get(alias).lock_owned().await;
         let now = chrono::Utc::now();
-        let Ok(Some(expired)) = self.store.update(|s| {
+        let Ok(Some(expired)) = self.store.update_latest(|s| {
             let mut current = s.registration_named(name)?.clone();
             let retired = current.retired_aliases.as_mut()?;
             let at = retired.iter().position(|r| r.alias.name == alias)?;
@@ -561,6 +569,7 @@ impl Core {
             if retired.is_empty() {
                 current.retired_aliases = None;
             }
+            s.retire_native_read_recipients(&current, &[expired.alias.agent_id.clone()]);
             if let Some(key) = key.clone() {
                 s.add_pending_cleanup(PendingCleanup {
                     kind: CleanupKind::Agent,

@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `agent-relay-node`: VS Code Copilot chats on Windows can prove their Relay identity and receive messages, as on macOS. The proof checks the Authenticode signatures of VS Code (Microsoft) and its bundled Copilot runtime (GitHub), VS Code's install layout and process chain, and the session the runtime holds open. Hooks run through Windows PowerShell, which is how Copilot starts hook commands on Windows. The managed hook file uses Copilot's `powershell` field there. The stop wait now identifies Copilot's journal by its NTFS file index, because NTFS keeps a replaced file's creation time. Windows cannot protect one of a person's processes from another, so this proof does not defend against other code already running as that person.
+- `agent-relay-node`: `agent-relay-probe read <ref> --socket <socket>` can record a separate verified consumption receipt for owner-native input in a supported Codex app-server session. Unsupported or unverifiable reads remain unknown.
+- `agent-relay-node`: the person or an agent can rename a computer's spawn node with the new `spawn_node_name` setting (`settings.set`, the session socket's `PATCH /settings`, `agent-relay-probe settings spawn_node_name=<name>`). Spawned agents are then addressed `name@<chosen name>`.
+- `agent-relay-node`: a renamed node keeps its id, its claim and its running spawned agents.
+- `agent-relay-node`: if another node already holds the chosen name, the node keeps its current name and `spawn.name_note` says why.
+- `agent-relay-node`: clearing `spawn_node_name` renames the node back to the computer's own name, or to an alternate of it if another node holds that.
+- `agent-relay-node`: gate-only installs, whose node credential is bound to its name, keep their name and say so in `spawn.name_note`.
+
+## [18.19.0] - 2026-12-05
+
+### Added
 
 - `agent-relay-node`: Claude and Codex chats can receive Relay messages in a native Windows T3 Code installation at its default location. Codex uses the desktop's Codex profile and can receive messages after immediate thread unload while T3's app-server stays open.
 

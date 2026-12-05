@@ -189,6 +189,9 @@ impl ProcessTable for ProcessSnapshot {
     fn is_trusted_hook_shell(&self, pid: i32, executable: &Path) -> bool {
         self.inner.is_trusted_hook_shell(pid, executable)
     }
+    fn is_trusted_native_read_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.inner.is_trusted_native_read_helper(pid, executable)
+    }
 
     fn is_trusted_cursor(&self, executable: &Path) -> bool {
         self.inner.is_trusted_cursor(executable)

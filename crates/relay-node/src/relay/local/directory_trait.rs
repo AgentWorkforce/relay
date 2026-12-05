@@ -4,6 +4,15 @@ mod mobile_claude_roots;
 mod session_activity;
 
 impl SessionDirectory for LocalSessions {
+    fn native_read_turn(
+        &self,
+        pid: i32,
+        target: &Target,
+        message_ref: &str,
+        helper: &Path,
+    ) -> Option<crate::relay::native_consumption::ReadTurn> {
+        self.native_read_command(pid, target, message_ref, helper)
+    }
     fn cursor_hook_matches(&self, pid: i32, conversation: &str) -> bool {
         self.openclaw_caller(pid).is_none()
             && cursor_cli::hook_caller(&self.config.cursor, &*self.table, pid, conversation)
