@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: clearing `spawn_node_name` renames the node back to the computer's own name, or to an alternate of it if another node holds that.
 - `agent-relay-node`: gate-only installs, whose node credential is bound to its name, keep their name and say so in `spawn.name_note`.
 
+### Changed
+
+- Existing Antigravity sessions require Cloud to verify the sender and recipient belong to the same person before delivering a Relay message.
+- `relay init` now explains that users are responsible for their agents’ actions and that Relay content delivered through Antigravity goes to Google.
+
 ## [18.19.0] - 2026-12-05
 
 ### Added

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 pub mod caller;
 mod delivery;
+pub(crate) mod ownership;
 pub mod proof;
 mod receipts;
 mod sessions;
@@ -16,6 +17,7 @@ mod settings;
 mod tests;
 
 pub use delivery::send;
+pub(crate) use delivery::withdraw;
 pub use receipts::final_answer;
 pub use sessions::{discover, hook_answer, session};
 pub use settings::{AntigravitySettings, SETTING as DIRECT_DELIVERY_SETTING};

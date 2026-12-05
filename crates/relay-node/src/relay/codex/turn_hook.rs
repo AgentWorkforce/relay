@@ -96,6 +96,17 @@ pub enum Claimed {
     Unknown,
 }
 
+fn claim_state(claim: Option<&Claim>) -> Claimed {
+    match claim {
+        None => Claimed::Free,
+        Some(claim) => match claim.route {
+            Route::Offered => Claimed::Offered,
+            Route::Hook => Claimed::Hook { at_ms: claim.at_ms },
+            Route::Elsewhere => Claimed::Elsewhere,
+        },
+    }
+}
+
 /// Why another route may not take a message (`TurnInbox::leave`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Taken {
@@ -244,18 +255,8 @@ impl TurnInbox {
         if !self.configured() {
             return Claimed::Free;
         }
-        let Ok(claim) = self.edit(|journal, _| (journal.claims.get(message_id).cloned(), false))
-        else {
-            return Claimed::Unknown;
-        };
-        match claim {
-            None => Claimed::Free,
-            Some(claim) => match claim.route {
-                Route::Offered => Claimed::Offered,
-                Route::Hook => Claimed::Hook { at_ms: claim.at_ms },
-                Route::Elsewhere => Claimed::Elsewhere,
-            },
-        }
+        self.edit(|journal, _| (claim_state(journal.claims.get(message_id)), false))
+            .unwrap_or(Claimed::Unknown)
     }
 
     /// Offers `text` to `thread`'s hook, or keeps the offer with its current
@@ -507,6 +508,24 @@ impl TurnInbox {
             self.offers().remove(message_id);
         }
         withdrawn
+    }
+
+    /// Revokes the text even if the claim journal cannot be written. The
+    /// hook takes the same lock before claiming, so a previous handoff is
+    /// distinguishable from an unclaimed offer.
+    pub(crate) fn revoke_offer(&self, message_id: &str) -> Claimed {
+        let mut offers = self.offers();
+        offers.remove(message_id);
+        self.edit(|journal, _| {
+            let state = claim_state(journal.claims.get(message_id));
+            if state == Claimed::Offered {
+                journal.claims.remove(message_id);
+                (Claimed::Free, true)
+            } else {
+                (state, false)
+            }
+        })
+        .unwrap_or(Claimed::Unknown)
     }
 
     /// Forgets a message that is settled: recorded or cancelled.
