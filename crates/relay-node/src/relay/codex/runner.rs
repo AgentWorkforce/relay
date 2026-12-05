@@ -565,32 +565,57 @@ pub(crate) mod tests {
         );
     }
 
+    const ECHO_CHILD: &str = "relay::codex::runner::tests::t3_runner_echo_child";
+    const ECHO_START: &str = "\0relay-t3-echo-start\0";
+    const ECHO_END: &str = "\0relay-t3-echo-end\0";
+
+    #[test]
+    fn t3_runner_echo_child() {
+        let args: Vec<_> = std::env::args().collect();
+        if !["--exact", "--nocapture", ECHO_CHILD]
+            .iter()
+            .all(|required| args.iter().any(|arg| arg == required))
+        {
+            return;
+        }
+        // A native fixture, not a shell/PowerShell startup measurement.
+        // Framing separates exact echoed bytes from libtest's own output.
+        let mut input = Vec::new();
+        io::stdin().read_to_end(&mut input).unwrap();
+        let mut output = io::stdout().lock();
+        output.write_all(ECHO_START.as_bytes()).unwrap();
+        output.write_all(&input).unwrap();
+        output.write_all(ECHO_END.as_bytes()).unwrap();
+        output.flush().unwrap();
+    }
+
     #[test]
     fn t3_runner_writes_the_entire_message_and_closes_stdin() {
-        #[cfg(unix)]
-        let (program, args) = (PathBuf::from("/bin/cat"), Vec::new());
-        #[cfg(windows)]
-        let (program, args) = {
-            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-            (
-                Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    "[Console]::Out.Write([Console]::In.ReadToEnd())".into(),
-                ],
-            )
-        };
+        let program = std::env::current_exe().unwrap();
+        let args = ["--exact", ECHO_CHILD, "--nocapture", "--test-threads=1"].map(String::from);
         let message = "relay message\nsecond line\n".repeat(500);
-        assert_eq!(
-            SystemRunner.run_t3_thread(&program, &args, Duration::from_secs(15), &message),
-            RunOutcome::Exited {
-                code: 0,
-                stdout: message,
-                stderr: String::new(),
-            },
-        );
+        let outcome =
+            SystemRunner.run_t3_thread(&program, &args, Duration::from_secs(15), &message);
+        let RunOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+        } = outcome
+        else {
+            panic!("native echo child did not complete: {outcome:?}");
+        };
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_eq!(stdout.matches(ECHO_START).count(), 1);
+        assert_eq!(stdout.matches(ECHO_END).count(), 1);
+        let echoed = stdout
+            .split_once(ECHO_START)
+            .unwrap()
+            .1
+            .split_once(ECHO_END)
+            .unwrap()
+            .0;
+        assert_eq!(echoed, message);
     }
 
     /// Two connected byte streams: a Unix socket pair, or a loopback TCP
