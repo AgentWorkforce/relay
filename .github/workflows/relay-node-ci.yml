@@ -248,3 +248,12 @@ jobs:
       - name: Test where the install lives
         shell: bash
         run: 'cargo test --locked --lib -- install::'
+      # VS Code's bundled Copilot runtime: its install layout and process
+      # chain, hooks run through PowerShell, the Authenticode checks against
+      # real signed and unsigned files, and the journal's file identity.
+      - name: Test Windows Copilot proof
+        shell: bash
+        run: >-
+          cargo test --locked --lib --
+          relay::copilot::
+          relay::process::windows_signing::
