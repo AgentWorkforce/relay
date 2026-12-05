@@ -1390,14 +1390,8 @@ impl Store {
             .filter(|r| r.target == registration.target)
             .cloned()
             .collect();
-        let kept = registration.agent_ids();
         for old in replaced_registrations {
-            let removed: Vec<_> = old
-                .agent_ids()
-                .into_iter()
-                .filter(|id| !kept.contains(id))
-                .collect();
-            self.retire_native_read_recipients(&old, &removed);
+            self.retire_replaced_native_reads(&old, std::slice::from_ref(&registration));
         }
         let retired: Vec<String> = self
             .registrations

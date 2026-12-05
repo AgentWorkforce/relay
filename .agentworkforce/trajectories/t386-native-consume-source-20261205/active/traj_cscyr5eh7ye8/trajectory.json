@@ -1,0 +1,63 @@
+{
+  "id": "traj_cscyr5eh7ye8",
+  "version": 1,
+  "task": {
+    "title": "Retire replaced native receipt origins without losing retained scopes",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "active",
+  "startedAt": "2026-12-05T09:20:22.698Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T09:20:22.735Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_i94mcyeqen1b",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T09:20:22.735Z",
+      "events": [
+        {
+          "ts": 1796462607812,
+          "type": "decision",
+          "content": "Retire replacement scopes by origin, recipient and session rather than recipient ID alone: Retire replacement scopes by origin, recipient and session rather than recipient ID alone",
+          "raw": {
+            "question": "Retire replacement scopes by origin, recipient and session rather than recipient ID alone",
+            "chosen": "Retire replacement scopes by origin, recipient and session rather than recipient ID alone",
+            "alternatives": [],
+            "reasoning": "Independent review exposed a valid same-ID/new-origin replacement; the focused regression reproduced one failure before repair. Shared full-scope subtraction now covers direct Store.add and concurrent-registration loser cleanup. Scope resolution uses the exact registration launch route instead of a global ID lookup; retained gate scope and same-scope token refresh must preserve pending evidence. Actual native/Engine/reconnect/iPad qualification remains pending."
+          },
+          "significance": "high"
+        },
+        {
+          "ts": 1796462752585,
+          "type": "decision",
+          "content": "Publish the full-scope retirement repair after regression verification: Publish the full-scope retirement repair after regression verification",
+          "raw": {
+            "question": "Publish the full-scope retirement repair after regression verification",
+            "chosen": "Publish the full-scope retirement repair after regression verification",
+            "alternatives": [],
+            "reasoning": "The same-ID/new-origin test failed before repair. All 163 targeted native/store/alias tests now pass, including both replacement paths, stale merges, same-scope token refresh and retained effective gate scope. Locked no-default-features library check passed with two pre-existing Grok imports. Formal review, fresh CI and real native/Engine/reconnect/iPad proof remain pending."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "71d92a57eceee3c7d3af4cfa87a410d2a74b925a",
+    "endRef": "71d92a57eceee3c7d3af4cfa87a410d2a74b925a"
+  }
+}

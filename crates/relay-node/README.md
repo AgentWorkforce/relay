@@ -125,7 +125,7 @@ evidence preserved. Saturation leaves new consumption unknown without blocking d
 Permanent local recipient removal, replacement or final alias release retires its
 Read records without claiming consumption. Compact recipient/session retirement
 keys merge monotonically, so stale writers cannot resurrect those records. A new
-recipient ID can admit new evidence; missing credentials or an offline session
+recipient ID or origin can admit new evidence; missing credentials or an offline session
 alone never retire evidence. Unconfirmed evidence for live recipients still counts
 toward the cap.
 This source path needs separate qualification against an isolated actual Engine and

@@ -428,19 +428,14 @@ impl Store {
             .map(|index| self.registrations[index].clone())
             .collect();
         let names: HashSet<String> = dropped.iter().map(|r| r.name.clone()).collect();
-        let kept_ids: HashSet<_> = self
+        let kept: Vec<_> = self
             .registrations
             .iter()
             .filter(|r| !names.contains(&r.name))
-            .flat_map(Registration::agent_ids)
+            .cloned()
             .collect();
         for registration in &dropped {
-            let retired: Vec<_> = registration
-                .agent_ids()
-                .into_iter()
-                .filter(|id| !kept_ids.contains(id))
-                .collect();
-            self.retire_native_read_recipients(registration, &retired);
+            self.retire_replaced_native_reads(registration, &kept);
         }
         self.registrations.retain(|r| !names.contains(&r.name));
         for registration in dropped {

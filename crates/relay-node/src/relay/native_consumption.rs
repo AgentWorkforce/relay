@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 const MAX_READS: usize = 1_000;
 
 fn recipient_retirement_key(base: &str, recipient: &str, session: &str) -> String {
-    // Names are reusable; immutable recipient IDs are not. A fresh enrollment
-    // with a new recipient ID admits new evidence for the same session.
+    // Names are reusable; recipient IDs are immutable within one origin.
+    // A new origin or recipient ID is a distinct scope for the same session.
     let scope = serde_json::to_vec(&(
         "relay.native-read-recipient-retirement.v1",
         base,
@@ -213,16 +213,52 @@ impl Store {
         registration: &Registration,
         ids: &[String],
     ) {
-        let keys: Vec<_> = ids
+        let keys = self.native_read_recipient_scopes(registration, ids);
+        self.retire_native_read_scopes(keys);
+    }
+
+    /// Replacement preserves complete scopes, not merely IDs: independent
+    /// origins can issue the same recipient ID for the same local session.
+    pub(crate) fn retire_replaced_native_reads(
+        &mut self,
+        old: &Registration,
+        kept: &[Registration],
+    ) {
+        let kept: BTreeSet<_> = kept
             .iter()
+            .flat_map(|registration| {
+                self.native_read_recipient_scopes(registration, &registration.agent_ids())
+            })
+            .collect();
+        let old = self.native_read_recipient_scopes(old, &old.agent_ids());
+        self.retire_native_read_scopes(old.difference(&kept).cloned().collect());
+    }
+
+    fn native_read_recipient_scopes(
+        &self,
+        registration: &Registration,
+        ids: &[String],
+    ) -> BTreeSet<String> {
+        ids.iter()
             .flat_map(|id| {
-                let effective = self.credential_for_agent_id(id).map(|(r, _)| r.base_url);
+                // Resolve this registration's own launch route, never an
+                // ID-only lookup that might pick another origin's recipient.
+                // Alias views keep the registration's base URL.
+                let effective = (id == &registration.agent_id)
+                    .then(|| {
+                        self.launch_gate_of(registration)
+                            .map(|gate| gate.gate_url.clone())
+                    })
+                    .flatten();
                 std::iter::once(registration.base_url.clone())
                     .chain(effective)
                     .map(|base| recipient_retirement_key(&base, id, &registration.target.id))
                     .collect::<Vec<_>>()
             })
-            .collect();
+            .collect()
+    }
+
+    fn retire_native_read_scopes(&mut self, keys: BTreeSet<String>) {
         if keys.is_empty() {
             return;
         }
@@ -795,26 +831,117 @@ mod tests {
 
     #[test]
     fn native_consumption_concurrent_registration_loser_is_permanently_retired() {
+        for same_id_at_new_origin in [false, true] {
+            let (_dir, row, _kept, turn) = fixture();
+            let base = Store::default();
+            let mut winner = base.clone();
+            let mut loser = base.clone();
+            let old = registration(&row.binding);
+            let mut new = old.clone();
+            new.name = "replacement".into();
+            if same_id_at_new_origin {
+                new.base_url = "https://other-cast.example".into();
+            } else {
+                new.agent_id = "replacement-id".into();
+            }
+            loser.add(old, crate::relay::workspace::Secret::new("at_old"));
+            loser.bind_native_read(row.binding.clone());
+            loser.acknowledge_native_read(&row.binding, &turn);
+            winner.add(new.clone(), crate::relay::workspace::Secret::new("at_new"));
+            let merged = Store::merged(&base, &winner, &loser);
+            assert_eq!(merged.registration_for(&new.target), Some(&new));
+            assert!(merged.native_reads.as_ref().unwrap().is_empty());
+            let mut stale = loser.clone();
+            stale.mobile_native_continuation = Some(false);
+            let again = Store::merged(&loser, &stale, &merged);
+            assert!(again.native_reads.as_ref().unwrap().is_empty());
+            assert_eq!(again.retired_native_reads, merged.retired_native_reads);
+        }
+    }
+
+    #[test]
+    fn native_consumption_replacement_keeps_an_unchanged_effective_gate_scope() {
         let (_dir, row, _kept, turn) = fixture();
-        let base = Store::default();
-        let mut winner = base.clone();
-        let mut loser = base.clone();
+        let mut base = Store::default();
+        let mut old = registration(&row.binding);
+        old.spawn = Some(
+            serde_json::from_value(json!({
+                "nodeID":"fake-node", "nodeName":"fake-node", "invocationID":"fake-invocation",
+                "harness":"codex", "gateLaunch":true
+            }))
+            .unwrap(),
+        );
+        let gate_url = "https://gate.example";
+        let now = chrono::Utc::now();
+        // In-memory metadata only: this fixture never launches a runtime.
+        base.launch_gates.0.insert(
+            old.name.clone(),
+            crate::relay::store::LaunchGate {
+                invocation_id: "fake-invocation".into(),
+                gate_url: gate_url.into(),
+                agent_id: old.agent_id.clone(),
+                token: crate::relay::workspace::Secret::new("rg_fake"),
+                gate: crate::relay::store::GateEnrolment::launched(
+                    now,
+                    now + chrono::Duration::hours(1),
+                ),
+            },
+        );
+        base.add(old.clone(), crate::relay::workspace::Secret::new("at_old"));
+        base.bind_native_read(row.binding.clone());
+        base.acknowledge_native_read(&row.binding, &turn);
+        let mut gate_binding = row.binding;
+        gate_binding.base_url = gate_url.into();
+        gate_binding.delivery_id = "gate-delivery".into();
+        base.bind_native_read(gate_binding.clone());
+        base.acknowledge_native_read(&gate_binding, &turn);
+        old.base_url = "https://other-cast.example".into();
+        base.add(old, crate::relay::workspace::Secret::new("at_new"));
+        let reads = base.native_reads.as_ref().unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].binding, gate_binding);
+        assert!(reads[0].consumption.is_some());
+        assert!(!reads[0].confirmed);
+    }
+
+    #[test]
+    fn native_consumption_same_recipient_replacement_retires_only_the_old_origin() {
+        let (_dir, row, _kept, turn) = fixture();
+        let mut base = Store::default();
         let old = registration(&row.binding);
-        let mut new = old.clone();
-        new.name = "replacement".into();
-        new.agent_id = "replacement-id".into();
-        loser.add(old, crate::relay::workspace::Secret::new("at_old"));
-        loser.bind_native_read(row.binding.clone());
-        loser.acknowledge_native_read(&row.binding, &turn);
-        winner.add(new.clone(), crate::relay::workspace::Secret::new("at_new"));
-        let merged = Store::merged(&base, &winner, &loser);
-        assert_eq!(merged.registration_for(&new.target), Some(&new));
-        assert!(merged.native_reads.as_ref().unwrap().is_empty());
-        let mut stale = loser.clone();
+        base.add(old.clone(), crate::relay::workspace::Secret::new("at_old"));
+        base.bind_native_read(row.binding.clone());
+        base.acknowledge_native_read(&row.binding, &turn);
+
+        // Token/metadata refresh on the same scope is not retirement.
+        let mut refreshed = base.clone();
+        refreshed.add(
+            old.clone(),
+            crate::relay::workspace::Secret::new("at_refreshed"),
+        );
+        assert_eq!(refreshed.native_reads, base.native_reads);
+        assert!(refreshed.retired_native_reads.is_none());
+
+        // A new origin can reuse an ID. Its evidence is a different scope.
+        let mut new = old;
+        new.base_url = "https://other-cast.example".into();
+        assert!(refreshed.add(new.clone(), crate::relay::workspace::Secret::new("at_new")));
+        assert!(refreshed.native_reads.as_ref().unwrap().is_empty());
+        assert!(!refreshed.bind_native_read(row.binding.clone()));
+        let mut fresh = row.binding.clone();
+        fresh.base_url = new.base_url;
+        assert!(refreshed.bind_native_read(fresh.clone()));
+        assert!(refreshed.acknowledge_native_read(&fresh, &turn));
+
+        let mut stale = base.clone();
         stale.mobile_native_continuation = Some(false);
-        let again = Store::merged(&loser, &stale, &merged);
-        assert!(again.native_reads.as_ref().unwrap().is_empty());
-        assert_eq!(again.retired_native_reads, merged.retired_native_reads);
+        for (ours, theirs) in [(&refreshed, &stale), (&stale, &refreshed)] {
+            let merged = Store::merged(&base, ours, theirs);
+            assert_eq!(merged.native_reads.as_ref().unwrap().len(), 1);
+            assert_eq!(merged.native_reads.as_ref().unwrap()[0].binding, fresh);
+            assert!(!merged.native_reads.as_ref().unwrap()[0].confirmed);
+            assert_eq!(merged.retired_native_reads, refreshed.retired_native_reads);
+        }
     }
 
     #[test]
