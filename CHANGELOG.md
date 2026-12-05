@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: macOS Codex tools can register, send and read over the session socket from child processes when Codex keeps the complete tool command visible. This requires a compatible Codex launcher.
 - `agent-relay-node`: Antigravity 2.36 sessions now confirm delivery of injected Agent Relay messages, so they show as delivered instead of `in_doubt` after 30 seconds.
+- `agent-relay cloud login`, `cloud whoami`, and `cloud session` keep each Relay home's credentials and cached identity together. After upgrading, sign in once in each custom home.
+- Cloud workflow uploads exclude the configured Relay home and its credentials.
+- Repository `.env` files can no longer select the Cloud login or redirect its requests.
 
 ## [18.18.0] - 2026-12-01
 

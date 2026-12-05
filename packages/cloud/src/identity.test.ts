@@ -77,6 +77,14 @@ describe('normalizeCloudIdentity', () => {
 });
 
 describe('identityFilePath', () => {
+  it('isolates identity by Relay home unless an explicit data directory takes precedence', () => {
+    const profile = path.join(dataDir, 'profile');
+    expect(identityFilePath({ AGENT_RELAY_HOME: profile })).toBe(path.join(profile, 'cloud-identity.json'));
+    expect(identityFilePath({ ...env, AGENT_RELAY_HOME: profile })).toBe(
+      path.join(dataDir, 'cloud-identity.json')
+    );
+  });
+
   it('honors AGENT_RELAY_DATA_DIR', () => {
     expect(identityFilePath(env)).toBe(path.join(dataDir, 'cloud-identity.json'));
   });
