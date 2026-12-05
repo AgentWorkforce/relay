@@ -1,0 +1,51 @@
+{
+  "id": "traj_jsh7l4287r1a",
+  "version": 1,
+  "task": {
+    "title": "Gate native echo fixture behind child-only marker",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "active",
+  "startedAt": "2026-12-05T12:46:42.175Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T12:46:42.215Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_f3wk1w0zfao0",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T12:46:42.215Z",
+      "events": [
+        {
+          "ts": 1796474802512,
+          "type": "decision",
+          "content": "Require a dedicated parent-only echo child marker: Require a dedicated parent-only echo child marker",
+          "raw": {
+            "question": "Require a dedicated parent-only echo child marker",
+            "chosen": "Require a dedicated parent-only echo child marker",
+            "alternatives": [],
+            "reasoning": "Cubic review 4811015864 correctly notes that standard exact/nocapture arguments alone can make a manual helper invocation consume interactive stdin. A dedicated nonmatching libtest skip filter marks the parent invocation without production runner changes or process-global environment mutation. Verify unmarked child exits while stdin remains open, then retain full EOF and exact-byte runner coverage."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "60db7dfbbe2cd2c44eba773445b83e9e379f05a9",
+    "endRef": "60db7dfbbe2cd2c44eba773445b83e9e379f05a9"
+  }
+}

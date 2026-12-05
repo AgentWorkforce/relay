@@ -566,13 +566,16 @@ pub(crate) mod tests {
     }
 
     const ECHO_CHILD: &str = "relay::codex::runner::tests::t3_runner_echo_child";
+    // A nonmatching skip filter is accepted by libtest and marks only the
+    // parent-spawned fixture. Ordinary exact/nocapture runs must not read stdin.
+    const ECHO_CHILD_MARKER: &str = "--skip=relay-t3-echo-child-only";
     const ECHO_START: &str = "\0relay-t3-echo-start\0";
     const ECHO_END: &str = "\0relay-t3-echo-end\0";
 
     #[test]
     fn t3_runner_echo_child() {
         let args: Vec<_> = std::env::args().collect();
-        if !["--exact", "--nocapture", ECHO_CHILD]
+        if !["--exact", "--nocapture", ECHO_CHILD, ECHO_CHILD_MARKER]
             .iter()
             .all(|required| args.iter().any(|arg| arg == required))
         {
@@ -592,7 +595,14 @@ pub(crate) mod tests {
     #[test]
     fn t3_runner_writes_the_entire_message_and_closes_stdin() {
         let program = std::env::current_exe().unwrap();
-        let args = ["--exact", ECHO_CHILD, "--nocapture", "--test-threads=1"].map(String::from);
+        let args = [
+            "--exact",
+            ECHO_CHILD,
+            "--nocapture",
+            "--test-threads=1",
+            ECHO_CHILD_MARKER,
+        ]
+        .map(String::from);
         let message = "relay message\nsecond line\n".repeat(500);
         let outcome =
             SystemRunner.run_t3_thread(&program, &args, Duration::from_secs(15), &message);
