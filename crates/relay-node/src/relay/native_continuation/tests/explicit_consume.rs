@@ -6,6 +6,7 @@ use crate::relay::native_consumption::ReadTurn;
 struct ReadSessions {
     target: Target,
     turn: Mutex<Option<ReadTurn>>,
+    proof_calls: std::sync::atomic::AtomicUsize,
 }
 impl crate::relay::sessions::SessionDirectory for ReadSessions {
     fn sessions(&self) -> Vec<crate::relay::sessions::DiscoveredSession> {
@@ -35,6 +36,7 @@ impl crate::relay::sessions::SessionDirectory for ReadSessions {
         _: &str,
         _: &std::path::Path,
     ) -> Option<ReadTurn> {
+        self.proof_calls.fetch_add(1, Ordering::SeqCst);
         (pid == 4100 && *target == self.target)
             .then(|| self.turn.lock().unwrap().clone())
             .flatten()
@@ -57,6 +59,103 @@ impl crate::relay::setup::DirectDelivery for NoDirect {
 }
 
 #[tokio::test]
+async fn native_consumption_stale_ack_refuses_a_replaced_recipient_from_another_handle() {
+    stale_ack_after_external_write(false).await;
+}
+
+#[tokio::test]
+async fn native_consumption_stale_ack_refuses_a_conflicting_binding_from_another_handle() {
+    stale_ack_after_external_write(true).await;
+}
+
+async fn stale_ack_after_external_write(conflicting_binding: bool) {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    native.receipts.store(true, Ordering::SeqCst);
+    let (delivery_id, message_id) = server.send_dm("owner", "native", "synthetic race input");
+    delivery.id = delivery_id.clone();
+    delivery.message_id = message_id;
+    core.handle_native_fixture(&delivery, &registration).await;
+    let binding = core
+        .store
+        .read(|s| s.native_reads.clone().unwrap().remove(0).binding);
+    let kept = DeliveredTexts::under(&core.config.app_data_dir)
+        .read(
+            &registration.target.key(),
+            &binding.message_ref,
+            crate::relay::state::now_ms(),
+        )
+        .unwrap();
+    let turn = ReadTurn {
+        session_id: registration.target.id.clone(),
+        turn_id: "consumer-turn".into(),
+        call_id: "exec-stale-read".into(),
+        pid: 4100,
+        start: 123,
+    };
+    let ticket = core
+        .native_read_ticket(&registration, &kept, &turn)
+        .unwrap();
+
+    // Another handle commits after the read ticket was issued. Core keeps
+    // its old registration and binding until the acknowledgment transaction.
+    let writer = crate::relay::store::StoreHandle::open(
+        core.config
+            .app_data_dir
+            .join(crate::relay::app_store::STORE_FILE),
+        &core.machine_prefix,
+    );
+    writer
+        .update_latest(|store| {
+            if conflicting_binding {
+                store.native_reads.as_mut().unwrap()[0].binding.text_sha256 =
+                    "changed-original-digest".into();
+            } else {
+                store
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.target == registration.target)
+                    .unwrap()
+                    .agent_id = "replacement-recipient".into();
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        core.store
+            .read(|s| s.registration_for(&registration.target).cloned()),
+        Some(registration.clone())
+    );
+    assert!(!core
+        .store
+        .read(|s| s.native_reads.as_ref().unwrap()[0].conflicted));
+    assert!(
+        !core
+            .acknowledge_native_read(&registration, &kept, &turn, &ticket)
+            .unwrap(),
+        "a stale snapshot must not report consume_queued after an external scope change"
+    );
+    assert!(core.store.read(|s| s
+        .native_reads
+        .as_ref()
+        .unwrap()
+        .iter()
+        .all(|row| row.consumption.is_none())));
+    writer.reload().unwrap();
+    assert!(writer.read(|s| s
+        .native_reads
+        .as_ref()
+        .unwrap()
+        .iter()
+        .all(|row| row.consumption.is_none())));
+    core.retry_native_consumptions().await;
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{delivery_id}/consume"))
+        .is_empty());
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn native_consumption_socket_requires_separate_ack_from_same_verified_read_command() {
     use crate::relay::outbound::{Outbound, Request};
     let (home, server, core, native, registration, mut delivery, cloud) =
@@ -74,6 +173,7 @@ async fn native_consumption_socket_requires_separate_ack_from_same_verified_read
     let sessions = Arc::new(ReadSessions {
         target: registration.target.clone(),
         turn: Mutex::new(None),
+        proof_calls: Default::default(),
     });
     let (core, _) = Core::with_plugins(
         config(home.path()),
@@ -86,6 +186,31 @@ async fn native_consumption_socket_requires_separate_ack_from_same_verified_read
     );
     let outbound = Outbound::new(core.clone(), Arc::new(NoDirect));
     let uid = crate::relay::peer::current_uid();
+    let legacy_ref = DeliveredTexts::under(&core.config.app_data_dir)
+        .keep(
+            &registration.target.key(),
+            "legacy-message",
+            "synthetic legacy input",
+            crate::relay::state::now_ms(),
+        )
+        .unwrap();
+    let legacy = Request {
+        method: "GET".into(),
+        path: "/messages".into(),
+        query: vec![("ref".into(), legacy_ref)],
+        ..Request::default()
+    };
+    assert!(outbound
+        .handle(4100, uid, &legacy)
+        .await
+        .unwrap()
+        .get("consume_ticket")
+        .is_none());
+    assert_eq!(
+        sessions.proof_calls.load(Ordering::SeqCst),
+        0,
+        "a non-native read must not wait on provider proof"
+    );
     let read = Request {
         method: "GET".into(),
         path: "/messages".into(),
@@ -115,7 +240,10 @@ async fn native_consumption_socket_requires_separate_ack_from_same_verified_read
         body: serde_json::to_vec(&json!({"ref": binding.message_ref, "ticket": ticket})).unwrap(),
         ..Request::default()
     };
-    assert!(outbound.handle(4101, uid, &ack).await.is_err());
+    assert_eq!(
+        outbound.handle(4101, uid, &ack).await.unwrap_err().code,
+        "not_a_relay_session"
+    );
     *sessions.turn.lock().unwrap() = None;
     assert_eq!(
         outbound.handle(4100, uid, &ack).await.unwrap_err().code,
@@ -139,6 +267,20 @@ async fn native_consumption_socket_requires_separate_ack_from_same_verified_read
         "consume_unverified"
     );
     ack.body = valid_body;
+    let blocked = BlockFixtureStore::new(
+        core.config
+            .app_data_dir
+            .join(crate::relay::app_store::STORE_FILE),
+    );
+    let error = outbound.handle(4100, uid, &ack).await.unwrap_err();
+    assert_eq!(
+        (error.status, error.code.as_str()),
+        (503, "consume_save_unavailable")
+    );
+    assert!(core
+        .store
+        .read(|s| s.native_reads.as_ref().unwrap()[0].consumption.is_none()));
+    drop(blocked);
     assert_eq!(
         outbound.handle(4100, uid, &ack).await.unwrap(),
         json!({"consume_queued": true})
@@ -149,6 +291,127 @@ async fn native_consumption_socket_requires_separate_ack_from_same_verified_read
     assert!(!core
         .store
         .read(|s| s.native_reads.as_ref().unwrap()[0].confirmed));
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn native_consumption_keeps_current_alias_recipient_authority() {
+    consume_alias(false).await;
+}
+
+#[tokio::test]
+async fn native_consumption_keeps_forwarding_alias_recipient_authority() {
+    consume_alias(true).await;
+}
+
+async fn consume_alias(forwarding: bool) {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    native.receipts.store(true, Ordering::SeqCst);
+    let alias = server.seed_agent("native-alias", "agent", json!({}));
+    let alias_record = crate::relay::store::AgentAlias {
+        name: alias.name.clone(),
+        agent_id: alias.id.clone(),
+        token: Secret::new(alias.token.clone()),
+        registered_at: chrono::Utc::now().to_rfc3339(),
+        gate: None,
+    };
+    core.store
+        .update_latest(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.target == registration.target)
+                .unwrap()
+                .alias = Some(alias_record.clone())
+        })
+        .unwrap();
+    let alias_registration = core
+        .store
+        .read(|s| s.credential_for_agent_id(&alias.id).unwrap().0);
+    let (id, message_id) = server.send_dm("owner", &alias.name, "synthetic alias input");
+    delivery.id = id.clone();
+    delivery.message_id = message_id;
+    core.handle_native_fixture(&delivery, &alias_registration)
+        .await;
+    if forwarding {
+        core.store
+            .update_latest(|s| {
+                let r = s
+                    .registrations
+                    .iter_mut()
+                    .find(|r| r.target == registration.target)
+                    .unwrap();
+                r.alias = None;
+                r.retired_aliases = Some(vec![crate::relay::store::RetiredAlias {
+                    alias: alias_record.clone(),
+                    retired_at: chrono::Utc::now().to_rfc3339(),
+                }]);
+            })
+            .unwrap();
+    }
+    let parent = core
+        .store
+        .read(|s| s.credential_for_agent_id(&registration.agent_id).unwrap().0);
+    let binding = core
+        .store
+        .read(|s| s.native_reads.clone().unwrap().remove(0).binding);
+    assert_eq!(binding.recipient_id, alias.id);
+    let kept = DeliveredTexts::under(&core.config.app_data_dir)
+        .read(
+            &parent.target.key(),
+            &binding.message_ref,
+            crate::relay::state::now_ms(),
+        )
+        .unwrap();
+    let turn = ReadTurn {
+        session_id: parent.target.id.clone(),
+        turn_id: "alias-consuming-turn".into(),
+        call_id: "exec-read-alias".into(),
+        pid: 4100,
+        start: 123,
+    };
+    let ticket = core
+        .native_read_ticket(&parent, &kept, &turn)
+        .expect("the calling session can read its alias input");
+    assert!(core
+        .acknowledge_native_read(&parent, &kept, &turn, &ticket)
+        .unwrap());
+    let path = format!("/v1/deliveries/{id}/consume");
+    core.store
+        .update_latest(|s| {
+            let r = s
+                .registrations
+                .iter_mut()
+                .find(|r| r.target == parent.target)
+                .unwrap();
+            r.alias = None;
+            r.retired_aliases = None;
+        })
+        .unwrap();
+    core.retry_native_consumptions().await;
+    assert!(
+        server.calls("POST", &path).is_empty(),
+        "a removed alias cannot borrow the canonical recipient credential"
+    );
+    core.store
+        .update_latest(|s| {
+            *s.registrations
+                .iter_mut()
+                .find(|r| r.target == parent.target)
+                .unwrap() = parent.clone()
+        })
+        .unwrap();
+    core.retry_native_consumptions().await;
+    assert!(core
+        .store
+        .read(|s| s.native_reads.as_ref().unwrap()[0].confirmed));
+    let writes = server.calls("POST", &path);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].authorization.as_deref(),
+        Some(format!("Bearer {}", alias.token).as_str())
+    );
     assert_eq!(native.calls.lock().unwrap().len(), 1);
 }
 
@@ -196,9 +459,15 @@ async fn native_consumption_core_recovers_lost_response_after_recipient_restart_
         .unwrap();
     let mut wrong = turn.clone();
     wrong.session_id = "foreign-session".into();
-    assert!(!core.acknowledge_native_read(&registration, &kept, &wrong, &ticket));
-    assert!(!core.acknowledge_native_read(&registration, &kept, &turn, &"a".repeat(64)));
-    assert!(core.acknowledge_native_read(&registration, &kept, &turn, &ticket));
+    assert!(!core
+        .acknowledge_native_read(&registration, &kept, &wrong, &ticket)
+        .unwrap());
+    assert!(!core
+        .acknowledge_native_read(&registration, &kept, &turn, &"a".repeat(64))
+        .unwrap());
+    assert!(core
+        .acknowledge_native_read(&registration, &kept, &turn, &ticket)
+        .unwrap());
     let queued = core
         .store
         .read(|s| s.native_reads.clone().unwrap().remove(0));
@@ -277,4 +546,13 @@ async fn native_consumption_core_recovers_lost_response_after_recipient_restart_
             .calls("POST", &format!("/v1/deliveries/{delivery_id}/{action}"))
             .is_empty());
     }
+    let mut omitted = original_body;
+    omitted.as_object_mut().unwrap().remove("consume_turn_id");
+    let http =
+        crate::relay::sdk_gaps::http(&server.base_url, &Secret::new(recipient.token)).unwrap();
+    let replay: relaycast::Result<Value> = http.post(&path, Some(omitted), None).await;
+    assert!(
+        matches!(replay, Err(relaycast::RelayError::Api { status: 409, .. })),
+        "dropping an original evidence field cannot be an exact replay"
+    );
 }

@@ -130,12 +130,14 @@ impl Outbound {
             false => None,
         };
         let mut rendered = message_pointer::render(&record, rechecked.as_ref());
-        if let Some(turn) = self
-            .native_read_turn(pid, &session.target, &record.message_ref)
-            .await
-        {
-            if let Some(ticket) = self.core.native_read_ticket(&registration, &record, &turn) {
-                rendered["consume_ticket"] = json!(ticket);
+        if self.core.has_native_read_binding(&registration, &record) {
+            if let Some(turn) = self
+                .native_read_turn(pid, &session.target, &record.message_ref)
+                .await
+            {
+                if let Some(ticket) = self.core.native_read_ticket(&registration, &record, &turn) {
+                    rendered["consume_ticket"] = json!(ticket);
+                }
             }
         }
         Ok(rendered)
@@ -198,10 +200,17 @@ impl Outbound {
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir)
             .read(&session.target.key(), message_ref, now_ms())
             .ok_or_else(denied)?;
-        if !self
+        let admitted = self
             .core
             .acknowledge_native_read(&registration, &kept, &turn, ticket)
-        {
+            .map_err(|_| {
+                OutboundError::new(
+                    503,
+                    "consume_save_unavailable",
+                    "Message consumption could not be saved; retry the read command.",
+                )
+            })?;
+        if !admitted {
             return Err(denied());
         }
         // Local durable admission is not the sender's Read projection. The

@@ -4,7 +4,7 @@ use crate::relay::cloud_session::CloudAccount;
 use crate::relay::daemon::Core;
 use crate::relay::message_pointer::{self, Kept};
 use crate::relay::sdk_gaps::{self, NativeDeliveryAcceptance, NativeDeliveryConsumption};
-use crate::relay::store::{PendingNativeSettlement, Registration, Store};
+use crate::relay::store::{PendingNativeSettlement, Registration, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -152,18 +152,22 @@ impl ReadBinding {
         }
     }
 
-    fn kept_matches(&self, kept: &Kept) -> bool {
-        message_pointer::authentic(&self.ingress_bytes(), &self.ingress_seal)
-            && kept.has_current_seal()
+    fn kept_matches_digest(&self, kept: &Kept, digest: &str) -> bool {
+        kept.message_id == self.accepted.message_id
+            && kept.message_ref == self.message_ref
+            && digest == self.text_sha256
             && kept.owner
                 == crate::relay::store::Target::new(
                     crate::relay::store::SessionKind::Codex,
                     &self.accepted.session_id,
                 )
                 .key()
-            && kept.message_id == self.accepted.message_id
-            && kept.message_ref == self.message_ref
-            && text_digest(&kept.text) == self.text_sha256
+            && message_pointer::authentic(&self.ingress_bytes(), &self.ingress_seal)
+    }
+
+    #[cfg(test)]
+    fn kept_matches(&self, kept: &Kept) -> bool {
+        kept.has_current_seal() && self.kept_matches_digest(kept, &text_digest(&kept.text))
     }
 
     fn ticket_bytes(&self, turn: &ReadTurn) -> Vec<u8> {
@@ -235,8 +239,19 @@ impl Store {
 }
 
 impl Core {
+    pub(crate) fn has_native_read_binding(&self, registration: &Registration, kept: &Kept) -> bool {
+        self.binding_for_read(registration, kept).is_some()
+    }
+
     fn binding_for_read(&self, registration: &Registration, kept: &Kept) -> Option<ReadBinding> {
+        if !kept.has_current_seal() {
+            return None;
+        }
+        let digest = text_digest(&kept.text);
         let binding = self.store.read(|store| {
+            if !credential_current(store, registration) {
+                return None;
+            }
             let mut matching = store
                 .native_reads
                 .as_deref()
@@ -245,9 +260,9 @@ impl Core {
                 .filter(|row| {
                     row.binding.base_url == registration.base_url
                         && !row.conflicted
-                        && row.binding.recipient_id == registration.agent_id
                         && row.binding.accepted.session_id == registration.target.id
-                        && row.binding.kept_matches(kept)
+                        && row.binding.kept_matches_digest(kept, &digest)
+                        && bound_recipient_current(store, &row.binding, registration)
                 });
             let binding = matching.next()?.binding.clone();
             matching.next().is_none().then_some(binding)
@@ -275,26 +290,25 @@ impl Core {
         kept: &Kept,
         turn: &ReadTurn,
         ticket: &str,
-    ) -> bool {
+    ) -> Result<bool, StoreError> {
         let Some(binding) = self.binding_for_read(registration, kept) else {
-            return false;
+            return Ok(false);
         };
         if turn.session_id != binding.accepted.session_id
             || !message_pointer::authentic(&binding.ticket_bytes(turn), ticket)
         {
-            return false;
+            return Ok(false);
         }
-        matches!(
-            self.store.update(|store| {
-                // The binding lookup checked the account; recheck the recipient
-                // at the durable boundary. Submission fences account scope again.
-                if store.registration_for(&registration.target) != Some(registration) {
-                    return false;
-                }
-                store.acknowledge_native_read(&binding, turn)
-            }),
-            Ok(true)
-        )
+        self.store.update_latest(|store| {
+            // The binding lookup checked the account; recheck the recipient
+            // at the durable boundary. Submission fences account scope again.
+            if !credential_current(store, registration)
+                || !bound_recipient_current(store, &binding, registration)
+            {
+                return false;
+            }
+            store.acknowledge_native_read(&binding, turn)
+        })
     }
 
     pub(crate) async fn retry_native_consumptions(&self) {
@@ -369,7 +383,8 @@ impl Core {
     fn consumption_current(&self, attempt: &NativeRead, registration: &Registration) -> bool {
         self.native_account_current(&attempt.binding.account())
             && self.store.read(|store| {
-                store.registration_for(&registration.target) == Some(registration)
+                credential_current(store, registration)
+                    && bound_recipient_current(store, &attempt.binding, registration)
                     && store
                         .native_reads
                         .as_deref()
@@ -389,6 +404,20 @@ impl Core {
                         })
             })
     }
+}
+
+fn credential_current(store: &Store, registration: &Registration) -> bool {
+    store
+        .credential_for_agent_id(&registration.agent_id)
+        .is_some_and(|(current, _)| current == *registration)
+}
+
+fn bound_recipient_current(store: &Store, binding: &ReadBinding, caller: &Registration) -> bool {
+    store
+        .credential_for_agent_id(&binding.recipient_id)
+        .is_some_and(|(recipient, _)| {
+            recipient.target == caller.target && recipient.base_url == binding.base_url
+        })
 }
 
 fn confirms_consumption(record: &serde_json::Value, attempt: &NativeRead) -> bool {

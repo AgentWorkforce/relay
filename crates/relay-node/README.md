@@ -90,7 +90,8 @@ Native mobile continuation is unavailable on Windows.
 ## Explicit native consumption
 
 Native input acceptance remains separate from verified consumption. For
-owner-native Codex inputs settled through v1, on an
+owner-native Codex inputs accepted through the
+[`delivery.settle_without_read.v1` protocol](https://github.com/AgentWorkforce/relaycast/blob/c1bcf455/docs/delivery-settlement-v1.md), on an
 app-server proxy route with provider-confirmed command and turn metadata, the
 trusted built-in helper's `read <ref> --socket <socket>` is an explicit client
 action: it fetches the complete message, writes and flushes it, then acknowledges
@@ -99,9 +100,10 @@ output, queue ACK, heartbeat or native turn acceptance cannot attest consumption
 
 Core captures the original native ingress's delivery, message, immutable recipient,
 session/turn, account scope and text digest. The helper read must prove the same
-session, exact command, trusted executable and kernel process incarnation. A later
+session, exact command, trusted executable and process PID plus kernel start time. A later
 provider-confirmed turn goes in `consume_turn_id`; the original accepted turn is
-unchanged. Current-process seals protect the kept text and original ingress binding.
+unchanged. A private authentication key held only in the running Core protects
+the kept text and original ingress binding from changes; it is discarded when Core stops.
 Older cached messages after a Core restart, stdio adapters, untrusted helpers and
 missing provider turn metadata keep consumption unknown. Previously admitted durable
 consumption events can still retry after restart.

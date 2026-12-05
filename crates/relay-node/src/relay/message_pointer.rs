@@ -192,14 +192,7 @@ impl Kept {
             return Framing::Peer;
         };
         let expected = self.seal_with(key);
-        // Compared in full, without an early exit.
-        let same = expected.len() == seal.len()
-            && expected
-                .bytes()
-                .zip(seal.bytes())
-                .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-                == 0;
-        if same {
+        if same_mac(&expected, seal) {
             Framing::parse(Some(framing))
         } else {
             Framing::Peer
@@ -234,14 +227,17 @@ pub(crate) fn authenticate(bytes: &[u8]) -> Option<String> {
 }
 
 pub(crate) fn authentic(bytes: &[u8], mac: &str) -> bool {
-    authenticate(bytes).is_some_and(|expected| {
-        expected.len() == mac.len()
-            && expected
-                .bytes()
-                .zip(mac.bytes())
-                .fold(0u8, |d, (a, b)| d | (a ^ b))
-                == 0
-    })
+    authenticate(bytes).is_some_and(|expected| same_mac(&expected, mac))
+}
+
+fn same_mac(expected: &str, actual: &str) -> bool {
+    // Compared in full, without an early exit.
+    expected.len() == actual.len()
+        && expected
+            .bytes()
+            .zip(actual.bytes())
+            .fold(0u8, |d, (a, b)| d | (a ^ b))
+            == 0
 }
 
 /// `text` without the framing line right under its attribution

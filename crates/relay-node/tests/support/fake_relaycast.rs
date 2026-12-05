@@ -1589,7 +1589,11 @@ fn route(
             }
             let key = (recipient.id.clone(), id.to_string(), kind.to_string());
             if let Some(existing) = world.native_receipts.get(&key) {
-                let same = body.as_object().is_some_and(|body| body.iter().all(|(key, value)| existing.get(key) == Some(value)));
+                let mut saved_payload = existing.clone();
+                for key in ["delivery_id", "recipient_agent_id", "recorded_at"] {
+                    saved_payload.as_object_mut().unwrap().remove(key);
+                }
+                let same = saved_payload == *body;
                 return if same { ok(existing.clone()) } else { error(409, "evidence_conflict") };
             }
             if *action == "consume" {

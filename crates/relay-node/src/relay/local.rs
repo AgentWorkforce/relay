@@ -3395,6 +3395,16 @@ mod tests {
             .lock()
             .unwrap()
             .insert(helper.clone());
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_native_read_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
         let proven = world
             .sessions
             .native_read_turn(411, &target, message_ref, &helper)
@@ -3402,6 +3412,18 @@ mod tests {
         assert_eq!(proven.turn_id, turn);
         assert_eq!(proven.session_id, THREAD);
         assert_eq!(proven.pid, 411);
+        world.table.executable_sequence.lock().unwrap().insert(
+            400,
+            vec![codex_exe(), PathBuf::from("/usr/bin/replaced-server")],
+        );
+        assert!(
+            world
+                .sessions
+                .native_read_turn(411, &target, message_ref, &helper)
+                .is_none(),
+            "an exec keeps PID/start but must invalidate provider proof"
+        );
+        world.table.executable_sequence.lock().unwrap().remove(&400);
         assert!(world
             .sessions
             .native_read_turn(411, &target, "aaaaaaaaaaaa", &helper)

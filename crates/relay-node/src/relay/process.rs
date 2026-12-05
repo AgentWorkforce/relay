@@ -161,8 +161,8 @@ pub trait ProcessTable: Send + Sync {
     }
     /// Trusted built-in explicit-read helper. Kept separate so adding a
     /// platform proof here cannot enable unrelated native hook authorities.
-    fn is_trusted_native_read_helper(&self, pid: i32, executable: &Path) -> bool {
-        self.is_trusted_relay_helper(pid, executable)
+    fn is_trusted_native_read_helper(&self, _pid: i32, _executable: &Path) -> bool {
+        false
     }
     /// The process's arguments and environment, from one read of it.
     fn command_line(&self, pid: i32) -> CommandLine;
@@ -1226,6 +1226,11 @@ mod macos {
             })
         }
         fn is_trusted_relay_helper(&self, pid: i32, _executable: &Path) -> bool {
+            macos_signing::trusted_relay_helper(pid)
+        }
+        fn is_trusted_native_read_helper(&self, pid: i32, _executable: &Path) -> bool {
+            // Explicit read proof uses this build's signed Relay helper;
+            // unknown process tables do not inherit this platform proof.
             macos_signing::trusted_relay_helper(pid)
         }
 

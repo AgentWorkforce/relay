@@ -91,6 +91,9 @@ pub fn call(
 /// pointer, then its note (`message_pointer::read_note`). Like the other
 /// session commands (`session_cli`), the session is told from this process,
 /// so it reads only its own messages.
+/// When Core attests an explicit read, separately acknowledge only after
+/// complete output and flush. A failed acknowledgment returns an error even
+/// if text was shown. Legacy reads without a ticket keep their print behavior.
 pub fn read_message(socket: &Path, message_ref: &str) -> Result<()> {
     read_message_to(socket, message_ref, &mut std::io::stdout().lock())
 }
@@ -1354,49 +1357,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_read_helper_round_trip_keeps_ticket_out_of_output_and_posts_json() {
+    async fn read_protocol(
+        mut listener: CoreListener,
+        replies: Vec<(u16, Value)>,
+    ) -> Vec<(String, Vec<u8>)> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let mut requests = Vec::new();
+        for (status, reply) in replies {
+            let stream = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = tokio::io::BufReader::new(read);
+            let mut head = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(read.read_line(&mut line).await.unwrap() > 0);
+                if let Some(value) = line.strip_prefix("Content-Length: ") {
+                    length = value.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            read.read_exact(&mut body).await.unwrap();
+            requests.push((head, body));
+            let response = reply.to_string();
+            let header = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len(),
+            );
+            write.write_all(header.as_bytes()).await.unwrap();
+            write.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    }
+
+    fn read_round_trip(
+        ticket: Option<String>,
+        ack_status: u16,
+        ack_reply: Value,
+    ) -> (Result<(), String>, String, Vec<(String, Vec<u8>)>) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("s.sock");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let mut listener = {
+        let listener = {
             let _entered = runtime.enter();
             CoreListener::bind(&socket).unwrap()
         };
-        let ticket = "b".repeat(64);
-        let expected_ticket = ticket.clone();
-        let served = std::thread::spawn(move || {
-            runtime.block_on(async move {
-            let mut requests = Vec::new();
-            for step in 0..2 {
-                let stream = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
-                let (read, mut write) = stream.into_split();
-                let mut read = tokio::io::BufReader::new(read);
-                let mut head = String::new();
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    assert!(read.read_line(&mut line).await.unwrap() > 0);
-                    if let Some(value) = line.strip_prefix("Content-Length: ") { length = value.trim().parse().unwrap(); }
-                    head.push_str(&line);
-                    if line == "\r\n" { break; }
-                }
-                let mut body = vec![0; length]; read.read_exact(&mut body).await.unwrap();
-                requests.push((head, body));
-                let response = if step == 0 { json!({"ok": true, "data": {"text": "synthetic whole message", "framing": "peer", "consume_ticket": ticket}}) }
-                    else { json!({"ok": true, "data": {"consume_queued": true}}) }.to_string();
-                write.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-            }
-            requests
-        })
-        });
+        let mut data = json!({"text": "synthetic whole message", "framing": "peer"});
+        let mut replies = Vec::new();
+        if let Some(ticket) = ticket {
+            data["consume_ticket"] = json!(ticket);
+            replies.push((ack_status, ack_reply));
+        }
+        replies.insert(0, (200, json!({"ok": true, "data": data})));
+        let served = std::thread::spawn(move || runtime.block_on(read_protocol(listener, replies)));
         let mut output = Vec::new();
-        read_message_to(&socket, "0123456789ab", &mut output).unwrap();
-        let requests = served.join().unwrap();
+        let result = read_message_to(&socket, "0123456789ab", &mut output)
+            .map_err(|error| error.to_string());
+        (
+            result,
+            String::from_utf8(output).unwrap(),
+            served.join().unwrap(),
+        )
+    }
+
+    #[test]
+    fn native_read_helper_round_trip_keeps_ticket_out_of_output_and_posts_json() {
+        let ticket = "b".repeat(64);
+        let (result, output, requests) = read_round_trip(
+            Some(ticket.clone()),
+            200,
+            json!({"ok": true, "data": {"consume_queued": true}}),
+        );
+        result.unwrap();
+        assert_eq!(requests.len(), 2);
         assert!(requests[0].0.starts_with("GET /messages?ref=0123456789ab "));
         assert!(requests[1].0.starts_with("POST /messages/consume "));
         assert!(requests[1]
@@ -1404,11 +1447,35 @@ mod tests {
             .contains("\r\nContent-Type: application/json\r\n"));
         assert_eq!(
             serde_json::from_slice::<Value>(&requests[1].1).unwrap(),
-            json!({"ref": "0123456789ab", "ticket": expected_ticket})
+            json!({"ref": "0123456789ab", "ticket": ticket})
         );
-        let output = String::from_utf8(output).unwrap();
         assert!(output.starts_with("synthetic whole message\n\n"));
-        assert!(!output.contains(&expected_ticket));
+        assert!(!output.contains(&ticket));
+    }
+
+    #[test]
+    fn native_read_helper_keeps_legacy_reads_and_reports_failed_admission() {
+        let (result, output, requests) = read_round_trip(None, 200, Value::Null);
+        result.unwrap();
+        assert!(output.starts_with("synthetic whole message\n\n"));
+        assert_eq!(requests.len(), 1, "no consume POST without a ticket");
+        for (status, response) in [
+            (
+                409,
+                json!({"ok": false, "error": {"code": "consume_unverified"}}),
+            ),
+            (
+                503,
+                json!({"ok": false, "error": {"code": "consume_save_unavailable"}}),
+            ),
+            (200, json!({"ok": true, "data": {}})),
+        ] {
+            let (result, output, requests) =
+                read_round_trip(Some("b".repeat(64)), status, response);
+            assert!(result.unwrap_err().contains("could not be saved"));
+            assert!(output.starts_with("synthetic whole message\n\n"));
+            assert_eq!(requests.len(), 2);
+        }
     }
 
     #[test]

@@ -85,6 +85,8 @@ impl LocalSessions {
         (table.process(pid) == Some(caller)
             && table.process(spawned.pid) == Some(spawned)
             && table.process(server.pid) == Some(server)
+            && table.executable(server.pid).as_ref() == Some(&executable)
+            && table.is_trusted_codex(&executable)
             && table.arguments(pid) == argv
             && table.executable(pid).as_ref() == Some(&helper_executable)
             && table.is_trusted_native_read_helper(pid, helper))
