@@ -61,6 +61,7 @@ impl Store {
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
             return result;
         }
         if theirs == base && preserves_journals(ours) {
@@ -73,6 +74,7 @@ impl Store {
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
             return result;
         }
         let (registrations, tokens) = merge_agents(base, ours, theirs);
@@ -392,6 +394,7 @@ impl Store {
         // A save made before the organization's lock arrived must not leave
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
+        result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
         result
     }
 
@@ -428,15 +431,6 @@ impl Store {
             .map(|index| self.registrations[index].clone())
             .collect();
         let names: HashSet<String> = dropped.iter().map(|r| r.name.clone()).collect();
-        let kept: Vec<_> = self
-            .registrations
-            .iter()
-            .filter(|r| !names.contains(&r.name))
-            .cloned()
-            .collect();
-        for registration in &dropped {
-            self.retire_replaced_native_reads(registration, &kept);
-        }
         self.registrations.retain(|r| !names.contains(&r.name));
         for registration in dropped {
             self.tokens.remove(&registration.name);
@@ -587,10 +581,41 @@ fn merge_agents(
         store.registrations.iter().map(|r| r.name.clone()).collect()
     };
     let (base_names, ours_names, theirs_names) = (names(base), names(ours), names(theirs));
-    let merged: Vec<Agent> = merge_keyed(&agents(base), &agents(ours), &agents(theirs), |a| {
+    let (base_agents, ours_agents, theirs_agents) = (agents(base), agents(ours), agents(theirs));
+    let base_by_name: HashMap<_, _> = base_agents.iter().map(|a| (a.0.name.as_str(), a)).collect();
+    let ours_by_name: HashMap<_, _> = ours_agents.iter().map(|a| (a.0.name.as_str(), a)).collect();
+    let theirs_by_name: HashMap<_, _> = theirs_agents
+        .iter()
+        .map(|a| (a.0.name.as_str(), a))
+        .collect();
+    let same_scope = |a: &Registration, b: &Registration| {
+        a.agent_id == b.agent_id && a.target == b.target && a.base_url == b.base_url
+    };
+    let merged: Vec<Agent> = merge_keyed(&base_agents, &ours_agents, &theirs_agents, |a| {
         a.0.name.clone()
     })
     .into_iter()
+    .map(|selected| {
+        let name = selected.0.name.as_str();
+        let (Some(base), Some(ours), Some(theirs)) = (
+            base_by_name.get(name),
+            ours_by_name.get(name),
+            theirs_by_name.get(name),
+        ) else {
+            return selected;
+        };
+        // Credential/metadata refresh cannot resurrect a scope retired by
+        // an explicit replacement. Keep replacement registration + token
+        // together; unrelated scope conflicts retain the usual ours policy.
+        match (
+            !same_scope(&base.0, &ours.0),
+            !same_scope(&base.0, &theirs.0),
+        ) {
+            (true, false) => (**ours).clone(),
+            (false, true) => (**theirs).clone(),
+            _ => selected,
+        }
+    })
     .filter(|(registration, _)| {
         let name = &registration.name;
         !base_names.contains(name) || (ours_names.contains(name) && theirs_names.contains(name))

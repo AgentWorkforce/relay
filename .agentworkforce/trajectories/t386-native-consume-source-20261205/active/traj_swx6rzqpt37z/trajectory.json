@@ -1,0 +1,51 @@
+{
+  "id": "traj_swx6rzqpt37z",
+  "version": 1,
+  "task": {
+    "title": "Keep concurrent registration selection and retirement consistent",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "active",
+  "startedAt": "2026-12-05T09:47:52.782Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T09:47:52.819Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_vwvcb81gn81c",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T09:47:52.819Z",
+      "events": [
+        {
+          "ts": 1796464537320,
+          "type": "decision",
+          "content": "Select scope replacements before refreshes and retire all final displacements: Select scope replacements before refreshes and retire all final displacements",
+          "raw": {
+            "question": "Select scope replacements before refreshes and retire all final displacements",
+            "chosen": "Select scope replacements before refreshes and retire all final displacements",
+            "alternatives": [],
+            "reasoning": "Both reported merge regressions failed before repair. Scope replacement now keeps its registration/token pair over a same-scope refresh. Final scope subtraction considers base/ours/theirs after name and target selection, including clone branches, and preserves current process-local gate routes. Both merge orders, token/metadata refresh, same-name competing origins and retained gate evidence pass within 309 delivery/backoff/native/store/alias tests. Locked no-default-features library check passed; formal review, fresh CI and actual native/Engine/reconnect/iPad proof remain pending."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "556e549ed0ec06b969d1f2402152eca492eba0cb",
+    "endRef": "556e549ed0ec06b969d1f2402152eca492eba0cb"
+  }
+}

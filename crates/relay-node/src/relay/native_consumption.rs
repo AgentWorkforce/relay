@@ -234,6 +234,28 @@ impl Store {
         self.retire_native_read_scopes(old.difference(&kept).cloned().collect());
     }
 
+    /// Run after final name/target selection, including clone shortcuts.
+    /// The current writer's process-local launch routes survive the save;
+    /// displaced registrations can come from any of the three snapshots.
+    pub(crate) fn retire_displaced_native_reads(&mut self, current: &Store, sources: &[&Store]) {
+        let kept: BTreeSet<_> = self
+            .registrations
+            .iter()
+            .flat_map(|registration| {
+                current.native_read_recipient_scopes(registration, &registration.agent_ids())
+            })
+            .collect();
+        let prior: BTreeSet<_> = sources
+            .iter()
+            .flat_map(|source| {
+                source.registrations.iter().flat_map(|registration| {
+                    source.native_read_recipient_scopes(registration, &registration.agent_ids())
+                })
+            })
+            .collect();
+        self.retire_native_read_scopes(prior.difference(&kept).cloned().collect());
+    }
+
     fn native_read_recipient_scopes(
         &self,
         registration: &Registration,
@@ -902,6 +924,18 @@ mod tests {
         assert_eq!(reads[0].binding, gate_binding);
         assert!(reads[0].consumption.is_some());
         assert!(!reads[0].confirmed);
+        let mut ours = base.clone();
+        ours.mobile_native_continuation = Some(false);
+        let mut theirs = base.clone();
+        theirs.registrations[0].title = "Refreshed title".into();
+        for merged in [
+            Store::merged(&base, &ours, &theirs),
+            Store::merged(&base, &base, &ours),
+            Store::merged(&base, &ours, &base),
+        ] {
+            assert_eq!(merged.native_reads, base.native_reads);
+            assert_eq!(merged.retired_native_reads, base.retired_native_reads);
+        }
     }
 
     #[test]
@@ -941,6 +975,82 @@ mod tests {
             assert_eq!(merged.native_reads.as_ref().unwrap()[0].binding, fresh);
             assert!(!merged.native_reads.as_ref().unwrap()[0].confirmed);
             assert_eq!(merged.retired_native_reads, refreshed.retired_native_reads);
+        }
+    }
+
+    #[test]
+    fn native_consumption_origin_replacement_wins_over_concurrent_refresh() {
+        let (_dir, row, _kept, turn) = fixture();
+        let mut base = Store::default();
+        let old = registration(&row.binding);
+        base.add(old.clone(), crate::relay::workspace::Secret::new("at_old"));
+        base.bind_native_read(row.binding.clone());
+        base.acknowledge_native_read(&row.binding, &turn);
+        let mut new = old.clone();
+        new.base_url = "https://other-cast.example".into();
+        let mut replacement = base.clone();
+        replacement.add(
+            new.clone(),
+            crate::relay::workspace::Secret::new("at_replacement"),
+        );
+        for metadata_change in [false, true] {
+            let mut refreshed = base.clone();
+            let mut refresh = old.clone();
+            if metadata_change {
+                refresh.title = "Refreshed title".into();
+            }
+            refreshed.add(
+                refresh,
+                crate::relay::workspace::Secret::new("at_refreshed"),
+            );
+            let ordinary = Store::merged(&base, &refreshed, &base);
+            assert_eq!(ordinary.native_reads, base.native_reads);
+            assert!(ordinary.retired_native_reads.is_none());
+            for (ours, theirs) in [(&refreshed, &replacement), (&replacement, &refreshed)] {
+                let mut merged = Store::merged(&base, ours, theirs);
+                assert_eq!(merged.registration_for(&new.target), Some(&new));
+                assert_eq!(
+                    merged.tokens.get(&new.name).unwrap().expose(),
+                    "at_replacement"
+                );
+                assert!(!merged.bind_native_read(row.binding.clone()));
+                let mut fresh = row.binding.clone();
+                fresh.base_url = new.base_url.clone();
+                fresh.delivery_id = "new-selected-delivery".into();
+                assert!(merged.bind_native_read(fresh));
+            }
+        }
+    }
+
+    #[test]
+    fn native_consumption_same_name_merge_retires_displaced_origin() {
+        let (_dir, row, _kept, turn) = fixture();
+        let base = Store::default();
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let old = registration(&row.binding);
+        a.add(old.clone(), crate::relay::workspace::Secret::new("at_a"));
+        a.bind_native_read(row.binding.clone());
+        a.acknowledge_native_read(&row.binding, &turn);
+        let mut other = old.clone();
+        other.base_url = "https://other-cast.example".into();
+        b.add(other.clone(), crate::relay::workspace::Secret::new("at_b"));
+        let mut other_binding = row.binding.clone();
+        other_binding.base_url = other.base_url.clone();
+        b.bind_native_read(other_binding.clone());
+        b.acknowledge_native_read(&other_binding, &turn);
+        for (ours, theirs) in [(&a, &b), (&b, &a)] {
+            let mut merged = Store::merged(&base, ours, theirs);
+            let selected = &ours.registrations[0];
+            assert_eq!(merged.registration_for(&selected.target), Some(selected));
+            let reads = merged.native_reads.as_ref().unwrap();
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0].binding.base_url, selected.base_url);
+            let lost = theirs.native_reads.as_ref().unwrap()[0].binding.clone();
+            assert!(!merged.bind_native_read(lost));
+            let mut fresh = ours.native_reads.as_ref().unwrap()[0].binding.clone();
+            fresh.delivery_id = "new-selected-delivery".into();
+            assert!(merged.bind_native_read(fresh));
         }
     }
 
