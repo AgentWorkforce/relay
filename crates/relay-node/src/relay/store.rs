@@ -980,6 +980,14 @@ pub struct Store {
     #[serde(rename = "spawnAllowTeammates")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_allow_teammates: Option<bool>,
+    /// The name chosen for this computer's spawn node; missing means the
+    /// computer's own (`<machine prefix>-desktop`).
+    #[serde(
+        rename = "spawnNodeName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spawn_node_name: Option<String>,
     /// The most spawned agents this computer runs at once; missing means
     /// no limit, as does 0. Older untouched settings were absent (default 12);
     /// explicit values, including 12, remain the person's chosen cap.

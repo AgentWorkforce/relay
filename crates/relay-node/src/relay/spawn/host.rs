@@ -127,6 +127,7 @@ impl Core {
             harnesses,
             repositories: settings.repositories,
             desktop_credential,
+            chosen_name: settings.node_name,
         })
     }
 

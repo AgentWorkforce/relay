@@ -5,7 +5,15 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `agent-relay-node`: the person or an agent can rename a computer's spawn node with the new `spawn_node_name` setting (`settings.set`, the session socket's `PATCH /settings`, `agent-relay-probe settings spawn_node_name=<name>`). Spawned agents are then addressed `name@<chosen name>`.
+- `agent-relay-node`: a renamed node keeps its id, its claim and its running spawned agents.
+- `agent-relay-node`: if another node already holds the chosen name, the node keeps its current name and `spawn.name_note` says why.
+- `agent-relay-node`: clearing `spawn_node_name` renames the node back to the computer's own name, or to an alternate of it if another node holds that.
+- `agent-relay-node`: gate-only installs, whose node credential is bound to its name, keep their name and say so in `spawn.name_note`.
 
 ## [18.19.0] - 2026-12-05
 

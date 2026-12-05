@@ -88,6 +88,12 @@ pub struct SpawnStatus {
     /// Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_refused: Option<bool>,
+    /// Why the node is not under the name chosen in Settings
+    /// (`spawn_node_name`): another node holds it, or renaming is not
+    /// available on this install. The node keeps `node_name`. Absent
+    /// otherwise, and in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_note: Option<String>,
 }
 
 /// The node's owner in Agent Relay, recorded from its token and the

@@ -39,6 +39,9 @@ pub struct SpawnSettings {
     pub allow_teammates: bool,
     pub max_agents: u32,
     pub repositories: Vec<String>,
+    /// The name chosen for the spawn node (`spawn_node_name`); `None` for
+    /// the computer's own.
+    pub node_name: Option<String>,
     /// Each harness's subscription usage is advertised (`spawn::usage`).
     /// On unless turned off.
     pub share_usage: bool,
@@ -53,6 +56,7 @@ impl SpawnSettings {
             allow_teammates: store.spawn_allow_teammates == Some(true),
             max_agents: lifecycle::max_agents(store.spawn_max_agents),
             repositories: store.spawn_repositories.clone().unwrap_or_default(),
+            node_name: chosen_node_name(store),
             share_usage: share_usage(store),
             harnesses: harnesses::of(store),
         }
@@ -80,7 +84,7 @@ impl SpawnSettings {
 /// Every spawn setting the store keeps, as `settings.get` and
 /// `settings.set` name them, with `delegated_approvals_from` and
 /// `spawn_delegate_approvals` (`relay::delegation`), saved in the same write.
-pub const KEYS: [&str; 15] = [
+pub const KEYS: [&str; 16] = [
     "accept_spawns",
     "spawn_share_usage",
     "spawn_full_access_codex",
@@ -95,18 +99,52 @@ pub const KEYS: [&str; 15] = [
     "spawn_billing_codex",
     "spawn_billing_claude",
     "spawn_repositories",
+    NODE_NAME,
     harnesses::KEY,
 ];
 
 /// The configured spawn settings that are not on/off: the store keeps them
 /// and `settings.set` checks them here.
-pub const CONFIGURED_KEYS: [&str; 5] = [
+pub const CONFIGURED_KEYS: [&str; 6] = [
     "spawn_max_agents",
     "spawn_billing_codex",
     "spawn_billing_claude",
     "spawn_repositories",
+    NODE_NAME,
     harnesses::KEY,
 ];
+
+/// The setting naming this computer's spawn node.
+pub const NODE_NAME: &str = "spawn_node_name";
+
+/// The longest node name: a DNS label's.
+pub const MAX_NODE_NAME: usize = 63;
+
+/// Whether `name` is a node name a person may choose: lowercase letters,
+/// digits and single dashes, starting and ending with a letter or digit,
+/// at most [`MAX_NODE_NAME`] characters.
+pub fn valid_node_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NODE_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+}
+
+/// The node name chosen in Settings, when it is a valid one; a stored value
+/// that is not (edited by hand) is ignored, so the node keeps the
+/// computer's own.
+pub fn chosen_node_name(store: &Store) -> Option<String> {
+    store
+        .spawn_node_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| valid_node_name(name))
+        .map(str::to_string)
+}
 
 /// The most repositories a node advertises.
 const MAX_REPOSITORIES: usize = 64;
@@ -124,6 +162,10 @@ pub fn configured_values(store: &Store) -> Map<String, Value> {
         );
     }
     values.insert("spawn_repositories".into(), json!(settings.repositories));
+    values.insert(
+        NODE_NAME.into(),
+        json!(settings.node_name.unwrap_or_default()),
+    );
     values
 }
 
@@ -133,6 +175,33 @@ pub struct ConfiguredChange {
     max_agents: Option<u32>,
     billing: Vec<(HarnessId, Billing)>,
     repositories: Option<Vec<String>>,
+    /// `Some("")` goes back to the computer's own name.
+    node_name: Option<String>,
+}
+
+fn node_name(changes: &Map<String, Value>) -> Result<Option<String>, String> {
+    changes
+        .get(NODE_NAME)
+        .map(|value| {
+            let name = value
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(node_name_invalid)?;
+            if name.is_empty() || valid_node_name(name) {
+                Ok(name.to_string())
+            } else {
+                Err(node_name_invalid())
+            }
+        })
+        .transpose()
+}
+
+fn node_name_invalid() -> String {
+    format!(
+        "{NODE_NAME} must be lowercase letters, digits and single dashes, starting and \
+         ending with a letter or digit, at most {MAX_NODE_NAME} characters; \"\" goes back \
+         to this computer's own name."
+    )
 }
 
 fn max_agents(changes: &Map<String, Value>) -> Result<Option<u32>, String> {
@@ -194,6 +263,7 @@ impl ConfiguredChange {
             max_agents: max_agents(changes)?,
             billing,
             repositories: repositories(changes)?,
+            node_name: node_name(changes)?,
         })
     }
 
@@ -215,6 +285,9 @@ impl ConfiguredChange {
         if let Some(repositories) = &self.repositories {
             store.spawn_repositories = (!repositories.is_empty()).then(|| repositories.clone());
         }
+        if let Some(name) = &self.node_name {
+            store.spawn_node_name = (!name.is_empty()).then(|| name.clone());
+        }
     }
 
     /// Puts back each field [`Self::apply`] wrote (see `put_back!`).
@@ -228,6 +301,9 @@ impl ConfiguredChange {
         }
         if self.repositories.is_some() {
             restored |= put_back!(store, write, spawn_repositories);
+        }
+        if self.node_name.is_some() {
+            restored |= put_back!(store, write, spawn_node_name);
         }
         restored
     }

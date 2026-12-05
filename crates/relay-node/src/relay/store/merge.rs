@@ -114,6 +114,11 @@ impl Store {
                 &ours.spawn_allow_teammates,
                 &theirs.spawn_allow_teammates,
             ),
+            spawn_node_name: pick(
+                &base.spawn_node_name,
+                &ours.spawn_node_name,
+                &theirs.spawn_node_name,
+            ),
             spawn_max_agents: pick(
                 &base.spawn_max_agents,
                 &ours.spawn_max_agents,
