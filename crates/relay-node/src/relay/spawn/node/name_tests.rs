@@ -1631,12 +1631,12 @@ const RENAMED: (&str, &str) = (
 fn the_wanted_name_is_the_chosen_one_or_back_to_the_computers_own() {
     let folder = tempfile::tempdir().unwrap();
     let own = config("http://unused", folder.path());
-    let picked = chosen("http://unused", folder.path(), "kjg-lap");
+    let picked = chosen("http://unused", folder.path(), "studio-mac");
     let derived = enrollment(&own, "node_desktop_1", "mac-desktop", "rk_live_one");
     assert_eq!(wanted_name(&own, &derived), None);
-    assert_eq!(wanted_name(&picked, &derived).as_deref(), Some("kjg-lap"));
+    assert_eq!(wanted_name(&picked, &derived).as_deref(), Some("studio-mac"));
     let renamed = Enrollment {
-        node_name: "kjg-lap".into(),
+        node_name: "studio-mac".into(),
         chosen: true,
         ..derived.clone()
     };
@@ -1655,20 +1655,20 @@ fn the_wanted_name_is_the_chosen_one_or_back_to_the_computers_own() {
 async fn a_chosen_name_renames_the_same_node_and_is_kept_across_restarts() {
     let folder = tempfile::tempdir().unwrap();
     let relaycast = Scripted::new().await;
-    let config = chosen(&relaycast.base_url, folder.path(), "kjg-lap");
+    let config = chosen(&relaycast.base_url, folder.path(), "studio-mac");
     let current = enrollment(&config, "node_desktop_1", "mac-desktop", "rk_live_one");
     save(&node_file(&config), &current).unwrap();
     let (renamed, request) = tokio::join!(
-        rename(&config, &current, "kjg-lap"),
+        rename(&config, &current, "studio-mac"),
         relaycast.answer(RENAMED)
     );
     let renamed = renamed.unwrap();
     assert_eq!(body(&request)["node_id"], "node_desktop_1");
-    assert_eq!(body(&request)["name"], "kjg-lap");
+    assert_eq!(body(&request)["name"], "studio-mac");
     assert!(request.contains("x-relaycast-node-token: nt_live_x"));
     assert!(idempotency_key(&request).is_some());
     assert_eq!(renamed.node_id, "node_desktop_1");
-    assert_eq!(renamed.node_name, "kjg-lap");
+    assert_eq!(renamed.node_name, "studio-mac");
     assert!(renamed.chosen);
     assert_eq!(renamed.renamed_from, None);
     // Read back under any configuration of this computer: chosen or not.
@@ -1680,7 +1680,7 @@ async fn a_chosen_name_renames_the_same_node_and_is_kept_across_restarts() {
     assert_eq!(load(&own), Some(renamed.clone()));
     assert_eq!(
         enrolled_name(folder.path(), &relaycast.base_url, "mac-desktop"),
-        "kjg-lap"
+        "studio-mac"
     );
 }
 
@@ -1688,18 +1688,18 @@ async fn a_chosen_name_renames_the_same_node_and_is_kept_across_restarts() {
 async fn a_chosen_name_another_node_holds_keeps_the_node_and_says_so() {
     let folder = tempfile::tempdir().unwrap();
     let relaycast = Scripted::new().await;
-    let config = chosen(&relaycast.base_url, folder.path(), "kjg-lap");
+    let config = chosen(&relaycast.base_url, folder.path(), "studio-mac");
     let current = enrollment(&config, "node_desktop_1", "mac-desktop-8735", "rk_live_one");
     save(&node_file(&config), &current).unwrap();
     let (renamed, request) = tokio::join!(
-        rename(&config, &current, "kjg-lap"),
+        rename(&config, &current, "studio-mac"),
         relaycast.answer(CONFLICT)
     );
-    assert_eq!(body(&request)["name"], "kjg-lap");
+    assert_eq!(body(&request)["name"], "studio-mac");
     match renamed {
         Err(Refused::NameTaken(reason)) => {
             assert!(reason.contains("stays \"mac-desktop-8735\""), "{reason}");
-            assert!(reason.contains("holds \"kjg-lap\""), "{reason}");
+            assert!(reason.contains("holds \"studio-mac\""), "{reason}");
         }
         other => panic!("{other:?}"),
     }
@@ -1712,13 +1712,13 @@ async fn a_chosen_name_another_node_holds_keeps_the_node_and_says_so() {
 async fn a_rename_whose_answer_was_lost_is_replayed_before_the_node_registers() {
     let folder = tempfile::tempdir().unwrap();
     let relaycast = Scripted::new().await;
-    let config = chosen(&relaycast.base_url, folder.path(), "kjg-lap");
+    let config = chosen(&relaycast.base_url, folder.path(), "studio-mac");
     let current = enrollment(&config, "node_desktop_1", "mac-desktop", "rk_live_one");
     save(&node_file(&config), &current).unwrap();
-    let (lost, sent) = tokio::join!(rename(&config, &current, "kjg-lap"), relaycast.answer(LOST));
+    let (lost, sent) = tokio::join!(rename(&config, &current, "studio-mac"), relaycast.answer(LOST));
     assert!(matches!(lost, Err(Refused::Failed(_))));
     let pending = load(&config).expect("kept, to be replayed");
-    assert_eq!(pending.node_name, "kjg-lap");
+    assert_eq!(pending.node_name, "studio-mac");
     assert_eq!(pending.renamed_from.as_deref(), Some("mac-desktop"));
     let host = Recording::default();
     let (settled, replayed) = tokio::join!(
@@ -1727,8 +1727,8 @@ async fn a_rename_whose_answer_was_lost_is_replayed_before_the_node_registers() 
     );
     let (settled, note) = settled.unwrap_or_else(|_| panic!("settled"));
     assert_eq!(idempotency_key(&replayed), idempotency_key(&sent));
-    assert_eq!(body(&replayed)["name"], "kjg-lap");
-    assert_eq!(settled.node_name, "kjg-lap");
+    assert_eq!(body(&replayed)["name"], "studio-mac");
+    assert_eq!(settled.node_name, "studio-mac");
     assert_eq!(settled.renamed_from, None);
     assert_eq!(note, None);
     assert!(untouched(&relaycast).await);
@@ -1740,7 +1740,7 @@ async fn a_node_credential_is_never_renamed_and_says_why() {
     let relaycast = Scripted::new().await;
     let control = Scripted::new().await;
     let config = NodeConfig {
-        chosen_name: Some("kjg-lap".into()),
+        chosen_name: Some("studio-mac".into()),
         ..node_scoped(&relaycast.base_url, &control.base_url, folder.path())
     };
     let current = enrollment(&config, "node_desktop_1", "mac-desktop", NODE_KEY);
@@ -1758,14 +1758,14 @@ async fn a_node_credential_is_never_renamed_and_says_why() {
 async fn the_node_registers_and_is_claimed_under_its_chosen_name() {
     let folder = tempfile::tempdir().unwrap();
     let relaycast = Scripted::new().await;
-    let config = chosen(&relaycast.base_url, folder.path(), "kjg-lap");
+    let config = chosen(&relaycast.base_url, folder.path(), "studio-mac");
     let mut saved = enrollment(&config, "node_desktop_1", "mac-desktop", "rk_live_one");
     saved.workspace = fingerprint(&config.workspace_key);
     save(&node_file(&config), &saved).unwrap();
     let host = Arc::new(Recording::default());
     let node = SpawnNode::start(config.clone(), host.clone());
     let rename = relaycast.answer(RENAMED).await;
-    assert_eq!(body(&rename)["name"], "kjg-lap");
+    assert_eq!(body(&rename)["name"], "studio-mac");
     let (stream, _) = relaycast.listener.accept().await.unwrap();
     let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
     let register = loop {
@@ -1779,9 +1779,9 @@ async fn the_node_registers_and_is_claimed_under_its_chosen_name() {
         }
     };
     assert_eq!(register["type"], "node.register");
-    assert_eq!(register["name"], "kjg-lap");
+    assert_eq!(register["name"], "studio-mac");
     assert_eq!(register["node_id"], "node_desktop_1");
-    assert_eq!(*host.claims.lock().unwrap(), ["kjg-lap".to_string()]);
+    assert_eq!(*host.claims.lock().unwrap(), ["studio-mac".to_string()]);
     socket
         .send(Message::Text(
             json!({"v": 1, "id": register["id"], "type": "reply", "ok": true}).to_string(),
@@ -1800,7 +1800,7 @@ async fn the_node_registers_and_is_claimed_under_its_chosen_name() {
         .find(|s| s.state == SpawnState::Live)
         .cloned()
         .unwrap();
-    assert_eq!(live.node_name.as_deref(), Some("kjg-lap"));
+    assert_eq!(live.node_name.as_deref(), Some("studio-mac"));
     assert_eq!(live.name_note, None);
     node.stop().await;
 }

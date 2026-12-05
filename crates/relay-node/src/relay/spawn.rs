@@ -2383,12 +2383,12 @@ mod tests {
         let core = core(home.path(), Arc::new(FakeSpawner::default()));
         let change = |value: Value| ConfiguredChange::read(value.as_object().unwrap());
         for bad in [
-            json!({"spawn_node_name": "KJG-Lap"}),
-            json!({"spawn_node_name": "kjg lap"}),
-            json!({"spawn_node_name": "-kjg"}),
-            json!({"spawn_node_name": "kjg-"}),
-            json!({"spawn_node_name": "kjg--lap"}),
-            json!({"spawn_node_name": "kjg@lap"}),
+            json!({"spawn_node_name": "Studio-Mac"}),
+            json!({"spawn_node_name": "studio mac"}),
+            json!({"spawn_node_name": "-studio"}),
+            json!({"spawn_node_name": "studio-"}),
+            json!({"spawn_node_name": "studio--mac"}),
+            json!({"spawn_node_name": "studio@mac"}),
             json!({"spawn_node_name": "a".repeat(64)}),
             json!({"spawn_node_name": 7}),
         ] {
@@ -2398,12 +2398,12 @@ mod tests {
         assert_eq!(core.settings()["spawn_node_name"], "");
         assert_eq!(core.spawn_settings().node_name, None);
         let settings = core
-            .set_settings(json!({"spawn_node_name": " kjg-lap "}).as_object().unwrap())
+            .set_settings(json!({"spawn_node_name": " studio-mac "}).as_object().unwrap())
             .unwrap();
-        assert_eq!(settings["spawn_node_name"], "kjg-lap");
-        assert_eq!(core.spawn_settings().node_name.as_deref(), Some("kjg-lap"));
+        assert_eq!(settings["spawn_node_name"], "studio-mac");
+        assert_eq!(core.spawn_settings().node_name.as_deref(), Some("studio-mac"));
         core.store.read(|store| {
-            assert_eq!(store.spawn_node_name.as_deref(), Some("kjg-lap"));
+            assert_eq!(store.spawn_node_name.as_deref(), Some("studio-mac"));
         });
         // Cleared: back to the computer's own, nothing stored.
         let settings = core
