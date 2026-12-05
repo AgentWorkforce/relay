@@ -40,9 +40,11 @@ fn named(path: &Path, name: &str) -> bool {
 }
 
 fn named_with_prefix(path: &Path, prefix: &str) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.len() > prefix.len() && n[..prefix.len()].eq_ignore_ascii_case(prefix))
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.len() > prefix.len()
+            && n.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 /// The installs a Windows runtime path can belong to. VS Code on Windows
@@ -144,6 +146,7 @@ fn trusted_runtime(
     let host_exe = table.executable(host.pid)?;
     let install = installs.iter().find(|i| same_path(&host_exe, &i.host))?;
     if host.uid != process.uid
+        || table.zombie(host.pid)
         || !table.is_trusted_vscode(host.pid, &host_exe)
         || !table
             .arguments(host.pid)
@@ -168,6 +171,7 @@ fn trusted_main(
     let main = table.process(pid)?;
     let main_exe = table.executable(main.pid)?;
     if main.uid != uid
+        || table.zombie(main.pid)
         || !same_path(&main_exe, &install.main)
         || !table.is_trusted_vscode(main.pid, &main_exe)
         || !table.environment_readable(main.pid)
@@ -267,9 +271,8 @@ pub fn hook_launcher(table: &dyn ProcessTable, hook: &ProcessInfo) -> Option<i32
         .process(hook.parent)
         .filter(|shell| shell.uid == hook.uid && !table.zombie(shell.pid))?;
     let executable = table.executable(shell.pid)?;
-    (table.is_trusted_hook_shell(shell.pid, &executable)
-        && table.process(shell.pid) == Some(shell))
-    .then_some(shell.parent)
+    (table.is_trusted_hook_shell(shell.pid, &executable) && table.process(shell.pid) == Some(shell))
+        .then_some(shell.parent)
 }
 
 #[cfg(test)]
@@ -327,8 +330,22 @@ pub(crate) mod tests {
             (102, 101, LAYOUT[2], vec!["--headless", "--stdio"]),
         ] {
             let executable = Path::new(ROOT).join(suffix);
-            table.trusted_vscode.lock().unwrap().insert(executable.clone());
-            table.insert(pid, FakeProcess { parent, uid: 501, start: pid as u64, executable: Some(executable), arguments: args.into_iter().map(str::to_owned).collect(), ..Default::default() });
+            table
+                .trusted_vscode
+                .lock()
+                .unwrap()
+                .insert(executable.clone());
+            table.insert(
+                pid,
+                FakeProcess {
+                    parent,
+                    uid: 501,
+                    start: pid as u64,
+                    executable: Some(executable),
+                    arguments: args.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                },
+            );
         }
         table
             .processes
@@ -340,7 +357,11 @@ pub(crate) mod tests {
             .push(lock.clone());
         #[cfg(windows)]
         let hook_parent = {
-            table.trusted_hook_shells.lock().unwrap().insert(HOOK_SHELL.into());
+            table
+                .trusted_hook_shells
+                .lock()
+                .unwrap()
+                .insert(HOOK_SHELL.into());
             table.insert(
                 105,
                 FakeProcess {
@@ -465,13 +486,20 @@ pub(crate) mod tests {
         let base = r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code";
         // Today's layout: resources in a folder named for the commit.
         assert_eq!(
-            roots(&format!(r"{base}\fd90a6deb0\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot-runtime.exe")),
-            [PathBuf::from(format!(r"{base}\fd90a6deb0")), PathBuf::from(base)]
+            roots(&format!(
+                r"{base}\fd90a6deb0\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot-runtime.exe"
+            )),
+            [
+                PathBuf::from(format!(r"{base}\fd90a6deb0")),
+                PathBuf::from(base)
+            ]
         );
         // Resources beside Code.exe, an x64 build, an earlier @github SDK and
         // a system install in other letter case.
         assert_eq!(
-            roots(r"C:\Program Files\Microsoft VS Code\RESOURCES\app\node_modules.asar.unpacked\@github\copilot-sdk-win32-x64\prebuilds\win32-x64\Copilot-Runtime.exe")[0],
+            roots(
+                r"C:\Program Files\Microsoft VS Code\RESOURCES\app\node_modules.asar.unpacked\@github\copilot-sdk-win32-x64\prebuilds\win32-x64\Copilot-Runtime.exe"
+            )[0],
             PathBuf::from(r"C:\Program Files\Microsoft VS Code")
         );
         for wrong in [
@@ -495,9 +523,21 @@ pub(crate) mod tests {
         // The shell itself, or a hook started straight by the runtime, is
         // not the managed hook's process.
         assert!(!hook_holds(&config, &table, 105, 501, SID));
-        table.processes.lock().unwrap().get_mut(&103).unwrap().parent = 102;
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&103)
+            .unwrap()
+            .parent = 102;
         assert!(!hook_holds(&config, &table, 103, 501, SID));
-        table.processes.lock().unwrap().get_mut(&103).unwrap().parent = 105;
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&103)
+            .unwrap()
+            .parent = 105;
         // An untrusted shell, or one of another user, breaks the chain.
         table.trusted_hook_shells.lock().unwrap().clear();
         assert!(!hook_holds(&config, &table, 103, 501, SID));
@@ -516,12 +556,30 @@ pub(crate) mod tests {
         let (_home, config, table, _) = fixture();
         // A runtime started by VS Code's main process directly, or by a host
         // that is a different program, is not VS Code's bundled runtime.
-        table.processes.lock().unwrap().get_mut(&102).unwrap().parent = 100;
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .parent = 100;
         assert!(held(&config, &table, 102, 501).is_empty());
-        table.processes.lock().unwrap().get_mut(&102).unwrap().parent = 101;
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .parent = 101;
         let other = PathBuf::from(r"C:\Tools\Code.exe");
         table.trusted_vscode.lock().unwrap().insert(other.clone());
-        table.processes.lock().unwrap().get_mut(&101).unwrap().executable = Some(other);
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&101)
+            .unwrap()
+            .executable = Some(other);
         assert!(held(&config, &table, 102, 501).is_empty());
     }
 }

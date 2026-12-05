@@ -212,13 +212,12 @@ fn same_contents(left: &Path, right: &Path) -> bool {
 pub struct SignatureCache {
     vscode: super::signature_cache::Cache<Identity>,
     runtime: super::signature_cache::Cache<Identity>,
-    shell: super::signature_cache::Cache<Identity>,
     helper: super::signature_cache::Cache<Identity>,
 }
 
 impl SignatureCache {
-    /// VS Code's own executable, or its bundled Copilot SDK runtime: a file
-    /// signed by Microsoft (VS Code) or GitHub (the runtime it ships).
+    /// VS Code's own executable, signed by Microsoft, or its bundled Copilot
+    /// SDK runtime, signed by GitHub.
     pub(super) fn trusted_vscode(&self, path: &Path) -> bool {
         let code = path
             .file_name()
@@ -229,25 +228,16 @@ impl SignatureCache {
                 .trusted(path, identity, |path| signed_by(path, &[MICROSOFT]))
         } else {
             self.runtime
-                .trusted(path, identity, |path| signed_by(path, &[GITHUB, MICROSOFT]))
+                .trusted(path, identity, |path| signed_by(path, &[GITHUB]))
         }
     }
 
-    /// PowerShell, which Copilot runs a hook command with: Windows
-    /// PowerShell where Windows installs it (a system folder only
-    /// administrators write; it is catalog-signed, so it has no embedded
-    /// signature to check), or PowerShell 7 signed by Microsoft.
+    /// Windows PowerShell, which Copilot runs a hook command with, where
+    /// Windows installs it: a system folder only administrators write. It is
+    /// catalog-signed, so it has no embedded signature to check. Copilot
+    /// starts `powershell.exe`, never PowerShell 7's `pwsh.exe`.
     pub(super) fn trusted_shell(&self, path: &Path) -> bool {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
-        if name.eq_ignore_ascii_case("powershell.exe") {
-            return windows_powershell().is_some_and(|expected| same_path(path, &expected));
-        }
-        name.eq_ignore_ascii_case("pwsh.exe")
-            && self
-                .shell
-                .trusted(path, identity, |path| signed_by(path, &[MICROSOFT]))
+        windows_powershell().is_some_and(|expected| same_path(path, &expected))
     }
 
     /// A copy of this program: this very file, or one with the same bytes.
@@ -263,9 +253,18 @@ impl SignatureCache {
     }
 }
 
-/// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
+/// `<Windows>\System32\WindowsPowerShell\v1.0\powershell.exe`, with the Windows
+/// folder from the system, not from `SystemRoot`, which any caller can set.
 fn windows_powershell() -> Option<std::path::PathBuf> {
-    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir"))?;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is writable for its stated length in UTF-16 units.
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|n| *n > 0 && *n < buffer.len())?;
+    let root = std::ffi::OsString::from_wide(&buffer[..length]);
     Some(
         Path::new(&root)
             .join("System32")

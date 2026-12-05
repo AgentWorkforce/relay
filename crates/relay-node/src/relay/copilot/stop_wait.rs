@@ -32,7 +32,6 @@ fn identity(_path: &Path, _held: Option<&File>, metadata: &Metadata) -> Option<V
 /// journal would keep the old one's.
 #[cfg(windows)]
 fn identity(path: &Path, held: Option<&File>, _metadata: &Metadata) -> Option<Value> {
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -41,14 +40,7 @@ fn identity(path: &Path, held: Option<&File>, _metadata: &Metadata) -> Option<Va
     let file = match held {
         Some(file) => file,
         None => {
-            // Any sharing, so Copilot's writer is never refused; a reparse
-            // point is opened as itself.
-            opened = OpenOptions::new()
-                .read(true)
-                .share_mode(0x7)
-                .custom_flags(0x0020_0000)
-                .open(path)
-                .ok()?;
+            opened = open_journal(path)?;
             &opened
         }
     };
@@ -63,10 +55,34 @@ fn identity(path: &Path, held: Option<&File>, _metadata: &Metadata) -> Option<Va
     ]))
 }
 
+/// The journal opened with any sharing, so Copilot's writer is never
+/// refused, and a reparse point opened as itself.
+#[cfg(windows)]
+fn open_journal(path: &Path) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(0x7)
+        .custom_flags(0x0020_0000)
+        .open(path)
+        .ok()
+}
+
 pub(crate) fn snapshot(config: &CopilotConfig, sid: &str) -> Option<Value> {
     let path = path(config, sid)?;
     let metadata = std::fs::symlink_metadata(&path).ok()?;
     metadata.is_file().then_some(())?;
+    // Windows names a file by an open handle: take its length from that same
+    // handle, so a replacement between two lookups cannot pair one file's
+    // length with another's identity.
+    #[cfg(windows)]
+    {
+        let file = open_journal(&path)?;
+        let held = file.metadata().ok()?;
+        held.is_file().then_some(())?;
+        return Some(json!({"identity":identity(&path, Some(&file), &held)?,"length":held.len()}));
+    }
+    #[cfg(not(windows))]
     Some(json!({"identity":identity(&path, None, &metadata)?,"length":metadata.len()}))
 }
 

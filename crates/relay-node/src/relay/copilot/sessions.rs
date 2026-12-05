@@ -136,8 +136,10 @@ pub fn hook_answer(
         return None;
     }
     let hook = table.process(pid).filter(|p| p.uid == uid)?;
+    // On Windows the helper runs under the PowerShell Copilot starts hooks
+    // with; the runtime is that shell's parent.
     let runtime = table
-        .process(hook.parent)
+        .process(proof::hook_launcher(table, &hook)?)
         .filter(|p| p.uid == uid && !table.zombie(p.pid))?;
     if !super::settings::caller_is_hook(config, table, pid, event) {
         #[cfg(debug_assertions)]
@@ -349,5 +351,53 @@ mod tests {
             usize::from(a.join().unwrap()) + usize::from(b.join().unwrap())
         });
         assert_eq!(accepted, 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::relay::copilot::proof::tests::{fixture, HOOK_SHELL};
+    use crate::relay::copilot::CopilotSettings;
+
+    const SID: &str = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
+    const HELPER: &str = r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
+
+    /// The helper runs under the PowerShell Copilot starts hooks with; the
+    /// chat it records is the runtime's, not the shell's.
+    #[test]
+    fn a_windows_hook_records_the_copilot_runtime_not_its_shell() {
+        let (_home, config, table, _) = fixture();
+        CopilotSettings::new(&config, HELPER.into())
+            .set_enabled(true)
+            .unwrap();
+        table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(HELPER.into());
+        let hooks: Value =
+            serde_json::from_slice(&std::fs::read(config.hooks_file()).unwrap()).unwrap();
+        let command = hooks["hooks"]["sessionStart"][0]["powershell"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        {
+            let mut all = table.processes.lock().unwrap();
+            all.get_mut(&105).unwrap().arguments = [HOOK_SHELL, "-nop", "-nol", "-c", &command]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let hook = all.get_mut(&103).unwrap();
+            hook.executable = Some(HELPER.into());
+            hook.arguments = [HELPER, "copilot-hook", "--event", "start"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        let payload = json!({"sessionId": SID, "relayEvent": "start"});
+        assert!(hook_answer(&config, &table, 501, 103, &payload).is_some());
+        let record = read(&config, SID).unwrap().unwrap();
+        assert_eq!((record.pid, record.start), (102, 102));
     }
 }
