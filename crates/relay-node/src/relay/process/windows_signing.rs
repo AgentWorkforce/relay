@@ -13,7 +13,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Cryptography::{
     szOID_ORGANIZATION_NAME, CertGetNameStringW, CERT_NAME_ATTR_TYPE,
 };
@@ -23,9 +23,6 @@ use windows_sys::Win32::Security::WinTrust::{
     WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
     WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-};
 
 /// The organization VS Code itself (`Code.exe`) is signed by.
 pub(super) const MICROSOFT: &str = "Microsoft Corporation";
@@ -33,31 +30,7 @@ pub(super) const MICROSOFT: &str = "Microsoft Corporation";
 pub(super) const GITHUB: &str = "GitHub, Inc.";
 
 /// One file's identity: replacing or rewriting the file changes it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Identity {
-    volume: u32,
-    index: u64,
-    size: u64,
-    written: u64,
-}
-
-fn ticks(time: FILETIME) -> u64 {
-    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
-}
-
-fn handle_identity(handle: HANDLE) -> Option<Identity> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is an open file handle and `info` is writable.
-    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-        return None;
-    }
-    Some(Identity {
-        volume: info.dwVolumeSerialNumber,
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
-        written: ticks(info.ftLastWriteTime),
-    })
-}
+pub(super) type Identity = crate::platform::fs::FileIndex;
 
 /// Opens `path` for reading while refusing writers and deleters, so the file
 /// checked is the file named for as long as the handle is held. A reparse
@@ -80,13 +53,7 @@ fn open_pinned(path: &Path) -> Option<std::fs::File> {
 
 /// The identity of the file `path` names now.
 pub(super) fn identity(path: &Path) -> Option<Identity> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0x7)
-        .custom_flags(0x0020_0000)
-        .open(path)
-        .ok()?;
-    handle_identity(file.as_raw_handle() as HANDLE)
+    crate::platform::fs::file_index(&crate::platform::fs::open_shared(path).ok()?)
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -102,7 +69,7 @@ pub(super) fn signed_by(path: &Path, organizations: &[&str]) -> bool {
         return false;
     };
     let handle = file.as_raw_handle() as HANDLE;
-    let Some(before) = handle_identity(handle) else {
+    let Some(before) = crate::platform::fs::file_index(&file) else {
         return false;
     };
     let name = wide(path);
@@ -145,7 +112,7 @@ pub(super) fn signed_by(path: &Path, organizations: &[&str]) -> bool {
     }
     status == 0
         && organization.is_some_and(|o| organizations.contains(&o.as_str()))
-        && handle_identity(handle) == Some(before)
+        && crate::platform::fs::file_index(&file) == Some(before)
         && identity(path) == Some(before)
 }
 
@@ -296,20 +263,25 @@ mod tests {
     }
 
     #[test]
-    fn a_system_file_signed_by_microsoft_is_recognized_by_its_organization() {
-        // Windows ships some programs with embedded signatures; skip quietly
-        // on an image that catalog-signs all of them.
-        let root = std::env::var_os("SystemRoot").unwrap();
-        let candidates = [
-            "explorer.exe",
-            r"System32\WindowsPowerShell\v1.0\powershell.exe",
-        ];
-        for candidate in candidates {
-            let path = Path::new(&root).join(candidate);
-            if signed_by(&path, &[MICROSOFT]) {
-                assert!(!signed_by(&path, &[GITHUB]));
-                return;
-            }
+    fn a_file_with_an_embedded_microsoft_signature_is_recognized_by_its_organization() {
+        // Microsoft Edge ships in Windows 10 and 11 and the Windows Server
+        // images CI uses, with an embedded Authenticode signature (most
+        // system programs are catalog-signed, with nothing embedded to
+        // check). Where Edge is installed it must pass as Microsoft's and
+        // fail as GitHub's, so a check that rejects everything fails here.
+        let installed: Vec<_> = ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|root| Path::new(&root).join(r"Microsoft\Edge\Application\msedge.exe"))
+            .filter(|path| path.is_file())
+            .collect();
+        if installed.is_empty() {
+            eprintln!("skipped: Microsoft Edge is not installed on this image");
+            return;
+        }
+        for path in installed {
+            assert!(signed_by(&path, &[MICROSOFT]), "{}", path.display());
+            assert!(!signed_by(&path, &[GITHUB]), "{}", path.display());
         }
     }
 

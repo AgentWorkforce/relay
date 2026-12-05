@@ -137,9 +137,11 @@ pub fn hook_answer(
     }
     let hook = table.process(pid).filter(|p| p.uid == uid)?;
     // On Windows the helper runs under the PowerShell Copilot starts hooks
-    // with; the runtime is that shell's parent.
+    // with; the runtime is that shell's parent. Resolved once: every check
+    // below, and the record, use this shell and runtime.
+    let launch = proof::hook_launch(table, &hook)?;
     let runtime = table
-        .process(proof::hook_launcher(table, &hook)?)
+        .process(launch.runtime)
         .filter(|p| p.uid == uid && !table.zombie(p.pid))?;
     if !super::settings::caller_is_hook(config, table, pid, event) {
         #[cfg(debug_assertions)]
@@ -158,14 +160,16 @@ pub fn hook_answer(
             .ok()?
             .is_some_and(|record| record.pid == runtime.pid && record.start == runtime.start)
         {
-            return (table.process(pid) == Some(hook)).then(|| json!({}));
+            return launch.current(table).then(|| json!({}));
         }
         // Recover a missed SessionStart or stale incarnation with full native proof below.
     }
     #[cfg(debug_assertions)]
     let began = std::time::Instant::now();
-    let holds = proof::hook_holds(config, table, pid, uid, sid);
-    let hook_same = table.process(pid) == Some(hook);
+    // `caller_is_hook` read the shell's command line above; the shell still
+    // being the one resolved binds that read to this launch.
+    let holds = proof::launch_holds(config, table, &launch, uid, sid);
+    let hook_same = launch.current(table);
     let runtime_same = table.process(runtime.pid) == Some(runtime);
     if !holds || !hook_same || !runtime_same {
         #[cfg(debug_assertions)]

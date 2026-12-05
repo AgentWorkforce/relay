@@ -26,46 +26,22 @@ fn identity(_path: &Path, _held: Option<&File>, metadata: &Metadata) -> Option<V
     Some(json!([metadata.dev(), metadata.ino()]))
 }
 
-/// The journal file's incarnation: its volume and NTFS file index. Not its
-/// creation time: NTFS "tunnels" a deleted or renamed file's creation time
-/// to a file created under the same name moments later, so a replaced
-/// journal would keep the old one's.
+/// The journal file's incarnation: its volume and NTFS file index (see
+/// `platform::fs::FileIndex` for why not its creation time).
 #[cfg(windows)]
 fn identity(path: &Path, held: Option<&File>, _metadata: &Metadata) -> Option<Value> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-    let opened;
-    let file = match held {
-        Some(file) => file,
-        None => {
-            opened = open_journal(path)?;
-            &opened
-        }
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `file` is open for this call and `info` is writable.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
-        return None;
-    }
-    Some(json!([
-        info.dwVolumeSerialNumber,
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)
-    ]))
+    let index = match held {
+        Some(file) => crate::platform::fs::file_index(file),
+        None => crate::platform::fs::file_index(&open_journal(path)?),
+    }?;
+    Some(json!([index.volume, index.index]))
 }
 
 /// The journal opened with any sharing, so Copilot's writer is never
 /// refused, and a reparse point opened as itself.
 #[cfg(windows)]
 fn open_journal(path: &Path) -> Option<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .read(true)
-        .share_mode(0x7)
-        .custom_flags(0x0020_0000)
-        .open(path)
-        .ok()
+    crate::platform::fs::open_shared(path).ok()
 }
 
 pub(crate) fn snapshot(config: &CopilotConfig, sid: &str) -> Option<Value> {

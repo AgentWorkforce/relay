@@ -22,12 +22,21 @@ struct Install {
     bundle: PathBuf,
 }
 
-/// Paths compare without regard to case on Windows, as its file systems do.
+/// Paths compare without regard to case on Windows, as its file systems do,
+/// and without the `\\?\` prefix `canonicalize` adds there: an open handle's
+/// path reports names as stored, while a configured root keeps its own
+/// spelling.
 fn same_path(left: &Path, right: &Path) -> bool {
     if cfg!(windows) {
-        left.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+        fn plain(path: &Path) -> String {
+            let path = path.as_os_str().to_string_lossy();
+            let path = match path.strip_prefix(r"\\?\UNC\") {
+                Some(share) => format!(r"\\{share}"),
+                None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+            };
+            path.to_lowercase()
+        }
+        plain(left) == plain(right)
     } else {
         left == right
     }
@@ -219,7 +228,7 @@ pub fn held(config: &CopilotConfig, table: &dyn ProcessTable, pid: i32, uid: u32
         };
         if !roots
             .iter()
-            .any(|root| dir.parent() == Some(root.as_path()))
+            .any(|root| dir.parent().is_some_and(|parent| same_path(parent, root)))
         {
             continue;
         }
@@ -245,34 +254,78 @@ pub fn hook_holds(
     uid: u32,
     sid: &str,
 ) -> bool {
-    let Some(hook) = table.process(pid).filter(|p| p.uid == uid) else {
-        return false;
-    };
-    let Some(launcher) = hook_launcher(table, &hook) else {
-        return false;
-    };
-    held(config, table, launcher, uid)
-        .iter()
-        .any(|id| id == sid)
-        && table.process(pid) == Some(hook)
+    table
+        .process(pid)
+        .filter(|p| p.uid == uid)
+        .and_then(|hook| hook_launch(table, &hook))
+        .is_some_and(|launch| launch_holds(config, table, &launch, uid, sid))
 }
 
-/// The process that ran a hook: its parent on Unix, where Copilot `exec`s
-/// the command. On Windows Copilot runs each hook as
+/// One resolution of how a hook was started: the hook process, the shell
+/// between it and the runtime on Windows, and the runtime that ran it. A
+/// hook request resolves this once, and every later check uses it, so a
+/// recycled shell pid cannot lead to a different runtime partway through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Launch {
+    pub hook: ProcessInfo,
+    pub shell: Option<ProcessInfo>,
+    pub runtime: i32,
+}
+
+impl Launch {
+    /// Whether the hook and its shell are still the processes resolved.
+    pub fn current(&self, table: &dyn ProcessTable) -> bool {
+        table.process(self.hook.pid) == Some(self.hook)
+            && self
+                .shell
+                .is_none_or(|shell| table.process(shell.pid) == Some(shell))
+    }
+}
+
+/// Whether the runtime of `launch` holds `sid`, and the hook and its shell
+/// are still the processes resolved.
+pub fn launch_holds(
+    config: &CopilotConfig,
+    table: &dyn ProcessTable,
+    launch: &Launch,
+    uid: u32,
+    sid: &str,
+) -> bool {
+    held(config, table, launch.runtime, uid)
+        .iter()
+        .any(|id| id == sid)
+        && launch.current(table)
+}
+
+/// How a hook was started. On Unix Copilot `exec`s the command, so the
+/// hook's parent ran it. On Windows Copilot runs each hook as
 /// `powershell.exe -nop -nol -c <command>`, so the parent must be that
 /// trusted shell, of the same user and still running, and its own parent
 /// ran the hook. The shell's exact command line is the managed hook's,
-/// which `settings::caller_is_hook` checks; this names only the process.
-pub fn hook_launcher(table: &dyn ProcessTable, hook: &ProcessInfo) -> Option<i32> {
+/// which `settings::caller_is_hook` checks; this names only the processes.
+pub fn hook_launch(table: &dyn ProcessTable, hook: &ProcessInfo) -> Option<Launch> {
     if !cfg!(windows) {
-        return Some(hook.parent);
+        return Some(Launch {
+            hook: *hook,
+            shell: None,
+            runtime: hook.parent,
+        });
     }
     let shell = table
         .process(hook.parent)
         .filter(|shell| shell.uid == hook.uid && !table.zombie(shell.pid))?;
     let executable = table.executable(shell.pid)?;
     (table.is_trusted_hook_shell(shell.pid, &executable) && table.process(shell.pid) == Some(shell))
-        .then_some(shell.parent)
+        .then_some(Launch {
+            hook: *hook,
+            shell: Some(shell),
+            runtime: shell.parent,
+        })
+}
+
+/// The process that ran a hook; see `hook_launch`.
+pub fn hook_launcher(table: &dyn ProcessTable, hook: &ProcessInfo) -> Option<i32> {
+    hook_launch(table, hook).map(|launch| launch.runtime)
 }
 
 #[cfg(test)]
@@ -548,6 +601,69 @@ pub(crate) mod tests {
             .insert(HOOK_SHELL.into());
         table.processes.lock().unwrap().get_mut(&105).unwrap().uid = 999;
         assert!(!hook_holds(&config, &table, 103, 501, SID));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_session_root_matches_in_any_letter_case() {
+        let (home, _, table, _) = fixture();
+        let spelled = home
+            .path()
+            .join(".copilot")
+            .to_string_lossy()
+            .to_uppercase();
+        let config = CopilotConfig::from_env(
+            &|key| (key == "COPILOT_HOME").then(|| spelled.clone()),
+            home.path(),
+        );
+        assert_ne!(
+            config.sessions(),
+            home.path().join(".copilot/session-state")
+        );
+        assert_eq!(held(&config, &table, 102, 501), [SID]);
+        assert!(same_path(
+            Path::new(r"\\?\C:\Users\Me\.copilot"),
+            Path::new(r"c:\users\me\.COPILOT")
+        ));
+        assert!(same_path(
+            Path::new(r"\\?\UNC\server\share\x"),
+            Path::new(r"\\SERVER\share\x")
+        ));
+        assert!(!same_path(
+            Path::new(r"C:\Users\me\.copilot"),
+            Path::new(r"C:\Users\me\.copilot2")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resolved_launch_fails_once_its_shell_pid_is_recycled() {
+        let (_home, config, table, _) = fixture();
+        let hook = table.process(103).unwrap();
+        let launch = hook_launch(&table, &hook).unwrap();
+        assert_eq!(
+            (launch.runtime, launch.shell.map(|s| s.pid)),
+            (102, Some(105))
+        );
+        assert!(launch_holds(&config, &table, &launch, 501, SID));
+        // Another PowerShell takes pid 105, started by something else.
+        let shell = table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&105)
+            .unwrap()
+            .clone();
+        table.insert(
+            105,
+            FakeProcess {
+                start: 999,
+                parent: 100,
+                ..shell
+            },
+        );
+        assert!(!launch.current(&table));
+        assert!(!launch_holds(&config, &table, &launch, 501, SID));
     }
 
     #[cfg(windows)]
