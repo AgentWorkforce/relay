@@ -45,9 +45,12 @@ impl AntigravityConfig {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".gemini/antigravity"));
-        let config_dir = home.join(".gemini/config");
-        let state = home.join(".agentworkforce/desktop/antigravity");
+            .unwrap_or_else(|| home.join(".gemini").join("antigravity"));
+        let config_dir = home.join(".gemini").join("config");
+        let state = home
+            .join(".agentworkforce")
+            .join("desktop")
+            .join("antigravity");
         Self {
             home: home.into(),
             data_dir,
@@ -76,7 +79,10 @@ impl AntigravityConfig {
     }
 
     pub fn state(&self) -> PathBuf {
-        self.home.join(".agentworkforce/desktop/antigravity")
+        self.home
+            .join(".agentworkforce")
+            .join("desktop")
+            .join("antigravity")
     }
 
     pub fn set_helper(&self, executable: PathBuf) {

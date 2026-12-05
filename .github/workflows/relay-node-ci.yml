@@ -278,3 +278,12 @@ jobs:
           cargo test --locked --lib --
           relay::copilot::
           relay::process::windows_signing::
+      # Antigravity hook delivery on Windows: the install layout and the
+      # `cmd /s /c` hook chain under the Windows process table's path forms
+      # (its Authenticode check runs with windows_signing above).
+      - name: Test Windows Antigravity proof
+        shell: bash
+        run: >-
+          cargo test --locked --lib --
+          relay::antigravity::tests::windows_
+          relay::antigravity::tests::install_layouts_

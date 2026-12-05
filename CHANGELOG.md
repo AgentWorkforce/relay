@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: if another node already holds the chosen name, the node keeps its current name and `spawn.name_note` says why.
 - `agent-relay-node`: clearing `spawn_node_name` renames the node back to the computer's own name, or to an alternate of it if another node holds that.
 - `agent-relay-node`: gate-only installs, whose node credential is bound to its name, keep their name and say so in `spawn.name_note`.
+- `agent-relay-node`: Antigravity hook delivery (`antigravity_direct_delivery`) now works on Linux and Windows, as well as macOS. On Linux (x64), Antigravity must be installed from Google's `.deb` (`/opt/Antigravity`); an AppImage is not yet recognized. On Windows, the core accepts Antigravity's default per-user install, which must carry Google's Authenticode signature, and a command an Antigravity chat runs can name its chat only while Antigravity has that one chat open. Antigravity's WSL mode is not supported.
 
 ## [18.19.0] - 2026-12-05
 

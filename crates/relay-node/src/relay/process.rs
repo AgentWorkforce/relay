@@ -144,12 +144,26 @@ pub trait ProcessTable: Send + Sync {
     fn is_trusted_copilot_bundle(&self, _bundle: &Path) -> bool {
         false
     }
-    /// Google-signed Antigravity desktop code, checked against its live process.
+    /// Google's installed Antigravity desktop code, checked against its live
+    /// process: on macOS validly signed by Google; on Linux in the folder
+    /// Google's `.deb` installs to (`process::linux::in_antigravity_install`),
+    /// owned by root or this user and writable by no one else; on Windows in
+    /// Antigravity's install folder and Authenticode-signed by Google LLC.
     fn is_trusted_antigravity(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
+    /// The install folder (`Antigravity.app`, `/opt/Antigravity`,
+    /// `…\Programs\antigravity`) as a whole.
     fn is_trusted_antigravity_bundle(&self, _bundle: &Path) -> bool {
         false
+    }
+    /// The managed Antigravity hook helper, the running image of `pid`.
+    /// macOS proves it with the helper's signature and Windows as this
+    /// program's own file or an identical copy (`is_trusted_relay_helper`);
+    /// Linux compares the running image with this core's. Kept apart from
+    /// `is_trusted_relay_helper` so the Linux proof enables no other hook.
+    fn is_trusted_antigravity_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.is_trusted_relay_helper(pid, executable)
     }
     /// The running host must still name the bundle whose seal was checked.
     fn is_trusted_copilot_host(&self, pid: i32, executable: &Path, bundle: &Path) -> bool {

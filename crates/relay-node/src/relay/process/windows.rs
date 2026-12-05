@@ -65,6 +65,22 @@ pub struct Cache {
     system: Mutex<Option<System>>,
 }
 
+/// Where Antigravity's Windows installer puts it: the one-click per-user
+/// install folder its NSIS script names, `%LOCALAPPDATA%\Programs\antigravity`,
+/// or the same name under Program Files for a machine-wide install.
+fn antigravity_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(local).join("Programs").join("antigravity"));
+    }
+    for variable in ["ProgramW6432", "ProgramFiles"] {
+        if let Some(programs) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(programs).join("antigravity"));
+        }
+    }
+    roots
+}
+
 /// A handle this module opened, closed on drop.
 struct Owned(HANDLE);
 
@@ -525,6 +541,37 @@ impl ProcessTable for SystemProcesses {
 
     fn is_trusted_hook_shell(&self, pid: i32, executable: &Path) -> bool {
         self.runs(pid, executable) && self.windows_signatures.trusted_shell(executable)
+    }
+
+    /// Antigravity's own `Antigravity.exe` or `language_server.exe`: the
+    /// running image of `pid`, inside Antigravity's install folder, and
+    /// Authenticode-signed by Google LLC.
+    fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
+        let named = executable
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("Antigravity.exe")
+                    || name.eq_ignore_ascii_case("language_server.exe")
+            });
+        named
+            && crate::relay::antigravity::proof::windows_in_install(
+                executable,
+                &antigravity_roots(),
+            )
+            && self.executable(pid).is_some_and(|running| {
+                crate::relay::antigravity::proof::windows_key(&running)
+                    == crate::relay::antigravity::proof::windows_key(executable)
+            })
+            && self.windows_signatures.trusted_antigravity(executable)
+    }
+
+    fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        let key = crate::relay::antigravity::proof::windows_key(bundle);
+        antigravity_roots()
+            .iter()
+            .any(|root| crate::relay::antigravity::proof::windows_key(root) == key)
+            && std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
     }
 
     fn command_line(&self, pid: i32) -> CommandLine {
