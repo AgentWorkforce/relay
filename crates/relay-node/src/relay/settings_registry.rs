@@ -225,7 +225,7 @@ fn unavailable(key: &str) -> String {
     if key == crate::relay::antigravity::DIRECT_DELIVERY_SETTING
         && !crate::relay::antigravity::proof::SUPPORTED
     {
-        return "Antigravity hook delivery is currently available only on macOS.".to_string();
+        return crate::relay::antigravity::proof::UNSUPPORTED.to_string();
     }
     let harness = match key {
         "grok_leader" => Some("Grok"),

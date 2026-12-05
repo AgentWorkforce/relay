@@ -133,12 +133,14 @@ fn read_summary(config: &AntigravityConfig, sid: &str) -> Option<Option<Summary>
         })
         .optional()
         .ok()?;
-    Some(row.map(|(title, workspace_uris, parent, last_modified_time)| Summary {
-        title: non_blank(&title),
-        directory: first_workspace_dir(&workspace_uris),
-        updated_at_ms: parse_summary_timestamp_ms(&last_modified_time),
-        is_subagent: !parent.trim().is_empty(),
-    }))
+    Some(row.map(
+        |(title, workspace_uris, parent, last_modified_time)| Summary {
+            title: non_blank(&title),
+            directory: first_workspace_dir(&workspace_uris),
+            updated_at_ms: parse_summary_timestamp_ms(&last_modified_time),
+            is_subagent: !parent.trim().is_empty(),
+        },
+    ))
 }
 
 /// Collect child subagent conversation IDs recorded under any held parent's
@@ -450,7 +452,7 @@ pub fn hook_answer(
     if !super::settings::caller_is_hook(config, table, pid, event) {
         return None;
     }
-    let runtime = proof::hook_runtime(table, pid, uid)?;
+    let runtime = proof::hook_runtime(config, table, pid, uid, event)?;
     if !proof::hook_environment_ok(config, table, pid, sid) {
         return None;
     }

@@ -71,10 +71,15 @@ fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {
     if args.is_empty() {
         return None;
     }
-    let base = Path::new(&args[0])
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let base = args[0].rsplit(['/', '\\']).next().unwrap_or("");
+    // Windows `run_command` starts `cmd /d /v:off /c %_AGY_CMD%` and passes
+    // the tool command in that variable.
+    let program = base.to_ascii_lowercase();
+    if matches!(program.as_str(), "cmd" | "cmd.exe") && args.iter().any(|a| a == "%_AGY_CMD%") {
+        return table
+            .environment_var(pid, "_AGY_CMD")
+            .filter(|command| !command.is_empty());
+    }
     let shell = matches!(
         base.trim_start_matches('-'),
         "sh" | "zsh" | "bash" | "dash" | "fish"

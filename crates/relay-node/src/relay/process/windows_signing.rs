@@ -5,7 +5,7 @@
 //! another's memory, so these checks name an installed, validly signed
 //! program and its file, not a tamper-proof process. They keep a copied,
 //! unsigned or differently signed binary, a script host or a recycled pid
-//! from passing as VS Code, its Copilot runtime or this program; they do not
+//! from passing as VS Code, its Copilot runtime, Antigravity or this program; they do not
 //! defend against other code already running as this person.
 
 use std::ffi::c_void;
@@ -28,6 +28,9 @@ use windows_sys::Win32::Security::WinTrust::{
 pub(super) const MICROSOFT: &str = "Microsoft Corporation";
 /// The organization VS Code's bundled Copilot SDK runtime is signed by.
 pub(super) const GITHUB: &str = "GitHub, Inc.";
+/// The organization Antigravity's Windows executables are signed by (its
+/// certificate is `CN=Google LLC, O=Google LLC`).
+pub(super) const GOOGLE: &str = "Google LLC";
 
 /// One file's identity: replacing or rewriting the file changes it.
 pub(super) type Identity = crate::platform::fs::FileIndex;
@@ -180,6 +183,7 @@ pub struct SignatureCache {
     vscode: super::signature_cache::Cache<Identity>,
     runtime: super::signature_cache::Cache<Identity>,
     helper: super::signature_cache::Cache<Identity>,
+    antigravity: super::signature_cache::Cache<Identity>,
 }
 
 impl SignatureCache {
@@ -217,6 +221,13 @@ impl SignatureCache {
             || self
                 .helper
                 .trusted(path, identity, |path| same_contents(path, &own))
+    }
+
+    /// Antigravity's own `Antigravity.exe` or `language_server.exe`, signed
+    /// by Google.
+    pub(super) fn trusted_antigravity(&self, path: &Path) -> bool {
+        self.antigravity
+            .trusted(path, identity, |path| signed_by(path, &[GOOGLE]))
     }
 }
 
@@ -310,5 +321,28 @@ mod tests {
         assert!(same_contents(&copy, &own));
         assert!(!same_contents(&edited, &own));
         assert!(!same_contents(&dir.path().join("missing.exe"), &own));
+    }
+
+    #[test]
+    fn windows_files_not_signed_by_google_are_not_antigravity() {
+        // A file Microsoft ships, an unsigned file and a missing one are all
+        // refused rather than errors.
+        let root = std::env::var_os("SystemRoot").unwrap();
+        let cache = SignatureCache::default();
+        for candidate in [
+            r"System32\cmd.exe",
+            "explorer.exe",
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        ] {
+            let path = Path::new(&root).join(candidate);
+            assert!(!signed_by(&path, &[GOOGLE]));
+            assert!(!cache.trusted_antigravity(&path));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Antigravity.exe");
+        std::fs::write(&path, b"MZ not a program").unwrap();
+        assert!(!signed_by(&path, &[GOOGLE]));
+        assert!(!cache.trusted_antigravity(&path));
+        assert!(!cache.trusted_antigravity(&dir.path().join("language_server.exe")));
     }
 }

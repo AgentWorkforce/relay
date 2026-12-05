@@ -1,6 +1,7 @@
 //! Managed `"agent-relay"` entry in Antigravity's global
 //! `~/.gemini/config/hooks.json`, preserving every user-configured hook.
-use super::{proof, AntigravityConfig};
+use super::proof::{self, Platform, PLATFORM};
+use super::AntigravityConfig;
 use serde_json::{json, Map, Value};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,7 +52,7 @@ impl AntigravitySettings {
     /// Bring an already-installed managed entry up to date with the current
     /// helper path and event timeouts without re-enabling after an explicit Off.
     pub fn refresh(&self) -> Result<(), String> {
-        if !proof::SUPPORTED || !self.config.helper().is_absolute() {
+        if !proof::SUPPORTED || !helper_usable(PLATFORM, &self.config.helper()) {
             return Ok(());
         }
         let _held = self
@@ -80,10 +81,15 @@ impl AntigravitySettings {
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled && !proof::SUPPORTED {
-            return Err("Antigravity hook delivery is currently available only on macOS.".into());
+            return Err(proof::UNSUPPORTED.into());
         }
-        if enabled && !self.config.helper().is_absolute() {
-            return Err("Antigravity requires an absolute managed helper path.".into());
+        if enabled && !helper_usable(PLATFORM, &self.config.helper()) {
+            return Err(if PLATFORM == Platform::Windows {
+                "Antigravity requires an absolute managed helper path without quotes or percent signs."
+            } else {
+                "Antigravity requires an absolute managed helper path."
+            }
+            .into());
         }
         let _held = self
             .lock
@@ -147,7 +153,7 @@ impl crate::relay::agents::SettingsExtension for AntigravitySettings {
             return None;
         }
         if !proof::SUPPORTED {
-            return Some("Antigravity hook delivery is currently available only on macOS.".into());
+            return Some(proof::UNSUPPORTED.into());
         }
         (value.as_bool() == Some(true) && !self.installed())
             .then(|| "Antigravity has never run on this computer.".into())
@@ -174,18 +180,51 @@ fn managed_entry(executable: &Path) -> Value {
 fn managed_entry_with_dev(executable: &Path, legacy_dev: bool) -> Value {
     let mut entry = Map::new();
     for (event, flag, timeout) in EVENTS {
-        let command = format!(
-            "exec {} antigravity-hook --event {}{}",
-            crate::relay::outbound::shell_quote(&executable.to_string_lossy()),
-            flag,
-            if legacy_dev { " --dev" } else { "" }
-        );
+        let command = hook_command(PLATFORM, executable, flag, legacy_dev);
         entry.insert(
             (*event).into(),
             json!([{"type": "command", "command": command, "timeout": timeout}]),
         );
     }
     Value::Object(entry)
+}
+
+/// The `hooks.json` command for one event. Antigravity runs it with
+/// `sh -c` on macOS and Linux, where `exec` makes `language_server` the
+/// helper's direct parent, and with `cmd /s /c "<command>"` on Windows,
+/// where the quoted helper path is the program `cmd` starts.
+pub(super) fn hook_command(
+    platform: Platform,
+    executable: &Path,
+    flag: &str,
+    legacy_dev: bool,
+) -> String {
+    let dev = if legacy_dev { " --dev" } else { "" };
+    match platform {
+        Platform::Windows => format!(
+            "\"{}\" antigravity-hook --event {flag}{dev}",
+            executable.to_string_lossy()
+        ),
+        _ => format!(
+            "exec {} antigravity-hook --event {flag}{dev}",
+            crate::relay::outbound::shell_quote(&executable.to_string_lossy()),
+        ),
+    }
+}
+
+/// Whether a helper path can go in the managed command: absolute, and on
+/// Windows free of the characters `cmd` would read inside quotes (`%` for
+/// variables) or that would end the quoting (`"`).
+pub(super) fn helper_usable(platform: Platform, executable: &Path) -> bool {
+    match platform {
+        Platform::Windows => {
+            let text = executable.to_string_lossy();
+            let drive = text.as_bytes().get(1) == Some(&b':')
+                && matches!(text.as_bytes().get(2), Some(b'\\' | b'/'));
+            (drive || text.starts_with(r"\\")) && !text.contains(['"', '%'])
+        }
+        _ => executable.is_absolute(),
+    }
 }
 
 fn matches_owned_legacy_dev_entry(entry: &Value) -> bool {
@@ -196,7 +235,7 @@ fn matches_owned_legacy_dev_entry(entry: &Value) -> bool {
 }
 
 pub(super) fn installed_state(config: &AntigravityConfig) -> io::Result<bool> {
-    if !config.helper().is_absolute() {
+    if !helper_usable(PLATFORM, &config.helper()) {
         return Ok(false);
     }
     let Some(Value::Object(root)) = document(config)? else {
@@ -208,16 +247,38 @@ pub(super) fn installed_state(config: &AntigravityConfig) -> io::Result<bool> {
     if entry == &managed_entry(&config.helper()) {
         return Ok(true);
     }
-    let Some(helper) = managed_helper(entry).filter(|p| p.is_absolute()) else {
+    let Some(helper) = managed_helper(entry).filter(|p| helper_usable(PLATFORM, p)) else {
         return Ok(false);
     };
     Ok(same_helper_file(&helper, &config.helper()) && entry == &managed_entry(&helper))
 }
 
 fn managed_helper(entry: &Value) -> Option<PathBuf> {
-    let command = entry["SessionStart"][0]["command"].as_str()?;
-    let args = shell_words::split(command).ok()?;
-    args.get(1).filter(|p| !p.is_empty()).map(PathBuf::from)
+    helper_of(PLATFORM, entry["SessionStart"][0]["command"].as_str()?)
+}
+
+/// The helper path a managed command names.
+fn helper_of(platform: Platform, command: &str) -> Option<PathBuf> {
+    let helper = match platform {
+        Platform::Windows => command.strip_prefix('"')?.split_once('"')?.0.to_owned(),
+        _ => shell_words::split(command).ok()?.get(1)?.clone(),
+    };
+    (!helper.is_empty()).then(|| PathBuf::from(helper))
+}
+
+/// The managed command Antigravity runs for `flag` (`start`, `pre`, `post`
+/// or `stop`), when the managed entry is installed for this core's helper.
+pub(super) fn installed_command(config: &AntigravityConfig, flag: &str) -> Option<String> {
+    let (event, _, _) = EVENTS.iter().find(|(_, f, _)| *f == flag)?;
+    if !installed_state(config).ok()? {
+        return None;
+    }
+    let Some(Value::Object(root)) = document(config).ok()? else {
+        return None;
+    };
+    root.get(HOOK_KEY)?[*event][0]["command"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn same_helper_file(left: &Path, right: &Path) -> bool {
@@ -252,13 +313,13 @@ pub(super) fn caller_is_hook(
     event: &str,
 ) -> bool {
     let helper = config.helper();
-    if !helper.is_absolute() {
+    if !helper_usable(PLATFORM, &helper) {
         return false;
     }
     let Some(exe) = table.executable(pid) else {
         return false;
     };
-    if !same_helper_file(&exe, &helper) || !table.is_trusted_relay_helper(pid, &exe) {
+    if !same_helper_file(&exe, &helper) || !table.is_trusted_antigravity_helper(pid, &exe) {
         return false;
     }
     let args = table.arguments(pid);
