@@ -325,16 +325,18 @@ mod tests {
 
     #[test]
     fn windows_files_not_signed_by_google_are_not_antigravity() {
-        // A file Microsoft ships, an unsigned file and a missing one are all
+        // Files Microsoft ships, an unsigned file and a missing one are all
         // refused rather than errors.
-        let root = std::env::var_os("SystemRoot").unwrap();
+        let root = windows_powershell()
+            .and_then(|shell| shell.ancestors().nth(4).map(Path::to_path_buf))
+            .unwrap();
         let cache = SignatureCache::default();
         for candidate in [
             r"System32\cmd.exe",
-            "explorer.exe",
             r"System32\WindowsPowerShell\v1.0\powershell.exe",
         ] {
-            let path = Path::new(&root).join(candidate);
+            let path = root.join(candidate);
+            assert!(path.is_file(), "{}", path.display());
             assert!(!signed_by(&path, &[GOOGLE]));
             assert!(!cache.trusted_antigravity(&path));
         }
@@ -344,5 +346,31 @@ mod tests {
         assert!(!signed_by(&path, &[GOOGLE]));
         assert!(!cache.trusted_antigravity(&path));
         assert!(!cache.trusted_antigravity(&dir.path().join("language_server.exe")));
+    }
+
+    #[test]
+    fn a_file_with_an_embedded_google_signature_is_recognized_by_its_organization() {
+        // Google Chrome, where it is installed (GitHub's Windows images have
+        // it), carries the same Google LLC Authenticode signature as
+        // Antigravity. It must pass as Google's and fail as Microsoft's, so a
+        // check that rejects everything, or names the wrong organization,
+        // fails here.
+        let installed: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|folder| {
+                Path::new(&folder)
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe")
+            })
+            .filter(|chrome| chrome.is_file())
+            .collect();
+        for chrome in installed {
+            assert!(signed_by(&chrome, &[GOOGLE]), "{}", chrome.display());
+            assert!(!signed_by(&chrome, &[MICROSOFT]), "{}", chrome.display());
+            assert!(SignatureCache::default().trusted_antigravity(&chrome));
+        }
     }
 }

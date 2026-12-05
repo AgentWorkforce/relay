@@ -1654,7 +1654,11 @@ fn windows_hook_runs_only_under_the_managed_cmd_command_line() {
 }
 
 #[test]
-fn windows_run_command_shell_names_its_tool_command_for_caller_witness() {
+fn windows_tool_shells_name_no_chat_while_several_are_held() {
+    // A Windows tool command runs inside its witness shell and can rewrite
+    // it (`set _AGY_CMD=…` under cmd, its own command line under
+    // PowerShell), so with several chats held no shell names one, even one
+    // whose command matches a single chat's active turn.
     let home = tempfile::tempdir().unwrap();
     let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A, SID_B]);
     let cmd = "agent-relay-probe send --to layered-relay-app";
@@ -1685,10 +1689,100 @@ fn windows_run_command_shell_names_its_tool_command_for_caller_witness() {
             ..Default::default()
         },
     );
+    table.insert(
+        103,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 31,
+            executable: Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into()),
+            arguments: vec![
+                "powershell.exe".into(),
+                "-Command".into(),
+                format!("try {{ $OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {cmd}"),
+            ],
+            ..Default::default()
+        },
+    );
+    table.insert(
+        104,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 32,
+            executable: Some("/bin/zsh".into()),
+            arguments: vec!["/bin/zsh".into(), "-c".into(), cmd.into()],
+            ..Default::default()
+        },
+    );
+    let host = table.process(ls_pid).unwrap();
+    for shell in [102, 103, 104] {
+        assert!(caller::identify_on(
+            proof::Platform::Windows,
+            &config,
+            &table,
+            501,
+            shell,
+            host.clone(),
+            table.process(shell),
+        )
+        .is_none());
+    }
+    // The same transcripts still name the chat through a Unix shell.
+    assert_eq!(
+        caller::identify_on(
+            proof::Platform::MacOs,
+            &config,
+            &table,
+            501,
+            104,
+            host,
+            table.process(104),
+        )
+        .as_deref(),
+        Some(SID_A)
+    );
+}
+
+#[test]
+fn windows_tool_shell_names_the_only_held_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
     let host = table.process(ls_pid).unwrap();
     assert_eq!(
-        caller::identify(&config, &table, 501, 102, host, table.process(102)).as_deref(),
+        caller::identify_on(
+            proof::Platform::Windows,
+            &config,
+            &table,
+            501,
+            0,
+            host,
+            None
+        )
+        .as_deref(),
         Some(SID_A)
+    );
+}
+
+#[test]
+fn windows_workspace_uris_become_windows_paths() {
+    use proof::Platform;
+    let decode = |uri| sessions::decode_file_uri_on(Platform::Windows, uri);
+    assert_eq!(
+        decode("file:///C:/work/my%20repo").as_deref(),
+        Some(r"C:\work\my repo")
+    );
+    assert_eq!(decode("file:///c%3A/work").as_deref(), Some(r"c:\work"));
+    assert_eq!(decode("file://localhost/D:/x").as_deref(), Some(r"D:\x"));
+    assert_eq!(
+        decode("file://server/share/repo").as_deref(),
+        Some(r"\\server\share\repo")
+    );
+    assert_eq!(decode("file:///work/repo"), None);
+    assert_eq!(decode("file://localhost/share"), None);
+    assert_eq!(
+        sessions::decode_file_uri_on(Platform::MacOs, "file:///Users/jo/my%20repo").as_deref(),
+        Some("/Users/jo/my repo")
     );
 }
 

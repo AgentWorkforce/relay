@@ -9,6 +9,12 @@
 //! Codex's shared stdio app-server uses), so another conversation cannot spoof
 //! `ANTIGRAVITY_CONVERSATION_ID` and Apple-signed `/usr/bin/curl` / `/bin/zsh`
 //! work on macOS without needing readable process environments.
+//!
+//! On Windows the tool command runs inside the shell that would be its
+//! witness and can rewrite what that shell shows: under `cmd` it can `set` the
+//! `_AGY_CMD` variable its command came in, and under PowerShell it can rewrite
+//! its own command line in memory. So on Windows a caller is identified only
+//! while `language_server` holds a single conversation.
 use super::{proof, AntigravityConfig};
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use crate::relay::store::is_uuid;
@@ -22,6 +28,19 @@ const TAIL_BYTES: u64 = 256 * 1024;
 /// under the trusted `language_server` `host` (with `direct_child` being the
 /// process directly spawned by `host`, e.g. `zsh -c <command>`).
 pub fn identify(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    pid: i32,
+    host: ProcessInfo,
+    direct_child: Option<ProcessInfo>,
+) -> Option<String> {
+    identify_on(proof::PLATFORM, config, table, uid, pid, host, direct_child)
+}
+
+/// `identify` with the shell rules of `platform`.
+pub(super) fn identify_on(
+    platform: proof::Platform,
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     uid: u32,
@@ -39,6 +58,9 @@ pub fn identify(
     }
     if held.len() == 1 {
         return (table.process(host.pid) == Some(host)).then(|| held[0].clone());
+    }
+    if platform == proof::Platform::Windows {
+        return None;
     }
     let child = direct_child?;
     let command = shell_command(table, child.pid)?;
@@ -71,15 +93,7 @@ fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {
     if args.is_empty() {
         return None;
     }
-    let base = args[0].rsplit(['/', '\\']).next().unwrap_or("");
-    // Windows `run_command` starts `cmd /d /v:off /c %_AGY_CMD%` and passes
-    // the tool command in that variable.
-    let program = base.to_ascii_lowercase();
-    if matches!(program.as_str(), "cmd" | "cmd.exe") && args.iter().any(|a| a == "%_AGY_CMD%") {
-        return table
-            .environment_var(pid, "_AGY_CMD")
-            .filter(|command| !command.is_empty());
-    }
+    let base = args[0].rsplit('/').next().unwrap_or("");
     let shell = matches!(
         base.trim_start_matches('-'),
         "sh" | "zsh" | "bash" | "dash" | "fish"

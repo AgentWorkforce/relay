@@ -235,22 +235,29 @@ fn matches_owned_legacy_dev_entry(entry: &Value) -> bool {
 }
 
 pub(super) fn installed_state(config: &AntigravityConfig) -> io::Result<bool> {
+    Ok(installed_entry(config)?.is_some())
+}
+
+/// The managed `hooks.json` entry, from one read of the file, when it is
+/// installed for this core's helper.
+fn installed_entry(config: &AntigravityConfig) -> io::Result<Option<Value>> {
     if !helper_usable(PLATFORM, &config.helper()) {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(Value::Object(root)) = document(config)? else {
-        return Ok(false);
+    let Some(Value::Object(mut root)) = document(config)? else {
+        return Ok(None);
     };
-    let Some(entry) = root.get(HOOK_KEY) else {
-        return Ok(false);
+    let Some(entry) = root.remove(HOOK_KEY) else {
+        return Ok(None);
     };
-    if entry == &managed_entry(&config.helper()) {
-        return Ok(true);
+    if entry == managed_entry(&config.helper()) {
+        return Ok(Some(entry));
     }
-    let Some(helper) = managed_helper(entry).filter(|p| helper_usable(PLATFORM, p)) else {
-        return Ok(false);
+    let Some(helper) = managed_helper(&entry).filter(|p| helper_usable(PLATFORM, p)) else {
+        return Ok(None);
     };
-    Ok(same_helper_file(&helper, &config.helper()) && entry == &managed_entry(&helper))
+    let installed = same_helper_file(&helper, &config.helper()) && entry == managed_entry(&helper);
+    Ok(installed.then_some(entry))
 }
 
 fn managed_helper(entry: &Value) -> Option<PathBuf> {
@@ -270,13 +277,7 @@ fn helper_of(platform: Platform, command: &str) -> Option<PathBuf> {
 /// or `stop`), when the managed entry is installed for this core's helper.
 pub(super) fn installed_command(config: &AntigravityConfig, flag: &str) -> Option<String> {
     let (event, _, _) = EVENTS.iter().find(|(_, f, _)| *f == flag)?;
-    if !installed_state(config).ok()? {
-        return None;
-    }
-    let Some(Value::Object(root)) = document(config).ok()? else {
-        return None;
-    };
-    root.get(HOOK_KEY)?[*event][0]["command"]
+    installed_entry(config).ok()??[*event][0]["command"]
         .as_str()
         .map(str::to_owned)
 }

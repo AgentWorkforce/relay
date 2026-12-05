@@ -197,6 +197,13 @@ fn first_workspace_dir(workspace_uris: &str) -> Option<String> {
 }
 
 fn decode_file_uri(uri: &str) -> Option<String> {
+    decode_file_uri_on(proof::PLATFORM, uri)
+}
+
+/// A `file://` workspace URI as a local path. On Windows a drive URI
+/// (`file:///C:/work/repo`) becomes `C:\work\repo` and a host URI
+/// (`file://server/share`) a UNC path (`\\server\share`).
+pub(super) fn decode_file_uri_on(platform: proof::Platform, uri: &str) -> Option<String> {
     let path = uri.strip_prefix("file://")?;
     let mut bytes = Vec::with_capacity(path.len());
     let raw = path.as_bytes();
@@ -215,7 +222,26 @@ fn decode_file_uri(uri: &str) -> Option<String> {
         i += 1;
     }
     let decoded = String::from_utf8(bytes).ok()?;
-    (!decoded.is_empty()).then_some(decoded)
+    if decoded.is_empty() {
+        return None;
+    }
+    if platform != proof::Platform::Windows {
+        return Some(decoded);
+    }
+    let local = decoded.strip_prefix("localhost").unwrap_or(&decoded);
+    let drive = local.as_bytes();
+    let windows = if drive.len() >= 3
+        && drive[0] == b'/'
+        && drive[1].is_ascii_alphabetic()
+        && drive[2] == b':'
+    {
+        local[1..].to_owned()
+    } else if decoded.starts_with('/') || local.len() != decoded.len() {
+        return None;
+    } else {
+        format!("//{decoded}")
+    };
+    Some(windows.replace('/', "\\"))
 }
 
 fn build_row(sid: &str, summary: Option<&Summary>, record: Option<&Record>) -> DiscoveredSession {

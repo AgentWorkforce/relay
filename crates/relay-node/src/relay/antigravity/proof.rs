@@ -32,7 +32,8 @@ pub enum Platform {
 
 pub const PLATFORM: Platform = if cfg!(target_os = "macos") {
     Platform::MacOs
-} else if cfg!(target_os = "linux") {
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    // Google publishes Antigravity for Linux on x64 only.
     Platform::Linux
 } else if cfg!(windows) {
     Platform::Windows
@@ -40,17 +41,18 @@ pub const PLATFORM: Platform = if cfg!(target_os = "macos") {
     Platform::Unsupported
 };
 
-/// Each of macOS, Linux and Windows has an installed-origin proof: Google's
-/// code signature on macOS, root-owned package folders on Linux, Google's
+/// Each of macOS, Linux x64 and Windows has an installed-origin proof:
+/// Google's code signature on macOS, root-owned package folders on Linux, Google's
 /// Authenticode signature in its install folder on Windows.
 pub const SUPPORTED: bool = !matches!(PLATFORM, Platform::Unsupported);
 
 /// What a person is told where no proof exists.
 pub const UNSUPPORTED: &str =
-    "Antigravity hook delivery is available only on macOS, Linux and Windows.";
+    "Antigravity hook delivery is available only on macOS, Linux (x64) and Windows.";
 
 /// The Windows environment variable `run_command` passes a tool command in
-/// (`cmd /d /v:off /c %_AGY_CMD%`). A hook launch never carries it.
+/// (`cmd /d /v:off /c %_AGY_CMD%`). A hook launch never carries it, so a
+/// shell that does is a tool's, not the hook's.
 const TOOL_COMMAND_VAR: &str = "_AGY_CMD";
 
 /// An install's root folder (`Antigravity.app`, `/opt/Antigravity` or

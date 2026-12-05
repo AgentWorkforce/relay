@@ -574,16 +574,6 @@ impl ProcessTable for SystemProcesses {
             && std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
     }
 
-    /// The running image of `pid` is this core's own executable file, which
-    /// is also the file at `executable`. A running image cannot be written.
-    fn is_trusted_antigravity_helper(&self, pid: i32, executable: &Path) -> bool {
-        let (Some(running), Ok(core)) = (self.executable(pid), std::env::current_exe()) else {
-            return false;
-        };
-        same_file::is_same_file(&running, &core).unwrap_or(false)
-            && same_file::is_same_file(&core, executable).unwrap_or(false)
-    }
-
     fn command_line(&self, pid: i32) -> CommandLine {
         let kind = ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::Always)
