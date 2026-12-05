@@ -9,8 +9,9 @@
       "url": "https://github.com/AgentWorkforce/relay/issues/2344"
     }
   },
-  "status": "active",
+  "status": "completed",
   "startedAt": "2026-12-05T08:58:08.668Z",
+  "completedAt": "2026-12-05T09:15:08.636Z",
   "agents": [
     {
       "name": "layered-owner-two",
@@ -24,6 +25,7 @@
       "title": "Initial work",
       "agentName": "layered-owner-two",
       "startedAt": "2026-12-05T08:58:08.701Z",
+      "endedAt": "2026-12-05T09:15:08.636Z",
       "events": [
         {
           "ts": 1796461572957,
@@ -64,12 +66,32 @@
       ]
     }
   ],
-  "commits": [],
-  "filesChanged": [],
+  "retrospective": {
+    "summary": "Source follow-ups implemented and locally verified: independent consume retry lane; permanent recipient retirement that survives stale and concurrent merges; corrected generated task link. Overall T386 remains open for fresh CI, formal review and real native/Engine/reconnect/iPad qualification.",
+    "approach": "Keep per-workspace write serialization and confirmed acceptance gating; merge permanent immutable-recipient retirement keys before read rows. Preserve temporary credential gaps and live-recipient pending evidence. Verified 161 targeted regressions and locked no-default-features library check; regenerate the corrected task summary from its JSON source.",
+    "confidence": 0.9
+  },
+  "commits": [
+    "6075807d2"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_31o3pm92p5c3/trajectory.json",
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/completed/2026-12/traj_aordrdv19a31/summary.md",
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/completed/2026-12/traj_aordrdv19a31/trajectory.json",
+    "crates/relay-node/README.md",
+    "crates/relay-node/src/relay/agents/aliases.rs",
+    "crates/relay-node/src/relay/delivery.rs",
+    "crates/relay-node/src/relay/native_consumption.rs",
+    "crates/relay-node/src/relay/native_continuation/tests.rs",
+    "crates/relay-node/src/relay/native_continuation/tests/explicit_consume.rs",
+    "crates/relay-node/src/relay/store.rs",
+    "crates/relay-node/src/relay/store/merge.rs"
+  ],
   "projectId": "AgentWorkforce/relay",
   "tags": [],
   "_trace": {
     "startRef": "b4672896c90d884d6b2c63f0143508a3126f292f",
-    "endRef": "b4672896c90d884d6b2c63f0143508a3126f292f"
+    "endRef": "6075807d27db10b8f51f08cde4516e2d386ebfeb",
+    "traceId": "3885f9b0-4b9b-489b-bd46-bcb3009c9069"
   }
 }
