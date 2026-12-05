@@ -908,6 +908,7 @@ fn session_status(
         match crate::relay::claude::session_hook::read_status(status, &body) {
             registered @ (crate::relay::claude::session_hook::StatusRead::Registered { .. }
             | crate::relay::claude::session_hook::StatusRead::Joining
+            | crate::relay::claude::session_hook::StatusRead::Elsewhere
             | crate::relay::claude::session_hook::StatusRead::OnRelay { .. }) => {
                 return Some(registered);
             }

@@ -85,6 +85,14 @@ pub trait AccountPlugin: Send + Sync + 'static {
     fn auto_activate_by_default(&self) -> bool {
         false
     }
+    /// The folder every build of this app on the computer shares to agree
+    /// which one puts a session on the relay by itself, so one chat never
+    /// joins as an agent of each build; `home` is the person's home folder.
+    /// `None` (a core without such an account, the CLI's) decides alone, as
+    /// before.
+    fn auto_activation_claims_dir(&self, _home: &std::path::Path) -> Option<std::path::PathBuf> {
+        None
+    }
     /// The concrete account, for the build that made it.
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }

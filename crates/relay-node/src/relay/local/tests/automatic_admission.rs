@@ -508,3 +508,208 @@ async fn a_registered_hidden_session_is_not_recreated_as_an_offline_session() {
     // Keep registration removal available independently of session presentation.
     assert_eq!(core.store.snapshot().registrations.len(), 2);
 }
+
+/// A signed-in core for one build (`build`, its data folder under `home`)
+/// whose account shares `claims` with the other builds on the computer.
+fn build_over(
+    home: &std::path::Path,
+    build: &str,
+    claims: Option<&std::path::Path>,
+    fake: &fake_relaycast::FakeRelaycast,
+    sessions: Arc<LocalSessions>,
+) -> Arc<Core> {
+    use crate::relay::test_account::TestAccount;
+    let data = home.join(build);
+    fake_relaycast::sign_in_store(&data, fake_relaycast::WORKSPACE_KEY, &fake.base_url);
+    let mut account = TestAccount::new();
+    account.auto_activate_by_default = true;
+    account.auto_activation_claims_dir = claims.map(Into::into);
+    let (core, _signals) = Core::with_plugins(
+        Config {
+            paths: CorePaths::for_socket(home.join(format!("{build}.sock"))).unwrap(),
+            home: home.into(),
+            app_data_dir: data,
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: DeliveryTiming::default(),
+        },
+        Plugins {
+            sessions,
+            account: Some(account.into_plugin()),
+            ..Default::default()
+        },
+    );
+    core.rediscover_workspace();
+    core.store
+        .update(|store| store.extras.pi_auto_activate = Some(true))
+        .unwrap();
+    core
+}
+
+// Two builds of the desktop on one computer (the app and a site profile
+// build) both discover the same chat. Only the first to claim it puts it on
+// the relay; the other leaves it to that build, so the workspace sees one
+// identity for the chat, not one per build.
+#[tokio::test]
+async fn only_one_build_on_a_computer_activates_a_session() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+
+    assert!(main.activate_new_sessions().await.is_empty());
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert_eq!(fake.calls("POST", "/v1/agents").len(), 1);
+    assert!(main.store.read(|s| s.registration_for(&target).is_some()));
+    assert!(skip.store.read(|s| s.registrations.is_empty()));
+    // The owner keeps it on every later pass, and the other build still
+    // leaves it alone.
+    assert!(main.activate_new_sessions().await.is_empty());
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert_eq!(fake.calls("POST", "/v1/agents").len(), 1);
+    assert!(main.store.read(|s| s
+        .registration_for(&target)
+        .is_some_and(|r| r.missing_since.is_none())));
+    assert!(!main.activated_elsewhere(&target, false).await);
+    assert!(skip.activated_elsewhere(&target, false).await);
+}
+
+// A build whose registration fails lets its claim go at once, so a build
+// that can put the chat on is not kept waiting for it.
+#[tokio::test]
+async fn a_build_whose_activation_fails_lets_its_claim_go() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+    fake.set_api_error("POST /v1/agents", Some((400, "invalid_request")));
+    assert!(!main.activate_new_sessions().await.is_empty());
+    assert!(main.store.read(|s| s.registration_for(&target).is_none()));
+    assert!(!skip.activated_elsewhere(&target, false).await);
+    fake.set_api_error("POST /v1/agents", None);
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert!(skip.store.read(|s| s.registration_for(&target).is_some()));
+}
+
+// An earlier duplicate that carries a webhook stays: leaving would delete
+// the webhook and its channel rather than hand them to the kept agent.
+#[tokio::test]
+async fn a_duplicate_with_a_webhook_is_not_retired() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let old_skip = build_over(&home, "desktop.skip", None, &fake, sessions.clone());
+    assert!(old_skip.activate_new_sessions().await.is_empty());
+    old_skip
+        .store
+        .update(|store| {
+            let registration = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.target == target)
+                .unwrap();
+            registration.webhook = Some(crate::relay::store::Webhook {
+                id: "wh_1".into(),
+                url: "https://example.test/hook".into(),
+                token: crate::relay::workspace::Secret::new("wh_live_x"),
+                channel_name: "hook".into(),
+                channel_id: "ch_1".into(),
+            });
+        })
+        .unwrap();
+    drop(old_skip);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    assert!(main.activate_new_sessions().await.is_empty());
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert!(skip.store.read(|s| s
+        .registration_for(&target)
+        .is_some_and(|r| r.missing_since.is_none())));
+}
+
+// A build from before claims already put the chat on the relay, and so did
+// another: once both share claims, the one that claims first keeps its
+// agent and the other's automatic agent starts its grace to leave.
+#[tokio::test]
+async fn an_earlier_duplicate_leaves_once_another_build_holds_the_session() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let old_skip = build_over(&home, "desktop.skip", None, &fake, sessions.clone());
+    assert!(old_skip.activate_new_sessions().await.is_empty());
+    drop(old_skip);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    assert!(main.activate_new_sessions().await.is_empty());
+    assert!(main.store.read(|s| s.registration_for(&target).is_some()));
+    let posts = fake.calls("POST", "/v1/agents").len();
+
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+    let registration = |core: &Core| core.store.read(|s| s.registration_for(&target).cloned());
+    assert!(registration(&skip).is_some_and(|r| r.auto_activated == Some(true)));
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert!(
+        registration(&skip).is_some_and(|r| r.missing_since.is_some()),
+        "the duplicate is no longer eligible and leaves after the grace"
+    );
+    assert!(main.activate_new_sessions().await.is_empty());
+    assert!(registration(&main).is_some_and(|r| r.missing_since.is_none()));
+    assert_eq!(fake.calls("POST", "/v1/agents").len(), posts);
+}
+
+// Without a shared folder (the CLI's core) each core decides alone.
+#[tokio::test]
+async fn builds_without_shared_claims_each_activate_a_session() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let one = build_over(&home, "one", None, &fake, sessions.clone());
+    let two = build_over(&home, "two", None, &fake, sessions.clone());
+    assert!(one.activate_new_sessions().await.is_empty());
+    assert!(two.activate_new_sessions().await.is_empty());
+    for core in [&one, &two] {
+        assert!(core.store.read(|s| s.registration_for(&target).is_some()));
+    }
+}
