@@ -37,6 +37,8 @@
 //! lost response can never produce a second answer.
 
 mod activation;
+#[cfg(test)]
+mod antigravity_tests;
 mod cadence;
 mod channel;
 pub mod channel_text;
@@ -1527,6 +1529,13 @@ impl Core {
             }
             return;
         }
+        if from_push
+            && registration.target.kind == SessionKind::Antigravity
+            && !crate::relay::antigravity::ownership::has_ownership_inputs(delivery)
+        {
+            self.request_drain(&registration.name);
+            return;
+        }
         if self.sent_by_itself(delivery, registration) {
             let _ = self
                 .relaycast_ack(&workspace, base, token, &delivery.id)
@@ -1685,22 +1694,29 @@ impl Core {
                 })
             })
             .flatten();
-        // The command is already in `text`. Record the parent before the
-        // session can run it. A Muse courier can sit inside this call for
-        // the whole receipt window after the prompt is visible.
-        let manual = hint.is_some();
-        if manual {
-            self.authorize_dm_reply(registration, delivery);
-        }
         // Whether this injection's outcome is journalled is decided before it
         // starts, so a hold lifted meanwhile cannot drop the marker of a
         // message injected under it.
         let journal = self
             .claude_delivery
             .records_outcome(registration, &delivery.id);
-        let outcome = self
-            .deliver_session_text(registration, delivery, text, source)
-            .await;
+        let manual = hint.is_some();
+        let outcome = if registration.target.kind == SessionKind::Antigravity
+            && !self
+                .antigravity_owner_verified(registration, delivery, token)
+                .await
+        {
+            self.withdraw_antigravity(registration, &delivery.message_id)
+                .await
+        } else {
+            // Record the prompt's reply parent before the session can see it,
+            // even if the injector has yet to return.
+            if manual {
+                self.authorize_dm_reply(registration, delivery);
+            }
+            self.deliver_session_text(registration, delivery, text, source)
+                .await
+        };
         let prefix = self.machine_prefix.clone();
         match outcome {
             InjectOutcome::Delivered => {

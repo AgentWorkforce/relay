@@ -2078,6 +2078,10 @@ impl Injector for LocalInjector {
         }
     }
 
+    fn withdraw_antigravity(&self, target: &Target, message_id: &str) -> InjectOutcome {
+        crate::relay::antigravity::withdraw(&self.config.antigravity, &target.id, message_id)
+    }
+
     fn cancel(&self, target: &Target, message_id: &str) {
         if target.kind == SessionKind::Codex {
             self.codex.cancel(&target.id, message_id);

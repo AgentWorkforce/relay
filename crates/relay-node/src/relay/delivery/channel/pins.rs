@@ -38,6 +38,10 @@ pub struct Pin {
     /// Original reply target and Pi/gateway receipt key, independent of queue reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_post: Option<ReplyPost>,
+    /// The single message Antigravity must reauthorize on each retry.
+    /// Older channel batches lack this per-message binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_message_id: Option<String>,
 }
 
 /// Only routing metadata is retained; the bounded prompt already holds the text.
@@ -226,6 +230,7 @@ mod tests {
             text: format!("prompt {key}"),
             routes: vec![],
             reply_post: None,
+            antigravity_message_id: None,
         }
     }
 

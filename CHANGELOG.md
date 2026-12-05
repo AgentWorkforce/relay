@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Existing Antigravity sessions require Cloud to verify the sender and recipient belong to the same person before delivering a Relay message.
+- `relay init` now explains that users are responsible for their agents’ actions and that Relay content delivered through Antigravity goes to Google.
+
 ## [18.20.0] - 2026-12-05
 
 ### Added

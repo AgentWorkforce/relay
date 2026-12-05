@@ -22,7 +22,7 @@ use crate::relay::claude_delivery_policy::Decision as ClaudeConsent;
 use crate::relay::daemon::Core;
 use crate::relay::inject::{DeliveryRoute, InjectOutcome};
 use crate::relay::outbound::channels::thread_route;
-use crate::relay::store::Registration;
+use crate::relay::store::{Registration, SessionKind};
 use crate::relay::workspace::Secret;
 use pins::{ChannelPins, Pin, FILE_NAME};
 use settle::Settle;
@@ -158,14 +158,18 @@ impl Core {
             if !rest.is_empty() {
                 self.request_drain(&registration.name);
             }
-            self.inject_pinned(&registration, &token, pin, members)
-                .await;
+            self.hand_over(&registration, &token, &pin, &members).await;
             return Vec::new();
         }
         let (ready, mut others): (Vec<_>, Vec<_>) = posts
             .into_iter()
             .partition(|post| self.post_ready(post, &registration));
-        let take = fitting(&ready, MAX_COALESCED, PROMPT_BUDGET);
+        let limit = if registration.target.kind == SessionKind::Antigravity {
+            1
+        } else {
+            MAX_COALESCED
+        };
+        let take = fitting(&ready, limit, PROMPT_BUDGET);
         if take < ready.len() {
             self.request_drain(&registration.name);
         }
@@ -256,6 +260,8 @@ impl Core {
             routes,
             reply_post: settle::automatic_answer_post(registration, &posts, true)
                 .map(pins::ReplyPost::from),
+            antigravity_message_id: (registration.target.kind == SessionKind::Antigravity)
+                .then(|| posts[0].message_id.clone()),
         };
         #[cfg(test)]
         if let Some(hook) = self.delivery_state().before_pin.take() {
@@ -288,10 +294,6 @@ impl Core {
                 return Vec::new();
             }
         }
-        // Every new thread may be answered once the prompt is visible.
-        for route in &pin.routes {
-            self.authorize_reply_parent(registration, route);
-        }
         self.hand_over(registration, token, &pin, &posts).await;
         Vec::new()
     }
@@ -308,21 +310,7 @@ impl Core {
             })
     }
 
-    /// Hands a recorded injection over again, exactly as it was, settling
-    /// whichever of its posts are still queued.
-    async fn inject_pinned(
-        self: &Arc<Core>,
-        registration: &Registration,
-        token: &Secret,
-        pin: Pin,
-        members: Vec<Delivery>,
-    ) {
-        for route in &pin.routes {
-            self.authorize_reply_parent(registration, route);
-        }
-        self.hand_over(registration, token, &pin, &members).await;
-    }
-
+    /// Hands over the saved text and settles whichever posts are still queued.
     async fn hand_over(
         self: &Arc<Core>,
         registration: &Registration,
@@ -330,12 +318,41 @@ impl Core {
         pin: &Pin,
         posts: &[Delivery],
     ) {
+        let workspace = self.relaycast_registration_scope(registration, token);
+        if registration.target.kind == SessionKind::Antigravity {
+            let message_id = pin.antigravity_message_id.as_deref();
+            let authorized = match (message_id, posts, pin.members.as_slice()) {
+                (Some(id), [post], [member])
+                    if id == pin.key && post.message_id == id && &post.id == member =>
+                {
+                    self.antigravity_owner_verified(registration, post, token)
+                        .await
+                }
+                _ => false,
+            };
+            if !authorized {
+                // An older batch has no per-message verdict. Withdraw its
+                // original offer or observe the receipt if already claimed.
+                let outcome = self.withdraw_antigravity(registration, &pin.key).await;
+                let settle = Settle {
+                    routes: &pin.routes,
+                    pin_key: Some(&pin.key),
+                    members: &pin.members,
+                    ..Settle::new(registration, token, &workspace, posts)
+                };
+                self.settle_posts(&settle, outcome).await;
+                return;
+            }
+        }
+        // Every new thread may be answered once the prompt is visible.
+        for route in &pin.routes {
+            self.authorize_reply_parent(registration, route);
+        }
         let injector = self.plugins.injector.clone();
         let Some(registered) = self.store.read(|store| {
             crate::relay::copilot::delivery_registration(store, registration)
                 .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
         }) else {
-            let workspace = self.relaycast_registration_scope(registration, token);
             let settle = Settle {
                 routes: &pin.routes,
                 pin_key: Some(&pin.key),
@@ -383,7 +400,6 @@ impl Core {
             // terminal Claude Code session reads it.
             self.watch_inbox(registration, &pin.key);
         }
-        let workspace = self.relaycast_registration_scope(registration, token);
         let settle = Settle {
             answer_post: reply_post.as_ref(),
             routes: &pin.routes,
