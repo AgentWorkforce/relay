@@ -2375,6 +2375,50 @@ mod tests {
         });
     }
 
+    /// `spawn_node_name` is checked, stored, read back as `""` when unset,
+    /// and given to the node, which a change restarts (`NodeConfig`).
+    #[tokio::test]
+    async fn a_chosen_node_name_is_checked_stored_and_given_to_the_node() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core(home.path(), Arc::new(FakeSpawner::default()));
+        let change = |value: Value| ConfiguredChange::read(value.as_object().unwrap());
+        for bad in [
+            json!({"spawn_node_name": "KJG-Lap"}),
+            json!({"spawn_node_name": "kjg lap"}),
+            json!({"spawn_node_name": "-kjg"}),
+            json!({"spawn_node_name": "kjg-"}),
+            json!({"spawn_node_name": "kjg--lap"}),
+            json!({"spawn_node_name": "kjg@lap"}),
+            json!({"spawn_node_name": "a".repeat(64)}),
+            json!({"spawn_node_name": 7}),
+        ] {
+            assert!(change(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(settings::valid_node_name(&"a".repeat(63)));
+        assert_eq!(core.settings()["spawn_node_name"], "");
+        assert_eq!(core.spawn_settings().node_name, None);
+        let settings = core
+            .set_settings(json!({"spawn_node_name": " kjg-lap "}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(settings["spawn_node_name"], "kjg-lap");
+        assert_eq!(core.spawn_settings().node_name.as_deref(), Some("kjg-lap"));
+        core.store.read(|store| {
+            assert_eq!(store.spawn_node_name.as_deref(), Some("kjg-lap"));
+        });
+        // Cleared: back to the computer's own, nothing stored.
+        let settings = core
+            .set_settings(json!({"spawn_node_name": ""}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(settings["spawn_node_name"], "");
+        core.store
+            .read(|store| assert_eq!(store.spawn_node_name, None));
+        // A value edited by hand that is not a node name is ignored.
+        core.store
+            .update(|store| store.spawn_node_name = Some("Not A Name".into()))
+            .unwrap();
+        assert_eq!(core.spawn_settings().node_name, None);
+    }
+
     /// Control's one-time launch credential never reaches the launched
     /// agent's environment and nothing the node writes keeps it. Without a
     /// relaygate URL the node has nowhere to present it, so it drops it.

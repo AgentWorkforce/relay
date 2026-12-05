@@ -333,6 +333,10 @@ fn allowed(key: &str) -> Option<Value> {
             "minimum": 0,
             "maximum": crate::relay::spawn::lifecycle::MAX_AGENTS_LIMIT,
         })),
+        crate::relay::spawn::settings::NODE_NAME => Some(json!({
+            "pattern": "^([a-z0-9]+(-[a-z0-9]+)*)?$",
+            "maxLength": crate::relay::spawn::settings::MAX_NODE_NAME,
+        })),
         "history_retention_days" => Some(json!(
             crate::relay::contract::agents::history_retention::CHOICES
         )),
@@ -402,6 +406,7 @@ mod tests {
             "spawn_billing_claude",
             "spawn_billing_codex",
             "spawn_max_agents",
+            "spawn_node_name",
         ];
         let listed = by_key(&describe(&Map::new()));
         for key in properties(schemars::schema_for!(SettingsChange)).keys() {

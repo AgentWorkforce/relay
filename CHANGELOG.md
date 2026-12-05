@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `agent-relay-node`: a computer's spawn node can be renamed with the new `spawn_node_name` setting, which the person or an agent can change (`settings.set`, the session socket's `PATCH /settings`, `agent-relay-probe settings spawn_node_name=<name>`). The node is renamed under its own id, so its claim and spawned agents stay with it, and spawned agents are addressed `name@<chosen name>`. If another node holds the name, the node keeps its current name and `spawn.name_note` says why. Clearing the setting goes back to the computer's own name. Gate-only installs, whose node credential is bound to its name, keep their name and say so.
+
 ## [18.19.0] - 2026-12-05
 
 ### Added

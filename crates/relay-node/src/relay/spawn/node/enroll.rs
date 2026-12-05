@@ -3,8 +3,8 @@
 //! and an alternate name when another node holds this one.
 
 use super::enrollment::{
-    alternate, fingerprint, forget, fresh_id, load, node_file, pending, pending_file, read, save,
-    save_pending, Enrollment, Pending,
+    alternate, fingerprint, forget, fresh_id, load, named_for, node_file, pending, pending_file,
+    read, save, save_pending, Enrollment, Pending,
 };
 use super::NodeConfig;
 use crate::relay::contract::plan::PlanLimitExceeded;
@@ -112,7 +112,7 @@ fn desktop_credential_refused(config: &NodeConfig, error: &relaycast::RelayError
 
 /// Whether `config`'s workspace credential is node-scoped (`sh_wk_…`): it
 /// is bound to the configured node name, so no alternate name is tried.
-fn node_scoped(config: &NodeConfig) -> bool {
+pub(super) fn node_scoped(config: &NodeConfig) -> bool {
     is_node_key(config.workspace_key.expose())
 }
 
@@ -229,9 +229,83 @@ pub(super) async fn enroll(
         workspace: fingerprint(&config.workspace_key),
         rotation_key: None,
         bridged,
+        chosen: !named_for(name, &config.node_name),
+        renamed_from: None,
     };
     save(&node_file(config), &enrollment).map_err(save_failed)?;
     Ok(enrollment)
+}
+
+/// Why a node-scoped install's spawn node keeps its name.
+pub(super) const RENAME_UNAVAILABLE: &str = "This computer's spawn node keeps its name: its node credential is bound to that name, so it cannot be renamed here.";
+
+/// The name `current` should go by now, when that is not its own: the one
+/// chosen in Settings, or the computer's own once a chosen name is cleared.
+pub(super) fn wanted_name(config: &NodeConfig, current: &Enrollment) -> Option<String> {
+    match (&config.chosen_name, current.chosen) {
+        (Some(chosen), _) if *chosen != current.node_name => Some(chosen.clone()),
+        (None, true) => Some(config.node_name.clone()),
+        _ => None,
+    }
+}
+
+/// Renames `current` to `name` under its own id: a rotation proved by its
+/// token, so its claim and spawned agents stay with it. Like any rotation,
+/// the new name and key are saved before the request, so one whose answer
+/// is lost is replayed as sent (`rotate`) before the node next registers.
+/// A name chosen in Settings takes no alternate: another node holding it
+/// is `NameTaken`, and the node keeps its name. Going back to the
+/// computer's own name may take an alternate of it, as enrolling does.
+/// Any definite refusal puts `current` back as it was.
+pub(super) async fn rename(
+    config: &NodeConfig,
+    current: &Enrollment,
+    name: &str,
+) -> Result<Enrollment, Refused> {
+    let path = node_file(config);
+    let alternates = config.chosen_name.is_none();
+    let mut target = name.to_string();
+    let mut names = 0;
+    let mut rekeyed = false;
+    loop {
+        let key = random_hex(48);
+        let pending = Enrollment {
+            node_name: target.clone(),
+            rotation_key: Some(key.clone()),
+            chosen: !named_for(&target, &config.node_name),
+            renamed_from: Some(current.node_name.clone()),
+            ..current.clone()
+        };
+        save(&path, &pending).map_err(save_failed)?;
+        match enroll(
+            config,
+            &pending.node_id,
+            &target,
+            Some((&pending.token, &key)),
+        )
+        .await
+        {
+            Err(Refused::NameTaken(_)) if alternates && names < ALTERNATES => {
+                names += 1;
+                target = alternate(&config.node_name);
+            }
+            Err(Refused::KeyRefused(_)) if !rekeyed => rekeyed = true,
+            // Not known either way: kept, to be replayed.
+            Err(failed @ Refused::Failed(_)) => return Err(failed),
+            Err(refused) => {
+                save(&path, current).map_err(save_failed)?;
+                return Err(match refused {
+                    Refused::NameTaken(_) if !alternates => Refused::NameTaken(format!(
+                        "This computer's spawn node stays \"{}\": another node in this workspace holds \"{target}\". Release that node in Agent Relay, or choose another name.",
+                        current.node_name
+                    )),
+                    Refused::NameTaken(_) => no_name(config),
+                    refused => refused,
+                });
+            }
+            done => return done,
+        }
+    }
 }
 
 fn no_name(config: &NodeConfig) -> Refused {

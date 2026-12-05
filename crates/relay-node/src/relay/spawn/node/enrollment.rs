@@ -41,6 +41,22 @@ pub(super) struct Enrollment {
     /// unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) bridged: bool,
+    /// Its name is not the computer's own (or an alternate of it): one
+    /// chosen in Settings (`spawn_node_name`). It is this computer's node
+    /// under that name all the same. Absent on every other node, so their
+    /// record is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) chosen: bool,
+    /// The name it had before a rename (`enroll::rename`) not yet known to
+    /// have succeeded, whose answer was lost: the rename is replayed under
+    /// `rotation_key` before the node next registers, so it never registers
+    /// under a name Relaycast may not have. Absent otherwise.
+    #[serde(
+        rename = "renamedFrom",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) renamed_from: Option<String>,
 }
 
 /// A node being enrolled for the first time: the id and name it is asked
@@ -124,8 +140,9 @@ pub(super) fn alternate(base: &str) -> String {
 fn read_in(app_data_dir: &Path, base_url: &str, base: &str) -> Option<Enrollment> {
     let enrollment: Enrollment =
         serde_json::from_slice(&std::fs::read(app_data_dir.join(NODE_FILE)).ok()?).ok()?;
-    (enrollment.base_url == base_url && named_for(&enrollment.node_name, base))
-        .then_some(enrollment)
+    (enrollment.base_url == base_url
+        && (enrollment.chosen || named_for(&enrollment.node_name, base)))
+    .then_some(enrollment)
 }
 
 /// The node being enrolled for this workspace, origin and name (or an

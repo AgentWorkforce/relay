@@ -33,7 +33,10 @@ pub(crate) use control_retry::KEEP as RESULT_KEEP;
 #[cfg(test)]
 use enroll::ALTERNATES;
 pub(crate) use enroll::GATE_ONLY_UNAVAILABLE;
-use enroll::{enroll, enroll_named, rotate, saved, Refused};
+use enroll::{
+    enroll, enroll_named, node_scoped, rename, rotate, saved, wanted_name, Refused,
+    RENAME_UNAVAILABLE,
+};
 #[cfg(test)]
 use enrollment::{alternate, fingerprint, pending, read, save, save_pending, Pending};
 pub(crate) use enrollment::{enrolled_name, node_token};
@@ -99,6 +102,11 @@ pub struct NodeConfig {
     /// at enrolment, the saved node's lookup or the bridge stops the node
     /// with `credential_refused` set, never retried with the same one.
     pub desktop_credential: bool,
+    /// The name chosen in Settings (`spawn_node_name`), which the node is
+    /// renamed to under its own id once enrolled; `None` for the computer's
+    /// own, `node_name`. A node-scoped credential is bound to its name by
+    /// Control, so such a node is not renamed and says so (`name_note`).
+    pub chosen_name: Option<String>,
 }
 
 /// The node as Relaycast enrolled it.
@@ -290,6 +298,7 @@ async fn run(
         claim: None,
         plan_limit,
         credential_refused: None,
+        name_note: None,
     };
     let mut attempt = 0u32;
     let mut token_refusals = 0u32;
@@ -468,6 +477,51 @@ async fn bridge_refused(config: &NodeConfig, enrollment: &Enrollment, status: u1
 /// install's relay-node credential refused.
 const BRIDGE_CREDENTIAL_REFUSED: &str = "Spawning is unavailable on this computer: Agent Relay's Control refused this install's relay-node credential.";
 
+/// What a refused rotation or rename ends the connection with.
+fn ended_by(host: &dyn NodeHost, refused: Refused) -> Ended {
+    match refused {
+        Refused::PlanLimit(limit) => Ended::Refused(limit),
+        Refused::NoName(reason) => Ended::GaveUp(reason),
+        Refused::NodeMismatch(reason) => {
+            host.refused(reason.clone());
+            Ended::GaveUp(reason)
+        }
+        Refused::ProofRefused(reason) => Ended::TokenRefused(reason),
+        Refused::CredentialRejected => Ended::CredentialRefused,
+        refused => Ended::Closed(refused.reason()),
+    }
+}
+
+/// Brings the saved node to the name it should go by before it registers,
+/// under its own id, and says why when it cannot (`SpawnStatus::name_note`).
+/// A rename whose answer was lost is replayed first. Then the node is
+/// renamed to the name chosen in Settings, or back to the computer's own
+/// once that is cleared. A chosen name another node holds leaves the node
+/// under its name, with a note; a rename not known to have happened ends
+/// the connection, to be replayed after the backoff.
+async fn settle_name(
+    config: &NodeConfig,
+    host: &dyn NodeHost,
+    mut enrollment: Enrollment,
+) -> Result<(Enrollment, Option<String>), Ended> {
+    if enrollment.renamed_from.is_some() && enrollment.rotation_key.is_some() {
+        enrollment = rotate(config, &enrollment)
+            .await
+            .map_err(|refused| ended_by(host, refused))?;
+    }
+    let Some(name) = wanted_name(config, &enrollment) else {
+        return Ok((enrollment, None));
+    };
+    if enrollment.bridged || node_scoped(config) {
+        return Ok((enrollment, Some(RENAME_UNAVAILABLE.into())));
+    }
+    match rename(config, &enrollment, &name).await {
+        Ok(renamed) => Ok((renamed, None)),
+        Err(Refused::NameTaken(reason) | Refused::NoName(reason)) => Ok((enrollment, Some(reason))),
+        Err(refused) => Err(ended_by(host, refused)),
+    }
+}
+
 async fn connect_once(
     config: &NodeConfig,
     host: &dyn NodeHost,
@@ -496,6 +550,10 @@ async fn connect_once(
         }
         Err(Refused::CredentialRejected) => return Ended::CredentialRefused,
         Err(refused) => return Ended::Closed(refused.reason()),
+    };
+    let (enrollment, name_note) = match settle_name(config, host, enrollment).await {
+        Ok(settled) => settled,
+        Err(ended) => return ended,
     };
     let mut socket = match open(config, &enrollment).await {
         Ok(socket) => socket,
@@ -581,6 +639,7 @@ async fn connect_once(
         claim: None,
         plan_limit: None,
         credential_refused: None,
+        name_note,
     });
     let (outgoing, mut queued) = mpsc::unbounded_channel();
     let link = NodeLink {
@@ -766,6 +825,7 @@ mod tests {
             harnesses: vec![codex::ID],
             repositories: Vec::new(),
             desktop_credential: false,
+            chosen_name: None,
         }
     }
 
@@ -781,6 +841,8 @@ mod tests {
             workspace: fingerprint(&config.workspace_key),
             rotation_key: None,
             bridged: false,
+            chosen: false,
+            renamed_from: None,
         };
         save(&node_file(&config), &enrollment).unwrap();
         assert_eq!(load(&config), Some(enrollment));
@@ -822,6 +884,8 @@ mod tests {
             workspace: fingerprint(&config.workspace_key),
             rotation_key: None,
             bridged: false,
+            chosen: false,
+            renamed_from: None,
         };
         save(&node_file(&config), &enrollment).unwrap();
         let token = node_token(folder.path(), &config.base_url, &config.workspace_key).unwrap();
@@ -925,6 +989,8 @@ mod tests {
             workspace: fingerprint(&old.workspace_key),
             rotation_key: None,
             bridged: false,
+            chosen: false,
+            renamed_from: None,
         };
         save(&node_file(&old), &enrollment).unwrap();
         let current = NodeConfig {
@@ -1051,6 +1117,8 @@ mod tests {
             workspace: fingerprint(&config.workspace_key),
             rotation_key: None,
             bridged: false,
+            chosen: false,
+            renamed_from: None,
         };
         save(&node_file(&config), &enrollment).unwrap();
         assert!(rotate(&config, &enrollment).await.is_err());
