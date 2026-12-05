@@ -10,9 +10,9 @@
 
 ## Summary
 
-Fixed cubic4811015864 by requiring a dedicated parent-only marker before echo fixture stdin consumption. All 12 runner/T3 tests pass. Direct unmarked exact/nocapture helper exited successfully while its stdin pipe remained open, without echo framing. Prior native fixture Windows job145676593423 passed62/0; successor Windows CI and formal review remain pending.
+Fixed Cubic review 4811015864 by requiring a dedicated parent-only marker before echo fixture stdin consumption. All 12 runner/T3 tests pass. Direct unmarked exact/nocapture helper exited successfully while its stdin pipe remained open, without echo framing. Prior native fixture Windows job 145676593423 passed 62/0; successor Windows CI and formal review remain pending.
 
-**Approach:** Use a dedicated nonmatching libtest skip filter as child-only marker. Retain run_t3_thread, exact 13000-byte EOF echo and unchanged15-second deadline; no production runner or global environment changes.
+**Approach:** Use a dedicated nonmatching libtest skip filter as child-only marker. Retain run_t3_thread, exact 13,000-byte EOF echo and unchanged 15-second deadline; no production runner or global environment changes.
 
 ---
 
