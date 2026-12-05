@@ -120,6 +120,7 @@ mod mobile_permissions;
 pub mod muse;
 pub(crate) mod native_continuation;
 pub mod node_credential;
+pub mod op_sender;
 pub mod openclaw;
 pub mod opencode;
 pub mod opencode_existing;
@@ -159,6 +160,7 @@ pub mod spawn;
 pub mod state;
 pub mod store;
 pub mod store_settings;
+mod t3_code;
 #[doc(hidden)]
 pub mod test_account;
 pub mod transport;

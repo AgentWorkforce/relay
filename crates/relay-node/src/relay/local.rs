@@ -1379,12 +1379,15 @@ impl LocalInjector {
 
     fn can_reply(&self, target: &Target) -> bool {
         match target.kind {
-            SessionKind::Codex => codex::thread_is_live(
+            // T3 reopens its exact thread before the reply command can run.
+            // When it runs, the socket still rechecks the caller's writer proof.
+            SessionKind::Codex => !codex::live_threads(
                 &self.config.codex,
                 &*self.table,
                 self.config.uid,
-                &target.id,
-            ),
+                [target.id.as_str()],
+            )
+            .is_empty(),
             SessionKind::ClaudeTerminal => {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
@@ -1920,6 +1923,43 @@ impl Injector for LocalInjector {
     ) -> InjectOutcome {
         self.deliver_native_continuation(registration, route, text, admit)
     }
+    fn native_turn_receipts(&self, registration: &crate::relay::store::Registration) -> bool {
+        registration.target.kind == SessionKind::Codex
+            && crate::relay::native_continuation::eligible(registration)
+    }
+
+    fn inject_native_with_receipt(
+        &self,
+        registration: &crate::relay::store::Registration,
+        route: &crate::relay::inject::DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        if route.native && self.native_turn_receipts(registration) {
+            if let Some(deadline) = route.voice_fast_until {
+                return self
+                    .codex
+                    .inject_native_existing_fast_guarded_until_with_receipt(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                        deadline,
+                        accepted,
+                    );
+            }
+            return self.codex.inject_native_existing_guarded_with_receipt(
+                &registration.target.id,
+                route.message_id,
+                text,
+                admit,
+                accepted,
+            );
+        }
+        self.inject_native(registration, route, text, admit)
+    }
+
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         match target.kind {
             SessionKind::Codex | SessionKind::ClaudeTerminal => {
@@ -3240,6 +3280,56 @@ mod tests {
             .table
             .insert(440, tool(400, elsewhere, theirs, shell_argv()));
         assert!(world.sessions.caller(440).is_err());
+
+        // A Python child can use the command witness only if the launching
+        // process still carries the whole script, including the heredoc.
+        let wrapped = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+        let call = "exec-shared-caller-python-settings";
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", wrapped], STARTED_MS);
+        let python = |parent| FakeProcess {
+            executable: Some("/usr/bin/python3".into()),
+            ..tool(parent, THREAD, call, vec!["python3".into(), "-".into()])
+        };
+        let settings = |parent| FakeProcess {
+            executable: Some("/opt/relay/agent-relay-probe".into()),
+            ..tool(
+                parent,
+                THREAD,
+                call,
+                vec!["agent-relay-probe".into(), "settings".into()],
+            )
+        };
+        world.table.insert(450, python(400));
+        world.table.insert(451, settings(450));
+        assert!(matches!(
+            world.sessions.caller(451),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Under the same complete announcement, the retained shell can
+        // establish caller identity for its ordinary descendant.
+        world.table.insert(
+            460,
+            tool(
+                400,
+                THREAD,
+                call,
+                vec!["/bin/zsh".into(), "-c".into(), wrapped.into()],
+            ),
+        );
+        world.table.insert(461, python(460));
+        world.table.insert(462, settings(461));
+        assert_eq!(target_of(&world, 462), Some(codex(THREAD)));
+        world.table.insert(
+            463,
+            FakeProcess {
+                uid: 0,
+                ..settings(461)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(463),
+            Err(CallerMiss::Unattributed)
+        ));
     }
 
     // An app-server another program runs over stdio (the ChatGPT desktop

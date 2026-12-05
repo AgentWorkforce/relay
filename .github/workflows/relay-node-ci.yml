@@ -259,6 +259,10 @@ jobs:
         run: >-
           cargo test --locked --lib --
           relay::codex::tests::windows_
+          relay::codex::t3::tests::
+          relay::codex::runner::tests::t3_runner_
+          relay::claude::app::tests::windows_t3_
+          relay::codex::router::native::tests::windows_t3_
           relay::codex::tests::discovery_reports_each_running_signal
           relay::codex::tests::recent_and_open_threads
           relay::codex::ipc::

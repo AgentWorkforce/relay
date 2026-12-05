@@ -57,6 +57,14 @@ impl std::fmt::Display for QueueError {
     }
 }
 
+/// Exact IDs returned by T3 after it persists a message and its run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct T3Handoff {
+    pub thread: String,
+    pub message: String,
+    pub run: String,
+}
+
 /// The routes into a thread and what the router reads about it.
 pub trait CodexRoutes: Send + Sync {
     /// An exact live desktop-window client, never merely a loaded thread.
@@ -81,6 +89,17 @@ pub trait CodexRoutes: Send + Sync {
     ) -> Result<bool, TurnError> {
         Ok(false)
     }
+    fn native_window_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        _accepted: &(dyn Fn(super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        self.native_window(thread, text, message_id, owner, admit)
+    }
     /// Reserved for an exact Cloud-attested owner voice delivery. Implementers
     /// must not infer authorization from the message text or Relaycast data.
     #[allow(dead_code)]
@@ -93,6 +112,34 @@ pub trait CodexRoutes: Send + Sync {
         _admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<bool, TurnError> {
         Ok(false)
+    }
+    /// A verified voice turn with a monotonic approval deadline. The default
+    /// is ordinary service: only a host that checks the deadline immediately
+    /// before start-turn may opt into Fast.
+    fn native_window_fast_until(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        _deadline: std::time::Instant,
+    ) -> Result<bool, TurnError> {
+        self.native_window(thread, text, message_id, owner, admit)
+    }
+    /// Cloud-attested Fast turn with an exact native acceptance receipt.
+    /// The default retains the ordinary tier and receipt semantics.
+    fn native_window_fast_until_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        _deadline: std::time::Instant,
+        accepted: &(dyn Fn(super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        self.native_window_with_receipt(thread, text, message_id, owner, admit, accepted)
     }
     /// Emits a receipt only when the exact window confirms a turn ID. The
     /// default can still deliver, but cannot authorize delta publication.
@@ -170,6 +217,22 @@ pub trait CodexRoutes: Send + Sync {
     /// A turn through the Codex app window that owns the thread:
     /// `Ok(false)` when none does.
     fn window(&self, thread: &str, text: &str, message_id: &str) -> Result<bool, TurnError>;
+    /// The T3 desktop owns the native thread lifecycle and queues turns itself.
+    fn t3_supported(&self) -> bool {
+        false
+    }
+    fn t3_turn(
+        &self,
+        _thread: &str,
+        _text: &str,
+        _admit: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<T3Handoff>, TurnError> {
+        Ok(None)
+    }
+    /// Whether this exact T3 run ended without a confirmed Codex receipt.
+    fn t3_run_ended(&self, _thread: &str, _handoff: &T3Handoff) -> bool {
+        false
+    }
     /// Whether a terminal Codex that drains the queue runs the thread.
     fn terminal_live(&self, thread: &str) -> bool;
     /// Whether any live Codex runs the thread, and so its turns' hooks
@@ -475,6 +538,11 @@ impl CodexRouter {
                 return self.handoff_to_terminal(thread, message_id, text, pointer, queued)
             }
             None => return InjectOutcome::Waiting(QUEUE_UNREADABLE.into()),
+        }
+        if !spawned && routes.t3_supported() {
+            if let Some(outcome) = self.t3_turn(thread, message_id, text) {
+                return outcome;
+            }
         }
         // turn/start on a busy host can steer the existing turn. Keep the
         // message pending so it gets a turn of its own after that turn ends.

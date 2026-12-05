@@ -340,6 +340,10 @@ pub fn runs_command(announced: &[String], argv: &[String]) -> bool {
         && name(&argv[0]) == name(shell)
         && matches!(argv[argv.len() - 2].as_str(), "-c" | "-lc")
         && argv[argv.len() - 1] == *script;
+    #[cfg(target_os = "macos")]
+    if name(shell) == "zsh" && super::matches_retained_zsh_script(script, argv) {
+        return true;
+    }
     as_shell || shell_words::split(script).is_ok_and(|words| words == argv)
 }
 

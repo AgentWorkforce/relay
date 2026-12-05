@@ -241,6 +241,41 @@ async fn deliver(f: &Fixture, delivery: &Delivery) -> (InputSource, String) {
 }
 
 #[tokio::test]
+async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_its_hint() {
+    for kind in [SessionKind::Copilot, SessionKind::ClaudeCloud] {
+        let mut f = fixture(kind, false).await;
+        f.registration.spawn = None;
+        let mut delivery = f.requester.clone();
+        delivery.message_id = "42".into();
+        delivery.sender_address = Some("requester@remote".into());
+        let link_address = f
+            .core
+            .store
+            .read(|store| store.link_address_for(&f.registration, &f.core.machine_prefix));
+        let (text, _, _) = f
+            .core
+            .session_text(&f.registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(
+            crate::relay::delivery::policy::MessageRef::in_text(&text),
+            Some(crate::relay::delivery::policy::MessageRef::of("42"))
+        );
+        assert!(
+            text.contains("from @requester (requester@remote)"),
+            "{text}"
+        );
+        assert!(text.contains("send_relay_message to=\"requester@remote\" reply_to=\"42\""));
+        assert!(text.contains(&format!("join_relay desktop_address=\"{link_address}\"")));
+        if kind == SessionKind::Copilot {
+            assert!(text.contains("Never switch connectors; report failure."));
+            assert!(!text.contains(crate::relay::hosted_mcp::ROUTE_LINE));
+        } else {
+            assert!(text.contains(crate::relay::hosted_mcp::ROUTE_LINE));
+        }
+    }
+}
+
+#[tokio::test]
 async fn requester_native_source_keeps_spawn_route_for_all_supported_kinds_and_mobile_flags() {
     for kind in [
         SessionKind::OpenCode,

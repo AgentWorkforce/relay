@@ -1533,6 +1533,45 @@ mod tests {
     }
 
     #[test]
+    fn a_separate_codex_host_cannot_borrow_a_running_threads_writer_lock() {
+        let table = table();
+        assert_eq!(
+            codex_tagged_caller(&table, 200, UID),
+            CodexTag::Named(THREAD.into())
+        );
+
+        // An independent host can use its own writer lock. It does not
+        // inherit the other live host's proof even with the same binary.
+        table.insert(
+            300,
+            FakeProcess {
+                parent: 1,
+                uid: UID,
+                start: 30,
+                executable: Some(codex()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                open_files: vec![lock(OTHER)],
+                ..FakeProcess::default()
+            },
+        );
+        let tool = |thread: &str| FakeProcess {
+            parent: 300,
+            uid: UID,
+            start: 40,
+            executable: Some("/bin/zsh".into()),
+            environment: [("CODEX_THREAD_ID".to_string(), thread.to_string())].into(),
+            ..FakeProcess::default()
+        };
+        table.insert(400, tool(THREAD));
+        assert_eq!(codex_tagged_caller(&table, 400, UID), CodexTag::Nobody);
+        table.insert(400, tool(OTHER));
+        assert_eq!(
+            codex_tagged_caller(&table, 400, UID),
+            CodexTag::Named(OTHER.into())
+        );
+    }
+
+    #[test]
     fn a_resume_argument_names_its_thread_only_with_that_threads_lock() {
         let table = table();
         let resumed = |open_files: Vec<PathBuf>| FakeProcess {

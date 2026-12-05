@@ -465,6 +465,8 @@ pub struct Sent {
     pub conversation_id: Option<String>,
     /// The name an endpoint resolved to.
     pub to: Option<String>,
+    pub recipients: Option<Value>,
+    pub delivery: Option<Value>,
 }
 
 impl Sent {
@@ -474,6 +476,8 @@ impl Sent {
             message_id: string(&value["message"]["id"]).or_else(|| string(&value["id"])),
             conversation_id: string(&value["conversation_id"]),
             to: string(&value["to"]),
+            recipients: value.get("recipients").filter(|v| v.is_array()).cloned(),
+            delivery: value.get("delivery").filter(|v| v.is_object()).cloned(),
         }
     }
 }
@@ -537,6 +541,8 @@ pub async fn reply(
                 message_id: Some(message.id),
                 conversation_id: None,
                 to: None,
+                recipients: None,
+                delivery: None,
             })
         },
     )
@@ -633,6 +639,8 @@ pub async fn send_channel(
                 message_id: Some(message.id),
                 conversation_id: None,
                 to: None,
+                recipients: None,
+                delivery: None,
             })
         },
     )

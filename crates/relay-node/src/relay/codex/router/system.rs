@@ -46,6 +46,31 @@ impl CodexRoutes for SystemCodexRoutes {
             admit,
         )
     }
+    fn native_window_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        let spelled = self.spelled(thread);
+        hosts::window_native_turn_with_receipt(
+            &self.config.ipc_socket,
+            &spelled,
+            text,
+            message_id,
+            owner,
+            admit,
+            &|receipt| {
+                if let Some(receipt) = canonical_native_receipt(receipt, &spelled, thread) {
+                    accepted(receipt);
+                }
+            },
+        )
+    }
+
     fn native_window_fast(
         &self,
         thread: &str,
@@ -63,6 +88,51 @@ impl CodexRoutes for SystemCodexRoutes {
             admit,
         )
     }
+    fn native_window_fast_until(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+    ) -> Result<bool, TurnError> {
+        hosts::window_native_turn_fast_until(
+            &self.config.ipc_socket,
+            &self.spelled(thread),
+            text,
+            message_id,
+            owner,
+            admit,
+            deadline,
+        )
+    }
+    fn native_window_fast_until_with_receipt(
+        &self,
+        thread: &str,
+        text: &str,
+        message_id: &str,
+        owner: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> Result<bool, TurnError> {
+        let spelled = self.spelled(thread);
+        hosts::window_native_turn_fast_until_with_receipt(
+            &self.config.ipc_socket,
+            &spelled,
+            text,
+            message_id,
+            owner,
+            admit,
+            deadline,
+            &|receipt| {
+                if let Some(receipt) = canonical_native_receipt(receipt, &spelled, thread) {
+                    accepted(receipt);
+                }
+            },
+        )
+    }
     fn native_window_fast_with_receipt(
         &self,
         thread: &str,
@@ -72,16 +142,22 @@ impl CodexRoutes for SystemCodexRoutes {
         admit: &(dyn Fn() -> bool + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
+        let spelled = self.spelled(thread);
         hosts::window_native_turn_fast_with_receipt(
             &self.config.ipc_socket,
-            &self.spelled(thread),
+            &spelled,
             text,
             message_id,
             owner,
             admit,
-            accepted,
+            &|receipt| {
+                if let Some(receipt) = canonical_native_receipt(receipt, &spelled, thread) {
+                    accepted(receipt);
+                }
+            },
         )
     }
+
     fn recorded(&self, thread: &str, message_ref: &str) -> bool {
         rollout::recorded(&self.config, thread, message_ref)
     }
@@ -146,6 +222,30 @@ impl CodexRoutes for SystemCodexRoutes {
         )
     }
 
+    fn t3_supported(&self) -> bool {
+        self.table.start_clock() == crate::relay::process::StartClock::Windows
+    }
+
+    fn t3_turn(
+        &self,
+        thread: &str,
+        text: &str,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<T3Handoff>, TurnError> {
+        let table = self.table.as_ref();
+        let Some(target) = super::super::t3::verified_thread(&self.config, table, self.uid, thread)
+        else {
+            return Ok(None);
+        };
+        target.send(table, text, admit)
+    }
+
+    fn t3_run_ended(&self, thread: &str, handoff: &T3Handoff) -> bool {
+        let table = self.table.as_ref();
+        super::super::t3::verified_thread(&self.config, table, self.uid, thread)
+            .is_some_and(|target| target.run_ended(table, handoff))
+    }
+
     fn terminal_live(&self, thread: &str) -> bool {
         processes::terminal_thread_is_live(self.table.as_ref(), self.uid, thread)
     }
@@ -193,7 +293,7 @@ impl CodexRoutes for SystemCodexRoutes {
                 queue::Outcome::Queued { .. } => Ok(()),
                 queue::Outcome::Failed(reason) => Err(QueueError::Failed(reason)),
             },
-            RunOutcome::TimedOut => Err(QueueError::TimedOut),
+            RunOutcome::TimedOut | RunOutcome::InputIncomplete => Err(QueueError::TimedOut),
             RunOutcome::NotStarted(_) => Err(QueueError::NotInstalled),
         }
     }
@@ -201,4 +301,29 @@ impl CodexRoutes for SystemCodexRoutes {
     fn cleanup(&self, thread: &str, message_ref: &str) {
         queue::remove_owned(&self.config, thread, message_ref);
     }
+}
+
+fn canonical_native_receipt(
+    mut receipt: super::super::TurnReceipt,
+    submitted: &str,
+    canonical: &str,
+) -> Option<super::super::TurnReceipt> {
+    if receipt.thread_id != submitted {
+        return None;
+    }
+    receipt.thread_id = canonical.to_owned();
+    Some(receipt)
+}
+
+#[cfg(test)]
+#[test]
+fn native_receipt_uses_canonical_thread_after_exact_ipc_match() {
+    let submitted = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+    let canonical = submitted.to_ascii_lowercase();
+    let receipt = super::super::TurnReceipt::new(submitted, "turn", "message").unwrap();
+    assert!(canonical_native_receipt(receipt.clone(), "foreign", &canonical).is_none());
+    let result = canonical_native_receipt(receipt, submitted, &canonical).unwrap();
+    assert_eq!(result.thread_id, canonical);
+    assert_eq!(result.turn_id, "turn");
+    assert_eq!(result.client_message_id, "message");
 }
