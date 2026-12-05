@@ -2006,3 +2006,48 @@ const RENAMED_SAME: (&str, &str) = (
     "201 Created",
     r#"{"ok":true,"data":{"id":"node_desktop_1","token":"nt_live_y"}}"#,
 );
+
+/// A rename that commits between the lookups of the two names is still
+/// found: the new name is asked for again after the previous one.
+#[tokio::test]
+async fn a_rename_committing_between_lookups_keeps_the_node() {
+    let folder = tempfile::tempdir().unwrap();
+    let relaycast = Scripted::new().await;
+    let config = chosen(&relaycast.base_url, folder.path(), "studio-mac");
+    let pending = Enrollment {
+        node_name: "studio-mac".into(),
+        chosen: true,
+        rotation_key: Some("key".into()),
+        renamed_from: Some(super::enrollment::RenamedFrom {
+            name: "mac-desktop".into(),
+            chosen: false,
+        }),
+        ..enrollment(&config, "node_desktop_1", "mac-desktop", "rk_live_old")
+    };
+    save(&node_file(&config), &pending).unwrap();
+    let (found, asked) = tokio::join!(saved(&config), async {
+        vec![
+            relaycast.answer(NOT_FOUND).await,
+            relaycast.answer(NOT_FOUND).await,
+            relaycast
+                .answer((
+                    "200 OK",
+                    r#"{"ok":true,"data":{"id":"node_desktop_1","name":"studio-mac"}}"#,
+                ))
+                .await,
+        ]
+    });
+    assert!(
+        asked[1].starts_with("get /v1/nodes/mac-desktop "),
+        "{}",
+        asked[1]
+    );
+    assert!(
+        asked[2].starts_with("get /v1/nodes/studio-mac "),
+        "{}",
+        asked[2]
+    );
+    let kept = found.unwrap().expect("kept");
+    assert_eq!(kept.node_id, "node_desktop_1");
+    assert_eq!(kept.rotation_key.as_deref(), Some("key"));
+}

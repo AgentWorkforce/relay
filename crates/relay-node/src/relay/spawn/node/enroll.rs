@@ -584,14 +584,23 @@ pub(super) async fn saved(config: &NodeConfig) -> Result<Option<Enrollment>, Ref
         let Some(from) = kept.renamed_from.clone() else {
             return Ok(None);
         };
-        let holder = sdk_gaps::node_id_named(&http, &from.name)
-            .await
-            .map_err(|error| {
-                Refused::Failed(format!(
-                    "Agent Relay did not say which node is this computer's: {error}"
-                ))
-            })?;
-        if holder.as_deref() != Some(kept.node_id.as_str()) {
+        // The previous name, then the new one again: a rename that commits
+        // between the two lookups is then seen under one of them.
+        let mut found = false;
+        for name in [from.name.as_str(), kept.node_name.as_str()] {
+            let holder = sdk_gaps::node_id_named(&http, name)
+                .await
+                .map_err(|error| {
+                    Refused::Failed(format!(
+                        "Agent Relay did not say which node is this computer's: {error}"
+                    ))
+                })?;
+            if holder.as_deref() == Some(kept.node_id.as_str()) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
             return Ok(None);
         }
         kept

@@ -38,9 +38,9 @@ use enroll::{
     RENAME_UNAVAILABLE,
 };
 #[cfg(test)]
-use enrollment::{alternate, fingerprint, pending, read, save, save_pending, Pending};
+use enrollment::{alternate, fingerprint, pending, read, save_pending, Pending};
 pub(crate) use enrollment::{enrolled_name, node_token};
-use enrollment::{forget, load, node_file, pending_file, Enrollment};
+use enrollment::{forget, load, node_file, pending_file, save, Enrollment};
 
 use super::wire::{self, Advertisement, HarnessId, InventoryAgent, Invoke, NodeIdentity};
 use crate::relay::contract::plan::PlanLimitExceeded;
