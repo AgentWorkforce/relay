@@ -1910,12 +1910,67 @@ async fn a_new_key_keeps_a_node_whose_rename_never_reached_relaycast() {
         "{}",
         asked[1]
     );
+    // Kept with the rename pending, to be replayed before it registers.
     let adopted = found.unwrap().expect("kept");
     assert_eq!(adopted.node_id, "node_desktop_1");
-    assert_eq!(adopted.node_name, "mac-desktop");
-    assert_eq!(adopted.rotation_key, None);
-    assert_eq!(adopted.renamed_from, None);
+    assert_eq!(adopted.node_name, "studio-mac");
+    assert_eq!(adopted.rotation_key.as_deref(), Some("key"));
+    assert_eq!(adopted.before_rename().node_name, "mac-desktop");
+    assert_eq!(adopted.workspace, fingerprint(&config.workspace_key));
     assert_eq!(load(&config), Some(adopted));
+}
+
+/// Choosing the alternate the node already has records it as chosen, so
+/// clearing the setting later renames the node back.
+#[tokio::test]
+async fn choosing_the_current_alternate_records_it_as_chosen() {
+    let folder = tempfile::tempdir().unwrap();
+    let relaycast = Scripted::new().await;
+    let config = chosen(&relaycast.base_url, folder.path(), "mac-desktop-8735");
+    let mut current = enrollment(&config, "node_desktop_1", "mac-desktop-8735", "rk_live_one");
+    current.workspace = fingerprint(&config.workspace_key);
+    save(&node_file(&config), &current).unwrap();
+    let host = Recording::default();
+    let (settled, note) = settle_name(&config, &host, current)
+        .await
+        .unwrap_or_else(|_| panic!("settled"));
+    assert!(settled.chosen);
+    assert_eq!(note, None);
+    assert!(load(&config).unwrap().chosen);
+    assert!(untouched(&relaycast).await);
+    let cleared = NodeConfig {
+        chosen_name: None,
+        ..config
+    };
+    assert_eq!(
+        wanted_name(&cleared, &settled).as_deref(),
+        Some("mac-desktop")
+    );
+}
+
+/// A replayed rename to a name shaped like an alternate, after the setting
+/// was cleared, saves it chosen in the same write as its token.
+#[tokio::test]
+async fn a_replayed_chosen_rename_is_saved_chosen_with_its_token() {
+    let folder = tempfile::tempdir().unwrap();
+    let relaycast = Scripted::new().await;
+    let cleared = config(&relaycast.base_url, folder.path());
+    let pending = Enrollment {
+        node_name: "mac-desktop-abcd".into(),
+        chosen: true,
+        rotation_key: Some("key".into()),
+        renamed_from: Some(super::enrollment::RenamedFrom {
+            name: "mac-desktop".into(),
+            chosen: false,
+        }),
+        ..enrollment(&cleared, "node_desktop_1", "mac-desktop", "rk_live_one")
+    };
+    save(&node_file(&cleared), &pending).unwrap();
+    let (replayed, _) = tokio::join!(replay_rename(&cleared, &pending), relaycast.answer(RENAMED));
+    let replayed = replayed.unwrap();
+    assert!(replayed.chosen);
+    assert_eq!(replayed.token.expose(), "nt_live_y");
+    assert_eq!(load(&cleared), Some(replayed));
 }
 
 /// A token rotation whose answer was lost is replayed, under its key, before

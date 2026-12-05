@@ -517,6 +517,17 @@ async fn settle_name(
             Err(refused) => return Err(ended_by(host, refused)),
         }
     }
+    // The name chosen is the one the node already has (an alternate it
+    // took, say): recorded as chosen, so clearing the setting renames it
+    // back.
+    if !enrollment.chosen && config.chosen_name.as_deref() == Some(enrollment.node_name.as_str()) {
+        enrollment.chosen = true;
+        save(&node_file(config), &enrollment).map_err(|error| {
+            Ended::Closed(format!(
+                "Could not save this computer's spawn node: {error}"
+            ))
+        })?;
+    }
     let Some(name) = wanted_name(config, &enrollment) else {
         return Ok((enrollment, None));
     };
