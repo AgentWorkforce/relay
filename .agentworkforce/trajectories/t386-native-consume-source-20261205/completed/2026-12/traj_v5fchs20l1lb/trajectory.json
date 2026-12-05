@@ -9,8 +9,9 @@
       "url": "https://github.com/AgentWorkforce/relay/issues/2344"
     }
   },
-  "status": "active",
+  "status": "completed",
   "startedAt": "2026-12-05T09:30:55.703Z",
+  "completedAt": "2026-12-05T09:47:01.351Z",
   "agents": [
     {
       "name": "layered-owner-two",
@@ -24,6 +25,7 @@
       "title": "Initial work",
       "agentName": "layered-owner-two",
       "startedAt": "2026-12-05T09:30:55.740Z",
+      "endedAt": "2026-12-05T09:47:01.351Z",
       "events": [
         {
           "ts": 1796463433481,
@@ -52,12 +54,27 @@
       ]
     }
   ],
-  "commits": [],
-  "filesChanged": [],
+  "retrospective": {
+    "summary": "Terminal retry lock-contention source repair committed and locally verified. Busy acceptance/refusal rows remain durable while unrelated workspace refusals progress; all 307 relevant regressions pass. Overall T386 remains pending for fresh CI, formal review and actual native/Engine/reconnect/iPad proof.",
+    "approach": "Use nonblocking agent/workspace retry admission with unchanged serialized write/backoff handling. Isolate retry-only absent recipients with distinct fake IDs, reproduce starvation on published source, cover four intervening lock scenarios and eventual completion after release. Locked no-default-features library check also passes.",
+    "confidence": 0.9
+  },
+  "commits": [
+    "8fc2df5f9"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_v5fchs20l1lb/trajectory.json",
+    "crates/relay-node/README.md",
+    "crates/relay-node/src/relay/daemon/relaycast_writes.rs",
+    "crates/relay-node/src/relay/delivery.rs",
+    "crates/relay-node/src/relay/delivery/native_settlement.rs",
+    "crates/relay-node/src/relay/native_continuation/tests/explicit_consume.rs"
+  ],
   "projectId": "AgentWorkforce/relay",
   "tags": [],
   "_trace": {
     "startRef": "02efe4c34eeb7c3385314a95b009b7a7a7ff07a9",
-    "endRef": "02efe4c34eeb7c3385314a95b009b7a7a7ff07a9"
+    "endRef": "8fc2df5f91a74a526a16f2ff0f19091c291cc8e7",
+    "traceId": "49dd115d-6b87-45f6-af49-c059204f7270"
   }
 }
