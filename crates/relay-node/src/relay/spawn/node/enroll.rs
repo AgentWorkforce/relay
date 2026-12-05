@@ -4,7 +4,7 @@
 
 use super::enrollment::{
     alternate, fingerprint, forget, fresh_id, load, named_for, node_file, pending, pending_file,
-    read, save, save_pending, Enrollment, Pending,
+    read, save, save_pending, Enrollment, Pending, RenamedFrom,
 };
 use super::NodeConfig;
 use crate::relay::contract::plan::PlanLimitExceeded;
@@ -229,11 +229,38 @@ pub(super) async fn enroll(
         workspace: fingerprint(&config.workspace_key),
         rotation_key: None,
         bridged,
-        chosen: !named_for(name, &config.node_name),
+        chosen: chosen_name(config, name),
         renamed_from: None,
     };
     save(&node_file(config), &enrollment).map_err(save_failed)?;
     Ok(enrollment)
+}
+
+/// Whether `name` is a chosen one: the one Settings names, or one that is
+/// neither the computer's own nor an alternate of it.
+fn chosen_name(config: &NodeConfig, name: &str) -> bool {
+    config.chosen_name.as_deref() == Some(name) || !named_for(name, &config.node_name)
+}
+
+/// `enrollment` saved with `chosen` as the caller knows it, where [`enroll`]
+/// (which sees only the name) set it otherwise.
+fn keep_chosen(
+    config: &NodeConfig,
+    mut enrollment: Enrollment,
+    chosen: bool,
+) -> Result<Enrollment, Refused> {
+    if enrollment.chosen != chosen {
+        enrollment.chosen = chosen;
+        save(&node_file(config), &enrollment).map_err(save_failed)?;
+    }
+    Ok(enrollment)
+}
+
+/// Why a chosen name was not taken: another node holds it.
+fn chosen_taken(kept: &str, wanted: &str) -> Refused {
+    Refused::NameTaken(format!(
+        "This computer's spawn node stays \"{kept}\": another node in this workspace holds \"{wanted}\". Release that node in Agent Relay, or choose another name."
+    ))
 }
 
 /// Why a node-scoped install's spawn node keeps its name.
@@ -269,11 +296,15 @@ pub(super) async fn rename(
     let mut rekeyed = false;
     loop {
         let key = random_hex(48);
+        let chosen = chosen_name(config, &target);
         let pending = Enrollment {
             node_name: target.clone(),
             rotation_key: Some(key.clone()),
-            chosen: !named_for(&target, &config.node_name),
-            renamed_from: Some(current.node_name.clone()),
+            chosen,
+            renamed_from: Some(RenamedFrom {
+                name: current.node_name.clone(),
+                chosen: current.chosen,
+            }),
             ..current.clone()
         };
         save(&path, &pending).map_err(save_failed)?;
@@ -285,6 +316,7 @@ pub(super) async fn rename(
         )
         .await
         {
+            Ok(renamed) => return keep_chosen(config, renamed, chosen),
             Err(Refused::NameTaken(_)) if alternates && names < ALTERNATES => {
                 names += 1;
                 target = alternate(&config.node_name);
@@ -295,15 +327,59 @@ pub(super) async fn rename(
             Err(refused) => {
                 save(&path, current).map_err(save_failed)?;
                 return Err(match refused {
-                    Refused::NameTaken(_) if !alternates => Refused::NameTaken(format!(
-                        "This computer's spawn node stays \"{}\": another node in this workspace holds \"{target}\". Release that node in Agent Relay, or choose another name.",
-                        current.node_name
-                    )),
+                    Refused::NameTaken(_) if !alternates => {
+                        chosen_taken(&current.node_name, &target)
+                    }
                     Refused::NameTaken(_) => no_name(config),
                     refused => refused,
                 });
             }
-            done => return done,
+        }
+    }
+}
+
+/// Replays `pending`'s rename, whose answer was lost, as it was sent: the
+/// same name under the same key, so Relaycast answers it as it did (or
+/// carries it out now). Never an alternate, whatever the name: a name
+/// another node holds, or any other definite refusal, puts the node back
+/// under the name it had (`Enrollment::before_rename`), and the caller
+/// says why. No answer leaves it to be replayed again. A key Relaycast
+/// refuses is replaced once, as for any rotation.
+pub(super) async fn replay_rename(
+    config: &NodeConfig,
+    pending: &Enrollment,
+) -> Result<Enrollment, Refused> {
+    let Some(mut key) = pending.rotation_key.clone() else {
+        return Ok(pending.clone());
+    };
+    let path = node_file(config);
+    let mut sent = pending.clone();
+    let mut rekeyed = false;
+    loop {
+        match enroll(
+            config,
+            &sent.node_id,
+            &sent.node_name,
+            Some((&sent.token, &key)),
+        )
+        .await
+        {
+            Ok(renamed) => return keep_chosen(config, renamed, pending.chosen),
+            Err(Refused::KeyRefused(_)) if !rekeyed => {
+                rekeyed = true;
+                key = random_hex(48);
+                sent.rotation_key = Some(key.clone());
+                save(&path, &sent).map_err(save_failed)?;
+            }
+            Err(failed @ Refused::Failed(_)) => return Err(failed),
+            Err(refused) => {
+                let previous = pending.before_rename();
+                save(&path, &previous).map_err(save_failed)?;
+                return Err(match refused {
+                    Refused::NameTaken(_) => chosen_taken(&previous.node_name, &pending.node_name),
+                    refused => refused,
+                });
+            }
         }
     }
 }
@@ -438,6 +514,10 @@ async fn rotate_named(config: &NodeConfig, current: &Enrollment) -> Result<Enrol
             Err(Refused::NameTaken(_)) => return Err(no_name(config)),
             Err(Refused::KeyRefused(_)) if !rekeyed => rekeyed = true,
             Err(Refused::KeyRefused(reason)) => return Err(Refused::Failed(reason)),
+            // A rotation under the same name keeps it chosen.
+            Ok(rotated) if rotated.node_name == current.node_name && current.chosen => {
+                return keep_chosen(config, rotated, true)
+            }
             done => return done,
         }
         key = random_hex(48);
@@ -494,9 +574,27 @@ pub(super) async fn saved(config: &NodeConfig) -> Result<Option<Enrollment>, Ref
                 "Agent Relay did not say which node is this computer's: {error}"
             ))
         })?;
-    if holder.as_deref() != Some(kept.node_id.as_str()) {
-        return Ok(None);
-    }
+    // A rename not known to have happened may not have reached Relaycast:
+    // the node can still be listed under the name it had, and is kept
+    // under that one, the rename dropped (its key was the old key's).
+    let kept = if holder.as_deref() == Some(kept.node_id.as_str()) {
+        kept
+    } else {
+        let Some(from) = kept.renamed_from.clone() else {
+            return Ok(None);
+        };
+        let holder = sdk_gaps::node_id_named(&http, &from.name)
+            .await
+            .map_err(|error| {
+                Refused::Failed(format!(
+                    "Agent Relay did not say which node is this computer's: {error}"
+                ))
+            })?;
+        if holder.as_deref() != Some(kept.node_id.as_str()) {
+            return Ok(None);
+        }
+        kept.before_rename()
+    };
     let adopted = Enrollment {
         workspace: fingerprint(&config.workspace_key),
         ..kept

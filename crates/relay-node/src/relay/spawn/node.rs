@@ -34,7 +34,7 @@ pub(crate) use control_retry::KEEP as RESULT_KEEP;
 use enroll::ALTERNATES;
 pub(crate) use enroll::GATE_ONLY_UNAVAILABLE;
 use enroll::{
-    enroll, enroll_named, node_scoped, rename, rotate, saved, wanted_name, Refused,
+    enroll, enroll_named, node_scoped, rename, replay_rename, rotate, saved, wanted_name, Refused,
     RENAME_UNAVAILABLE,
 };
 #[cfg(test)]
@@ -494,26 +494,39 @@ fn ended_by(host: &dyn NodeHost, refused: Refused) -> Ended {
 
 /// Brings the saved node to the name it should go by before it registers,
 /// under its own id, and says why when it cannot (`SpawnStatus::name_note`).
-/// A rename whose answer was lost is replayed first. Then the node is
-/// renamed to the name chosen in Settings, or back to the computer's own
-/// once that is cleared. A chosen name another node holds leaves the node
-/// under its name, with a note; a rename not known to have happened ends
-/// the connection, to be replayed after the backoff.
+/// A rename whose answer was lost is replayed first, as it was sent; a
+/// refusal of it leaves the node under the name it had, with a note, and
+/// nothing more is asked this time. A pending rotation of the token is
+/// replayed before a rename, so a rename never goes out with a token
+/// Relaycast may have replaced. Then the node is renamed to the name chosen
+/// in Settings, or back to the computer's own once that is cleared. A
+/// chosen name another node holds leaves the node under its name, with a
+/// note; a rename not known to have happened ends the connection, to be
+/// replayed after the backoff.
 async fn settle_name(
     config: &NodeConfig,
     host: &dyn NodeHost,
     mut enrollment: Enrollment,
 ) -> Result<(Enrollment, Option<String>), Ended> {
     if enrollment.renamed_from.is_some() && enrollment.rotation_key.is_some() {
-        enrollment = rotate(config, &enrollment)
-            .await
-            .map_err(|refused| ended_by(host, refused))?;
+        match replay_rename(config, &enrollment).await {
+            Ok(renamed) => enrollment = renamed,
+            Err(Refused::NameTaken(reason)) => {
+                return Ok((enrollment.before_rename(), Some(reason)));
+            }
+            Err(refused) => return Err(ended_by(host, refused)),
+        }
     }
     let Some(name) = wanted_name(config, &enrollment) else {
         return Ok((enrollment, None));
     };
     if enrollment.bridged || node_scoped(config) {
         return Ok((enrollment, Some(RENAME_UNAVAILABLE.into())));
+    }
+    if enrollment.rotation_key.is_some() {
+        enrollment = rotate(config, &enrollment)
+            .await
+            .map_err(|refused| ended_by(host, refused))?;
     }
     match rename(config, &enrollment, &name).await {
         Ok(renamed) => Ok((renamed, None)),
