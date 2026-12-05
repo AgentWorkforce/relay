@@ -139,7 +139,16 @@ impl Core {
                 blocked.insert(key, wait_reason.to_string());
                 continue;
             }
-            match self.auto_activate_session(&candidate, now_text).await {
+            // Another build on this computer may already put it on; a build
+            // claims it only now, ready to try, and lets it go if it cannot.
+            if !self.claim_for_activation(&session.target).await {
+                continue;
+            }
+            let attempt = self.auto_activate_session(&candidate, now_text).await;
+            if !matches!(attempt, ActivationAttempt::Attempted(Ok(()))) {
+                self.release_activation_claim(&session.target).await;
+            }
+            match attempt {
                 ActivationAttempt::Paused(message) => {
                     blocked.insert(key.clone(), message.clone());
                     failures.push(format!("{key}: {message}"));

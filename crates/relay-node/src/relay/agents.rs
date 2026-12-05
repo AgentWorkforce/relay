@@ -1693,7 +1693,7 @@ impl Core {
         let mut eligible = super::admission::admit(self, &mut found, &moved, &mut failures).await;
         found.retain(|target, _| !moved.contains(target));
         // One build on this computer keeps each session on the relay.
-        self.yield_held_sessions(&mut eligible, &live);
+        self.yield_held_sessions(&mut eligible, &live).await;
         let marked_before = self.store.read(present_registration_names);
         let due = match self.reconcile_discovered_registrations(
             &all,
@@ -1815,8 +1815,6 @@ impl Core {
                 )
                 .is_some()
         });
-        // Another build on this computer may already put a session on.
-        self.claim_new_sessions(&mut found);
         if setting.is_none() && found.is_empty() {
             return failures;
         }

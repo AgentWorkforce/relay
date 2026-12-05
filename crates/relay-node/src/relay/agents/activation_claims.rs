@@ -18,6 +18,7 @@
 
 use crate::relay::daemon::Core;
 use crate::relay::store::Target;
+use crate::relay::workspace::Workspace;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +35,9 @@ const REFRESH_AFTER_SECS: i64 = 60;
 const PRUNE_AFTER_SECS: i64 = 24 * 60 * 60;
 /// How often the folder is swept for claims past [`PRUNE_AFTER_SECS`].
 const PRUNE_EVERY_SECS: i64 = 60 * 60;
+/// How long a claim waits for another build to let go of the folder.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 const LOCK_FILE: &str = ".lock";
 const PRUNED_FILE: &str = ".pruned";
 
@@ -55,28 +59,38 @@ struct Record {
 }
 
 /// The claims folder shared by every build on this computer, seen from one
-/// build (`owner`, its data folder).
+/// build (`owner`, its data folder) signed in to one workspace (`scope`).
+/// Claims are per workspace: builds signed in to different workspaces each
+/// put the chat on their own.
 #[derive(Clone, Debug)]
 pub(crate) struct ActivationClaims {
     dir: PathBuf,
     owner: String,
+    scope: String,
 }
 
 impl ActivationClaims {
-    pub(crate) fn new(dir: PathBuf, owner: &Path) -> Self {
+    pub(crate) fn new(dir: PathBuf, owner: &Path, scope: impl Into<String>) -> Self {
         Self {
             dir,
             owner: owner.display().to_string(),
+            scope: scope.into(),
         }
     }
 
     fn path(&self, target: &Target) -> PathBuf {
-        let digest = Sha256::digest(target.key().as_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(self.scope.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(target.key().as_bytes());
+        let digest = hasher.finalize();
         let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
         self.dir.join(format!("{name}.json"))
     }
 
-    /// Runs `f` while holding the folder's exclusive lock.
+    /// Runs `f` while holding the folder's exclusive lock. A lock another
+    /// build holds for longer than [`LOCK_WAIT`] is an error, which the
+    /// callers treat as no claims folder at all.
     fn locked<T>(&self, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         std::fs::create_dir_all(&self.dir)?;
         let lock = std::fs::OpenOptions::new()
@@ -84,7 +98,13 @@ impl ActivationClaims {
             .truncate(false)
             .write(true)
             .open(self.dir.join(LOCK_FILE))?;
-        lock.lock_exclusive()?;
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        while let Err(error) = lock.try_lock_exclusive() {
+            if std::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(LOCK_RETRY);
+        }
         let result = f();
         let _ = FileExt::unlock(&lock);
         result
@@ -136,6 +156,17 @@ impl ActivationClaims {
         })
     }
 
+    /// Lets `target` go when this build holds it, so another build may
+    /// activate it at once.
+    pub(crate) fn release(&self, target: &Target) -> io::Result<()> {
+        self.locked(|| {
+            if self.read(target).is_some_and(|r| r.owner == self.owner) {
+                std::fs::remove_file(self.path(target))?;
+            }
+            Ok(())
+        })
+    }
+
     /// The other build that holds `target`'s claim, without claiming it.
     pub(crate) fn holder(&self, target: &Target, now: i64) -> io::Result<Option<String>> {
         self.locked(|| Ok(self.foreign(self.read(target).as_ref(), now)))
@@ -175,100 +206,141 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// The workspace a claim is for: its Relaycast origin and workspace id, or
+/// a digest of its key when sign-in recorded no id. Never the key itself.
+fn workspace_scope(workspace: &Workspace) -> String {
+    let id = workspace.workspace_id.clone().unwrap_or_else(|| {
+        let digest = Sha256::digest(workspace.key.expose().as_bytes());
+        digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    });
+    format!("{}#{id}", workspace.base_url)
+}
+
 impl Core {
     /// The claims folder this build shares with the others on the computer,
-    /// when its account names one.
+    /// for its current workspace, when its account names one.
     pub(crate) fn activation_claims(&self) -> Option<ActivationClaims> {
         let dir = self
             .plugins
             .account
             .as_ref()?
             .auto_activation_claims_dir(&self.config.home)?;
-        Some(ActivationClaims::new(dir, &self.config.app_data_dir))
+        let workspace = self.workspace()?;
+        Some(ActivationClaims::new(
+            dir,
+            &self.config.app_data_dir,
+            workspace_scope(&workspace),
+        ))
     }
 
-    /// Claims the sessions this build keeps on the relay: its automatic
-    /// agents still `eligible` and its other agents whose session is `live`.
-    /// An automatic agent whose session another build holds is no longer
-    /// eligible, so it leaves after the usual grace and that build's agent
-    /// is the chat's only one; an agent the person added stays.
-    pub(super) fn yield_held_sessions(
+    /// Runs `f` over the claims folder off the async threads. `None` when
+    /// there is no folder or it could not be used: activation then goes on as
+    /// if there were none.
+    async fn with_claims<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ActivationClaims) -> io::Result<T> + Send + 'static,
+    ) -> Option<T> {
+        let claims = self.activation_claims()?;
+        tokio::task::spawn_blocking(move || f(&claims))
+            .await
+            .ok()?
+            .ok()
+    }
+
+    /// Claims the sessions this build keeps on the relay in its current
+    /// workspace: its automatic agents still `eligible` and its other agents
+    /// whose session is `live`. An automatic agent whose session another
+    /// build holds is no longer eligible, so it leaves after the usual grace
+    /// and that build's agent is the chat's only one. An agent the person
+    /// added stays, and so does one with a webhook or integration
+    /// subscriptions, which leaving would delete rather than hand over.
+    pub(super) async fn yield_held_sessions(
         &self,
         eligible: &mut HashSet<Target>,
         live: &HashSet<Target>,
     ) {
-        let Some(claims) = self.activation_claims() else {
+        let Some(base_url) = self.workspace().map(|workspace| workspace.base_url) else {
             return;
         };
-        let (automatic, kept): (HashSet<Target>, Vec<Target>) = self.store.read(|store| {
+        let (yielding, kept): (HashSet<Target>, Vec<Target>) = self.store.read(|store| {
             let active = store
                 .registrations
                 .iter()
-                .filter(|r| r.archived_at.is_none() && r.spawn.is_none());
-            let automatic = active
+                .filter(|r| r.archived_at.is_none() && r.spawn.is_none() && r.base_url == base_url);
+            let automatic = |r: &&crate::relay::store::Registration| {
+                r.auto_activated == Some(true) && eligible.contains(&r.target)
+            };
+            let yielding = active
                 .clone()
-                .filter(|r| r.auto_activated == Some(true) && eligible.contains(&r.target))
+                .filter(automatic)
+                .filter(|r| {
+                    r.webhook.is_none() && r.integrations.as_ref().is_none_or(Vec::is_empty)
+                })
                 .map(|r| r.target.clone())
                 .collect::<HashSet<_>>();
-            let manual = active
-                .filter(|r| r.auto_activated != Some(true) && live.contains(&r.target))
-                .map(|r| r.target.clone());
-            let kept = automatic.iter().cloned().chain(manual).collect();
-            (automatic, kept)
+            let kept = active
+                .filter(|r| {
+                    automatic(r) || (r.auto_activated != Some(true) && live.contains(&r.target))
+                })
+                .map(|r| r.target.clone())
+                .collect();
+            (yielding, kept)
         });
         if kept.is_empty() {
             return;
         }
-        let Ok(held) = claims.claim(&kept, now()) else {
+        let now = now();
+        let Some(held) = self
+            .with_claims(move |claims| claims.claim(&kept, now))
+            .await
+        else {
             return;
         };
         for (target, claim) in held {
-            if matches!(claim, Claim::Theirs(_)) && automatic.contains(&target) {
+            if matches!(claim, Claim::Theirs(_)) && yielding.contains(&target) {
                 eligible.remove(&target);
             }
         }
     }
 
-    /// Keeps in `found` only the sessions this build may put on the relay
-    /// itself: those it has no agent for are claimed first, and one another
-    /// build holds is left to that build.
-    pub(super) fn claim_new_sessions<T>(&self, found: &mut HashMap<Target, T>) {
-        let Some(claims) = self.activation_claims() else {
-            return;
-        };
-        let new: Vec<Target> = self.store.read(|store| {
-            found
-                .keys()
-                .filter(|target| store.registration_for(target).is_none())
-                .cloned()
-                .collect()
-        });
-        if new.is_empty() {
-            return;
-        }
-        let Ok(held) = claims.claim(&new, now()) else {
-            return;
-        };
-        found.retain(|target, _| !matches!(held.get(target), Some(Claim::Theirs(_))));
+    /// Claims `target` right before this build tries to put it on the relay:
+    /// false when another build holds it. Without a usable folder, true.
+    pub(super) async fn claim_for_activation(&self, target: &Target) -> bool {
+        let target = target.clone();
+        let now = now();
+        self.with_claims(move |claims| claims.claim([&target], now))
+            .await
+            .is_none_or(|held| held.values().all(|claim| *claim == Claim::Ours))
+    }
+
+    /// Lets `target` go after an activation that did not happen (writes
+    /// paused, or registration failed), so a build that can put it on the
+    /// relay is not kept waiting.
+    pub(super) async fn release_activation_claim(&self, target: &Target) {
+        let target = target.clone();
+        self.with_claims(move |claims| claims.release(&target))
+            .await;
     }
 
     /// Whether another build on this computer puts `target` on the relay by
     /// itself. With `claim`, this build claims it when nobody holds it, as
-    /// the SessionStart hook's status read does, so only one build's hook
-    /// tells the chat it joins.
-    pub(crate) fn activated_elsewhere(&self, target: &Target, claim: bool) -> bool {
-        let Some(claims) = self.activation_claims() else {
-            return false;
-        };
-        if claim {
-            claims
-                .claim([target], now())
-                .is_ok_and(|held| matches!(held.get(target), Some(Claim::Theirs(_))))
-        } else {
-            claims
-                .holder(target, now())
-                .is_ok_and(|holder| holder.is_some())
-        }
+    /// the SessionStart hook's status read does for a session this build
+    /// admits, so only one build's hook tells the chat it joins.
+    pub(crate) async fn activated_elsewhere(&self, target: &Target, claim: bool) -> bool {
+        let target = target.clone();
+        let now = now();
+        self.with_claims(move |claims| {
+            if claim {
+                Ok(matches!(
+                    claims.claim([&target], now)?.get(&target),
+                    Some(Claim::Theirs(_))
+                ))
+            } else {
+                Ok(claims.holder(&target, now)?.is_some())
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -277,12 +349,19 @@ mod tests {
     use super::*;
     use crate::relay::store::SessionKind;
 
+    const SCOPE: &str = "https://api.relaycast.dev#rw_one";
+
     fn builds(dir: &Path) -> (ActivationClaims, ActivationClaims) {
         (
-            ActivationClaims::new(dir.to_path_buf(), Path::new("/data/com.agentrelay.desktop")),
+            ActivationClaims::new(
+                dir.to_path_buf(),
+                Path::new("/data/com.agentrelay.desktop"),
+                SCOPE,
+            ),
             ActivationClaims::new(
                 dir.to_path_buf(),
                 Path::new("/data/com.agentrelay.desktop.skip"),
+                SCOPE,
             ),
         )
     }
@@ -361,5 +440,60 @@ mod tests {
         skip.claim([&chat], day).unwrap();
         assert!(!main.path(&ended).exists());
         assert!(main.path(&chat).exists());
+    }
+
+    #[test]
+    fn a_released_claim_is_free_at_once_and_only_its_owner_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, skip) = builds(dir.path());
+        let chat = Target::new(SessionKind::ClaudeTerminal, "11a9ad2a");
+        main.claim([&chat], 1_000).unwrap();
+        skip.release(&chat).unwrap();
+        assert!(matches!(
+            skip.claim([&chat], 1_001).unwrap()[&chat],
+            Claim::Theirs(_)
+        ));
+        main.release(&chat).unwrap();
+        assert_eq!(skip.claim([&chat], 1_002).unwrap()[&chat], Claim::Ours);
+    }
+
+    // Builds signed in to different workspaces each keep the chat in their
+    // own: a claim in one never stops another workspace's agent.
+    #[test]
+    fn claims_are_per_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = ActivationClaims::new(
+            dir.path().to_path_buf(),
+            Path::new("/data/com.agentrelay.desktop"),
+            SCOPE,
+        );
+        let other = ActivationClaims::new(
+            dir.path().to_path_buf(),
+            Path::new("/data/com.agentrelay.desktop.skip"),
+            "https://api.relaycast.dev#rw_two",
+        );
+        let chat = Target::new(SessionKind::ClaudeTerminal, "11a9ad2a");
+        assert_eq!(main.claim([&chat], 1_000).unwrap()[&chat], Claim::Ours);
+        assert_eq!(other.claim([&chat], 1_000).unwrap()[&chat], Claim::Ours);
+    }
+
+    // A build that holds the folder's lock too long makes the others give up
+    // rather than wait: they then decide as if there were no folder.
+    #[test]
+    fn a_lock_held_too_long_is_an_error_not_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, _) = builds(dir.path());
+        let chat = Target::new(SessionKind::ClaudeTerminal, "a");
+        main.claim([&chat], 1).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(LOCK_FILE))
+            .unwrap();
+        held.lock_exclusive().unwrap();
+        let started = std::time::Instant::now();
+        assert!(main.claim([&chat], 2).is_err());
+        assert!(started.elapsed() < LOCK_WAIT * 4);
+        FileExt::unlock(&held).unwrap();
+        assert!(main.claim([&chat], 3).is_ok());
     }
 }

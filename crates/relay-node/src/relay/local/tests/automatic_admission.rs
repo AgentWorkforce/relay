@@ -583,8 +583,80 @@ async fn only_one_build_on_a_computer_activates_a_session() {
     assert!(main.store.read(|s| s
         .registration_for(&target)
         .is_some_and(|r| r.missing_since.is_none())));
-    assert!(!main.activated_elsewhere(&target, false));
-    assert!(skip.activated_elsewhere(&target, false));
+    assert!(!main.activated_elsewhere(&target, false).await);
+    assert!(skip.activated_elsewhere(&target, false).await);
+}
+
+// A build whose registration fails lets its claim go at once, so a build
+// that can put the chat on is not kept waiting for it.
+#[tokio::test]
+async fn a_build_whose_activation_fails_lets_its_claim_go() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+    fake.set_api_error("POST /v1/agents", Some((400, "invalid_request")));
+    assert!(!main.activate_new_sessions().await.is_empty());
+    assert!(main.store.read(|s| s.registration_for(&target).is_none()));
+    assert!(!skip.activated_elsewhere(&target, false).await);
+    fake.set_api_error("POST /v1/agents", None);
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert!(skip.store.read(|s| s.registration_for(&target).is_some()));
+}
+
+// An earlier duplicate that carries a webhook stays: leaving would delete
+// the webhook and its channel rather than hand them to the kept agent.
+#[tokio::test]
+async fn a_duplicate_with_a_webhook_is_not_retired() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let old_skip = build_over(&home, "desktop.skip", None, &fake, sessions.clone());
+    assert!(old_skip.activate_new_sessions().await.is_empty());
+    old_skip
+        .store
+        .update(|store| {
+            let registration = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.target == target)
+                .unwrap();
+            registration.webhook = Some(crate::relay::store::Webhook {
+                id: "wh_1".into(),
+                url: "https://example.test/hook".into(),
+                token: crate::relay::workspace::Secret::new("wh_live_x"),
+                channel_name: "hook".into(),
+                channel_id: "ch_1".into(),
+            });
+        })
+        .unwrap();
+    drop(old_skip);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    assert!(main.activate_new_sessions().await.is_empty());
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert!(skip.store.read(|s| s
+        .registration_for(&target)
+        .is_some_and(|r| r.missing_since.is_none())));
 }
 
 // A build from before claims already put the chat on the relay, and so did

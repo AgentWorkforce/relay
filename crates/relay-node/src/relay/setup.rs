@@ -290,7 +290,7 @@ impl Setup {
             .core
             .store
             .read(crate::relay::agents::auto_activation::ActivationSettings::of);
-        found.iter().any(|session| {
+        let waiting = found.into_iter().filter(|session| {
             session.live
                 && (crate::relay::agents::auto_activation::activation_applies(
                     &settings,
@@ -301,8 +301,26 @@ impl Setup {
                     .core
                     .store
                     .read(|store| store.registration_for(&session.target).is_none())
-                && !self.core.activated_elsewhere(&session.target, false)
-        })
+        });
+        // A session another build on this computer holds waits on that one.
+        for session in waiting {
+            if !self.core.activated_elsewhere(&session.target, false).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this build's session policy lets `session` join by itself
+    /// now. A policy that cannot say yet does not.
+    async fn policy_admits(&self, session: &DiscoveredSession) -> bool {
+        match &self.core.plugins.session_policy {
+            Some(policy) => policy
+                .admitted(&self.core, vec![session.target.clone()])
+                .await
+                .admits(&session.target),
+            None => true,
+        }
     }
 
     /// Clears a reported activation failure once no live session waits to
@@ -684,11 +702,15 @@ impl Setup {
             .map(|id| json!({"id": id, "name": account["workspace_name"]}));
         // Another build on this computer may hold the session: this one then
         // leaves it to that build, and its hook says nothing. Asked when the
-        // session starts, the first build to ask claims it.
+        // session starts, the first build whose session policy admits it
+        // claims it; one that does not only looks.
         let would_activate = self.auto_activates(session).await;
-        let activated_elsewhere = would_activate
-            && registration.is_none()
-            && self.core.activated_elsewhere(&session.target, true);
+        let activated_elsewhere = would_activate && registration.is_none() && {
+            let admitted = self.policy_admits(session).await;
+            self.core
+                .activated_elsewhere(&session.target, admitted)
+                .await
+        };
         let auto_activates = would_activate && !activated_elsewhere;
         // The signed-in person, as `account.status` names them.
         let person = &account["person"];
