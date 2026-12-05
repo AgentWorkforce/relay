@@ -73,7 +73,9 @@ fn runtime_cache_path(exe: &Path, home: &Path) -> bool {
     })
 }
 
-#[cfg(test)]
+// GitHub Copilot desktop is a macOS app; on Windows the proof only
+// recognizes VS Code's bundled runtime.
+#[cfg(all(test, not(windows)))]
 mod tests {
     use crate::relay::copilot::proof;
     use crate::relay::process::{FakeProcesses, ProcessInfo, ProcessTable};
