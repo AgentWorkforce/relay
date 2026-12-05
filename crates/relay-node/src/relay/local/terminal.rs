@@ -7,39 +7,10 @@ use super::LocalInjector;
 use crate::relay::claude;
 use crate::relay::claude_settings::{ClaudeSettings, DirectDeliveryError};
 use crate::relay::codex::compact;
-use crate::relay::inject::{InjectOutcome, Injector};
+use crate::relay::inject::Injector;
 use crate::relay::message_pointer::{self, DeliveredTexts};
 use crate::relay::setup::DirectDelivery;
 use crate::relay::store::{SessionKind, Target};
-
-impl LocalInjector {
-    /// A terminal Codex is handed the pointer only if the message goes into
-    /// its queue; the app-server and app windows get the whole message. A
-    /// message Claude Code holds for approval keeps its text, so the person
-    /// sees what they approve.
-    pub(super) fn inject_terminal(
-        &self,
-        target: &Target,
-        message_id: &str,
-        text: &str,
-    ) -> InjectOutcome {
-        let claude = target.kind == SessionKind::ClaudeTerminal;
-        let pointer = || self.terminal_pointer(target, message_id, text, claude);
-        if !claude {
-            return self
-                .codex
-                .inject_with(&target.id, message_id, text, &pointer);
-        }
-        let text = pointer().unwrap_or_else(|| text.to_string());
-        claude::send_to_terminal(
-            &self.config.claude,
-            &*self.table,
-            &target.id,
-            message_id,
-            &text,
-        )
-    }
-}
 
 impl LocalInjector {
     /// The pointer a terminal session gets in place of `text`, once the

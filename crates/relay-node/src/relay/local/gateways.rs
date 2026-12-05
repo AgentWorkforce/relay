@@ -53,40 +53,6 @@ impl LocalSessions {
 }
 
 impl LocalInjector {
-    /// A delivery to a gateway agent, in the session its sender gets;
-    /// `None` for any other kind.
-    pub(super) fn inject_gateway(
-        &self,
-        registration: &crate::relay::store::Registration,
-        route: &crate::relay::inject::DeliveryRoute<'_>,
-        text: &str,
-    ) -> Option<InjectOutcome> {
-        // The registration names the conversation's workspace for good: a
-        // rotated workspace key keeps every sender's session.
-        let scope = format!("{}\0{}", registration.base_url, registration.agent_id);
-        Some(match registration.target.kind {
-            SessionKind::Hermes => match self.config.hermes.as_ref().filter(|c| c.enabled()) {
-                Some(hermes) => crate::relay::hermes::send(hermes, &scope, route, text),
-                None => {
-                    InjectOutcome::Waiting("Hermes is turned off in Agent Relay's settings.".into())
-                }
-            },
-            SessionKind::OpenClaw => match self.config.openclaw.as_ref().filter(|c| c.enabled()) {
-                Some(openclaw) => crate::relay::openclaw::send(
-                    openclaw,
-                    &registration.target.id,
-                    &scope,
-                    route,
-                    text,
-                ),
-                None => InjectOutcome::Waiting(
-                    "OpenClaw is turned off in Agent Relay's settings.".into(),
-                ),
-            },
-            _ => return None,
-        })
-    }
-
     /// A gateway agent's answer to the delivery carrying `message_ref`.
     pub(super) fn gateway_answer(&self, target: &Target, message_ref: &str) -> Option<String> {
         match target.kind {

@@ -19,8 +19,8 @@
 pub mod types;
 
 pub use types::{
-    DeliverySupport, FramingPolicy, ImmediateIntent, MessageIntent, MessageKind, MessagePayload,
-    MessagingCapabilities, OutboundMessage, PreToolAction,
+    DeliveryContext, DeliverySupport, FramingPolicy, ImmediateIntent, MessageIntent, MessageKind,
+    MessagePayload, MessagingCapabilities, OutboundMessage, PreToolAction, RouteMetadata,
 };
 
 use crate::relay::inject::InjectOutcome;

@@ -182,31 +182,12 @@ impl ClaudeAdapter {
     }
 
     fn log_state(&self, session_id: &str) -> Option<WorkState> {
-        let tail = read_tail(&channel::log_path(&self.logs, session_id), LOG_TAIL)?;
-        log_state(&tail)
+        session_log_state(&self.logs, session_id)
     }
 
     /// A native turn into a spawned Claude's own input, once it is idle.
     fn deliver_native(&self, session: &str, message: &Message) -> InjectOutcome {
-        if !channel::reading(&self.logs, session) {
-            return InjectOutcome::Waiting("Claude is not running".into());
-        }
-        if requests::waiting(session) {
-            return InjectOutcome::WaitingForTurn(
-                "Claude is waiting for an answer to its request".into(),
-            );
-        }
-        if channel::starting(&self.logs, session)
-            || self.log_state(session) != Some(WorkState::Idle)
-        {
-            return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
-        }
-        match channel::submit(&self.logs, session, message.text, message.message_id) {
-            Ok(()) => InjectOutcome::Delivered,
-            Err(SendError::Closed) => InjectOutcome::Waiting("Claude is not running".into()),
-            Err(SendError::NotWritten(reason)) => InjectOutcome::Retry(reason),
-            Err(SendError::Partial(reason)) => InjectOutcome::InDoubt(reason),
-        }
+        deliver_native(&self.logs, session, message.text, message.message_id)
     }
 
     fn observe_one(&self, agent: &Watched) -> Observation {
@@ -546,6 +527,40 @@ fn event_state(event: &Value) -> Option<WorkState> {
         | "control_response"
         | "control_cancel_request" => None,
         _ => Some(WorkState::Working),
+    }
+}
+
+/// Current turn state from `session_id`'s stream-json output log.
+fn session_log_state(logs: &Path, session_id: &str) -> Option<WorkState> {
+    let tail = read_tail(&channel::log_path(logs, session_id), LOG_TAIL)?;
+    log_state(&tail)
+}
+
+/// Writes a native user turn into a spawned Claude's stream-json stdin FIFO
+/// once it is idle.
+pub(crate) fn deliver_native(
+    logs: &Path,
+    session: &str,
+    text: &str,
+    message_id: &str,
+) -> InjectOutcome {
+    if !channel::reading(logs, session) {
+        return InjectOutcome::Waiting("Claude is not running".into());
+    }
+    if requests::waiting(session) {
+        return InjectOutcome::WaitingForTurn(
+            "Claude is waiting for an answer to its request".into(),
+        );
+    }
+    if channel::starting(logs, session) || session_log_state(logs, session) != Some(WorkState::Idle)
+    {
+        return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
+    }
+    match channel::submit(logs, session, text, message_id) {
+        Ok(()) => InjectOutcome::Delivered,
+        Err(SendError::Closed) => InjectOutcome::Waiting("Claude is not running".into()),
+        Err(SendError::NotWritten(reason)) => InjectOutcome::Retry(reason),
+        Err(SendError::Partial(reason)) => InjectOutcome::InDoubt(reason),
     }
 }
 

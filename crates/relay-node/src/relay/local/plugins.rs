@@ -243,6 +243,11 @@ pub fn plugins_with_options(
     if production {
         let _ = opencode_settings.refresh_plugin();
     }
+    local.spawn_logs = Some(
+        config
+            .app_data_dir
+            .join(crate::relay::spawn::launch::SPAWN_LOGS),
+    );
     local.opencode_open_journal = local.opencode_open.then(|| {
         config
             .app_data_dir
