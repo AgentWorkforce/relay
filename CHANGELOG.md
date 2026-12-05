@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: `agent-relay-probe read <ref> --socket <socket>` can record a separate verified consumption receipt for owner-native input in a supported Codex app-server session. Unsupported or unverifiable reads remain unknown.
 - `agent-relay-node`: the person or an agent can rename a computer's spawn node with the new `spawn_node_name` setting (`settings.set`, the session socket's `PATCH /settings`, `agent-relay-probe settings spawn_node_name=<name>`). Spawned agents are then addressed `name@<chosen name>`.
 - `agent-relay-node`: a renamed node keeps its id, its claim and its running spawned agents.
 - `agent-relay-node`: if another node already holds the chosen name, the node keeps its current name and `spawn.name_note` says why.

@@ -138,7 +138,20 @@ impl SessionPartition {
 /// (`SessionDirectory::forced_repositories_from`).
 pub type ForcedRepositories = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+pub use crate::relay::native_consumption::ReadTurn as NativeReadTurn;
+
 pub trait SessionDirectory: Send + Sync + 'static {
+    /// Trusted helper read in an exact provider-announced turn. Default is
+    /// unknown; session tags or a successful GET alone cannot establish it.
+    fn native_read_turn(
+        &self,
+        _pid: i32,
+        _target: &Target,
+        _message_ref: &str,
+        _helper: &std::path::Path,
+    ) -> Option<NativeReadTurn> {
+        None
+    }
     /// Whether this native chat acknowledged the current identity context.
     fn copilot_context_accepted(&self, _sid: &str, _context: &str) -> bool {
         false

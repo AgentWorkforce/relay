@@ -70,6 +70,8 @@ const FIRST_ID: i64 = 1000;
 #[derive(Debug, Clone)]
 struct Announced {
     thread: String,
+    /// Provider-announced turn, never a tool process's environment claim.
+    turn: Option<String>,
     /// The command line Codex ran, split as a shell would.
     argv: Vec<String>,
     /// When Codex started it, in milliseconds since the epoch.
@@ -237,6 +239,7 @@ impl Watch {
                     call.to_string(),
                     Announced {
                         thread,
+                        turn: thread_id(&params["turnId"]),
                         argv,
                         started_ms,
                         bound: None,
@@ -310,6 +313,11 @@ impl Watch {
             }
             Some(bound) => bound == (spawned.pid, spawned.start),
         }
+    }
+
+    fn consuming_turn(&mut self, thread: &str, call: &str, spawned: &Spawned) -> Option<String> {
+        self.vouch(thread, call, spawned).then_some(())?;
+        self.running.get(call)?.turn.clone()
     }
 
     #[cfg(test)]
@@ -460,6 +468,17 @@ pub fn vouch(thread: &str, call: &str, spawned: &Spawned, wait: Duration) -> boo
     }
 }
 
+/// A live command's provider-confirmed turn after the same kernel/process
+/// proof as ordinary caller attribution. Missing turn metadata stays unknown.
+pub(crate) fn consuming_turn(thread: &str, call: &str, spawned: &Spawned) -> Option<String> {
+    shared()
+        .watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()?
+        .consuming_turn(thread, call, spawned)
+}
+
 /// Arm an exact turn after its `turn/start` response has confirmed the Relay
 /// `clientUserMessageId`. The caller must verify the person, workspace and
 /// pinned session before invoking this; the watcher never treats message
@@ -499,6 +518,7 @@ pub(crate) fn seed(thread: &str, call: &str, argv: &[&str], started_ms: i64) {
         call.to_string(),
         Announced {
             thread: thread.to_lowercase(),
+            turn: None,
             argv: argv.iter().map(|word| word.to_string()).collect(),
             started_ms,
             bound: None,
@@ -506,6 +526,19 @@ pub(crate) fn seed(thread: &str, call: &str, argv: &[&str], started_ms: i64) {
         },
     );
     shared.changed.notify_all();
+}
+
+#[cfg(test)]
+pub(crate) fn seed_turn(thread: &str, call: &str, argv: &[&str], started_ms: i64, turn: &str) {
+    seed(thread, call, argv, started_ms);
+    if let Some(watch) = shared()
+        .watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        watch.running.get_mut(call).unwrap().turn = Some(turn.to_string());
+    }
 }
 
 fn run(shared: &Shared, runner: &dyn CodexRunner) {

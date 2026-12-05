@@ -20,6 +20,8 @@ impl Store {
                     || side.pending_refusal_settlements.is_some())
                 && (base.pending_native_settlements.is_none()
                     || side.pending_native_settlements.is_some())
+                && (base.native_reads.is_none() || side.native_reads.is_some())
+                && (base.retired_native_reads.is_none() || side.retired_native_reads.is_some())
                 && (base.auto_activation_failures.is_none()
                     || side.auto_activation_failures.is_some())
         };
@@ -28,24 +30,51 @@ impl Store {
             ours.ingress_records.as_ref(),
             theirs.ingress_records.as_ref(),
         ]);
+        let retired_native_reads = if [base, ours, theirs]
+            .iter()
+            .all(|s| s.retired_native_reads.is_none())
+        {
+            None
+        } else {
+            Some(
+                [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.retired_native_reads.iter().flatten().cloned())
+                    .collect(),
+            )
+        };
+        let native_reads = crate::relay::native_consumption::merge_reads(
+            [
+                base.native_reads.as_deref(),
+                ours.native_reads.as_deref(),
+                theirs.native_reads.as_deref(),
+            ],
+            retired_native_reads.as_ref(),
+        );
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.ingress_records = ingress_records;
+            result.native_reads = native_reads;
+            result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
             return result;
         }
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
             result.ingress_records = ingress_records;
+            result.native_reads = native_reads;
+            result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
             return result;
         }
         let (registrations, tokens) = merge_agents(base, ours, theirs);
@@ -53,6 +82,8 @@ impl Store {
             registrations,
             tokens,
             ingress_records,
+            native_reads,
+            retired_native_reads,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
             agent_repositories: merge_maps(
                 &base.agent_repositories,
@@ -302,20 +333,25 @@ impl Store {
                 None
             } else {
                 Some(merge_keyed(
-                    base.pending_native_settlements.as_deref().unwrap_or_default(),
+                    base.pending_native_settlements
+                        .as_deref()
+                        .unwrap_or_default(),
                     ours.pending_native_settlements
                         .as_deref()
                         .or(base.pending_native_settlements.as_deref())
                         .unwrap_or_default(),
-                    theirs.pending_native_settlements
+                    theirs
+                        .pending_native_settlements
                         .as_deref()
                         .or(base.pending_native_settlements.as_deref())
                         .unwrap_or_default(),
-                    |pending| (
-                        pending.base_url.clone(),
-                        pending.recipient_id.clone(),
-                        pending.delivery_id.clone(),
-                    ),
+                    |pending| {
+                        (
+                            pending.base_url.clone(),
+                            pending.recipient_id.clone(),
+                            pending.delivery_id.clone(),
+                        )
+                    },
                 ))
             },
             in_doubt_delivery_ids: merge_keyed(
@@ -358,6 +394,7 @@ impl Store {
         // A save made before the organization's lock arrived must not leave
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
+        result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
         result
     }
 
@@ -544,10 +581,41 @@ fn merge_agents(
         store.registrations.iter().map(|r| r.name.clone()).collect()
     };
     let (base_names, ours_names, theirs_names) = (names(base), names(ours), names(theirs));
-    let merged: Vec<Agent> = merge_keyed(&agents(base), &agents(ours), &agents(theirs), |a| {
+    let (base_agents, ours_agents, theirs_agents) = (agents(base), agents(ours), agents(theirs));
+    let base_by_name: HashMap<_, _> = base_agents.iter().map(|a| (a.0.name.as_str(), a)).collect();
+    let ours_by_name: HashMap<_, _> = ours_agents.iter().map(|a| (a.0.name.as_str(), a)).collect();
+    let theirs_by_name: HashMap<_, _> = theirs_agents
+        .iter()
+        .map(|a| (a.0.name.as_str(), a))
+        .collect();
+    let same_scope = |a: &Registration, b: &Registration| {
+        a.agent_id == b.agent_id && a.target == b.target && a.base_url == b.base_url
+    };
+    let merged: Vec<Agent> = merge_keyed(&base_agents, &ours_agents, &theirs_agents, |a| {
         a.0.name.clone()
     })
     .into_iter()
+    .map(|selected| {
+        let name = selected.0.name.as_str();
+        let (Some(base), Some(ours), Some(theirs)) = (
+            base_by_name.get(name),
+            ours_by_name.get(name),
+            theirs_by_name.get(name),
+        ) else {
+            return selected;
+        };
+        // Credential/metadata refresh cannot resurrect a scope retired by
+        // an explicit replacement. Keep replacement registration + token
+        // together; unrelated scope conflicts retain the usual ours policy.
+        match (
+            !same_scope(&base.0, &ours.0),
+            !same_scope(&base.0, &theirs.0),
+        ) {
+            (true, false) => (**ours).clone(),
+            (false, true) => (**theirs).clone(),
+            _ => selected,
+        }
+    })
     .filter(|(registration, _)| {
         let name = &registration.name;
         !base_names.contains(name) || (ours_names.contains(name) && theirs_names.contains(name))

@@ -1,0 +1,64 @@
+{
+  "id": "traj_bvj8e9l1l77e",
+  "version": 1,
+  "task": {
+    "title": "Replace threshold-sensitive PowerShell stdin fixture",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-05T12:33:15.767Z",
+  "completedAt": "2026-12-05T12:39:20.560Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T12:33:15.803Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_ddka6yn9jsms",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T12:33:15.803Z",
+      "endedAt": "2026-12-05T12:39:20.560Z",
+      "events": [
+        {
+          "ts": 1796474360192,
+          "type": "decision",
+          "content": "Replace PowerShell echo dependency with a deterministic native test child: Replace PowerShell echo dependency with a deterministic native test child",
+          "raw": {
+            "question": "Replace PowerShell echo dependency with a deterministic native test child",
+            "chosen": "Replace PowerShell echo dependency with a deterministic native test child",
+            "alternatives": [],
+            "reasoning": "Two Windows jobs failed the unchanged inherited stdin test at its 15-second deadline. Windows T3 owner independently reproduced the second timeout and recommends a deterministic child. The portable self-test executable child reads stdin until EOF and emits framed exact 13,000 bytes; assertions require code0, empty stderr and exact input. No shell, timeout widening or production runner change. All 12 runner/T3 tests pass locally; actual Windows CI remains required."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "retrospective": {
+    "summary": "Deterministic T3 stdin fixture source repair committed; 12 runner/T3 tests pass locally. Repeated Windows timeout and owner diagnosis recorded. Actual Windows CI, formal review and genuine native/iPad qualification remain pending.",
+    "approach": "Use the already-built native test executable as an exact echo child. Read stdin to EOF, frame the complete payload apart from libtest output, and require unchanged 15-second deadline, successful exit, empty stderr and exact input bytes. Production runner behavior remains unchanged.",
+    "confidence": 0.85
+  },
+  "commits": [
+    "4a3ed41e7"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_bvj8e9l1l77e/trajectory.json",
+    "crates/relay-node/src/relay/codex/runner.rs"
+  ],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "27588c0e1c989b86ed2928f30908bf9ee689a679",
+    "endRef": "4a3ed41e7039271c3179cf5c0b2a02c2896a255b",
+    "traceId": "ad32f249-f819-442b-984b-b656740a3bc5"
+  }
+}

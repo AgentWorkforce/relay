@@ -1,0 +1,47 @@
+{
+  "version": "1.0.0",
+  "id": "f7c6c826-56fd-467e-9ee8-5587ac9b4130",
+  "timestamp": "2026-12-05T12:49:04.502Z",
+  "trajectory": "traj_jsh7l4287r1a",
+  "files": [
+    {
+      "path": ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_jsh7l4287r1a/trajectory.json",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 51,
+              "revision": "0c363f86ffac9dff367995eded6236894f94efd2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/codex/runner.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 566,
+              "end_line": 581,
+              "revision": "0c363f86ffac9dff367995eded6236894f94efd2"
+            },
+            {
+              "start_line": 595,
+              "end_line": 608,
+              "revision": "0c363f86ffac9dff367995eded6236894f94efd2"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

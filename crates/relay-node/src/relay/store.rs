@@ -1188,8 +1188,20 @@ pub struct Store {
     )]
     pub pending_refusal_settlements: Option<Vec<PendingRefusal>>,
     /// None means an older store writer omitted the journal.
-    #[serde(rename = "pendingNativeSettlements", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "pendingNativeSettlements",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
+    /// Explicit helper-read bindings and their durable consumption outbox.
+    /// An omitted journal cannot create consumption evidence for old deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_reads: Option<Vec<crate::relay::native_consumption::NativeRead>>,
+    /// Monotone, compact recipient/session retirement keys. Kept separately
+    /// so stale writers cannot resurrect retired outbox rows or consume cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_native_reads: Option<BTreeSet<String>>,
     /// Append-only host observations. Merge preserves history present in any snapshot.
     /// An offline rewrite that removes this field can erase history; an absent
     /// journal cannot authorize acceptance.
@@ -1263,8 +1275,8 @@ impl Eq for LaunchGates {}
 pub use activation_failures::{ActivationFailure, PublishedJournal, AUTO_ACTIVATION_FAILURES_KEPT};
 mod activation_failures;
 mod archives;
-mod merge_helpers;
 pub mod ingress_records;
+mod merge_helpers;
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
 /// superseded key, the origin it was found at, and the workspace id the
@@ -1372,6 +1384,15 @@ impl Store {
             .filter(|r| r.target == registration.target)
             .map(|r| r.name.clone())
             .collect();
+        let replaced_registrations: Vec<_> = self
+            .registrations
+            .iter()
+            .filter(|r| r.target == registration.target)
+            .cloned()
+            .collect();
+        for old in replaced_registrations {
+            self.retire_replaced_native_reads(&old, std::slice::from_ref(&registration));
+        }
         let retired: Vec<String> = self
             .registrations
             .iter()
@@ -1414,6 +1435,15 @@ impl Store {
     }
 
     pub fn remove(&mut self, name: &str) {
+        let removed: Vec<_> = self
+            .registrations
+            .iter()
+            .filter(|r| r.name == name)
+            .cloned()
+            .collect();
+        for registration in removed {
+            self.retire_native_read_recipients(&registration, &registration.agent_ids());
+        }
         let retired: Vec<String> = self
             .registrations
             .iter()
@@ -1501,7 +1531,9 @@ impl Store {
                 && existing.recipient_id == attempt.recipient_id
                 && existing.base_url == attempt.base_url
         }) {
-            if existing.session_id != attempt.session_id || existing.message_id != attempt.message_id {
+            if existing.session_id != attempt.session_id
+                || existing.message_id != attempt.message_id
+            {
                 return false;
             }
             if existing.ready_to_submit && attempt.acceptance.is_none() {
