@@ -54,8 +54,14 @@ const IDENTITY_FILE_NAME = 'cloud-identity.json';
 /** Canonical identity file path, for display in `whoami` / `session` output. */
 export const IDENTITY_FILE_PATH = path.join(DEFAULT_DATA_DIR, IDENTITY_FILE_NAME);
 
+/**
+ * Resolve the Cloud identity file path for the supplied environment.
+ * @param env - Environment whose `AGENT_RELAY_DATA_DIR`, or otherwise nonblank
+ *   `AGENT_RELAY_HOME`, selects the directory; defaults to `~/.agentworkforce/relay`.
+ * @returns The path to `cloud-identity.json` in the selected directory.
+ */
 export function identityFilePath(env: NodeJS.ProcessEnv = process.env): string {
-  const dataDir = env.AGENT_RELAY_DATA_DIR?.trim() || DEFAULT_DATA_DIR;
+  const dataDir = env.AGENT_RELAY_DATA_DIR?.trim() || env.AGENT_RELAY_HOME?.trim() || DEFAULT_DATA_DIR;
   return path.join(dataDir, IDENTITY_FILE_NAME);
 }
 

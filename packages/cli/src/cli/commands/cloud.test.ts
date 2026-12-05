@@ -21,44 +21,48 @@ const cloudMocks = vi.hoisted(() => ({
   isHeadlessEnvironment: vi.fn(() => false),
 }));
 
-vi.mock('@agent-relay/cloud', async (importOriginal) => ({
-  AUTH_FILE_PATH: '/tmp/cloud-auth.json',
-  REFRESH_WINDOW_MS: 5 * 60_000,
-  authorizedApiFetch: vi.fn(),
-  cancelWorkflow: vi.fn(),
-  clearStoredAuth: vi.fn(),
-  connectProvider: vi.fn(),
-  defaultApiUrl: () => 'https://cloud.test',
-  enrollFleetNode: (...args: unknown[]) => cloudMocks.enrollFleetNode(...args),
-  upsertFleetNodeEnrollment: (...args: unknown[]) => cloudMocks.upsertFleetNodeEnrollment(...args),
-  ensureAuthenticated: vi.fn(),
-  ensureCloudSession: vi.fn(),
-  isHeadlessEnvironment: (...args: unknown[]) => cloudMocks.isHeadlessEnvironment(...args),
-  getProviderHelpText: () =>
-    'anthropic (alias: claude), openai (alias: codex), google (alias: gemini), cursor, opencode, droid',
-  getRunLogs: vi.fn(),
-  getRunStatus: (...args: unknown[]) => cloudMocks.getRunStatus(...args),
-  downloadCloudWorkerAssignmentStorage: (...args: unknown[]) =>
-    cloudMocks.downloadCloudWorkerAssignmentStorage(...args),
-  listWorkflowSchedules: (...args: unknown[]) => cloudMocks.listWorkflowSchedules(...args),
-  readStoredAuth: vi.fn(),
-  // The real redactor, not a copy: `looksLikeCredential` keys off its exact
-  // prefix set, so a copy here would let production drift past these tests.
-  redactCredentialValues: (await importOriginal<typeof import('@agent-relay/cloud')>())
-    .redactCredentialValues,
-  registerCloudWorker: (...args: unknown[]) => cloudMocks.registerCloudWorker(...args),
-  resolveCloudWorkerRecord: (...args: unknown[]) => cloudMocks.resolveCloudWorkerRecord(...args),
-  runWorkflow: (...args: unknown[]) => cloudMocks.runWorkflow(...args),
-  runCloudWorkerLoop: (...args: unknown[]) => cloudMocks.runCloudWorkerLoop(...args),
-  scheduleWorkflow: (...args: unknown[]) => cloudMocks.scheduleWorkflow(...args),
-  syncWorkflowPatch: (...args: unknown[]) => cloudMocks.syncWorkflowPatch(...args),
-  upsertCloudWorkerRecord: vi.fn(),
-  IDENTITY_FILE_PATH: '/tmp/cloud-identity.json',
-  toCloudIdentity: () => null,
-  writeStoredIdentity: vi.fn(),
-  cloudWorkerStateDir: (env?: NodeJS.ProcessEnv) =>
-    env?.AGENT_RELAY_HOME ? path.join(env.AGENT_RELAY_HOME, 'cloud-workers') : '/tmp/cloud-workers',
-}));
+vi.mock('@agent-relay/cloud', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@agent-relay/cloud')>();
+  return {
+    AUTH_FILE_PATH: actual.AUTH_FILE_PATH,
+    authFilePath: actual.authFilePath,
+    REFRESH_WINDOW_MS: 5 * 60_000,
+    authorizedApiFetch: vi.fn(),
+    cancelWorkflow: vi.fn(),
+    clearStoredAuth: vi.fn(),
+    connectProvider: vi.fn(),
+    defaultApiUrl: () => 'https://cloud.test',
+    enrollFleetNode: (...args: unknown[]) => cloudMocks.enrollFleetNode(...args),
+    upsertFleetNodeEnrollment: (...args: unknown[]) => cloudMocks.upsertFleetNodeEnrollment(...args),
+    ensureAuthenticated: vi.fn(),
+    ensureCloudSession: vi.fn(),
+    isHeadlessEnvironment: (...args: unknown[]) => cloudMocks.isHeadlessEnvironment(...args),
+    getProviderHelpText: () =>
+      'anthropic (alias: claude), openai (alias: codex), google (alias: gemini), cursor, opencode, droid',
+    getRunLogs: vi.fn(),
+    getRunStatus: (...args: unknown[]) => cloudMocks.getRunStatus(...args),
+    downloadCloudWorkerAssignmentStorage: (...args: unknown[]) =>
+      cloudMocks.downloadCloudWorkerAssignmentStorage(...args),
+    listWorkflowSchedules: (...args: unknown[]) => cloudMocks.listWorkflowSchedules(...args),
+    readStoredAuth: vi.fn(),
+    // The real redactor, not a copy: `looksLikeCredential` keys off its exact
+    // prefix set, so a copy here would let production drift past these tests.
+    redactCredentialValues: actual.redactCredentialValues,
+    registerCloudWorker: (...args: unknown[]) => cloudMocks.registerCloudWorker(...args),
+    resolveCloudWorkerRecord: (...args: unknown[]) => cloudMocks.resolveCloudWorkerRecord(...args),
+    runWorkflow: (...args: unknown[]) => cloudMocks.runWorkflow(...args),
+    runCloudWorkerLoop: (...args: unknown[]) => cloudMocks.runCloudWorkerLoop(...args),
+    scheduleWorkflow: (...args: unknown[]) => cloudMocks.scheduleWorkflow(...args),
+    syncWorkflowPatch: (...args: unknown[]) => cloudMocks.syncWorkflowPatch(...args),
+    upsertCloudWorkerRecord: vi.fn(),
+    IDENTITY_FILE_PATH: actual.IDENTITY_FILE_PATH,
+    identityFilePath: actual.identityFilePath,
+    toCloudIdentity: vi.fn(() => null),
+    writeStoredIdentity: vi.fn(),
+    cloudWorkerStateDir: (env?: NodeJS.ProcessEnv) =>
+      env?.AGENT_RELAY_HOME ? path.join(env.AGENT_RELAY_HOME, 'cloud-workers') : '/tmp/cloud-workers',
+  };
+});
 
 vi.mock('../telemetry/index.js', () => ({
   track: vi.fn(),
@@ -69,6 +73,7 @@ import {
   ensureAuthenticated,
   ensureCloudSession,
   readStoredAuth,
+  toCloudIdentity,
 } from '@agent-relay/cloud';
 import { track } from '../telemetry/index.js';
 
@@ -1785,6 +1790,53 @@ describe('registerCloudCommands', () => {
     const output = vi.mocked(deps.log).mock.calls.flat().join('\n');
     expect(output).toContain('Organization: (none)');
     expect(output).toContain('Workspace: (none)');
+  });
+
+  it('cloud session and whoami report the AGENT_RELAY_HOME token file path', async () => {
+    const devHome = path.join(os.tmpdir(), 'relay-dev-session-home');
+    vi.stubEnv('AGENT_RELAY_HOME', devHome);
+    vi.stubEnv('AGENT_RELAY_DATA_DIR', '');
+    try {
+      const auth = {
+        apiUrl: 'https://dev.cloud.test',
+        accessToken: 'access-secret',
+        refreshToken: 'refresh-secret',
+        accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+      };
+      vi.mocked(ensureCloudSession).mockResolvedValueOnce({ auth, client: {} as never });
+      const sessionHarness = createHarness();
+      await sessionHarness.program.parseAsync(['node', 'agent-relay', 'cloud', 'session']);
+      expect(vi.mocked(sessionHarness.deps.log).mock.calls.flat().join('\n')).toContain(
+        `Token file: ${path.join(devHome, 'cloud-auth.json')}`
+      );
+
+      vi.mocked(ensureAuthenticated).mockResolvedValueOnce(auth as never);
+      vi.mocked(toCloudIdentity).mockReturnValueOnce({
+        userId: 'u1',
+        email: 'a@b.test',
+        apiUrl: auth.apiUrl,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+      vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
+        response: jsonResponse({
+          authenticated: true,
+          source: 'session',
+          subjectType: 'user',
+          scopes: [],
+          user: { id: 'u1', email: 'a@b.test', name: 'A', avatarUrl: null },
+          currentOrganization: null,
+          currentWorkspace: null,
+        }),
+        auth,
+      } as never);
+      const whoamiHarness = createHarness();
+      await whoamiHarness.program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
+      const whoamiOutput = vi.mocked(whoamiHarness.deps.log).mock.calls.flat().join('\n');
+      expect(whoamiOutput).toContain(`Token file: ${path.join(devHome, 'cloud-auth.json')}`);
+      expect(whoamiOutput).toContain(`Identity file: ${path.join(devHome, 'cloud-identity.json')}`);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('cloud workspaces lists every workspace with its ID', async () => {

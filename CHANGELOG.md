@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cloud CLI logins are now isolated per `AGENT_RELAY_HOME`, letting concurrent dev and prod sessions stay signed in under separate Relay homes instead of sharing `~/.agentworkforce/relay/cloud-auth.json`. `agent-relay cloud login`, `cloud whoami`, `cloud session`, token refresh locks, and cached Cloud identity now read, write, and report paths inside the active `AGENT_RELAY_HOME` (with logout clearing only that home's session and identity). **Upgrade note:** users with an existing custom `AGENT_RELAY_HOME` must sign in again with `agent-relay cloud login` (or `agent-relay cloud login --device`) after upgrading so each home creates its own session rather than falling back to `~/.agentworkforce/relay/cloud-auth.json`.
+- Workflow code-sync archives now exclude Relay home directories (`AGENT_RELAY_HOME` and `.agentworkforce/relay/`) and Cloud credential files even when negated in `.gitignore`, and repository `.env` files can no longer override `AGENT_RELAY_HOME`, `HOME`/`USERPROFILE`, or Cloud API credentials.
 - `agent-relay-node`: macOS Codex tools can register, send and read over the session socket from child processes when Codex keeps the complete tool command visible. This requires a compatible Codex launcher.
 - `agent-relay-node`: Antigravity 2.36 sessions now confirm delivery of injected Agent Relay messages, so they show as delivered instead of `in_doubt` after 30 seconds.
 
