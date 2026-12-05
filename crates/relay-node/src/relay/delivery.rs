@@ -388,6 +388,16 @@ impl Line {
     }
 }
 
+/// Lock attempt observed by retry-ordering regressions.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryCheckpoint {
+    AcceptanceAgent,
+    AcceptanceWorkspace,
+    RefusalAgent,
+    RefusalWorkspace,
+}
+
 /// The delivery runtime's memory. Nothing here needs to survive a
 /// restart: what must is in the store.
 #[derive(Default)]
@@ -436,6 +446,9 @@ pub struct DeliveryState {
     /// its pin save, while both hold the delivery lock.
     #[cfg(test)]
     between_check_and_pin: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) retry_checkpoint:
+        Option<(String, RetryCheckpoint, std::sync::Arc<tokio::sync::Notify>)>,
     /// Terminal Claude Code sessions holding relay messages not yet seen
     /// read, by agent name (`inbox_watch`).
     inbox: inbox_watch::Inboxes,
@@ -2087,6 +2100,25 @@ impl Core {
     }
 
     #[cfg(test)]
+    pub(crate) fn reached_retry_checkpoint(&self, id: &str, stage: RetryCheckpoint) {
+        let notify = {
+            let mut state = self.delivery.lock().unwrap();
+            if state
+                .retry_checkpoint
+                .as_ref()
+                .is_some_and(|(target, expected, _)| target == id && *expected == stage)
+            {
+                state.retry_checkpoint.take().map(|(_, _, notify)| notify)
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn handle_native_fixture(
         self: &Arc<Self>,
         delivery: &Delivery,
@@ -2126,6 +2158,8 @@ impl Core {
                 continue;
             };
             let lock = self.agent_locks.get(&registration.name);
+            #[cfg(test)]
+            self.reached_retry_checkpoint(&pending.delivery_id, RetryCheckpoint::RefusalAgent);
             let Ok(_delivering) = lock.try_lock() else {
                 continue;
             };

@@ -72,6 +72,11 @@ impl Core {
                 continue;
             }
             let lock = self.agent_locks.get(&registration.name);
+            #[cfg(test)]
+            self.reached_retry_checkpoint(
+                &attempt.delivery_id,
+                super::RetryCheckpoint::AcceptanceAgent,
+            );
             // Keep busy evidence queued; do not suspend the global pass.
             let Ok(_agent) = lock.try_lock() else {
                 continue;
@@ -83,6 +88,11 @@ impl Core {
             }
             let scope = self.relaycast_registration_scope(&registration, &token);
             let lock = self.agent_locks.get(&format!("settlements:{}", scope.key()));
+            #[cfg(test)]
+            self.reached_retry_checkpoint(
+                &attempt.delivery_id,
+                super::RetryCheckpoint::AcceptanceWorkspace,
+            );
             let Ok(_settlement) = lock.try_lock() else {
                 continue;
             };

@@ -1,0 +1,63 @@
+{
+  "id": "traj_j3x37eu6snyu",
+  "version": 1,
+  "task": {
+    "title": "Synchronize retry regressions at explicit lock checkpoints",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "active",
+  "startedAt": "2026-12-05T12:03:34.485Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T12:03:34.529Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_1g151lrxwyfi",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T12:03:34.529Z",
+      "events": [
+        {
+          "ts": 1796472538958,
+          "type": "decision",
+          "content": "Synchronize each retry case with a one-shot lock-attempt notification: Synchronize each retry case with a one-shot lock-attempt notification",
+          "raw": {
+            "question": "Synchronize each retry case with a one-shot lock-attempt notification",
+            "chosen": "Synchronize each retry case with a one-shot lock-attempt notification",
+            "alternatives": [],
+            "reasoning": "The review-summary nitpick correctly identified an elapsed-time ordering assumption. A test-only per-Core checkpoint now signals the exact matching acceptance/refusal agent/workspace lock attempt, then unrelated work is enqueued. Notify retains early permits. Reintroducing the old blocking native locks made the checkpoint regression fail in AcceptanceWorkspace; fixed locks are restored for final regression verification. Published 83308f430 CI is terminal green, but Will has submitted no formal review and #2344 has no genuine native/iPad proof."
+          },
+          "significance": "high"
+        },
+        {
+          "ts": 1796472637353,
+          "type": "decision",
+          "content": "Publish deterministic retry-ordering coverage after verification: Publish deterministic retry-ordering coverage after verification",
+          "raw": {
+            "question": "Publish deterministic retry-ordering coverage after verification",
+            "chosen": "Publish deterministic retry-ordering coverage after verification",
+            "alternatives": [],
+            "reasoning": "The checkpoint test fails with old blocking native locks and passes with the existing nonblocking implementation. All 309 delivery/backoff/native/store/alias tests pass; locked no-default-features library check passes with two existing Grok imports. New observer state and hooks compile only under cfg(test); production behavior remains the independently source-closed 833 revision. CI at 833 is terminal green; Will formal review and #2344 native/iPad evidence remain absent. Successor needs normal CI."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "83308f4300a1f70d1386dd9b2a4cbffd75fa6b4a",
+    "endRef": "83308f4300a1f70d1386dd9b2a4cbffd75fa6b4a"
+  }
+}

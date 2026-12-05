@@ -74,6 +74,11 @@ impl Core {
         let lock = self
             .agent_locks
             .get(&format!("settlements:{}", workspace.key()));
+        #[cfg(test)]
+        self.reached_retry_checkpoint(
+            id,
+            crate::relay::delivery::RetryCheckpoint::RefusalWorkspace,
+        );
         let Ok(_settling) = lock.try_lock() else {
             return false;
         };

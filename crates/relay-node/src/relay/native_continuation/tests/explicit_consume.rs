@@ -146,6 +146,21 @@ async fn held_consumption_with_later_refusal(intervening: Option<InterveningRetr
             retry,
             InterveningRetry::AcceptanceWorkspace | InterveningRetry::AcceptanceAgent
         );
+        let stage = match retry {
+            InterveningRetry::AcceptanceWorkspace => {
+                crate::relay::delivery::RetryCheckpoint::AcceptanceWorkspace
+            }
+            InterveningRetry::AcceptanceAgent => {
+                crate::relay::delivery::RetryCheckpoint::AcceptanceAgent
+            }
+            InterveningRetry::RefusalWorkspace => {
+                crate::relay::delivery::RetryCheckpoint::RefusalWorkspace
+            }
+            InterveningRetry::RefusalAgent => crate::relay::delivery::RetryCheckpoint::RefusalAgent,
+        };
+        let checkpoint = Arc::new(tokio::sync::Notify::new());
+        core.delivery.lock().unwrap().retry_checkpoint =
+            Some((blocked_id.clone(), stage, checkpoint.clone()));
         core.store
             .update_latest(|s| {
                 s.add(recipient.clone(), Secret::new(agent.token));
@@ -172,9 +187,11 @@ async fn held_consumption_with_later_refusal(intervening: Option<InterveningRetr
             })
             .unwrap();
         blocked = Some((blocked_id, acceptance));
-        // Give the intervening pass several short polling cadences before
-        // introducing unrelated work. Its agent/workspace lock stays held.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Enqueue unrelated work only after this retry reaches the selected
+        // contended lock. Notify retains a permit if the attempt ran first.
+        tokio::time::timeout(Duration::from_secs(3), checkpoint.notified())
+            .await
+            .unwrap();
     }
 
     // Different workspace: writes within one workspace intentionally share
