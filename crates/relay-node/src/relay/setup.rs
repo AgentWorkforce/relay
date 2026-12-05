@@ -301,6 +301,7 @@ impl Setup {
                     .core
                     .store
                     .read(|store| store.registration_for(&session.target).is_none())
+                && !self.core.activated_elsewhere(&session.target, false)
         })
     }
 
@@ -681,7 +682,14 @@ impl Setup {
         let workspace = account["workspace_id"]
             .as_str()
             .map(|id| json!({"id": id, "name": account["workspace_name"]}));
-        let auto_activates = self.auto_activates(session).await;
+        // Another build on this computer may hold the session: this one then
+        // leaves it to that build, and its hook says nothing. Asked when the
+        // session starts, the first build to ask claims it.
+        let would_activate = self.auto_activates(session).await;
+        let activated_elsewhere = would_activate
+            && registration.is_none()
+            && self.core.activated_elsewhere(&session.target, true);
+        let auto_activates = would_activate && !activated_elsewhere;
         // The signed-in person, as `account.status` names them.
         let person = &account["person"];
         let named = !person["name"].is_null() || !person["email"].is_null();
@@ -713,6 +721,7 @@ impl Setup {
                 "kind": session.target.kind,
                 "registered": registration.is_some(),
                 "auto_activates": auto_activates,
+                "activated_elsewhere": activated_elsewhere,
                 "name": registration.as_ref().map(|r| r.display_name().to_string()),
                 "address": registration.as_ref().map(|r| r.current_address(&self.core.machine_prefix)),
                 "link_address": registration.as_ref().map(|r| r.link_address(&self.core.machine_prefix)),
