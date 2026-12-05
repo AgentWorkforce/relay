@@ -26,7 +26,7 @@ impl CopilotSettings {
     }
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled && !proof::SUPPORTED {
-            return Err("Copilot chat delivery is currently available only in VS Code on macOS. Hosted MCP setup is available on this platform.".into());
+            return Err("Copilot chat delivery is currently available only in VS Code on macOS and Windows. Hosted MCP setup is available on this platform.".into());
         }
         if enabled && !self.config.helper().is_absolute() {
             return Err("Copilot requires an absolute managed helper path.".into());
@@ -68,16 +68,85 @@ impl CopilotSettings {
 fn managed_value(_config: &CopilotConfig, executable: &Path) -> Value {
     managed_value_with_dev(executable, false)
 }
+/// The field a hook's command line goes in. Copilot runs `command` with a
+/// Unix shell; on Windows it runs only `powershell`, as
+/// `powershell.exe -nop -nol -c <command>`.
+const COMMAND_FIELD: &str = if cfg!(windows) {
+    "powershell"
+} else {
+    "command"
+};
+
+/// The hook command line for one event. Unix `exec`s the helper so it is
+/// the runtime's own child; PowerShell cannot, so on Windows the helper is
+/// the shell's child (see `proof::hook_launcher`).
+fn hook_command(executable: &Path, flag: &str, legacy_dev: bool) -> String {
+    let dev = if legacy_dev { " --dev" } else { "" };
+    if cfg!(windows) {
+        format!(
+            "& {} copilot-hook --event {flag}{dev}",
+            powershell_quote(&executable.to_string_lossy())
+        )
+    } else {
+        format!(
+            "exec {} copilot-hook --event {flag}{dev}",
+            crate::relay::outbound::shell_quote(&executable.to_string_lossy())
+        )
+    }
+}
+
+/// The characters PowerShell treats as a single quote: the ASCII one and the
+/// typographic ones (U+2018, U+2019, U+201A, U+201B).
+const POWERSHELL_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
+/// A PowerShell single-quoted string: every single-quote character inside
+/// it is written twice.
+fn powershell_quote(text: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if POWERSHELL_QUOTES.contains(&c) {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// The words of a managed hook command: the operator (`exec` or `&`), the
+/// helper, then its arguments. Anything but the shape `hook_command` writes
+/// is refused.
+fn command_words(command: &str) -> Option<Vec<String>> {
+    if !cfg!(windows) {
+        return shell_words::split(command).ok();
+    }
+    let rest = command.strip_prefix("& '")?;
+    let mut helper = String::new();
+    let mut chars = rest.chars().peekable();
+    loop {
+        match chars.next()? {
+            c if POWERSHELL_QUOTES.contains(&c) && chars.peek() == Some(&c) => {
+                chars.next();
+                helper.push(c);
+            }
+            c if POWERSHELL_QUOTES.contains(&c) => break,
+            c => helper.push(c),
+        }
+    }
+    let tail: String = chars.collect();
+    if !tail.starts_with(' ') {
+        return None;
+    }
+    let mut words = vec!["&".to_owned(), helper];
+    words.extend(tail.split_whitespace().map(str::to_owned));
+    Some(words)
+}
+
 fn managed_value_with_dev(executable: &Path, legacy_dev: bool) -> Value {
     let mut hooks = serde_json::Map::new();
     for (event, flag) in EVENTS {
-        let command = format!(
-            "exec {} copilot-hook --event {}{}",
-            crate::relay::outbound::shell_quote(&executable.to_string_lossy()),
-            flag,
-            if legacy_dev { " --dev" } else { "" },
-        );
-        hooks.insert((*event).into(), json!([{"type":"command","command":command,
+        let command = hook_command(executable, flag, legacy_dev);
+        hooks.insert((*event).into(), json!([{"type":"command",COMMAND_FIELD:command,
             "timeoutSec":if *flag == "stop" { 3600 } else if *flag == "before" { 60 } else if *flag == "start" { 20 } else { 10 }}]));
     }
     json!({"version":1,"agentRelayManagedBy":OWNER,"hooks":hooks})
@@ -101,8 +170,8 @@ pub(super) fn installed_state(config: &CopilotConfig) -> io::Result<bool> {
 }
 
 fn managed_helper(value: &Value) -> Option<PathBuf> {
-    let command = value["hooks"]["sessionStart"][0]["command"].as_str()?;
-    let args = shell_words::split(command).ok()?;
+    let command = value["hooks"]["sessionStart"][0][COMMAND_FIELD].as_str()?;
+    let args = command_words(command)?;
     args.get(1).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
@@ -119,10 +188,10 @@ fn owned_state(config: &CopilotConfig) -> io::Result<bool> {
     Ok(matches_owned_document(&value, false))
 }
 fn matches_owned_document(value: &Value, legacy_dev: bool) -> bool {
-    let Some(command) = value["hooks"]["sessionStart"][0]["command"].as_str() else {
+    let Some(command) = value["hooks"]["sessionStart"][0][COMMAND_FIELD].as_str() else {
         return false;
     };
-    let Ok(args) = shell_words::split(command) else {
+    let Some(args) = command_words(command) else {
         return false;
     };
     let Some(helper) = args.get(1).filter(|p| !p.is_empty()).map(Path::new) else {
@@ -179,13 +248,13 @@ pub(super) fn caller_is_hook(
     let Some((native, _)) = EVENTS.iter().find(|(_, flag)| *flag == event) else {
         return false;
     };
-    let Some(command) = value["hooks"][native][0]["command"].as_str() else {
+    let Some(command) = value["hooks"][native][0][COMMAND_FIELD].as_str() else {
         return false;
     };
-    let Ok(expected) = shell_words::split(command) else {
+    let Some(expected) = command_words(command) else {
         return false;
     };
-    if expected.len() < 5 {
+    if expected.len() < 5 || (cfg!(windows) && !shell_ran(table, pid, command)) {
         return false;
     }
     let Some(actual) = table.executable(pid) else {
@@ -200,4 +269,127 @@ pub(super) fn caller_is_hook(
         && same_helper_file(&resolved, &config.helper())
         && table.is_trusted_relay_helper(pid, &actual)
         && table.arguments(pid).get(1..) == Some(&expected[2..])
+}
+
+/// On Windows the hook's parent is the shell Copilot ran its command with:
+/// its last argument is exactly this event's managed command, given to
+/// `-c`/`-Command` (Copilot passes `-nop -nol -c <command>`). A shell that
+/// ran anything else, a script file or an encoded command did not run the
+/// managed hook. Which shell it is, and that it ran under the runtime, is
+/// `proof::hook_launcher`'s check.
+fn shell_ran(table: &dyn crate::relay::process::ProcessTable, pid: i32, command: &str) -> bool {
+    let Some(hook) = table.process(pid) else {
+        return false;
+    };
+    let args = table.arguments(hook.parent);
+    let Some((last, before)) = args.split_last() else {
+        return false;
+    };
+    let flag = before.last().map(|flag| flag.to_ascii_lowercase());
+    last == command
+        && matches!(flag.as_deref(), Some("-c" | "-command"))
+        && !before.iter().any(|arg| {
+            // -EncodedCommand (-e, -ec, -en…) and -File (-f…-file).
+            let arg = arg.to_ascii_lowercase();
+            matches!(arg.as_str(), "-e" | "-ec")
+                || arg.starts_with("-en")
+                || (arg.len() >= 2 && "-file".starts_with(arg.as_str()))
+        })
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::relay::copilot::proof::tests::{fixture, HOOK_SHELL};
+
+    const HELPER: &str = r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
+
+    #[test]
+    fn windows_hooks_run_the_helper_from_powershell() {
+        let value = managed_value_with_dev(Path::new(HELPER), false);
+        let start = &value["hooks"]["sessionStart"][0];
+        assert!(start["command"].is_null());
+        assert_eq!(
+            start["powershell"],
+            json!(format!("& '{HELPER}' copilot-hook --event start"))
+        );
+        assert_eq!(managed_helper(&value), Some(PathBuf::from(HELPER)));
+        assert!(matches_owned_document(&value, false));
+        // A quote in the path survives PowerShell quoting both ways.
+        let odd = r"C:\Users\o'brien\agent-relay-probe.exe";
+        let command = hook_command(Path::new(odd), "stop", false);
+        assert_eq!(
+            command,
+            r"& 'C:\Users\o''brien\agent-relay-probe.exe' copilot-hook --event stop"
+        );
+        assert_eq!(
+            command_words(&command).unwrap(),
+            ["&", odd, "copilot-hook", "--event", "stop"]
+        );
+        // PowerShell also ends a single-quoted string at a typographic quote.
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let odd = format!(r"C:\Users\o{quote}brien\agent-relay-probe.exe");
+            let command = hook_command(Path::new(&odd), "stop", false);
+            assert!(
+                command.contains(&format!("o{quote}{quote}brien")),
+                "{command}"
+            );
+            assert_eq!(command_words(&command).unwrap()[1], odd);
+        }
+        for wrong in [
+            "exec /opt/helper copilot-hook --event start",
+            r"& 'C:\helper.exe'copilot-hook",
+            r"& 'C:\helper.exe",
+        ] {
+            assert!(command_words(wrong).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_windows_hook_is_the_helper_under_the_shell_that_ran_its_command() {
+        let (_home, config, table, _) = fixture();
+        CopilotSettings::new(&config, HELPER.into())
+            .set_enabled(true)
+            .unwrap();
+        assert!(installed_state(&config).unwrap());
+        table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(HELPER.into());
+        let command = hook_command(Path::new(HELPER), "before", false);
+        let set_shell = |args: &[&str]| {
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&105)
+                .unwrap()
+                .arguments = args.iter().map(|s| s.to_string()).collect();
+        };
+        {
+            let mut all = table.processes.lock().unwrap();
+            let hook = all.get_mut(&103).unwrap();
+            hook.executable = Some(HELPER.into());
+            hook.arguments = [HELPER, "copilot-hook", "--event", "before"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        set_shell(&[HOOK_SHELL, "-nop", "-nol", "-c", &command]);
+        assert!(caller_is_hook(&config, &table, 103, "before"));
+        // The same helper and arguments, under a shell that ran something
+        // else, a different event's command, a script or an encoded command.
+        assert!(!caller_is_hook(&config, &table, 103, "stop"));
+        set_shell(&[HOOK_SHELL, "-nop", "-nol", "-c", r"& 'C:\x.exe'"]);
+        assert!(!caller_is_hook(&config, &table, 103, "before"));
+        set_shell(&[HOOK_SHELL, "-nop", "-File", "x.ps1", "-c", &command]);
+        assert!(!caller_is_hook(&config, &table, 103, "before"));
+        set_shell(&[HOOK_SHELL, "-EncodedCommand", "AA==", "-c", &command]);
+        assert!(!caller_is_hook(&config, &table, 103, "before"));
+        set_shell(&[HOOK_SHELL, "-nop", "-nol", &command]);
+        assert!(!caller_is_hook(&config, &table, 103, "before"));
+        set_shell(&[HOOK_SHELL, "-NoProfile", "-Command", &command]);
+        assert!(caller_is_hook(&config, &table, 103, "before"));
+    }
 }

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: VS Code Copilot chats on Windows can join the Relay and receive messages, as on macOS. Hooks run through Windows PowerShell, which is how Copilot starts them on Windows. Windows does not isolate one person's programs from each other, so other code already running as that person could still pose as VS Code.
 - `agent-relay-node`: `agent-relay-probe read <ref> --socket <socket>` can record a separate verified consumption receipt for owner-native input in a supported Codex app-server session. Unsupported or unverifiable reads remain unknown.
 - `agent-relay-node`: the person or an agent can rename a computer's spawn node with the new `spawn_node_name` setting (`settings.set`, the session socket's `PATCH /settings`, `agent-relay-probe settings spawn_node_name=<name>`). Spawned agents are then addressed `name@<chosen name>`.
 - `agent-relay-node`: a renamed node keeps its id, its claim and its running spawned agents.
