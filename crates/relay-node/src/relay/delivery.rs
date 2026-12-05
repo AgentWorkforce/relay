@@ -2084,7 +2084,6 @@ impl Core {
     async fn retry_terminal_settlements(&self) {
         self.retry_refused_settlements().await;
         self.retry_native_settlements().await;
-        self.retry_native_consumptions().await;
     }
 
     #[cfg(test)]
@@ -2179,6 +2178,11 @@ impl Core {
             Box::pin(self.poll_registration_heartbeats(present.clone()));
         let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_terminal_settlements());
         let mut refusals_finished = false;
+        // Independent from refusal/acceptance passes: one slow consume
+        // backlog must not hold their next pass. Never cancel an in-flight
+        // evidence write merely because the other lanes finished.
+        let mut consumptions: BoxFuture<'_, ()> = Box::pin(self.retry_native_consumptions());
+        let mut consumptions_finished = false;
         let cadence = self.config.delivery_timing.fast_poll;
         let mut polls = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
         polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2191,19 +2195,23 @@ impl Core {
             tokio::select! {
                 _ = &mut heartbeats, if !heartbeat_finished => {
                     heartbeat_finished = true;
-                    if !connect_polling && refusals_finished {
+                    if !connect_polling && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut connect_poll, if connect_polling => {
                     connect_polling = false;
-                    if heartbeat_finished && refusals_finished {
+                    if heartbeat_finished && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut refusals, if !refusals_finished => {
                     refusals_finished = true;
-                    if heartbeat_finished && !connect_polling { break; }
+                    if heartbeat_finished && !connect_polling && consumptions_finished { break; }
+                },
+                _ = &mut consumptions, if !consumptions_finished => {
+                    consumptions_finished = true;
+                    if heartbeat_finished && !connect_polling && refusals_finished { break; }
                 },
                 _ = polls.tick() => {
                     let present = self.present_registrations();
@@ -2219,11 +2227,15 @@ impl Core {
                         refusals = Box::pin(self.retry_terminal_settlements());
                         refusals_finished = false;
                     }
+                    if consumptions_finished {
+                        consumptions = Box::pin(self.retry_native_consumptions());
+                        consumptions_finished = false;
+                    }
                     // Keep one Connect pass in flight without suspending
                     // heartbeats or agent queues on a slow inbox. Retain
                     // its per-Connect lock, and finish any settlement pass
                     // before leaving rather than canceling it midway.
-                    if !connect_polling && !(heartbeat_finished && refusals_finished) {
+                    if !connect_polling && !(heartbeat_finished && refusals_finished && consumptions_finished) {
                         connect_poll = Box::pin(self.poll_connects());
                         connect_polling = true;
                     }

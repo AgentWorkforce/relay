@@ -1,7 +1,7 @@
 # Trajectory: Close stale native read admission after independent review
 
 > **Status:** ✅ Completed
-> **Task:** [2344](https://github.com/AgentWorkforce/relay/pull/2352)
+> **Task:** [2344](https://github.com/AgentWorkforce/relay/issues/2344)
 > **Confidence:** 90%
 > **Started:** December 5, 2026 at 12:33 AM
 > **Completed:** December 5, 2026 at 12:46 AM

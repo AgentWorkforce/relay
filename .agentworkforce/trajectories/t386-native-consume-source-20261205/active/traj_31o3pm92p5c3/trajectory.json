@@ -1,0 +1,75 @@
+{
+  "id": "traj_31o3pm92p5c3",
+  "version": 1,
+  "task": {
+    "title": "Close receipt retry fairness and permanent retirement follow-ups",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "active",
+  "startedAt": "2026-12-05T08:58:08.668Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T08:58:08.701Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_lq2nno3hyxee",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T08:58:08.701Z",
+      "events": [
+        {
+          "ts": 1796461572957,
+          "type": "decision",
+          "content": "Use independent consumption retry lane and permanent recipient retirement tombstones: Use independent consumption retry lane and permanent recipient retirement tombstones",
+          "raw": {
+            "question": "Use independent consumption retry lane and permanent recipient retirement tombstones",
+            "chosen": "Use independent consumption retry lane and permanent recipient retirement tombstones",
+            "alternatives": [],
+            "reasoning": "Keep confirmed acceptance as a consume prerequisite. Retire only on explicit removal, replacement or final alias release, keyed by immutable recipient, origin and session; merge the compact keys monotonically before rows so even concurrent stale additions cannot consume capacity. Missing credentials and offline status remain retryable. Native qualification remains pending."
+          },
+          "significance": "high"
+        },
+        {
+          "ts": 1796461828333,
+          "type": "decision",
+          "content": "Preserve per-workspace write serialization in the scheduling regression: Preserve per-workspace write serialization in the scheduling regression",
+          "raw": {
+            "question": "Preserve per-workspace write serialization in the scheduling regression",
+            "chosen": "Preserve per-workspace write serialization in the scheduling regression",
+            "alternatives": [],
+            "reasoning": "A held request legitimately blocks sibling writes on that workspace settlement lock. The corrected regression queues a refusal on an unrelated fake workspace while the original consumption is held, requires terminal failure before release, then requires the consumption to confirm. Both workspaces and all native witnesses are synthetic; no real Engine or provider qualification is implied."
+          },
+          "significance": "high"
+        },
+        {
+          "ts": 1796462100625,
+          "type": "decision",
+          "content": "Publish the tested source follow-ups for independent review: Publish the tested source follow-ups for independent review",
+          "raw": {
+            "question": "Publish the tested source follow-ups for independent review",
+            "chosen": "Publish the tested source follow-ups for independent review",
+            "alternatives": [],
+            "reasoning": "161 targeted native/store/alias regressions passed with no failures; locked no-default-features library check passed with two pre-existing unused Grok imports. Prior b467 CI is terminal green, but the successor needs fresh normal CI and formal review. Genuine native consume, sender reconnect, foreign-sender and iPad qualification remain pending."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "b4672896c90d884d6b2c63f0143508a3126f292f",
+    "endRef": "b4672896c90d884d6b2c63f0143508a3126f292f"
+  }
+}

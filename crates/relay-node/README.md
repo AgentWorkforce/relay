@@ -114,10 +114,20 @@ the original recipient credential after positive capability discovery and confir
 of the original native settlement. It retries only that same evidence, never a native
 injection or legacy ACK. A local `consume_queued` response is admission to that outbox;
 the sender's Read state comes from the Engine's canonical snapshot after commit.
+Consumption retries run alongside refusal and acceptance retries, so one slow
+consumption backlog cannot suspend their next global pass. Each workspace's
+writes remain serialized, and each consumption still waits for its own original
+acceptance to be confirmed.
 
 Read bindings expire with the kept-message window. Admission is bounded to 1,000
 records, with confirmed records eligible for eviction and unfinished/conflicting
 evidence preserved. Saturation leaves new consumption unknown without blocking delivery.
+Permanent local recipient removal, replacement or final alias release retires its
+Read records without claiming consumption. Compact recipient/session retirement
+keys merge monotonically, so stale writers cannot resurrect those records. A new
+recipient ID can admit new evidence; missing credentials or an offline session
+alone never retire evidence. Unconfirmed evidence for live recipients still counts
+toward the cap.
 This source path needs separate qualification against an isolated actual Engine and
 an owned disposable native session before an end-to-end or SLA claim.
 

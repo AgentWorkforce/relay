@@ -59,6 +59,90 @@ impl crate::relay::setup::DirectDelivery for NoDirect {
 }
 
 #[tokio::test]
+async fn native_consumption_backlog_does_not_delay_later_independent_refusal() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_with_poll("codex", Some(Duration::from_millis(30))).await;
+    server.set_native_settlement(true);
+    native.receipts.store(true, Ordering::SeqCst);
+    let (id, message_id) = server.send_dm("owner", "native", "synthetic held consumption");
+    delivery.id = id.clone();
+    delivery.message_id = message_id;
+    core.handle_native_fixture(&delivery, &registration).await;
+    let binding = core
+        .store
+        .read(|s| s.native_reads.clone().unwrap().remove(0).binding);
+    let kept = DeliveredTexts::under(&core.config.app_data_dir)
+        .read(
+            &registration.target.key(),
+            &binding.message_ref,
+            crate::relay::state::now_ms(),
+        )
+        .unwrap();
+    let turn = ReadTurn {
+        session_id: registration.target.id.clone(),
+        turn_id: "consumer-turn".into(),
+        call_id: "exec-fairness".into(),
+        pid: 4100,
+        start: 123,
+    };
+    let ticket = core
+        .native_read_ticket(&registration, &kept, &turn)
+        .unwrap();
+    assert!(core
+        .acknowledge_native_read(&registration, &kept, &turn, &ticket)
+        .unwrap());
+    let request = format!("POST /v1/deliveries/{id}/consume");
+    let release = server.hold(&request);
+    let polling = {
+        let core = core.clone();
+        tokio::spawn(async move { core.poll_once().await })
+    };
+    server
+        .wait_for("held consumption", |server| server.held(&request) > 0)
+        .await;
+
+    // Different workspace: writes within one workspace intentionally share
+    // a settlement lock, but its backlog must not suspend the next global pass.
+    let late_server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    late_server.seed_agent("owner", "human", json!({}));
+    let agent = late_server.seed_agent("late-native", "agent", json!({}));
+    let mut late = registration.clone();
+    late.name = agent.name.clone();
+    late.agent_id = agent.id.clone();
+    late.target.id = "late-session".into();
+    late.base_url = late_server.base_url.clone();
+    let (late_id, _) = late_server.send_dm("owner", "late-native", "synthetic refusal");
+    core.store
+        .update_latest(|s| {
+            s.add(late, Secret::new(agent.token));
+            s.queue_refusal(&late_id, &agent.id);
+        })
+        .unwrap();
+    let refusal = tokio::time::timeout(Duration::from_secs(3), async {
+        while !late_server
+            .delivery_state(&late_id)
+            .is_some_and(|d| d.state == "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    release.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), polling)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        refusal.is_ok(),
+        "held consumption delayed a new refusal pass"
+    );
+    assert!(core
+        .store
+        .read(|s| s.native_reads.as_ref().unwrap()[0].confirmed));
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn native_consumption_stale_ack_refuses_a_replaced_recipient_from_another_handle() {
     stale_ack_after_external_write(false).await;
 }

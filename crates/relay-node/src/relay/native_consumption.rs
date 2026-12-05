@@ -7,17 +7,37 @@ use crate::relay::sdk_gaps::{self, NativeDeliveryAcceptance, NativeDeliveryConsu
 use crate::relay::store::{PendingNativeSettlement, Registration, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 const MAX_READS: usize = 1_000;
 
+fn recipient_retirement_key(base: &str, recipient: &str, session: &str) -> String {
+    // Names are reusable; immutable recipient IDs are not. A fresh enrollment
+    // with a new recipient ID admits new evidence for the same session.
+    let scope = serde_json::to_vec(&(
+        "relay.native-read-recipient-retirement.v1",
+        base,
+        recipient,
+        session,
+    ))
+    .expect("string tuple serializes");
+    format!("{:x}", Sha256::digest(scope))
+}
+
 /// Evidence is monotone across legacy whole-store writers. Conflicting
 /// originals or first-consumption identities disable that delivery's proof.
-pub(crate) fn merge_reads(sides: [Option<&[NativeRead]>; 3]) -> Option<Vec<NativeRead>> {
+pub(crate) fn merge_reads(
+    sides: [Option<&[NativeRead]>; 3],
+    retired: Option<&BTreeSet<String>>,
+) -> Option<Vec<NativeRead>> {
     if sides.iter().all(Option::is_none) {
         return None;
     }
     let mut result: Vec<NativeRead> = Vec::new();
     for row in sides.into_iter().flatten().flatten() {
+        if retired.is_some_and(|keys| keys.contains(&row.binding.retirement_key())) {
+            continue;
+        }
         if let Some(current) = result.iter_mut().find(|current| {
             current.binding.base_url == row.binding.base_url
                 && current.binding.recipient_id == row.binding.recipient_id
@@ -106,6 +126,15 @@ pub(crate) fn text_digest(text: &str) -> String {
 }
 
 impl ReadBinding {
+    /// Stable across Core restarts and stale writers, including writers
+    /// adding a new row concurrently with permanent recipient removal.
+    fn retirement_key(&self) -> String {
+        recipient_retirement_key(
+            &self.base_url,
+            &self.recipient_id,
+            &self.accepted.session_id,
+        )
+    }
     pub(crate) fn from_acceptance(
         attempt: &PendingNativeSettlement,
         account: &CloudAccount,
@@ -176,9 +205,44 @@ impl ReadBinding {
 }
 
 impl Store {
+    /// Called only by explicit local removal/replacement or final alias
+    /// release. Missing credentials, offline sessions and HTTP failures do
+    /// not prove permanent retirement and must never call this operation.
+    pub(crate) fn retire_native_read_recipients(
+        &mut self,
+        registration: &Registration,
+        ids: &[String],
+    ) {
+        let keys: Vec<_> = ids
+            .iter()
+            .flat_map(|id| {
+                let effective = self.credential_for_agent_id(id).map(|(r, _)| r.base_url);
+                std::iter::once(registration.base_url.clone())
+                    .chain(effective)
+                    .map(|base| recipient_retirement_key(&base, id, &registration.target.id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let retired = self.retired_native_reads.get_or_insert_with(BTreeSet::new);
+        retired.extend(keys);
+        if let Some(reads) = &mut self.native_reads {
+            reads.retain(|row| !retired.contains(&row.binding.retirement_key()));
+        }
+    }
+
     /// No eviction of unfinished evidence. At capacity, new reads remain
     /// unknown without preventing ordinary native delivery.
     pub(crate) fn bind_native_read(&mut self, binding: ReadBinding) -> bool {
+        if self
+            .retired_native_reads
+            .as_ref()
+            .is_some_and(|keys| keys.contains(&binding.retirement_key()))
+        {
+            return false;
+        }
         let reads = self.native_reads.get_or_insert_with(Vec::new);
         prune_reads(reads);
         if let Some(existing) = reads.iter().find(|row| {
@@ -646,6 +710,111 @@ mod tests {
         let mut rows = vec![unread, queued.clone(), confirmed, conflict.clone()];
         prune_reads(&mut rows);
         assert_eq!(rows, [queued, conflict]);
+    }
+
+    fn registration(binding: &ReadBinding) -> Registration {
+        serde_json::from_value(json!({
+            "name":"native", "agentID":binding.recipient_id,
+            "target":{"kind":"codex", "id":binding.accepted.session_id},
+            "title":"Synthetic", "baseURL":binding.base_url,
+            "registeredAt":"2026-12-05T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn native_consumption_permanent_removal_frees_full_cap_without_stale_resurrection() {
+        let (_dir, row, _kept, turn) = fixture();
+        let mut base = Store::default();
+        let registration = registration(&row.binding);
+        assert!(base.add(
+            registration.clone(),
+            crate::relay::workspace::Secret::new("at_fake")
+        ));
+        for index in 0..MAX_READS {
+            let mut binding = row.binding.clone();
+            binding.delivery_id = format!("delivery-{index}");
+            assert!(base.bind_native_read(binding.clone()));
+            assert!(base.acknowledge_native_read(&binding, &turn));
+        }
+        let mut overflow = row.binding.clone();
+        overflow.delivery_id = "over-cap".into();
+        assert!(!base.bind_native_read(overflow.clone()));
+        let mut removed = base.clone();
+        removed.remove(&registration.name);
+        assert!(removed.native_reads.as_ref().unwrap().is_empty());
+        assert_eq!(removed.retired_native_reads.as_ref().unwrap().len(), 1);
+
+        // A stale writer may even add a delivery after the removal snapshot.
+        let mut concurrent = base.clone();
+        concurrent.native_reads.as_mut().unwrap().pop();
+        assert!(concurrent.bind_native_read(overflow.clone()));
+        assert!(concurrent.acknowledge_native_read(&overflow, &turn));
+        for (ours, theirs) in [(&removed, &concurrent), (&concurrent, &removed)] {
+            let merged = Store::merged(&base, ours, theirs);
+            assert!(merged.native_reads.as_ref().unwrap().is_empty());
+            assert_eq!(merged.retired_native_reads, removed.retired_native_reads);
+            // A legacy writer that omits the new journal cannot clear it.
+            let legacy = Store::default();
+            let mut again = Store::merged(&merged, &legacy, &merged);
+            assert_eq!(again.retired_native_reads, removed.retired_native_reads);
+            assert!(!again.bind_native_read(overflow.clone()));
+            let mut fresh = overflow.clone();
+            fresh.recipient_id = "fresh-recipient".into();
+            assert!(again.bind_native_read(fresh));
+            assert!(again
+                .native_reads
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|r| !r.confirmed));
+        }
+    }
+
+    #[test]
+    fn native_consumption_temporary_credential_gap_keeps_pending_but_replacement_retires_it() {
+        let (_dir, row, _kept, turn) = fixture();
+        let mut base = Store::default();
+        let mut registration = registration(&row.binding);
+        base.add(
+            registration.clone(),
+            crate::relay::workspace::Secret::new("at_fake"),
+        );
+        base.bind_native_read(row.binding.clone());
+        base.acknowledge_native_read(&row.binding, &turn);
+        let mut unavailable = base.clone();
+        unavailable.tokens.clear();
+        let recovered = Store::merged(&base, &unavailable, &base);
+        assert_eq!(recovered.native_reads, base.native_reads);
+        assert!(recovered.retired_native_reads.is_none());
+        registration.agent_id = "replacement-id".into();
+        assert!(unavailable.add(registration, crate::relay::workspace::Secret::new("at_new")));
+        assert!(unavailable.native_reads.as_ref().unwrap().is_empty());
+        assert!(!unavailable.bind_native_read(row.binding));
+    }
+
+    #[test]
+    fn native_consumption_concurrent_registration_loser_is_permanently_retired() {
+        let (_dir, row, _kept, turn) = fixture();
+        let base = Store::default();
+        let mut winner = base.clone();
+        let mut loser = base.clone();
+        let old = registration(&row.binding);
+        let mut new = old.clone();
+        new.name = "replacement".into();
+        new.agent_id = "replacement-id".into();
+        loser.add(old, crate::relay::workspace::Secret::new("at_old"));
+        loser.bind_native_read(row.binding.clone());
+        loser.acknowledge_native_read(&row.binding, &turn);
+        winner.add(new.clone(), crate::relay::workspace::Secret::new("at_new"));
+        let merged = Store::merged(&base, &winner, &loser);
+        assert_eq!(merged.registration_for(&new.target), Some(&new));
+        assert!(merged.native_reads.as_ref().unwrap().is_empty());
+        let mut stale = loser.clone();
+        stale.mobile_native_continuation = Some(false);
+        let again = Store::merged(&loser, &stale, &merged);
+        assert!(again.native_reads.as_ref().unwrap().is_empty());
+        assert_eq!(again.retired_native_reads, merged.retired_native_reads);
     }
 
     #[test]

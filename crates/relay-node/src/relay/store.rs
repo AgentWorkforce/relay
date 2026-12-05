@@ -1198,6 +1198,10 @@ pub struct Store {
     /// An omitted journal cannot create consumption evidence for old deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_reads: Option<Vec<crate::relay::native_consumption::NativeRead>>,
+    /// Monotone, compact recipient/session retirement keys. Kept separately
+    /// so stale writers cannot resurrect retired outbox rows or consume cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_native_reads: Option<BTreeSet<String>>,
     /// Append-only host observations. Merge preserves history present in any snapshot.
     /// An offline rewrite that removes this field can erase history; an absent
     /// journal cannot authorize acceptance.
@@ -1380,6 +1384,21 @@ impl Store {
             .filter(|r| r.target == registration.target)
             .map(|r| r.name.clone())
             .collect();
+        let replaced_registrations: Vec<_> = self
+            .registrations
+            .iter()
+            .filter(|r| r.target == registration.target)
+            .cloned()
+            .collect();
+        let kept = registration.agent_ids();
+        for old in replaced_registrations {
+            let removed: Vec<_> = old
+                .agent_ids()
+                .into_iter()
+                .filter(|id| !kept.contains(id))
+                .collect();
+            self.retire_native_read_recipients(&old, &removed);
+        }
         let retired: Vec<String> = self
             .registrations
             .iter()
@@ -1422,6 +1441,15 @@ impl Store {
     }
 
     pub fn remove(&mut self, name: &str) {
+        let removed: Vec<_> = self
+            .registrations
+            .iter()
+            .filter(|r| r.name == name)
+            .cloned()
+            .collect();
+        for registration in removed {
+            self.retire_native_read_recipients(&registration, &registration.agent_ids());
+        }
         let retired: Vec<String> = self
             .registrations
             .iter()

@@ -221,6 +221,11 @@ async fn fixture() -> Fixture {
 
 #[cfg(unix)]
 async fn fixture_kind(kind: &str) -> Fixture {
+    fixture_with_poll(kind, None).await
+}
+
+#[cfg(unix)]
+async fn fixture_with_poll(kind: &str, cadence: Option<Duration>) -> Fixture {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let agent = server.seed_agent("native", "agent", json!({}));
@@ -232,8 +237,12 @@ async fn fixture_kind(kind: &str) -> Fixture {
         owner: owner.id.clone(),
         user: Mutex::new(Some("person".into())),
     });
+    let mut config = config(home.path());
+    if let Some(cadence) = cadence {
+        config.delivery_timing.fast_poll = cadence;
+    }
     let (core, _) = Core::with_plugins(
-        config(home.path()),
+        config,
         Plugins {
             cloud: cloud.clone(),
             injector: native.clone(),

@@ -21,6 +21,7 @@ impl Store {
                 && (base.pending_native_settlements.is_none()
                     || side.pending_native_settlements.is_some())
                 && (base.native_reads.is_none() || side.native_reads.is_some())
+                && (base.retired_native_reads.is_none() || side.retired_native_reads.is_some())
                 && (base.auto_activation_failures.is_none()
                     || side.auto_activation_failures.is_some())
         };
@@ -29,15 +30,32 @@ impl Store {
             ours.ingress_records.as_ref(),
             theirs.ingress_records.as_ref(),
         ]);
-        let native_reads = crate::relay::native_consumption::merge_reads([
-            base.native_reads.as_deref(),
-            ours.native_reads.as_deref(),
-            theirs.native_reads.as_deref(),
-        ]);
+        let retired_native_reads = if [base, ours, theirs]
+            .iter()
+            .all(|s| s.retired_native_reads.is_none())
+        {
+            None
+        } else {
+            Some(
+                [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.retired_native_reads.iter().flatten().cloned())
+                    .collect(),
+            )
+        };
+        let native_reads = crate::relay::native_consumption::merge_reads(
+            [
+                base.native_reads.as_deref(),
+                ours.native_reads.as_deref(),
+                theirs.native_reads.as_deref(),
+            ],
+            retired_native_reads.as_ref(),
+        );
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.ingress_records = ingress_records;
             result.native_reads = native_reads;
+            result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
@@ -49,6 +67,7 @@ impl Store {
             let mut result = ours.clone();
             result.ingress_records = ingress_records;
             result.native_reads = native_reads;
+            result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
@@ -62,6 +81,7 @@ impl Store {
             tokens,
             ingress_records,
             native_reads,
+            retired_native_reads,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
             agent_repositories: merge_maps(
                 &base.agent_repositories,
@@ -408,6 +428,20 @@ impl Store {
             .map(|index| self.registrations[index].clone())
             .collect();
         let names: HashSet<String> = dropped.iter().map(|r| r.name.clone()).collect();
+        let kept_ids: HashSet<_> = self
+            .registrations
+            .iter()
+            .filter(|r| !names.contains(&r.name))
+            .flat_map(Registration::agent_ids)
+            .collect();
+        for registration in &dropped {
+            let retired: Vec<_> = registration
+                .agent_ids()
+                .into_iter()
+                .filter(|id| !kept_ids.contains(id))
+                .collect();
+            self.retire_native_read_recipients(registration, &retired);
+        }
         self.registrations.retain(|r| !names.contains(&r.name));
         for registration in dropped {
             self.tokens.remove(&registration.name);
