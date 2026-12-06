@@ -1210,6 +1210,76 @@ fn recorded_conversation_stays_live_between_turns_while_its_runtime_runs() {
 }
 
 #[test]
+fn an_idle_recorded_parent_still_hides_its_held_subagent() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    // The subagent SID_B is running (held); its parent SID_A is between
+    // turns and live only through its hook record.
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_B]);
+    std::fs::write(
+        config.conversations().join(format!("{SID_A}.db")),
+        b"sqlite",
+    )
+    .unwrap();
+    config.prepare().unwrap();
+    std::fs::write(
+        config.state().join(format!("{SID_A}.json")),
+        serde_json::to_vec(&json!({
+            "pid": ls_pid,
+            "start": table.process(ls_pid).unwrap().start,
+            "title": "Parent",
+            "cwd": null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let subagents_dir = config
+        .brain()
+        .join(SID_A)
+        .join(".system_generated/subagents");
+    std::fs::create_dir_all(&subagents_dir).unwrap();
+    std::fs::write(
+        subagents_dir.join("child.json"),
+        serde_json::to_vec(&json!({"conversationId": SID_B})).unwrap(),
+    )
+    .unwrap();
+
+    let found = discover(&config, &table, 501).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].target.id, SID_A);
+    assert!(session(&config, &table, 501, SID_A).is_some());
+    assert!(session(&config, &table, 501, SID_B).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_record_folder_fails_discovery_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, _ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    // No record folder yet (a fresh install) is not an error.
+    assert!(!config.state().exists());
+    assert_eq!(discover(&config, &table, 501).unwrap().len(), 1);
+
+    config.prepare().unwrap();
+    std::fs::set_permissions(config.state(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(config.state()).is_err();
+    let found = discover(&config, &table, 501);
+    let one = session(&config, &table, 501, SID_A);
+    std::fs::set_permissions(config.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    if unreadable {
+        // Not an empty success that would drop idle conversations.
+        assert!(found.is_none());
+        assert!(one.is_none());
+    }
+}
+
+#[test]
 fn settings_extension_refresh_and_legacy_dev_cleanup() {
     use crate::relay::agents::SettingsExtension;
     let home = tempfile::tempdir().unwrap();

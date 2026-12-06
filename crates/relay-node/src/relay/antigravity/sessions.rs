@@ -61,7 +61,7 @@ fn read_record(config: &AntigravityConfig, sid: &str) -> io::Result<Option<Recor
     match std::fs::read(config.state().join(format!("{sid}.json"))) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(io::Error::other),
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -263,28 +263,41 @@ fn build_row(sid: &str, summary: Option<&Summary>, record: Option<&Record>) -> D
     }
 }
 
-/// The conversation's database is still in `<conversations>`: deleting a
-/// conversation removes it.
-fn conversation_on_disk(config: &AntigravityConfig, sid: &str) -> bool {
-    is_uuid(sid)
-        && std::fs::metadata(config.conversations().join(format!("{sid}.db")))
-            .is_ok_and(|meta| meta.is_file())
+/// Whether the conversation's database is still in `<conversations>`:
+/// deleting a conversation removes it. `None` when that cannot be told.
+fn conversation_on_disk(config: &AntigravityConfig, sid: &str) -> Option<bool> {
+    if !is_uuid(sid) {
+        return Some(false);
+    }
+    match std::fs::metadata(config.conversations().join(format!("{sid}.db"))) {
+        Ok(meta) => Some(meta.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
-/// Conversation UUIDs that have a hook record in the state folder.
-fn recorded_sids(config: &AntigravityConfig) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(config.state()) else {
-        return Vec::new();
+/// Conversation UUIDs that have a hook record in the state folder. A missing
+/// folder (nothing recorded yet) has none; `None` when the folder or one of
+/// its entries cannot be read, so discovery fails closed instead of dropping
+/// a live conversation.
+fn recorded_sids(config: &AntigravityConfig) -> Option<Vec<String>> {
+    let entries = match std::fs::read_dir(config.state()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
     };
-    let mut sids: Vec<String> = entries
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name();
-            let sid = name.to_str()?.strip_suffix(".json")?;
-            is_uuid(sid).then(|| sid.to_owned())
-        })
-        .collect();
+    let mut sids = Vec::new();
+    for entry in entries {
+        let name = entry.ok()?.file_name();
+        let Some(sid) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        if is_uuid(sid) {
+            sids.push(sid.to_owned());
+        }
+    }
     sids.sort();
-    sids
+    Some(sids)
 }
 
 /// Every live Antigravity conversation of `uid` and the trusted
@@ -299,11 +312,14 @@ fn recorded_sids(config: &AntigravityConfig) -> Vec<String> {
 /// The second keeps an open conversation live between turns. It ends when
 /// Antigravity quits (the runtime is gone, or a new one has another start
 /// time) or the conversation is deleted.
+///
+/// `None` when the hook records or a conversation database cannot be read,
+/// so callers fail closed and keep what they had.
 fn live_entries(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     uid: u32,
-) -> Vec<(ProcessInfo, String)> {
+) -> Option<Vec<(ProcessInfo, String)>> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     let mut runtimes = Vec::new();
@@ -319,14 +335,18 @@ fn live_entries(
         }
     }
     if runtimes.is_empty() {
-        return entries;
+        return Some(entries);
     }
-    for sid in recorded_sids(config) {
-        if seen.contains(&sid) || !conversation_on_disk(config, &sid) {
+    for sid in recorded_sids(config)? {
+        if seen.contains(&sid) || !conversation_on_disk(config, &sid)? {
             continue;
         }
-        let Some(record) = read_record(config, &sid).ok().flatten() else {
-            continue;
+        let record = match read_record(config, &sid) {
+            Ok(Some(record)) => record,
+            // Removed since the folder was listed, or not a record at all.
+            Ok(None) => continue,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            Err(_) => return None,
         };
         if let Some(runtime) = runtimes
             .iter()
@@ -336,7 +356,7 @@ fn live_entries(
             entries.push((*runtime, sid));
         }
     }
-    entries
+    Some(entries)
 }
 
 /// Discover every live non-subagent Antigravity conversation of `uid` (see
@@ -350,7 +370,7 @@ pub fn discover(
         return Some(Vec::new());
     }
     let summaries = read_summaries(config)?;
-    let entries = live_entries(config, table, uid);
+    let entries = live_entries(config, table, uid)?;
     let live_sids: Vec<String> = entries.iter().map(|(_, sid)| sid.clone()).collect();
     let children = subagent_ids(config, &live_sids)?;
     let mut sessions = Vec::new();
@@ -379,7 +399,7 @@ pub fn session(
     if !proof::SUPPORTED || !is_uuid(sid) {
         return None;
     }
-    let entries = live_entries(config, table, uid);
+    let entries = live_entries(config, table, uid)?;
     let runtime = entries
         .iter()
         .find(|(_, id)| id == sid)
