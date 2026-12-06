@@ -22,6 +22,9 @@ pub struct TestAccount {
     /// The hosted MCP link time reported for every agent
     /// ([`AccountPlugin::mcp_linked_at`]).
     pub mcp_linked_at: Option<String>,
+    /// The shared folder builds claim sessions in
+    /// ([`AccountPlugin::auto_activation_claims_dir`]).
+    pub auto_activation_claims_dir: Option<std::path::PathBuf>,
 }
 
 impl TestAccount {
@@ -31,6 +34,7 @@ impl TestAccount {
             auto_activate_by_default: false,
             cursor_calls_attested: false,
             mcp_linked_at: None,
+            auto_activation_claims_dir: None,
         }
     }
 
@@ -106,6 +110,10 @@ impl AccountPlugin for TestAccount {
 
     fn auto_activate_by_default(&self) -> bool {
         self.auto_activate_by_default
+    }
+
+    fn auto_activation_claims_dir(&self, _home: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.auto_activation_claims_dir.clone()
     }
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {

@@ -68,6 +68,7 @@ impl NodeHost for Host {
                 resources: resources::Resources::default(),
                 agents: Vec::new(),
                 reclaimed: Vec::new(),
+                usage: Default::default(),
             },
         }
     }
@@ -101,6 +102,7 @@ fn config(folder: &Path, listener: &TcpListener) -> NodeConfig {
         harnesses: vec![codex::ID],
         repositories: Vec::new(),
         desktop_credential: false,
+        chosen_name: None,
     };
     let enrollment = Enrollment {
         node_id: "node_desktop_1".into(),
@@ -110,6 +112,8 @@ fn config(folder: &Path, listener: &TcpListener) -> NodeConfig {
         workspace: fingerprint(&config.workspace_key),
         rotation_key: None,
         bridged: false,
+        chosen: false,
+        renamed_from: None,
     };
     save(&node_file(&config), &enrollment).unwrap();
     config

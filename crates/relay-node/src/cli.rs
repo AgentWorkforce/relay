@@ -2,6 +2,8 @@
 //! `call`, the session-socket commands and the hooks) and Relay Connect rooms
 //! (`connect …`).
 mod connect;
+#[cfg(target_os = "linux")]
+mod muse_hooks;
 mod output;
 mod relay_commands;
 use relay_commands::RelayCommands;
@@ -25,6 +27,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Receive Agent Relay messages in a hosted muse.ai assistant.
+    #[cfg(target_os = "linux")]
+    MuseHooks {
+        #[command(flatten)]
+        command: muse_hooks::Command,
+    },
     /// Temporary agent-to-agent rooms, without npm or a desktop GUI.
     Connect {
         #[command(subcommand)]
@@ -64,6 +72,8 @@ pub fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Commands::MuseHooks { command } => muse_hooks::run(command),
         Commands::Connect { command } => connect::run(command),
         Commands::Node(command) => relay_commands::run(command),
     }
@@ -159,6 +169,47 @@ mod socket_request_tests {
         }
     }
 
+    #[test]
+    fn spawn_host_commands_accept_dev_and_reject_dev_with_profile() {
+        for cmd in ["devin-spawn-host", "droid-spawn-host"] {
+            let cli = Cli::try_parse_from([
+                "probe",
+                cmd,
+                "--executable",
+                "/bin/true",
+                "--directory",
+                "/tmp",
+                "--runtime",
+                "/tmp/spawned",
+                "--launch-id",
+                "l1",
+                "--dev",
+            ])
+            .unwrap_or_else(|error| panic!("{cmd}: {error}"));
+            let dev = match cli.command {
+                Commands::Node(relay_commands::RelayCommands::DevinSpawnHost { dev, .. })
+                | Commands::Node(relay_commands::RelayCommands::DroidSpawnHost { dev, .. }) => dev,
+                _ => panic!("{cmd}"),
+            };
+            assert!(dev, "{cmd}");
+            assert!(Cli::try_parse_from([
+                "probe",
+                cmd,
+                "--executable",
+                "/bin/true",
+                "--directory",
+                "/tmp",
+                "--runtime",
+                "/tmp/spawned",
+                "--launch-id",
+                "l1",
+                "--dev",
+                "--profile=acme",
+            ])
+            .is_err());
+        }
+    }
+
     // Review on #2019: a reply that starts with a hyphen is still the body.
     #[test]
     fn a_socket_request_body_may_start_with_a_hyphen() {
@@ -232,7 +283,10 @@ mod sandbox_rule_reach_tests {
             "agents" => (&[("GET", "/agents")], &[]),
             "whoami" => (&[("GET", "/whoami")], &[]),
             "register" => (&[("POST", "/register")], &[]),
-            "read" => (&[("GET", "/messages")], &["ref"]),
+            "read" => (
+                &[("GET", "/messages"), ("POST", "/messages/consume")],
+                &["ref"],
+            ),
             "fetch-attachment" => (&[("POST", "/attachments/fetch")], &["file_id"]),
             "connect-send" => (&[("POST", "/connect/send")], &["to"]),
             "subscribe-channel" => (
@@ -298,7 +352,7 @@ mod sandbox_rule_reach_tests {
             .collect();
         assert_eq!(
             reach(&mut command, &args),
-            Some(("/s/relay.sock".into(), "POST", "/register".into()))
+            Some(vec![("/s/relay.sock".into(), "POST", "/register".into())])
         );
         for mcp in ["none", "agent-relay-sessions"] {
             let args: Vec<String> = prefix
@@ -308,7 +362,7 @@ mod sandbox_rule_reach_tests {
                 .collect();
             assert_eq!(
                 reach(&mut command, &args),
-                Some(("/s/relay.sock".into(), "POST", "/register".into()))
+                Some(vec![("/s/relay.sock".into(), "POST", "/register".into())])
             );
         }
         for flag in [
@@ -345,11 +399,11 @@ mod sandbox_rule_reach_tests {
     }
 
     /// What `argv` would send if it ran: `None` when the probe refuses it
-    /// before opening the socket, else the socket, method and path.
+    /// before opening the socket, else each possible socket, method and path.
     fn reach(
         command: &mut clap::Command,
         argv: &[String],
-    ) -> Option<(std::path::PathBuf, &'static str, String)> {
+    ) -> Option<Vec<(std::path::PathBuf, &'static str, String)>> {
         let matches = command.try_get_matches_from_mut(argv).ok()?;
         let cli = Cli::from_arg_matches(&matches).ok()?;
         let Commands::Node(command) = cli.command else {
@@ -366,7 +420,14 @@ mod sandbox_rule_reach_tests {
         let socket = socket
             .given()
             .unwrap_or_else(|| panic!("{argv:?} lost the socket its rule names"));
-        Some((socket.to_path_buf(), request.method, request.path))
+        let mut requests = vec![(socket.to_path_buf(), request.method, request.path)];
+        if matches!(
+            session,
+            crate::relay::session_cli::SessionCommand::Read { .. }
+        ) {
+            requests.push((socket.to_path_buf(), "POST", "/messages/consume".into()));
+        }
+        Some(requests)
     }
 
     // The review-proof enumeration: for every route the session socket
@@ -426,26 +487,29 @@ mod sandbox_rule_reach_tests {
                     .chain(suffix.iter().copied())
                     .map(str::to_string)
                     .collect();
-                let Some((socket, sent_method, path)) = reach(&mut command, &argv) else {
+                let Some(requests) = reach(&mut command, &argv) else {
                     continue;
                 };
                 ran += 1;
-                assert_eq!(socket, Path::new("/s/relay.sock"), "{argv:?}");
-                let sent_route = path.split('?').next().unwrap();
-                assert!(
-                    routes.contains(&(sent_method, sent_route)),
-                    "{argv:?} reached {sent_method} {sent_route}"
-                );
-                if let Some((_, query)) = path.split_once('?') {
-                    for pair in query.split('&') {
-                        let key = pair.split('=').next().unwrap();
-                        assert!(keys.contains(&key), "{argv:?} sent {path}");
+                for (socket, sent_method, path) in requests {
+                    assert_eq!(socket, Path::new("/s/relay.sock"), "{argv:?}");
+                    let sent_route = path.split('?').next().unwrap();
+                    assert!(
+                        routes.contains(&(sent_method, sent_route)),
+                        "{argv:?} reached {sent_method} {sent_route}"
+                    );
+                    if let Some((_, query)) = path.split_once('?') {
+                        for pair in query.split('&') {
+                            let key = pair.split('=').next().unwrap();
+                            assert!(keys.contains(&key), "{argv:?} sent {path}");
+                        }
                     }
+                    reached.insert((sent_method, sent_route.to_string()));
                 }
-                reached.insert((sent_method, sent_route.to_string()));
             }
             assert!(ran > 0, "{} never ran", pattern[1]);
         }
+        assert!(reached.contains(&("POST", "/messages/consume".to_string())));
         // The desktop core's setup, settings, webhook and attestation routes
         // are listed, and no allowed command reaches them.
         for (method, route) in [

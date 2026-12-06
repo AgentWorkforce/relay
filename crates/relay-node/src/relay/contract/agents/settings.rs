@@ -84,6 +84,13 @@ pub struct SettingsValues {
     /// install, where it cannot work and turning it on is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_leader_approvals: Option<bool>,
+    /// Whether this computer's spawn node advertises how much of each
+    /// harness's subscription its login has left (percent used per limit
+    /// window and when each resets), so agents can spawn where a plan has
+    /// room. On unless turned off; an agent may turn it off, only the
+    /// person turns it on. Absent in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_share_usage: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -129,6 +136,15 @@ pub struct SettingsValues {
     /// it is released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_max_agents: Option<u32>,
+    /// The name Agent Relay lists this computer's spawn node under, and the
+    /// machine half of every spawned agent's address (`name@<node name>`):
+    /// lowercase letters, digits and dashes, at most 63 characters. Empty
+    /// means the computer's own (`<machine prefix>-desktop`). The node is
+    /// renamed under its own id, so its claim and agents stay with it; a
+    /// name another node holds is refused and the node keeps its name
+    /// (`spawn.name_note`). Absent in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_node_name: Option<String>,
     /// How spawned Codex is paid for, as advertised to requesters:
     /// `unspecified`, `subscription` or `api`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,6 +306,12 @@ pub struct SettingsValues {
     /// never run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_direct_delivery: Option<bool>,
+    /// Whether Agent Relay's lifecycle hooks are in Antigravity's
+    /// `~/.gemini/config/hooks.json`, so an Antigravity conversation gets its
+    /// messages between invocations or when its turn ends. Off unless turned
+    /// on. Absent where Antigravity has never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_direct_delivery: Option<bool>,
     /// Whether agents registered from now on join #general, so its posts
     /// reach them as turns. Off unless turned on; agents already registered
     /// keep the channels they are in. Absent in older cores.
@@ -532,6 +554,13 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub spawn_leader_approvals: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_share_usage: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -581,6 +610,15 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "u32")]
     pub spawn_max_agents: Option<u32>,
+    /// A new name for this computer's spawn node, or `""` for the
+    /// computer's own.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub spawn_node_name: Option<String>,
     #[serde(
         default,
         deserialize_with = "given",
@@ -813,6 +851,15 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub cursor_direct_delivery: Option<bool>,
+    /// Adds or removes Agent Relay's lifecycle hooks in Antigravity's
+    /// `~/.gemini/config/hooks.json`.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub antigravity_direct_delivery: Option<bool>,
     /// Whether agents registered from now on join #general.
     #[serde(
         default,

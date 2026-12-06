@@ -47,6 +47,9 @@ pub(super) fn socket_request_allowed(method: &str, path: &str) -> bool {
         }
         "GET" => {
             path.starts_with("/messages?ref=")
+                || path.strip_prefix("/messages?sent_message_id=").is_some_and(
+                    crate::relay::delivery::policy::is_plain_id,
+                )
                 || matches!(
                     path,
                     "/agents" | "/setup/status" | "/whoami" | "/connect/status" | "/settings"

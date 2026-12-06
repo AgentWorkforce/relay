@@ -43,6 +43,7 @@ pub mod channel_text;
 pub mod final_answer;
 mod inbox_watch;
 mod integration_routing;
+mod native_settlement;
 mod person_alert;
 pub mod policy;
 mod recheck;
@@ -157,6 +158,145 @@ struct Retry {
     after: Instant,
     /// Failed attempts in a row, for the backoff.
     failures: u32,
+    /// Where a direct message falls in send order (`SendOrder::of`); `None`
+    /// for anything else, which never holds a direct message back.
+    send_order: Option<SendOrder>,
+    /// Its last pass left it out of the session (`Waiting` or `Retry`):
+    /// later direct messages to the same agent wait behind it
+    /// (`behind_earlier_message`). Any other end of a pass clears it.
+    holds_later: bool,
+    /// Handed over (`Accepted`, `WaitingForTurn`, or a history the session
+    /// already holds): the provider orders it from here, so it is never held
+    /// behind an earlier message.
+    handed_over: bool,
+}
+
+impl Retry {
+    fn new(agent: &str, after: Instant, failures: u32, delivery: &Delivery) -> Retry {
+        Retry {
+            agent: agent.to_string(),
+            after,
+            failures,
+            send_order: SendOrder::of(delivery),
+            holds_later: false,
+            handed_over: false,
+        }
+    }
+}
+
+/// A delivery a session's own queue (the mobile Claude handoff) acknowledged
+/// and that has not settled yet.
+struct Acknowledged {
+    at: Instant,
+    /// The prompt queue read the acknowledgment asked for is still owed: a
+    /// pass in flight when it landed saves its retry after it and would push
+    /// that read back out.
+    read_owed: bool,
+}
+
+/// How long an acknowledgment is remembered for a delivery that never
+/// settles here (its agent left, or it expired from the queue).
+const ACKNOWLEDGED_FOR: Duration = Duration::from_secs(3600);
+
+impl DeliveryState {
+    /// Saves `retry` as `id`'s. A delivery its session's own queue already
+    /// acknowledged stays handed over and holds no later message back,
+    /// whatever the pass saving it read before the acknowledgment (#2296
+    /// review); the first save after the acknowledgment is also made due.
+    /// Returns whether that queue read is owed now.
+    fn save_retry(&mut self, id: &str, mut retry: Retry) -> bool {
+        let mut read_now = false;
+        if let Some(ack) = self.acknowledged.get_mut(id) {
+            retry.handed_over = true;
+            retry.holds_later = false;
+            if std::mem::take(&mut ack.read_owed) {
+                retry.after = Instant::now();
+                read_now = true;
+            }
+        }
+        self.retries.insert(id.to_string(), retry);
+        read_now
+    }
+
+    /// Records that `id`'s session took it from its own queue, and makes a
+    /// pending retry the session's and due now. Returns the agent to read
+    /// again, when `id` has a retry.
+    fn acknowledge(&mut self, id: &str) -> Option<String> {
+        self.acknowledged
+            .retain(|_, ack| ack.at.elapsed() < ACKNOWLEDGED_FOR);
+        self.acknowledged.insert(
+            id.to_string(),
+            Acknowledged {
+                at: Instant::now(),
+                read_owed: true,
+            },
+        );
+        let retry = self.retries.get_mut(id)?;
+        retry.after = Instant::now();
+        retry.handed_over = true;
+        retry.holds_later = false;
+        Some(retry.agent.clone())
+    }
+}
+
+/// What a direct message waits behind.
+pub(crate) const BEHIND_EARLIER: &str =
+    "Waiting — behind an earlier message to this session that has not gone in yet";
+
+/// Where a direct message falls in the order direct messages to one agent
+/// were sent: its send time, then, for two sent in the same millisecond, its
+/// Relaycast message id, a snowflake that grows in send order. Channel posts
+/// and a message whose send time is unknown have none: they are never held
+/// and hold nothing back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SendOrder {
+    sent_at_ms: i64,
+    /// The message id as a number; `None` when it is not one.
+    snowflake: Option<u128>,
+}
+
+impl SendOrder {
+    fn of(delivery: &Delivery) -> Option<SendOrder> {
+        if delivery.reason.as_deref() != Some("dm") {
+            return None;
+        }
+        let id = &delivery.message_id;
+        Some(SendOrder {
+            sent_at_ms: delivery.created_at_ms?,
+            snowflake: (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| id.parse().ok())
+                .flatten(),
+        })
+    }
+
+    /// Whether this was certainly sent before `later`. Two sent in the same
+    /// millisecond are ordered only by their snowflakes; otherwise neither is
+    /// before the other, so neither ever waits for the other.
+    fn before(&self, later: &SendOrder) -> bool {
+        match self.sent_at_ms.cmp(&later.sent_at_ms) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => matches!(
+                (self.snowflake, later.snowflake),
+                (Some(earlier), Some(later)) if earlier < later
+            ),
+        }
+    }
+}
+
+/// How a `Waiting` reason bears on the messages behind it: whether the
+/// session already holds this message (its history took it, its turn has not
+/// started), or the provider is holding it behind another message it holds.
+/// Either way the provider orders it, and the delivery core holds nothing
+/// back behind it: a later message the session already holds must be free
+/// to finish the handoff it began (#2290 review).
+fn provider_orders(reason: &str) -> Option<bool> {
+    use crate::relay::codex::router::{BEHIND_HIDDEN, BEHIND_QUEUE, HIDDEN_TURN_PENDING};
+    match reason {
+        HIDDEN_TURN_PENDING => Some(true),
+        BEHIND_HIDDEN | BEHIND_QUEUE => Some(false),
+        _ => None,
+    }
 }
 
 type TerminalIntegration = (String, String, String);
@@ -217,9 +357,45 @@ fn clean_terminal(
 
 #[derive(Default)]
 struct Line {
-    pushed: VecDeque<Delivery>,
+    /// Pushed deliveries, each with how many queue reads had started when
+    /// it was pushed.
+    pushed: VecDeque<(Delivery, u64)>,
     drain: bool,
     running: bool,
+    /// Queue reads started.
+    reads: u64,
+    /// The number (in `reads`) of the last read that finished.
+    read_done: u64,
+}
+
+impl Line {
+    /// The next work: a pushed delivery once a read that started after it
+    /// was pushed has finished (that read handed over anything queued before
+    /// it, oldest first), else a requested read, else what was pushed. So a
+    /// requested read goes before a push, but at most one does (#2290
+    /// review): reads requested over and over cannot hold pushed work back.
+    fn next(&mut self) -> Option<Work> {
+        let read_since = |pushed_at: u64| self.read_done > pushed_at;
+        if self.pushed.front().is_some_and(|(_, at)| read_since(*at)) || !self.drain {
+            return self
+                .pushed
+                .pop_front()
+                .map(|(delivery, _)| Work::Pushed(Box::new(delivery)));
+        }
+        self.drain = false;
+        self.reads += 1;
+        Some(Work::Drain(self.reads))
+    }
+}
+
+/// Lock attempt observed by retry-ordering regressions.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryCheckpoint {
+    AcceptanceAgent,
+    AcceptanceWorkspace,
+    RefusalAgent,
+    RefusalWorkspace,
 }
 
 /// The delivery runtime's memory. Nothing here needs to survive a
@@ -232,6 +408,10 @@ pub struct DeliveryState {
     /// Deliveries tried and not yet settled, by delivery id. Dropped once
     /// a delivery settles, leaves its queue, or its agent is removed.
     retries: HashMap<String, Retry>,
+    /// Deliveries a session's own queue acknowledged that have not settled,
+    /// by delivery id (`DeliveryState::acknowledge`). Dropped once the
+    /// delivery settles, or after `ACKNOWLEDGED_FOR`.
+    acknowledged: HashMap<String, Acknowledged>,
     /// One delayed integration retry per name and immutable agent identity.
     integration_retries: HashMap<String, String>,
     /// Deliveries waiting to go into their session (`stuck`).
@@ -266,6 +446,9 @@ pub struct DeliveryState {
     /// its pin save, while both hold the delivery lock.
     #[cfg(test)]
     between_check_and_pin: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) retry_checkpoint:
+        Option<(String, RetryCheckpoint, std::sync::Arc<tokio::sync::Notify>)>,
     /// Terminal Claude Code sessions holding relay messages not yet seen
     /// read, by agent name (`inbox_watch`).
     inbox: inbox_watch::Inboxes,
@@ -275,9 +458,19 @@ pub struct DeliveryState {
     held: VecDeque<(String, String)>,
 }
 
+/// What one queue read returned (`Core::drain`).
+struct QueueRead {
+    /// Every delivery id it returned.
+    ids: HashSet<String>,
+    /// It was a full page (the oldest `QUEUE_PAGE`), so more may be queued
+    /// after it.
+    full: bool,
+}
+
 enum Work {
     Pushed(Box<Delivery>),
-    Drain,
+    /// A queue read, by its number in `Line::reads`.
+    Drain(u64),
 }
 
 pub(crate) fn preview(delivery: &Delivery) -> String {
@@ -510,6 +703,107 @@ impl Core {
                 attachment.fetch_hint = hint;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod send_order_tests {
+    use super::*;
+
+    fn dm(message_id: &str, sent_at_ms: Option<i64>) -> Delivery {
+        Delivery {
+            id: format!("del_{message_id}"),
+            message_id: message_id.into(),
+            reason: Some("dm".into()),
+            created_at_ms: sent_at_ms,
+            ..Delivery::default()
+        }
+    }
+
+    fn order(message_id: &str, sent_at_ms: i64) -> SendOrder {
+        SendOrder::of(&dm(message_id, Some(sent_at_ms))).unwrap()
+    }
+
+    #[test]
+    fn direct_messages_are_ordered_by_send_time() {
+        let earlier = order("252128629858648064", 1_000);
+        let later = order("252128629858648000", 1_001);
+        assert!(earlier.before(&later));
+        assert!(!later.before(&earlier));
+    }
+
+    // #2290 review: two sent in the same millisecond keep their send order
+    // through their snowflakes, and neither waits for the other otherwise.
+    #[test]
+    fn a_tie_is_broken_by_the_snowflake_and_never_blocks_both_ways() {
+        let first = order("252128629858648064", 1_000);
+        let second = order("252128629858648065", 1_000);
+        assert!(first.before(&second));
+        assert!(!second.before(&first));
+        assert!(!first.before(&first));
+        let (a, b) = (order("m_1", 1_000), order("m_2", 1_000));
+        assert!(!a.before(&b) && !b.before(&a));
+        // A snowflake longer than another is the larger number.
+        assert!(order("99", 1_000).before(&order("100", 1_000)));
+    }
+
+    #[test]
+    fn only_a_direct_message_with_a_send_time_has_a_place() {
+        assert_eq!(SendOrder::of(&dm("1", None)), None);
+        let post = Delivery {
+            reason: Some("message".into()),
+            ..dm("1", Some(1_000))
+        };
+        assert_eq!(SendOrder::of(&post), None);
+    }
+
+    fn next(line: &mut Line) -> &'static str {
+        match line.next() {
+            Some(Work::Pushed(_)) => "pushed",
+            Some(Work::Drain(_)) => "read",
+            None => "none",
+        }
+    }
+
+    // #2290 review: a requested read goes before a push, but only one; a
+    // push with no read requested goes at once, as before.
+    #[test]
+    fn at_most_one_requested_read_goes_before_a_push() {
+        let mut line = Line::default();
+        line.pushed.push_back((dm("1", Some(1)), line.reads));
+        assert_eq!(next(&mut line), "pushed");
+        assert_eq!(next(&mut line), "none");
+
+        line.pushed.push_back((dm("2", Some(2)), line.reads));
+        line.drain = true;
+        assert_eq!(next(&mut line), "read");
+        // Asked for again while that read ran: the push still goes first
+        // once it finished.
+        line.drain = true;
+        line.read_done = line.reads;
+        assert_eq!(next(&mut line), "pushed");
+        assert_eq!(next(&mut line), "read");
+
+        // Pushed while a read was running: that read may have started
+        // before older messages were queued, so a requested one goes first.
+        line.drain = true;
+        assert_eq!(next(&mut line), "read");
+        line.pushed.push_back((dm("3", Some(3)), line.reads));
+        line.read_done = line.reads;
+        line.drain = true;
+        assert_eq!(next(&mut line), "read");
+        line.read_done = line.reads;
+        line.drain = true;
+        assert_eq!(next(&mut line), "pushed");
+    }
+
+    #[test]
+    fn waits_the_provider_orders_hold_nothing_back() {
+        use crate::relay::codex::router::{BEHIND_HIDDEN, BEHIND_QUEUE, BUSY, HIDDEN_TURN_PENDING};
+        assert_eq!(provider_orders(HIDDEN_TURN_PENDING), Some(true));
+        assert_eq!(provider_orders(BEHIND_HIDDEN), Some(false));
+        assert_eq!(provider_orders(BEHIND_QUEUE), Some(false));
+        assert_eq!(provider_orders(BUSY), None);
     }
 }
 
@@ -856,7 +1150,10 @@ impl Core {
             let mut state = self.delivery.lock().unwrap();
             let line = state.lines.entry(name.into()).or_default();
             match delivery {
-                Some(delivery) => line.pushed.push_back(delivery),
+                Some(delivery) => {
+                    let reads = line.reads;
+                    line.pushed.push_back((delivery, reads));
+                }
                 None => line.drain = true,
             }
             !std::mem::replace(&mut line.running, true)
@@ -908,13 +1205,17 @@ impl Core {
                 let Some(line) = state.lines.get_mut(&name) else {
                     return;
                 };
-                if let Some(delivery) = line.pushed.pop_front() {
-                    Work::Pushed(Box::new(delivery))
-                } else if std::mem::take(&mut line.drain) {
-                    Work::Drain
-                } else {
-                    state.lines.remove(&name);
-                    return;
+                // A requested queue read goes before what was pushed
+                // meanwhile: it hands the queue over oldest first, so a
+                // message that only the read has (its push missed or
+                // unreadable) is not overtaken by a later pushed one
+                // (#2288). `Line::next` bounds that to one read.
+                match line.next() {
+                    Some(work) => work,
+                    None => {
+                        state.lines.remove(&name);
+                        return;
+                    }
                 }
             };
             match work {
@@ -923,7 +1224,30 @@ impl Core {
                         self.handle(&delivery, &registration, true).await;
                     }
                 }
-                Work::Drain => self.drain(&name).await,
+                Work::Drain(number) => {
+                    let read = self.drain(&name).await;
+                    let mut state = self.delivery.lock().unwrap();
+                    let Some(line) = state.lines.get_mut(&name) else {
+                        continue;
+                    };
+                    // Finished, read or not: a failing queue never holds
+                    // pushed work back for more than this one read.
+                    line.read_done = number;
+                    let Some(read) = read else {
+                        continue;
+                    };
+                    let pushed = line.pushed.len();
+                    // What the read handed over is not handled again from its
+                    // pushed copy. After a full page nothing pushed goes
+                    // either: messages queued after the page, but before a
+                    // pushed one, were not read yet. Each stays in the queue,
+                    // and the next read hands them over oldest first.
+                    line.pushed
+                        .retain(|(delivery, _)| !read.full && !read.ids.contains(&delivery.id));
+                    if read.full && line.pushed.len() < pushed {
+                        line.drain = true;
+                    }
+                }
             }
         }
     }
@@ -992,6 +1316,17 @@ impl Core {
         }
     }
 
+    /// The recorded route for one parent `agent` may answer (relay#2331).
+    pub fn reply_route(
+        &self,
+        agent: &str,
+        parent: &str,
+    ) -> Option<crate::relay::store::ReplyRoute> {
+        let (registration, _) = self.agent_credential(agent)?;
+        self.store
+            .read(|s| s.reply_route(&s.reply_owner(&registration).agent_id, parent))
+    }
+
     /// Whether the session sent `delivery` itself, as its name or its alias.
     fn sent_by_itself(&self, delivery: &Delivery, registration: &Registration) -> bool {
         let Some(sender) = delivery.sender.as_deref() else {
@@ -1010,15 +1345,15 @@ impl Core {
             .is_some_and(|(active, _)| active.agent_id == registration.agent_id)
     }
 
-    async fn drain(self: &Arc<Core>, name: &str) {
-        let Some((registration, token)) = self.agent_credential(name) else {
-            return;
-        };
+    /// Reads `name`'s queue and handles what is pending; returns what the
+    /// read returned, `None` when nothing was read.
+    async fn drain(self: &Arc<Core>, name: &str) -> Option<QueueRead> {
+        let (registration, token) = self.agent_credential(name)?;
         // An absent registration's queue is never read, not even by a retry
         // scheduled before its session ended: a read with its token would
         // show the agent active again. Its messages wait on Relaycast.
         if registration.missing_since.is_some() {
-            return;
+            return None;
         }
         let workspace = self.relaycast_registration_scope(&registration, &token);
         if !self.relaycast_poll_allowed(&workspace) {
@@ -1026,7 +1361,7 @@ impl Core {
             // call established the workspace pause. Do not let that gated
             // no-op consume this agent's safety-net interval.
             self.delivery.lock().unwrap().last_queue_poll.remove(name);
-            return;
+            return None;
         }
         let held_before_read = self.claude_delivery.held_ids_for_agent(name);
         let started = Instant::now();
@@ -1057,12 +1392,13 @@ impl Core {
                         )),
                     ),
                 }
-                self.keep_queued(
-                    name,
-                    &queued,
-                    deliveries.len() < client::QUEUE_PAGE as usize,
-                );
+                let full = deliveries.len() >= client::QUEUE_PAGE as usize;
+                self.keep_queued(name, &queued, !full);
                 self.handle_pending(&deliveries, &registration).await;
+                return Some(QueueRead {
+                    ids: deliveries.into_iter().map(|d| d.id).collect(),
+                    full,
+                });
             }
             // A gate agent's token expired or was revoked: it registers
             // again, once, and its queue is read with the new token.
@@ -1089,6 +1425,7 @@ impl Core {
             }
             Err(_) => {}
         }
+        None
     }
 
     fn set_queue_error(&self, name: &str, error: Option<String>) {
@@ -1126,13 +1463,21 @@ impl Core {
             return;
         }
         let (registration, token) = (&registration, &token);
-        let waiting = self
-            .delivery
-            .lock()
-            .unwrap()
-            .retries
-            .get(&delivery.id)
-            .is_some_and(|retry| retry.after > Instant::now());
+        let waiting = {
+            let mut state = self.delivery.lock().unwrap();
+            match state.retries.get_mut(&delivery.id) {
+                Some(retry) if retry.after > Instant::now() => true,
+                // This pass decides again whether it holds later messages
+                // back: only a new `Waiting` or `Retry` keeps it doing so, so
+                // a message held for approval, skipped or settled never
+                // blocks the session.
+                Some(retry) => {
+                    retry.holds_later = false;
+                    false
+                }
+                None => false,
+            }
+        };
         if waiting {
             return;
         }
@@ -1141,6 +1486,14 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
+        if self
+            .native_settlement_reservation(registration, &delivery.id)
+            .is_some_and(|attempt| !attempt.ready_to_submit)
+        {
+            // The independent settlement lane owns this attempt even if
+            // Relaycast still offers the row in its active queue.
+            return;
+        }
         let (handled, in_doubt, refused) = self.store.read(|s| {
             (
                 s.was_handled(&delivery.id),
@@ -1272,6 +1625,19 @@ impl Core {
                 return;
             }
         }
+        // Direct messages go in in the order they were sent: one sent after
+        // a message still waiting for its retry would otherwise take the
+        // session's next turn first (#2288). It waits, as any `Waiting`
+        // message does, and goes once the earlier one settles or leaves the
+        // queue; the earliest is never held, so the session is never wedged.
+        if self.behind_earlier_message(registration, delivery) {
+            self.keep_waiting(
+                registration,
+                delivery,
+                &InjectOutcome::Waiting(BEHIND_EARLIER.into()),
+            );
+            return;
+        }
         let from =
             |channel: Option<&str>| channel.is_some() && delivery.channel_id.as_deref() == channel;
         let via_webhook = from(registration.webhook.as_ref().map(|w| w.channel_id.as_str()));
@@ -1358,9 +1724,11 @@ impl Core {
                 // injection is on disk; otherwise the next pass retries the
                 // save and the acknowledgement, never the injection.
                 if recorded.is_ok() {
-                    let _ = self
-                        .relaycast_ack(&workspace, base, token, &delivery.id)
-                        .await;
+                    if !self.has_pending_native_settlement(registration, &delivery.id) {
+                        let _ = self
+                            .relaycast_ack(&workspace, base, token, &delivery.id)
+                            .await;
+                    }
                     clean_terminal(self, registration, terminal);
                     self.claude_delivery.finish(&delivery.id);
                 }
@@ -1384,7 +1752,9 @@ impl Core {
                     record_reply(store, delivery, registration, manual, &prefix);
                     mark_terminal(store, registration, terminal.as_ref());
                 });
-                if recorded.is_ok() {
+                if recorded.is_ok()
+                    && !self.has_pending_native_settlement(registration, &delivery.id)
+                {
                     let _ = self
                         .relaycast_fail(
                             &workspace,
@@ -1412,7 +1782,7 @@ impl Core {
                 // tried again shortly (a briefly locked queue or a restarting
                 // session usually clears in seconds), and it expires there if
                 // the session never comes back.
-                let units = {
+                let (units, read_now) = {
                     let mut state = self.delivery.lock().unwrap();
                     let failures = state
                         .retries
@@ -1421,16 +1791,20 @@ impl Core {
                         + 1;
                     let units = 30f64.min(3.0 * 2f64.powi(failures as i32 - 1));
                     let delay = self.config.delivery_timing.retry_unit.mul_f64(units);
-                    state.retries.insert(
-                        delivery.id.clone(),
-                        Retry {
-                            agent: registration.name.clone(),
-                            after: Instant::now() + delay,
-                            failures,
-                        },
+                    let mut retry = Retry::new(
+                        &registration.name,
+                        Instant::now() + delay,
+                        failures,
+                        delivery,
                     );
-                    units
+                    // It did not arrive here: later ones wait behind it,
+                    // unless its session already took it from its own queue.
+                    retry.holds_later = true;
+                    (units, state.save_retry(&delivery.id, retry))
                 };
+                if read_now {
+                    self.request_drain(&registration.name);
+                }
                 self.drain_later(registration, units + 0.2);
                 self.record(
                     registration,
@@ -1487,38 +1861,87 @@ impl Core {
                     Some(format!("Refused; not retried — {reason}")),
                 );
             }
-            InjectOutcome::Waiting(ref reason)
-            | InjectOutcome::Accepted(ref reason)
-            | InjectOutcome::WaitingForTurn(ref reason) => {
+            InjectOutcome::Waiting(_)
+            | InjectOutcome::Accepted(_)
+            | InjectOutcome::WaitingForTurn(_) => {
                 // Waiting never handed the prompt over. Accepted and
                 // waiting-for-turn did: the command becomes visible before
                 // this delivery is confirmed, so the parent stays allowed.
                 if matches!(outcome, InjectOutcome::Waiting(_)) {
                     self.revoke_reply_parent(registration, &delivery.message_id);
                 }
-                self.note_waiting(registration, delivery, &outcome);
-                {
-                    let mut state = self.delivery.lock().unwrap();
-                    let delay = self.config.delivery_timing.retry_unit.mul_f64(5.0);
-                    state.retries.insert(
-                        delivery.id.clone(),
-                        Retry {
-                            agent: registration.name.clone(),
-                            after: Instant::now() + delay,
-                            failures: 0,
-                        },
-                    );
-                }
-                self.drain_later(registration, 5.2);
-                self.record_settled(
-                    registration,
-                    delivery,
-                    DeliveryOutcome::Waiting,
-                    Some(reason.clone()),
-                    DeliverySettlement::of(&outcome),
-                );
+                self.keep_waiting(registration, delivery, &outcome);
             }
         }
+    }
+
+    /// Leaves a delivery the session has not taken (`Waiting`) or not yet
+    /// confirmed (`Accepted`, `WaitingForTurn`) in the queue, and looks
+    /// again after five retry units.
+    fn keep_waiting(
+        self: &Arc<Core>,
+        registration: &Registration,
+        delivery: &Delivery,
+        outcome: &InjectOutcome,
+    ) {
+        let (InjectOutcome::Waiting(reason)
+        | InjectOutcome::Accepted(reason)
+        | InjectOutcome::WaitingForTurn(reason)) = outcome
+        else {
+            return;
+        };
+        self.note_waiting(registration, delivery, outcome);
+        let read_now = {
+            let mut state = self.delivery.lock().unwrap();
+            let delay = self.config.delivery_timing.retry_unit.mul_f64(5.0);
+            let mut retry = Retry::new(&registration.name, Instant::now() + delay, 0, delivery);
+            match outcome {
+                InjectOutcome::Waiting(reason) => match provider_orders(reason) {
+                    Some(held) => retry.handed_over = held,
+                    None => retry.holds_later = true,
+                },
+                _ => retry.handed_over = true,
+            }
+            state.save_retry(&delivery.id, retry)
+        };
+        if read_now {
+            self.request_drain(&registration.name);
+        }
+        self.drain_later(registration, 5.2);
+        self.record_settled(
+            registration,
+            delivery,
+            DeliveryOutcome::Waiting,
+            Some(reason.clone()),
+            DeliverySettlement::of(outcome),
+        );
+    }
+
+    /// Whether `delivery`, a direct message, must wait behind an earlier
+    /// direct message to the same agent that is still out of the session
+    /// (its last pass `Waiting` or `Retry`). One already handed over is the
+    /// provider's to order and is never held. Messages are compared in send
+    /// order, so the earliest waiting one is never held itself.
+    fn behind_earlier_message(&self, registration: &Registration, delivery: &Delivery) -> bool {
+        let Some(order) = SendOrder::of(delivery) else {
+            return false;
+        };
+        let state = self.delivery.lock().unwrap();
+        if state
+            .retries
+            .get(&delivery.id)
+            .is_some_and(|retry| retry.handed_over)
+        {
+            return false;
+        }
+        state.retries.iter().any(|(id, retry)| {
+            *id != delivery.id
+                && retry.agent == registration.name
+                && retry.holds_later
+                && retry
+                    .send_order
+                    .is_some_and(|earlier| earlier.before(&order))
+        })
     }
 
     /// Reads the agent's queue again after `units` retry units, if it is
@@ -1654,7 +2077,7 @@ impl Core {
                 .unwrap_or_else(|| "refused by the session, not resent".into())
         });
         if self
-            .relaycast_fail(
+            .try_relaycast_fail(
                 &workspace,
                 &registration.base_url,
                 token,
@@ -1669,6 +2092,40 @@ impl Core {
         } else {
             false
         }
+    }
+
+    async fn retry_terminal_settlements(&self) {
+        self.retry_refused_settlements().await;
+        self.retry_native_settlements().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reached_retry_checkpoint(&self, id: &str, stage: RetryCheckpoint) {
+        let notify = {
+            let mut state = self.delivery.lock().unwrap();
+            if state
+                .retry_checkpoint
+                .as_ref()
+                .is_some_and(|(target, expected, _)| target == id && *expected == stage)
+            {
+                state.retry_checkpoint.take().map(|(_, _, notify)| notify)
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_native_fixture(
+        self: &Arc<Self>,
+        delivery: &Delivery,
+        registration: &Registration,
+    ) {
+        self.handle(delivery, registration, true).await;
+        self.retry_native_settlements().await;
     }
 
     /// Retry terminal refusals even for absent/archived registrations. Never
@@ -1701,7 +2158,11 @@ impl Core {
                 continue;
             };
             let lock = self.agent_locks.get(&registration.name);
-            let _delivering = lock.lock().await;
+            #[cfg(test)]
+            self.reached_retry_checkpoint(&pending.delivery_id, RetryCheckpoint::RefusalAgent);
+            let Ok(_delivering) = lock.try_lock() else {
+                continue;
+            };
             if self.store.read(|s| {
                 s.pending_refusal_settlements
                     .as_deref()
@@ -1751,8 +2212,13 @@ impl Core {
         self.poll_registration_queues(&present);
         let mut heartbeats: BoxFuture<'_, ()> =
             Box::pin(self.poll_registration_heartbeats(present.clone()));
-        let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_refused_settlements());
+        let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_terminal_settlements());
         let mut refusals_finished = false;
+        // Independent from refusal/acceptance passes: one slow consume
+        // backlog must not hold their next pass. Never cancel an in-flight
+        // evidence write merely because the other lanes finished.
+        let mut consumptions: BoxFuture<'_, ()> = Box::pin(self.retry_native_consumptions());
+        let mut consumptions_finished = false;
         let cadence = self.config.delivery_timing.fast_poll;
         let mut polls = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
         polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1765,19 +2231,23 @@ impl Core {
             tokio::select! {
                 _ = &mut heartbeats, if !heartbeat_finished => {
                     heartbeat_finished = true;
-                    if !connect_polling && refusals_finished {
+                    if !connect_polling && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut connect_poll, if connect_polling => {
                     connect_polling = false;
-                    if heartbeat_finished && refusals_finished {
+                    if heartbeat_finished && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut refusals, if !refusals_finished => {
                     refusals_finished = true;
-                    if heartbeat_finished && !connect_polling { break; }
+                    if heartbeat_finished && !connect_polling && consumptions_finished { break; }
+                },
+                _ = &mut consumptions, if !consumptions_finished => {
+                    consumptions_finished = true;
+                    if heartbeat_finished && !connect_polling && refusals_finished { break; }
                 },
                 _ = polls.tick() => {
                     let present = self.present_registrations();
@@ -1790,14 +2260,18 @@ impl Core {
                         heartbeat_finished = false;
                     }
                     if refusals_finished {
-                        refusals = Box::pin(self.retry_refused_settlements());
+                        refusals = Box::pin(self.retry_terminal_settlements());
                         refusals_finished = false;
+                    }
+                    if consumptions_finished {
+                        consumptions = Box::pin(self.retry_native_consumptions());
+                        consumptions_finished = false;
                     }
                     // Keep one Connect pass in flight without suspending
                     // heartbeats or agent queues on a slow inbox. Retain
                     // its per-Connect lock, and finish any settlement pass
                     // before leaving rather than canceling it midway.
-                    if !connect_polling && !(heartbeat_finished && refusals_finished) {
+                    if !connect_polling && !(heartbeat_finished && refusals_finished && consumptions_finished) {
                         connect_poll = Box::pin(self.poll_connects());
                         connect_polling = true;
                     }
@@ -2006,7 +2480,7 @@ impl Core {
                 .try_lock()
                 .is_err()
         };
-        if registration.reply_with_final_answer == Some(false) || changing() {
+        if !registration.final_answers_on() || changing() {
             return;
         }
         let injector = self.plugins.injector.clone();
@@ -2065,7 +2539,7 @@ impl Core {
             let replying = store
                 .registrations
                 .iter()
-                .any(|r| r.agent_id == reply.agent_id && r.reply_with_final_answer != Some(false));
+                .any(|r| r.agent_id == reply.agent_id && r.final_answers_on());
             let entry = store
                 .replies
                 .iter_mut()

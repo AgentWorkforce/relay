@@ -1,0 +1,80 @@
+{
+  "id": "traj_v5fchs20l1lb",
+  "version": 1,
+  "task": {
+    "title": "Skip contended terminal retry locks without delaying other workspaces",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-05T09:30:55.703Z",
+  "completedAt": "2026-12-05T09:47:01.351Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T09:30:55.740Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_73t7zti4jfe4",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T09:30:55.740Z",
+      "endedAt": "2026-12-05T09:47:01.351Z",
+      "events": [
+        {
+          "ts": 1796463433481,
+          "type": "decision",
+          "content": "Skip contended retry locks while preserving durable outcomes and workspace serialization: Skip contended retry locks while preserving durable outcomes and workspace serialization",
+          "raw": {
+            "question": "Skip contended retry locks while preserving durable outcomes and workspace serialization",
+            "chosen": "Skip contended retry locks while preserving durable outcomes and workspace serialization",
+            "alternatives": [],
+            "reasoning": "Review 4810266897 exposed indirect starvation through an intervening native acceptance. The initial test could be masked by an ordinary queue drainer; isolating absent synthetic recipients reproduced a pre-fix failure. Native acceptance and refusal retry scans now skip busy agent/workspace locks, with the same centralized write-admission/backoff handling and no pending evidence removal on contention. Four intervening acceptance/refusal lock cases verify later-workspace progress and eventual retry after release."
+          },
+          "significance": "high"
+        },
+        {
+          "ts": 1796464012888,
+          "type": "decision",
+          "content": "Publish busy-lock retry repair after isolated reproduction and complete regression pass: Publish busy-lock retry repair after isolated reproduction and complete regression pass",
+          "raw": {
+            "question": "Publish busy-lock retry repair after isolated reproduction and complete regression pass",
+            "chosen": "Publish busy-lock retry repair after isolated reproduction and complete regression pass",
+            "alternatives": [],
+            "reasoning": "The definitive scheduling regression uses absent recipients and distinct IDs across fake servers, eliminating queue-drainer and credential-lookup masking. Published source failed the intervening AcceptanceWorkspace case; repaired source passes all four acceptance/refusal agent/workspace contention cases and eventual retry after release. All 307 delivery/backoff/native/store/alias tests pass; locked no-default-features library check passes with two pre-existing Grok imports. Fresh CI, formal review and native/Engine/reconnect/iPad proof remain pending."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "retrospective": {
+    "summary": "Terminal retry lock-contention source repair committed and locally verified. Busy acceptance/refusal rows remain durable while unrelated workspace refusals progress; all 307 relevant regressions pass. Overall T386 remains pending for fresh CI, formal review and actual native/Engine/reconnect/iPad proof.",
+    "approach": "Use nonblocking agent/workspace retry admission with unchanged serialized write/backoff handling. Isolate retry-only absent recipients with distinct fake IDs, reproduce starvation on published source, cover four intervening lock scenarios and eventual completion after release. Locked no-default-features library check also passes.",
+    "confidence": 0.9
+  },
+  "commits": [
+    "8fc2df5f9"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_v5fchs20l1lb/trajectory.json",
+    "crates/relay-node/README.md",
+    "crates/relay-node/src/relay/daemon/relaycast_writes.rs",
+    "crates/relay-node/src/relay/delivery.rs",
+    "crates/relay-node/src/relay/delivery/native_settlement.rs",
+    "crates/relay-node/src/relay/native_continuation/tests/explicit_consume.rs"
+  ],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "02efe4c34eeb7c3385314a95b009b7a7a7ff07a9",
+    "endRef": "8fc2df5f91a74a526a16f2ff0f19091c291cc8e7",
+    "traceId": "49dd115d-6b87-45f6-af49-c059204f7270"
+  }
+}

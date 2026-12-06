@@ -63,7 +63,7 @@ impl Core {
             if crate::relay::spawn::from_requester(&owner, delivery) {
                 store.record_reply_opportunity(delivery, &owner, true, &prefix);
             } else {
-                store.record_reply_route(&owner.agent_id, &delivery.message_id);
+                store.record_reply_route_for(&owner.agent_id, delivery);
             }
         });
     }
@@ -71,7 +71,7 @@ impl Core {
     pub(super) fn authorize_reply_parent(&self, registration: &Registration, message_id: &str) {
         let _ = self.store.remember(|store| {
             let owner = store.reply_owner(registration).agent_id.clone();
-            store.record_reply_route(&owner, message_id);
+            store.record_channel_reply_route(&owner, message_id);
         });
     }
 
@@ -130,6 +130,20 @@ impl Core {
         if self.organization_now_holds(registration, delivery) {
             return InjectOutcome::Waiting(HELD_SINCE.into());
         }
+        if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
+            let opted_out = !self.store.read(|store| store.mobile_native_continuation_on());
+            if opted_out && reservation.ready_to_submit {
+                return if self.remove_unsubmitted_native_reservation(&reservation) {
+                    InjectOutcome::Refused("Native continuation was turned off before submission.".into())
+                } else {
+                    InjectOutcome::Waiting("Waiting to save the native cancellation.".into())
+                };
+            }
+            if source != InputSource::Owner {
+                return InjectOutcome::Waiting("Waiting for the pinned native owner route.".into());
+            }
+            return self.deliver_native_continuation(registration, delivery, text).await;
+        }
         if let Some(outcome) = self
             .previous_mobile_delivery(registration, delivery, source.mobile_turn())
             .await
@@ -169,10 +183,10 @@ impl Core {
         }
         let injector = self.plugins.injector.clone();
         let spawner = self.plugins.spawner.clone();
-        let Some(registered) = self
-            .store
-            .read(|store| crate::relay::copilot::delivery_registration(store, registration))
-        else {
+        let Some(registered) = self.store.read(|store| {
+            crate::relay::copilot::delivery_registration(store, registration)
+                .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
+        }) else {
             return InjectOutcome::InDoubt(
                 "The Copilot registration changed before delivery.".into(),
             );
@@ -467,12 +481,18 @@ impl Core {
 
     /// A session's own queue (the mobile Claude handoff) settled
     /// `delivery_id`: read its agent's queue now rather than after the
-    /// waiting retry, so the sender's receipt follows the outcome. A delivery
-    /// with no pending retry is left alone.
+    /// waiting retry, so the sender's receipt follows the outcome. The retry
+    /// is made due rather than dropped, and it is now the session's: handed
+    /// over (never held behind an earlier message) and holding no later one
+    /// back, even if that read fails (#2290 review). The mobile route answers
+    /// `Waiting` until then, which left it holding later messages back.
+    /// The acknowledgment is remembered until the delivery settles, so a
+    /// pass that read `Waiting` before it and saves its retry after it, or a
+    /// first pass with no retry yet, keeps it too (#2296 review).
     pub(crate) fn settle_delivery_soon(&self, delivery_id: &str) {
-        let retry = self.receipt_state().retries.remove(delivery_id);
-        if let Some(retry) = retry {
-            self.request_drain(&retry.agent);
+        let agent = self.receipt_state().acknowledge(delivery_id);
+        if let Some(agent) = agent {
+            self.request_drain(&agent);
         }
     }
 
@@ -485,20 +505,140 @@ impl Core {
                 agent: agent.into(),
                 after: Instant::now() + delay,
                 failures: 0,
+                send_order: None,
+                holds_later: false,
+                handed_over: false,
             },
         );
     }
 
+    /// Whether `delivery_id` still waits out its retry.
     #[cfg(test)]
     pub(crate) fn delivery_retry_pending(&self, delivery_id: &str) -> bool {
-        self.receipt_state().retries.contains_key(delivery_id)
+        self.receipt_state()
+            .retries
+            .get(delivery_id)
+            .is_some_and(|retry| retry.after > Instant::now())
+    }
+
+    /// Whether `delivery_id`'s retry knows it was handed over.
+    #[cfg(test)]
+    pub(crate) fn delivery_handed_over(&self, delivery_id: &str) -> bool {
+        self.receipt_state()
+            .retries
+            .get(delivery_id)
+            .is_some_and(|retry| retry.handed_over)
+    }
+
+    /// Whether `delivery_id`'s retry holds later messages back.
+    #[cfg(test)]
+    pub(crate) fn delivery_holds_later(&self, delivery_id: &str) -> bool {
+        self.receipt_state()
+            .retries
+            .get(delivery_id)
+            .is_some_and(|retry| retry.holds_later)
+    }
+
+    /// Marks `delivery_id`'s retry as a `Waiting` one leaves it: out of the
+    /// session, holding later messages back.
+    #[cfg(test)]
+    pub(crate) fn mark_delivery_waiting(&self, delivery_id: &str) {
+        if let Some(retry) = self.receipt_state().retries.get_mut(delivery_id) {
+            retry.holds_later = true;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::inject::InjectOutcome;
     use serde_json::json;
+    use std::sync::Arc;
+
+    // #2290 review: a delivery the session's own queue settled is read again
+    // at once and is the session's: never held behind an earlier message,
+    // and no longer holding later ones back, even if that read fails. The
+    // mobile route left it `Waiting` before the acknowledgement.
+    #[tokio::test]
+    async fn settling_soon_makes_the_retry_due_and_releases_later_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = test_core(&temp);
+        core.hold_delivery_retry("del_1", "agent", Duration::from_secs(60));
+        core.mark_delivery_waiting("del_1");
+        assert!(core.delivery_retry_pending("del_1"));
+        assert!(core.delivery_holds_later("del_1"));
+        core.settle_delivery_soon("del_1");
+        assert!(!core.delivery_retry_pending("del_1"));
+        assert!(core.delivery_handed_over("del_1"));
+        assert!(!core.delivery_holds_later("del_1"));
+    }
+
+    // #2296 review: a pass reads `Waiting`, then pauses (ringing an idle
+    // Claude) while the plugin acknowledges the message. The retry that pass
+    // saves afterwards keeps the acknowledgment: handed over, holding no
+    // later message back, and due once for the read the acknowledgment
+    // asked for, whether or not an earlier retry existed.
+    #[tokio::test]
+    async fn an_acknowledgment_during_a_waiting_pass_survives_its_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = test_core(&temp);
+        let registration: Registration = serde_json::from_value(json!({
+            "name":"agent", "agentID":"agent-id", "target":{"kind":"codex","id":"thread"},
+            "title":"agent", "baseURL":"http://127.0.0.1", "registeredAt":"now"
+        }))
+        .unwrap();
+        let waiting = InjectOutcome::Waiting("Waiting for Claude to collect it".into());
+        for (id, earlier_retry) in [("del_1", true), ("del_2", false)] {
+            let delivery = Delivery {
+                id: id.into(),
+                reason: Some("dm".into()),
+                ..Delivery::default()
+            };
+            if earlier_retry {
+                core.hold_delivery_retry(id, "agent", Duration::from_secs(60));
+                core.mark_delivery_waiting(id);
+            }
+            core.settle_delivery_soon(id);
+            core.keep_waiting(&registration, &delivery, &waiting);
+            assert!(core.delivery_handed_over(id), "{id}");
+            assert!(!core.delivery_holds_later(id), "{id}");
+            assert!(!core.delivery_retry_pending(id), "{id}");
+            // Only that one read is owed: a later `Waiting` waits its turn,
+            // still the session's.
+            core.keep_waiting(&registration, &delivery, &waiting);
+            assert!(core.delivery_retry_pending(id), "{id}");
+            assert!(core.delivery_handed_over(id), "{id}");
+            assert!(!core.delivery_holds_later(id), "{id}");
+        }
+        // Without an acknowledgment, `Waiting` still holds later messages.
+        let unacknowledged = Delivery {
+            id: "del_3".into(),
+            reason: Some("dm".into()),
+            ..Delivery::default()
+        };
+        core.keep_waiting(&registration, &unacknowledged, &waiting);
+        assert!(core.delivery_holds_later("del_3"));
+        assert!(!core.delivery_handed_over("del_3"));
+    }
+
+    fn test_core(temp: &tempfile::TempDir) -> Arc<Core> {
+        use crate::relay::daemon::{Config, Plugins};
+        use crate::relay::paths::CorePaths;
+        use crate::relay::push::PushTiming;
+        let config = Config {
+            paths: CorePaths::for_socket(temp.path().join("core.sock")).unwrap(),
+            home: temp.path().into(),
+            app_data_dir: temp.path().join("app-data"),
+            env: Default::default(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        Core::with_plugins(config, Plugins::default()).0
+    }
 
     #[test]
     fn spawner_input_requires_opt_in_verified_id_and_a_direct_headless_session() {

@@ -880,8 +880,9 @@ async fn a_leader_that_is_the_requester_follows_the_requester_rules() {
     );
 }
 
-// With the setting off nothing about a notice changes: the same text, the
-// same two recipients, the same keys.
+// With the setting off nothing about a notice changes: the same text and
+// keys. A session whose spawning agent may answer goes to that agent only,
+// never the signed-in person.
 #[tokio::test]
 async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     let f = fixture().await;
@@ -905,10 +906,7 @@ async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
         f.approval_dms(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 
@@ -927,11 +925,8 @@ async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     );
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
-        f.approval_dms()[2..].to_vec(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        f.approval_dms()[1..].to_vec(),
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     requests::forget(SESSION);
 }
@@ -968,10 +963,11 @@ async fn with_the_setting_on_each_listed_leader_gets_the_notice_which_says_leade
         notice.description
     );
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
-    // The leaders' copies go out apart from the owner's and requester's.
+    // The leaders' copies go out apart from the requester's. With a spawning
+    // agent that may answer, the signed-in person is sent no copy.
     f.server
         .wait_for("the leader's copy", |server| {
-            server.calls("POST", "/v1/dm").len() >= 3
+            server.calls("POST", "/v1/dm").len() >= 2
         })
         .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -981,10 +977,10 @@ async fn with_the_setting_on_each_listed_leader_gets_the_notice_which_says_leade
         dms,
         vec![
             ("grokbot".into(), expected.clone(), key(&f.requester.id)),
-            ("lead".into(), expected.clone(), key(&f.lead.id)),
-            ("owner".into(), expected, key(&f.owner.id)),
+            ("lead".into(), expected, key(&f.lead.id)),
         ]
     );
+    assert!(!f.approval_dms().iter().any(|(to, _, _)| to == "owner"));
     assert!(!f.approval_dms().iter().any(|(to, _, _)| to == &taken.name));
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
@@ -1039,6 +1035,8 @@ async fn a_request_that_is_not_approvable_is_never_sent_to_a_leader() {
     f.core.forward_request(&claude, &f.token(), &notice).await;
     let dms = f.approval_dms();
     let to: Vec<&str> = dms.iter().map(|(to, _, _)| to.as_str()).collect();
+    // Not approvable: a dialog is the owner's to answer, so the owner keeps
+    // a copy beside the spawning agent's (which may only deny it).
     assert_eq!(to, ["owner", "grokbot"]);
     assert_eq!(
         dms[0].1,
@@ -2065,4 +2063,63 @@ async fn the_conversation_that_carried_the_reply_decides() {
     let mut private = dm("private", &f.lead, &format!("approve {}", first.reference));
     private.channel_id = Some("dmch_c1_lead".into());
     assert!(settled(f.core.owner_reply(&registration, &private).await).ends_with("Answered"));
+}
+
+// A session whose spawning agent may answer sends its approval DM to that
+// agent only, never the signed-in person; with requester approvals off the
+// owner is the one sent it, as before.
+#[tokio::test]
+async fn the_owner_is_dmed_only_when_the_spawning_agent_may_not_answer() {
+    let f = fixture().await;
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f1";
+    let registration = f.spawned("codex", THREAD);
+
+    // Requester approvals on (the default): the spawner only.
+    f.set(None, None, None);
+    let notice = codex_request(THREAD, 901);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    let to: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
+    assert_eq!(to, vec!["grokbot".to_string()], "{to:?}");
+    assert!(codex_drive::unforwarded(THREAD).is_empty(), "forwarded");
+
+    // Requester approvals off: the owner only.
+    f.set(None, Some(false), None);
+    let notice = codex_request(THREAD, 902);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    let to: Vec<String> = f.approval_dms()[1..]
+        .iter()
+        .map(|(to, _, _)| to.clone())
+        .collect();
+    assert_eq!(to, vec!["owner".to_string()], "{to:?}");
+}
+
+// A spawning agent whose saved name Relaycast now gives another id provably
+// cannot answer: the owner is sent the request instead, and it is forwarded.
+#[tokio::test]
+async fn a_spawner_whose_name_is_now_another_agents_falls_back_to_the_owner() {
+    let f = fixture().await;
+    f.set(None, None, None);
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f2";
+    let mut registration = f.spawned("codex", THREAD);
+    // The saved requester keeps the name `grokbot`, but under an id Relaycast
+    // no longer gives that name.
+    registration
+        .spawn
+        .as_mut()
+        .unwrap()
+        .requester
+        .as_mut()
+        .unwrap()
+        .agent_id = "agent_grokbot_before".into();
+    let notice = codex_request(THREAD, 903);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    let to: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
+    assert_eq!(to, vec!["owner".to_string()], "{to:?}");
+    assert!(codex_drive::unforwarded(THREAD).is_empty(), "forwarded");
 }

@@ -111,7 +111,9 @@ impl Target {
                 })
             }
             SessionKind::Devin => crate::relay::devin::is_session_id(&self.id),
-            SessionKind::Copilot | SessionKind::Droid => is_uuid(&self.id),
+            SessionKind::Copilot | SessionKind::Droid | SessionKind::Antigravity => {
+                is_uuid(&self.id)
+            }
             SessionKind::CursorCli => crate::relay::cursor_cli::is_session_id(&self.id),
             SessionKind::OpenClaw => crate::relay::openclaw::is_agent_id(&self.id),
             SessionKind::Hermes => crate::relay::hermes::is_profile(&self.id),
@@ -672,8 +674,7 @@ impl Reply {
         registration: &Registration,
         prefix: &str,
     ) -> Option<Reply> {
-        if registration.reply_with_final_answer == Some(false)
-            || registration.target.kind == SessionKind::ClaudeCloud
+        if !registration.final_answers_on() || registration.target.kind == SessionKind::ClaudeCloud
         {
             return None;
         }
@@ -752,12 +753,158 @@ impl Reply {
 /// answer through the relay-send socket. Kept apart from automatic-answer
 /// work so turning automatic answers on later cannot answer messages that
 /// arrived while they were off.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// The parent's own destination is kept with it when known, so a socket
+/// send naming a recipient can be checked against where `reply_to` really
+/// goes (relay#2331). Routes saved before that carry none: a named reply
+/// beneath one is refused, since its destination cannot be established.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReplyRoute {
     #[serde(rename = "agentID")]
     pub agent_id: String,
     #[serde(rename = "messageID")]
     pub message_id: String,
+    /// The parent's sender name, as the injected reply command named it.
+    #[serde(rename = "peerName", default, skip_serializing_if = "Option::is_none")]
+    pub peer_name: Option<String>,
+    /// The parent's sender exact address, when Relaycast published one.
+    #[serde(
+        rename = "peerAddress",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub peer_address: Option<String>,
+    /// The parent's sender immutable Relaycast agent id.
+    #[serde(rename = "peerID", default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    /// The delivery reason (`dm`, `mention`, `thread-reply`, `message`), or
+    /// `channel` for a channel thread root answered with `thread_id`. `dm`
+    /// covers group conversations too.
+    #[serde(rename = "kind", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The conversation or channel the parent is in (`dmch_<key>` for a DM).
+    #[serde(rename = "channelID", default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+}
+
+/// Where a socket send's `reply_to` goes, judged against its recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyBinding {
+    /// The parent came from the requested recipient in a DM conversation.
+    /// Direct only once Relaycast confirms that conversation has exactly the
+    /// session and this peer (`Core::pair_conversation_in`), before sending.
+    DirectCandidate { peer_id: String, channel: String },
+    /// The parent came from the requested recipient in a channel thread
+    /// (mention, thread reply). The reply goes to that thread, which others
+    /// read: allowed as a thread reply, never reported as direct.
+    Thread,
+    /// No sender was recorded (a parent saved before destinations were
+    /// kept, or a delivery that named none): refused, fail closed.
+    Unrecorded,
+    /// The parent came from someone else, or is a channel thread root.
+    Mismatched,
+    /// The recipient's exact address or direct conversation cannot be
+    /// established from what was recorded.
+    Unverifiable,
+}
+
+impl ReplyRoute {
+    /// Fills the fields `later` knows and this route lacks, unless the two
+    /// disagree on any field both know (relay#2332 review).
+    fn complete_from(&mut self, later: &ReplyRoute) {
+        fn differ(a: &Option<String>, b: &Option<String>) -> bool {
+            matches!((a, b), (Some(a), Some(b)) if a != b)
+        }
+        let known = |kind: &Option<String>| kind.as_deref().is_some_and(|k| k != "unknown");
+        if differ(&self.peer_name, &later.peer_name)
+            || differ(&self.peer_address, &later.peer_address)
+            || differ(&self.peer_id, &later.peer_id)
+            || differ(&self.channel_id, &later.channel_id)
+            || (known(&self.kind) && known(&later.kind) && self.kind != later.kind)
+        {
+            return;
+        }
+        for (mine, theirs) in [
+            (&mut self.peer_name, &later.peer_name),
+            (&mut self.peer_address, &later.peer_address),
+            (&mut self.peer_id, &later.peer_id),
+            (&mut self.channel_id, &later.channel_id),
+        ] {
+            if mine.is_none() {
+                *mine = theirs.clone();
+            }
+        }
+        if !known(&self.kind) && later.kind.is_some() {
+            self.kind = later.kind.clone();
+        }
+    }
+
+    /// The DM conversation channel, when the parent is in one.
+    fn dm_channel(&self) -> Option<&str> {
+        self.channel_id
+            .as_deref()
+            .filter(|c| c.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL))
+    }
+
+    /// Where a reply beneath this parent goes, before any check. A thread
+    /// reply stays in its parent's conversation, which may be a DM or a
+    /// channel; `dm` covers group conversations, so it is never `direct`
+    /// here: only a confirmed private conversation is (outbound).
+    pub fn destination(&self) -> &'static str {
+        match self.kind.as_deref() {
+            Some("dm") => "dm_conversation",
+            Some("mention") | Some("message") | Some("channel") => "channel_thread",
+            Some(_) => "parent_conversation",
+            None => "unknown",
+        }
+    }
+
+    /// Judges `endpoint` against this parent. A channel root is answered in
+    /// its thread with `thread_id`, never as a reply naming a recipient.
+    pub fn binding(&self, endpoint: &crate::relay::links::Endpoint) -> ReplyBinding {
+        use crate::relay::links::Endpoint;
+        // A channel root or plain channel post is answered in its thread with
+        // `thread_id`, as its reply instructions say; a named reply beneath it
+        // would publish to the whole channel.
+        if matches!(self.kind.as_deref(), Some("channel") | Some("message")) {
+            return ReplyBinding::Mismatched;
+        }
+        if self.peer_name.is_none() && self.peer_address.is_none() {
+            return ReplyBinding::Unrecorded;
+        }
+        let name_of = |address: &str| address.split('@').next().map(str::to_string);
+        let matched = match endpoint {
+            Endpoint::Name(name) => {
+                self.peer_name.as_deref() == Some(name.as_str())
+                    || self.peer_address.as_deref().and_then(name_of).as_deref()
+                        == Some(name.as_str())
+            }
+            Endpoint::Address(address) => match &self.peer_address {
+                Some(peer) => peer == address,
+                // A name cannot confirm which machine an address names.
+                None => return ReplyBinding::Unverifiable,
+            },
+        };
+        if !matched {
+            return ReplyBinding::Mismatched;
+        }
+        let in_dm = self.kind.as_deref() == Some("dm")
+            || (self.kind.as_deref() == Some("thread-reply") && self.dm_channel().is_some());
+        if !in_dm {
+            return match self.kind.as_deref() {
+                Some("mention") | Some("thread-reply") => ReplyBinding::Thread,
+                _ => ReplyBinding::Unverifiable,
+            };
+        }
+        match (&self.peer_id, self.dm_channel()) {
+            (Some(peer_id), Some(channel)) => ReplyBinding::DirectCandidate {
+                peer_id: peer_id.clone(),
+                channel: channel.to_string(),
+            },
+            // A DM whose conversation or sender id is unknown may be a group.
+            _ => ReplyBinding::Unverifiable,
+        }
+    }
 }
 
 /// Everything the core remembers about this computer's agents.
@@ -833,6 +980,14 @@ pub struct Store {
     #[serde(rename = "spawnAllowTeammates")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_allow_teammates: Option<bool>,
+    /// The name chosen for this computer's spawn node; missing means the
+    /// computer's own (`<machine prefix>-desktop`).
+    #[serde(
+        rename = "spawnNodeName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spawn_node_name: Option<String>,
     /// The most spawned agents this computer runs at once; missing means
     /// no limit, as does 0. Older untouched settings were absent (default 12);
     /// explicit values, including 12, remain the person's chosen cap.
@@ -1032,6 +1187,26 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub pending_refusal_settlements: Option<Vec<PendingRefusal>>,
+    /// None means an older store writer omitted the journal.
+    #[serde(
+        rename = "pendingNativeSettlements",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
+    /// Explicit helper-read bindings and their durable consumption outbox.
+    /// An omitted journal cannot create consumption evidence for old deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_reads: Option<Vec<crate::relay::native_consumption::NativeRead>>,
+    /// Monotone, compact recipient/session retirement keys. Kept separately
+    /// so stale writers cannot resurrect retired outbox rows or consume cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_native_reads: Option<BTreeSet<String>>,
+    /// Append-only host observations. Merge preserves history present in any snapshot.
+    /// An offline rewrite that removes this field can erase history; an absent
+    /// journal cannot authorize acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_records: Option<ingress_records::IngressRecords>,
     /// The organization's workspace policy for this computer's settings,
     /// as the account last gave it, and the defaults it already applied
     /// (`relay::settings_policy`). Kept so a locked setting stays locked
@@ -1100,6 +1275,7 @@ impl Eq for LaunchGates {}
 pub use activation_failures::{ActivationFailure, PublishedJournal, AUTO_ACTIVATION_FAILURES_KEPT};
 mod activation_failures;
 mod archives;
+pub mod ingress_records;
 mod merge_helpers;
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
@@ -1126,6 +1302,21 @@ pub struct PendingRefusal {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// A confirmed native handoff committed to the v1 protocol before any HTTP write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingNativeSettlement {
+    pub delivery_id: String,
+    pub recipient_id: String,
+    pub base_url: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub acceptance: Option<crate::relay::sdk_gaps::NativeDeliveryAcceptance>,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub ready_to_submit: bool,
 }
 
 impl fmt::Debug for Store {
@@ -1193,6 +1384,15 @@ impl Store {
             .filter(|r| r.target == registration.target)
             .map(|r| r.name.clone())
             .collect();
+        let replaced_registrations: Vec<_> = self
+            .registrations
+            .iter()
+            .filter(|r| r.target == registration.target)
+            .cloned()
+            .collect();
+        for old in replaced_registrations {
+            self.retire_replaced_native_reads(&old, std::slice::from_ref(&registration));
+        }
         let retired: Vec<String> = self
             .registrations
             .iter()
@@ -1235,6 +1435,15 @@ impl Store {
     }
 
     pub fn remove(&mut self, name: &str) {
+        let removed: Vec<_> = self
+            .registrations
+            .iter()
+            .filter(|r| r.name == name)
+            .cloned()
+            .collect();
+        for registration in removed {
+            self.retire_native_read_recipients(&registration, &registration.agent_ids());
+        }
         let retired: Vec<String> = self
             .registrations
             .iter()
@@ -1312,6 +1521,39 @@ impl Store {
         self.was_injected(delivery_id)
             || self.was_in_doubt(delivery_id)
             || self.was_refused(delivery_id)
+    }
+
+    /// Persist the exact attempt and the no-reinjection marker together.
+    pub fn record_native_settlement(&mut self, attempt: PendingNativeSettlement) -> bool {
+        let pending = self.pending_native_settlements.get_or_insert_with(Vec::new);
+        if let Some(existing) = pending.iter_mut().find(|existing| {
+            existing.delivery_id == attempt.delivery_id
+                && existing.recipient_id == attempt.recipient_id
+                && existing.base_url == attempt.base_url
+        }) {
+            if existing.session_id != attempt.session_id
+                || existing.message_id != attempt.message_id
+            {
+                return false;
+            }
+            if existing.ready_to_submit && attempt.acceptance.is_none() {
+                existing.ready_to_submit = false;
+                return true;
+            }
+            if existing.acceptance.is_none() && attempt.acceptance.is_some() {
+                existing.acceptance = attempt.acceptance;
+                self.record_injected(&attempt.delivery_id);
+                return true;
+            }
+            return existing == &attempt;
+        }
+        let delivery_id = attempt.delivery_id.clone();
+        let accepted = attempt.acceptance.is_some();
+        pending.push(attempt);
+        if accepted {
+            self.record_injected(&delivery_id);
+        }
+        true
     }
 
     pub fn record_injected(&mut self, delivery_id: &str) {
@@ -1598,16 +1840,60 @@ impl Store {
             .collect()
     }
 
-    pub fn record_reply_route(&mut self, agent_id: &str, message_id: &str) {
-        let routes = self.reply_routes.get_or_insert_with(Vec::new);
-        if !routes
+    /// The recorded route for one parent, if the session may answer it.
+    pub fn reply_route(&self, agent_id: &str, message_id: &str) -> Option<ReplyRoute> {
+        self.reply_routes
             .iter()
-            .any(|route| route.agent_id == agent_id && route.message_id == message_id)
+            .flatten()
+            .find(|route| route.agent_id == agent_id && route.message_id == message_id)
+            .cloned()
+    }
+
+    /// Records a parent without its destination (legacy and migration).
+    pub fn record_reply_route(&mut self, agent_id: &str, message_id: &str) {
+        self.upsert_reply_route(ReplyRoute {
+            agent_id: agent_id.into(),
+            message_id: message_id.into(),
+            ..ReplyRoute::default()
+        });
+    }
+
+    /// Records a delivered message as a parent, with the sender its reply
+    /// command names and where the message lives.
+    pub fn record_reply_route_for(&mut self, agent_id: &str, delivery: &Delivery) {
+        self.upsert_reply_route(ReplyRoute {
+            agent_id: agent_id.into(),
+            message_id: delivery.message_id.clone(),
+            peer_name: delivery.sender.clone(),
+            peer_address: delivery.sender_address.clone(),
+            peer_id: delivery.sender_id.clone(),
+            kind: Some(delivery.reason.clone().unwrap_or_else(|| "unknown".into())),
+            channel_id: delivery.channel_id.clone(),
+        });
+    }
+
+    /// Records a channel thread root, answered only with `thread_id`.
+    pub fn record_channel_reply_route(&mut self, agent_id: &str, message_id: &str) {
+        self.upsert_reply_route(ReplyRoute {
+            agent_id: agent_id.into(),
+            message_id: message_id.into(),
+            kind: Some("channel".into()),
+            ..ReplyRoute::default()
+        });
+    }
+
+    /// Adds a route once. A later delivery of the same parent completes the
+    /// fields it lacks (a legacy or senderless route learns its sender, a
+    /// name-only one its id and conversation), but never rewrites one it
+    /// already has: any conflicting field leaves the route as it was.
+    fn upsert_reply_route(&mut self, route: ReplyRoute) {
+        let routes = self.reply_routes.get_or_insert_with(Vec::new);
+        match routes
+            .iter_mut()
+            .find(|r| r.agent_id == route.agent_id && r.message_id == route.message_id)
         {
-            routes.push(ReplyRoute {
-                agent_id: agent_id.into(),
-                message_id: message_id.into(),
-            });
+            Some(existing) => existing.complete_from(&route),
+            None => routes.push(route),
         }
         self.prune_reply_routes();
     }
@@ -1634,7 +1920,7 @@ impl Store {
         prefix: &str,
     ) {
         if manual_reply_allowed {
-            self.record_reply_route(&registration.agent_id, &delivery.message_id);
+            self.record_reply_route_for(&registration.agent_id, delivery);
         }
         // A session that can reply through the socket chooses its own
         // answer; the automatic one is a fallback unless explicitly enabled.
@@ -1759,7 +2045,7 @@ impl Store {
             let replying: HashSet<&str> = self
                 .registrations
                 .iter()
-                .filter(|r| r.reply_with_final_answer != Some(false))
+                .filter(|r| r.final_answers_on())
                 .map(|r| r.agent_id.as_str())
                 .collect();
             list.retain(|r| r.claimed == Some(true) || replying.contains(r.agent_id.as_str()));

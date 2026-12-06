@@ -21,6 +21,10 @@ impl CodexRuntimeProof {
         &self.thread
     }
 
+    pub(crate) fn process_id(&self) -> i32 {
+        self.process.pid
+    }
+
     /// New desktop builds can leave `has_user_event` unset for a real
     /// composer or Android Remote Control turn. Trust native attribution
     /// from this held root rollout, never a prompt's text or role alone.

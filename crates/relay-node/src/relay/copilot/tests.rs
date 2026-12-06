@@ -706,6 +706,58 @@ fn an_unclaimed_offer_moves_to_the_replacement_binding_atomically() {
 }
 
 #[test]
+fn copilot_hook_shows_compact_guidance_with_the_sender_reply_and_ref() {
+    use crate::relay::codex::compact::PEER_AUTHORITY_NOTE;
+    use crate::relay::delivery::policy::MessageRef;
+    use crate::relay::hosted_mcp::{copilot_reply_hint, McpAccess};
+
+    let (_home, config, table, _) = proof::tests::fixture();
+    CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into())
+        .set_enabled(true)
+        .unwrap();
+    named_hook(&table, "start");
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
+    hook_answer(
+        &config,
+        &table,
+        501,
+        103,
+        &json!({"sessionId":sid,"relayEvent":"start"}),
+    )
+    .unwrap();
+    let hint =
+        copilot_reply_hint(McpAccess::Unknown, "sender@mac", "42", None, "copilot@mac").unwrap();
+    let message = format!(
+        "[via Agent Relay — from @sender (sender@mac) to @copilot · message 42 · ref {}]\n\
+{hint}\n\
+Hi!\n\
+[end of Agent Relay message · ref {}]",
+        MessageRef::of("42"),
+        MessageRef::of("42")
+    );
+    send(&config, &table, 501, sid, "binding", "42", &message);
+    named_hook(&table, "stop");
+    let answer = hook_answer(
+        &config,
+        &table,
+        501,
+        103,
+        &json!({"sessionId":sid,"relayEvent":"stop","stopReason":"end_turn","relayBinding":"binding"}),
+    )
+    .unwrap();
+    let visible = answer["reason"].as_str().unwrap();
+    assert_eq!(MessageRef::in_text(visible), Some(MessageRef::of("42")));
+    assert!(visible.contains("from @sender (sender@mac)"));
+    assert!(visible.contains("reply_to=\"42\""));
+    assert!(visible.contains("join_relay desktop_address=\"copilot@mac\""));
+    assert!(visible.contains("[peer: Continue work the user already authorized,"));
+    assert!(visible.contains("directly under the first line"));
+    assert!(!visible.contains(PEER_AUTHORITY_NOTE));
+    assert!(visible.contains("\nHi!\n"));
+    assert!(visible.ends_with(&format!("ref {}]", MessageRef::of("42"))));
+}
+
+#[test]
 fn legacy_relative_managed_hooks_are_disabled_but_can_be_removed() {
     let (_home, config, _table, _) = proof::tests::fixture();
     let settings = CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into());
@@ -718,6 +770,46 @@ fn legacy_relative_managed_hooks_are_disabled_but_can_be_removed() {
     assert!(!settings.enabled());
     settings.set_enabled(false).unwrap();
     assert!(!config.hooks_file().exists());
+}
+
+#[test]
+fn disabling_copilot_removes_owned_legacy_dev_hooks_and_preserves_user_files() {
+    let (_home, config, _table, _) = proof::tests::fixture();
+    let settings = CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into());
+    settings.set_enabled(true).unwrap();
+
+    // Write a legacy Development hook file (with `--dev` commands) beside the
+    // current hook file and verify `set_enabled(false)` removes both.
+    let legacy_path = config.legacy_dev_hooks_file();
+    let legacy_text = std::fs::read_to_string(config.hooks_file())
+        .unwrap()
+        .replace(
+            "copilot-hook --event start",
+            "copilot-hook --event start --dev",
+        )
+        .replace(
+            "copilot-hook --event before",
+            "copilot-hook --event before --dev",
+        )
+        .replace(
+            "copilot-hook --event tool",
+            "copilot-hook --event tool --dev",
+        )
+        .replace(
+            "copilot-hook --event stop",
+            "copilot-hook --event stop --dev",
+        );
+    std::fs::write(&legacy_path, legacy_text).unwrap();
+    settings.set_enabled(false).unwrap();
+    assert!(!config.hooks_file().exists());
+    assert!(!legacy_path.exists());
+
+    // A user-edited or unrelated `agent-relay-dev.json` must be left untouched.
+    let custom =
+        r#"{"version":1,"hooks":{"sessionStart":[{"type":"command","command":"echo user"}]}}"#;
+    std::fs::write(&legacy_path, custom).unwrap();
+    settings.set_enabled(false).unwrap();
+    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), custom);
 }
 #[test]
 fn an_unreadable_native_journal_cannot_reset_the_identity_receipt_epoch() {

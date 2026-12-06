@@ -35,10 +35,15 @@ pub struct FakeProcesses {
     pub processes: std::sync::Mutex<HashMap<i32, FakeProcess>>,
     pub trusted_codex: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_relay_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    pub trusted_native_read_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    pub executable_sequence: std::sync::Mutex<HashMap<i32, Vec<PathBuf>>>,
     pub trusted_vscode_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_vscode: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    pub trusted_antigravity: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    pub trusted_antigravity_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_cursor: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Executables that count as a trusted Grok CLI whatever their name.
     pub trusted_grok: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -49,6 +54,8 @@ pub struct FakeProcesses {
     pub clock: Option<StartClock>,
     /// Processes whose environment the kernel would not let this user read.
     pub unreadable_environment: std::sync::Mutex<std::collections::HashSet<i32>>,
+    /// Pids the kernel positively reports gone (`process_gone`).
+    pub gone: std::sync::Mutex<std::collections::HashSet<i32>>,
 }
 
 impl FakeProcesses {
@@ -77,6 +84,10 @@ impl FakeProcesses {
 }
 
 impl ProcessTable for FakeProcesses {
+    fn process_gone(&self, pid: i32) -> bool {
+        self.gone.lock().unwrap().contains(&pid)
+    }
+
     fn zombie(&self, pid: i32) -> bool {
         self.with(pid, |p| p.zombie).unwrap_or(false)
     }
@@ -95,6 +106,14 @@ impl ProcessTable for FakeProcesses {
         pids
     }
     fn executable(&self, pid: i32) -> Option<PathBuf> {
+        if let Some(sequence) = self.executable_sequence.lock().unwrap().get_mut(&pid) {
+            if sequence.len() > 1 {
+                return Some(sequence.remove(0));
+            }
+            if let Some(last) = sequence.first() {
+                return Some(last.clone());
+            }
+        }
         self.with(pid, |p| p.executable.clone()).flatten()
     }
     fn is_trusted_codex(&self, executable: &Path) -> bool {
@@ -117,6 +136,18 @@ impl ProcessTable for FakeProcesses {
             .unwrap()
             .contains(bundle)
     }
+    fn is_trusted_antigravity(&self, _pid: i32, executable: &Path) -> bool {
+        self.trusted_antigravity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(executable)
+    }
+    fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        self.trusted_antigravity_bundles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(bundle)
+    }
 
     fn is_trusted_vscode_bundle(&self, bundle: &Path) -> bool {
         self.trusted_vscode_bundles
@@ -128,6 +159,18 @@ impl ProcessTable for FakeProcesses {
         self.trusted_relay_helpers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .contains(executable)
+    }
+    fn is_trusted_hook_shell(&self, _pid: i32, executable: &Path) -> bool {
+        self.trusted_hook_shells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(executable)
+    }
+    fn is_trusted_native_read_helper(&self, _pid: i32, executable: &Path) -> bool {
+        self.trusted_native_read_helpers
+            .lock()
+            .unwrap()
             .contains(executable)
     }
     /// A Grok CLI by its executable's name, or listed in `trusted_grok`:

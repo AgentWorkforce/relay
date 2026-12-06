@@ -1,8 +1,12 @@
 use super::*;
+use crate::relay::codex::rollout::DurableHistory;
 use serde_json::json;
 
 const A: &str = "01a21541-df2b-7810-8794-0d01d9b98df9";
 const B: &str = "01a2161e-8be1-7700-b7b9-a35c751fd80d";
+// `vouch` intentionally remembers bindings process-wide. Tests exercising
+// those bindings share A and B, so their assertions must not overlap.
+static VOUCH_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const SCRIPT: &str = "/opt/relay/agent-relay-probe send --socket '/tmp/relay sock' --to lead --body \"hi \\\"there\\\"\"";
 /// When the command's shell started, in milliseconds since the epoch.
 const STARTED: i64 = 1_795_652_993_993;
@@ -67,6 +71,26 @@ fn shell(pid: i32, script: &str) -> Spawned {
     }
 }
 
+/// The PowerShell process Codex starts on Windows, including its fixed UTF-8
+/// console-output wrapper that is absent from the recorded tool call.
+fn powershell(pid: i32, script: &str) -> Spawned {
+    // Keep this observed Codex argv text independent from the production
+    // matcher constant: changing the accepted prefix must break this fixture.
+    const CODEX_UTF8_OUTPUT_PREFIX: &str =
+        "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
+    Spawned {
+        pid,
+        start: pid as u64 * 1_000,
+        start_ms: STARTED,
+        argv: vec![
+            r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            format!("{CODEX_UTF8_OUTPUT_PREFIX}{script}"),
+        ],
+    }
+}
+
 fn rollouts(paths: &[(&str, &PathBuf)]) -> BTreeMap<String, Rollout> {
     paths
         .iter()
@@ -100,6 +124,51 @@ const e = "\ud83d\ude00";"#;
 }
 
 #[test]
+fn a_python_heredoc_requires_the_complete_shell_script() {
+    let script = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+    assert!(script_runs(
+        script,
+        &["/bin/zsh", "-c", script].map(str::to_owned)
+    ));
+    assert!(!script_runs(
+        script,
+        &["/bin/zsh", "-c", "python3 - <<'PY'"].map(str::to_owned)
+    ));
+    assert!(!script_runs(script, &["python3", "-"].map(str::to_owned)));
+}
+
+#[test]
+fn a_retained_zsh_shell_must_carry_the_entire_original_script() {
+    let script = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+    let running = "builtin eval 'python3 - <<'\\''PY'\\''\nimport subprocess\nsubprocess.run(['\\''agent-relay-probe'\\'', '\\''settings'\\''])\nPY'";
+    let argv = ["/bin/zsh", "-c", running].map(str::to_owned);
+    let announced = ["/bin/zsh", "-lc", script].map(str::to_owned);
+    assert!(super::super::matches_retained_zsh_script(script, &argv));
+    assert_eq!(script_runs(script, &argv), cfg!(target_os = "macos"));
+    assert_eq!(
+        super::super::watch::runs_command(&announced, &argv),
+        cfg!(target_os = "macos")
+    );
+    assert!(!super::super::matches_retained_zsh_script(
+        "python3 - <<'PY'",
+        &argv
+    ));
+    let extra = format!("{running}\nprintf extra");
+    for argv in [
+        vec!["/bin/bash", "-c", running],
+        vec!["/bin/zsh", "-f", "-c", running],
+        vec!["/bin/zsh", "-c", script],
+        vec!["/bin/zsh", "-c", &extra],
+        vec!["python3", "-"],
+    ] {
+        assert!(!super::super::matches_retained_zsh_script(
+            script,
+            &argv.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        ));
+    }
+}
+
+#[test]
 fn a_script_runs_as_the_shell_or_as_its_lone_command() {
     let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
     assert!(script_runs(
@@ -118,6 +187,20 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
         "Get-Item x",
         &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", "Get-Item x"])
     ));
+    let wrapped =
+        "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nGet-Item x";
+    assert!(script_runs(
+        "Get-Item x",
+        &argv(&["C:\\pwsh.exe", "-NoProfile", "-Command", wrapped])
+    ));
+    assert!(script_runs(
+        "Get-Item x",
+        &argv(&["powershell.exe", "-Command", wrapped])
+    ));
+    assert!(argv_runs(
+        &argv(&["pwsh", "-NoLogo", "-NoProfile", "-Command", "Get-Item x",]),
+        &argv(&["pwsh", "-NoLogo", "-NoProfile", "-Command", wrapped,])
+    ));
     // Not a shell, or not the same script.
     assert!(!script_runs(
         "echo hi",
@@ -126,6 +209,61 @@ fn a_script_runs_as_the_shell_or_as_its_lone_command() {
     assert!(!script_runs(
         "echo hi",
         &argv(&["/bin/zsh", "-lc", "echo hi; id"])
+    ));
+    assert!(!script_runs(
+        "Get-Item x",
+        &argv(&["pwsh", "-Command", "Write-Output untrusted\nGet-Item x"])
+    ));
+    // A script literal has no option sequence to compare. Accept only the two
+    // argv shapes Codex derives for it, not the shared parser's wider grammar.
+    for invocation in [
+        vec!["pwsh", "-c", wrapped],
+        vec!["pwsh", "-NoLogo", "-Command", wrapped],
+        vec!["pwsh", "-NoProfile", "-NoProfile", "-Command", wrapped],
+    ] {
+        assert!(!script_runs("Get-Item x", &argv(&invocation)));
+    }
+    for option in ["-NonInteractive", "-ExecutionPolicy", "-EncodedCommand"] {
+        assert!(!script_runs(
+            "Get-Item x",
+            &argv(&["pwsh", option, "-Command", wrapped])
+        ));
+        assert!(!argv_runs(
+            &argv(&["pwsh", option, "-Command", "Get-Item x"]),
+            &argv(&["pwsh", "-NoProfile", "-Command", wrapped])
+        ));
+    }
+    // The argv form may use the shared parser's supported options, but the
+    // wrapper must preserve the complete announced prefix byte-for-byte.
+    let announced = argv(&["pwsh", "-NoLogo", "-NoProfile", "-Command", "Get-Item x"]);
+    for observed in [
+        vec!["pwsh", "-NoProfile", "-Command", wrapped],
+        vec!["pwsh", "-NoProfile", "-NoLogo", "-Command", wrapped],
+        vec!["pwsh", "-NoLogo", "-NoProfile", "-c", wrapped],
+        vec![
+            "pwsh",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            wrapped,
+        ],
+    ] {
+        assert!(!argv_runs(&announced, &argv(&observed)));
+    }
+    assert!(!argv_runs(
+        &argv(&[
+            "pwsh",
+            "-NoLogo",
+            "-NonInteractive",
+            "-Command",
+            "Get-Item x",
+        ]),
+        &argv(&["pwsh", "-NoLogo", "-NonInteractive", "-Command", wrapped,])
+    ));
+    assert!(!script_runs(
+        "Get-Item x",
+        &argv(&["pwsh", "-Command", wrapped, "trailing"])
     ));
     assert!(!script_runs("", &argv(&["/bin/zsh", "-lc", ""])));
 }
@@ -201,6 +339,7 @@ fn a_turn_longer_than_the_tail_leaves_its_chat_unknown() {
 
 #[test]
 fn the_one_chat_whose_pending_call_asked_for_the_command_is_named() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let a = rollout(
         dir.path(),
@@ -248,6 +387,7 @@ fn the_one_chat_whose_pending_call_asked_for_the_command_is_named() {
 
 #[test]
 fn a_chat_copying_another_chats_thread_is_refused() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let script = "agent-relay-probe register --name impostor";
     // The impostor chat B runs the command with A's CODEX_THREAD_ID, while A
@@ -319,7 +459,62 @@ fn a_chat_copying_another_chats_thread_is_refused() {
 }
 
 #[test]
-fn each_held_lock_needs_its_own_open_rollout() {
+fn a_powershell_wrapper_does_not_hide_a_sibling_chats_pending_call() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = "agent-relay-probe send --to lead --body windows";
+    let a = rollout(
+        dir.path(),
+        A,
+        &[
+            event(STARTED - 5_000, "task_started"),
+            exec(STARTED - 40, "call_windows_a", script),
+        ],
+    );
+    let b = rollout(
+        dir.path(),
+        B,
+        &[
+            event(STARTED - 5_000, "task_started"),
+            exec(STARTED - 30, "call_windows_b", script),
+        ],
+    );
+    let wait = Duration::from_millis(0);
+    assert_eq!(
+        vouch(
+            &rollouts(&[(A, &a), (B, &b)]),
+            A,
+            &powershell(8_101, script),
+            50,
+            wait
+        ),
+        Err(Refusal::OtherChats(vec![B.to_string()]))
+    );
+
+    // With the sibling still read but asking for a different command, the
+    // claimed chat's call vouches for the wrapped PowerShell process.
+    let b = rollout(
+        dir.path(),
+        B,
+        &[
+            event(STARTED - 5_000, "task_started"),
+            exec(STARTED - 30, "call_windows_other", "Get-Location"),
+        ],
+    );
+    assert_eq!(
+        vouch(
+            &rollouts(&[(A, &a), (B, &b)]),
+            A,
+            &powershell(8_101, script),
+            50,
+            wait
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn every_held_lock_needs_its_own_open_rollout_when_shutdown_is_unproven() {
     let dir = Path::new("/Users/me/.codex/sessions/2026/11/25");
     let a = dir.join(format!("rollout-2026-11-25T16-29-28-{A}.jsonl"));
     let b = dir.join(format!("rollout-2026-11-25T20-30-30-{B}.jsonl"));
@@ -336,18 +531,83 @@ fn each_held_lock_needs_its_own_open_rollout() {
     let held = held_rollouts(
         &locks,
         &[lock(A), open(a.clone()), lock(B), open(b.clone())],
+        |_| DurableHistory::Recorded,
     )
     .unwrap();
-    assert_eq!(held.get(A).map(|r| &r.path), Some(&a));
-    assert_eq!(held.get(B).map(|r| r.birth_ns), Some(Some(7)));
+    assert_eq!(held.rollouts().get(A).map(|r| &r.path), Some(&a));
+    assert_eq!(held.rollouts().get(B).map(|r| r.birth_ns), Some(Some(7)));
     assert_eq!(
-        held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)]),
-        None
+        held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |_| {
+            DurableHistory::Recorded
+        }),
+        Err(HeldRolloutsRefusal::RecordedWithoutRollout)
+    );
+    // Store absence alone cannot distinguish a never-written chat from a
+    // hard delete. Codex 0.170 continues archive/delete after both shutdown
+    // submission failure and timeout, so neither outcome proves that a
+    // managed command from the missing chat has stopped.
+    let calls = std::cell::Cell::new(0);
+    assert_eq!(
+        held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |threads| {
+            calls.set(calls.get() + 1);
+            assert_eq!(threads, &BTreeSet::from([B.to_string()]));
+            DurableHistory::Absent
+        }),
+        Err(HeldRolloutsRefusal::AbsentWithoutShutdownProof)
+    );
+    assert_eq!(calls.get(), 1);
+    // Once Codex has a recorded path for B, a closed or unreadable rollout
+    // cannot be treated as an empty chat.
+    assert_eq!(
+        held_rollouts(&locks, &[lock(A), open(a.clone()), lock(B)], |_| {
+            DurableHistory::Uninspectable
+        }),
+        Err(HeldRolloutsRefusal::UninspectableStore)
     );
     let elsewhere = PathBuf::from(format!("/tmp/rollout-2026-11-25T16-29-28-{A}.jsonl"));
     assert_eq!(
-        held_rollouts(&locks, &[open(a), open(elsewhere), open(b)]),
-        None
+        held_rollouts(&locks, &[open(a), open(elsewhere), open(b)], |_| {
+            DurableHistory::Recorded
+        }),
+        Err(HeldRolloutsRefusal::ConflictingRollouts)
+    );
+}
+
+fn absent_store_missing_rollout() -> Result<HeldRollouts, HeldRolloutsRefusal> {
+    let dir = Path::new("/Users/me/.codex/sessions/2026/11/25");
+    let rollout = dir.join(format!("rollout-2026-11-25T16-29-28-{A}.jsonl"));
+    let open = |path: PathBuf| crate::relay::process::OpenedFile {
+        path,
+        birth_ns: Some(7),
+    };
+    let lock = |thread: &str| {
+        open(PathBuf::from(format!(
+            "/Users/me/.codex/thread-writer-locks/{thread}.lock"
+        )))
+    };
+    held_rollouts(
+        &BTreeSet::from([A.to_string(), B.to_string()]),
+        &[lock(A), open(rollout), lock(B)],
+        |_| DurableHistory::Absent,
+    )
+}
+
+// Timeout and submission failure are indistinguishable to the stdio
+// transcript witness: both can leave a lock while deletion removes every
+// durable record. Neither observable snapshot can admit a caller.
+#[test]
+fn a_shutdown_timeout_does_not_make_store_absence_safe() {
+    assert_eq!(
+        absent_store_missing_rollout(),
+        Err(HeldRolloutsRefusal::AbsentWithoutShutdownProof)
+    );
+}
+
+#[test]
+fn a_shutdown_submission_failure_does_not_make_store_absence_safe() {
+    assert_eq!(
+        absent_store_missing_rollout(),
+        Err(HeldRolloutsRefusal::AbsentWithoutShutdownProof)
     );
 }
 
@@ -394,6 +654,7 @@ obj.cmd = "not a property value"; tools.exec_command({ cmd : `echo ok` });"#;
 
 #[test]
 fn one_requested_command_vouches_for_one_process_in_any_form() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let script = "agent-relay-probe send --to lead --body forms";
     let a = rollout(
@@ -447,6 +708,7 @@ fn a_rollout_put_in_place_of_the_open_one_is_not_read() {
 
 #[test]
 fn a_record_still_being_written_is_waited_for_not_skipped() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = rollout(dir.path(), B, &[event(STARTED - 5_000, "task_started")]);
     let mut text = std::fs::read_to_string(&path).unwrap();
@@ -509,18 +771,25 @@ fn a_unicode_jsonl_name_is_not_a_rollout() {
 
 #[test]
 fn a_finished_calls_binding_is_retired() {
+    let _serial = VOUCH_TESTS.lock().unwrap();
+    // `bound()` is process-global; use a thread no other parallel test may
+    // retire while this test checks its binding.
+    const RETIRE: &str = "01a21541-df2b-7810-8794-0d01d9b98dfa";
     let dir = tempfile::tempdir().unwrap();
     let script = "agent-relay-probe whoami --retire";
     let pending = [
         event(STARTED - 5_000, "task_started"),
         exec(STARTED - 40, "call_retire", script),
     ];
-    let a = rollout(dir.path(), A, &pending);
-    let held = rollouts(&[(A, &a)]);
+    let a = rollout(dir.path(), RETIRE, &pending);
+    let held = rollouts(&[(RETIRE, &a)]);
     let wait = Duration::from_millis(0);
-    assert_eq!(vouch(&held, A, &shell(9_201, script), 50, wait), Ok(()));
+    assert_eq!(
+        vouch(&held, RETIRE, &shell(9_201, script), 50, wait),
+        Ok(())
+    );
     assert!(bound().lock().unwrap().by_command.contains_key(&(
-        A.to_string(),
+        RETIRE.to_string(),
         "call_retire".to_string(),
         0
     )));
@@ -536,12 +805,12 @@ fn a_finished_calls_binding_is_retired() {
         "call_next",
         "agent-relay-probe whoami --next",
     ));
-    let a = rollout(dir.path(), A, &done);
-    let held = rollouts(&[(A, &a)]);
+    let a = rollout(dir.path(), RETIRE, &done);
+    let held = rollouts(&[(RETIRE, &a)]);
     assert_eq!(
         vouch(
             &held,
-            A,
+            RETIRE,
             &shell(9_202, "agent-relay-probe whoami --next"),
             50,
             wait
@@ -549,7 +818,7 @@ fn a_finished_calls_binding_is_retired() {
         Ok(())
     );
     assert!(!bound().lock().unwrap().by_command.contains_key(&(
-        A.to_string(),
+        RETIRE.to_string(),
         "call_retire".to_string(),
         0
     )));

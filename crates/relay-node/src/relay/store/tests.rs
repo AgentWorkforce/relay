@@ -506,6 +506,10 @@ fn upload_keys_match_the_uploaders_session_keys() {
             Some(format!("devin:{id}"))
         );
     }
+    assert_eq!(
+        Target::new(SessionKind::Antigravity, THREAD).upload_key(),
+        Some(format!("antigravity:{THREAD}"))
+    );
     for kind in [
         SessionKind::OpenClaw,
         SessionKind::Hermes,
@@ -916,7 +920,10 @@ fn a_possible_injection_keeps_manual_and_automatic_reply_opportunities() {
         store.reply_routes,
         Some(vec![ReplyRoute {
             agent_id: "a1".into(),
-            message_id: "m1".into()
+            message_id: "m1".into(),
+            peer_name: Some("alice".into()),
+            kind: Some("dm".into()),
+            ..ReplyRoute::default()
         }])
     );
     let replies = store.replies.unwrap();
@@ -2793,4 +2800,240 @@ fn an_existing_app_data_folder_open_to_others_is_made_private() {
         .unwrap();
     assert!(folder.join("store.json").exists());
     assert_eq!(mode(&folder), 0o700);
+}
+
+// relay#2331: a reply parent keeps its own destination, and a socket send
+// naming a recipient is judged against it, failing closed.
+fn bound_store() -> Store {
+    // Routes are kept only for a registered agent (`prune_reply_routes`).
+    let mut agent = registration("agent", target(THREAD));
+    agent.agent_id = "a1".into();
+    Store {
+        registrations: vec![agent],
+        ..Store::default()
+    }
+}
+
+fn dm_from_alice(id: &str, channel: Option<&str>) -> Delivery {
+    let mut dm = delivery(id, "dm");
+    dm.sender_id = Some("agent_alice".into());
+    dm.sender_address = Some("alice@node-1".into());
+    dm.channel_id = channel.map(str::to_string);
+    dm
+}
+
+#[test]
+fn a_dm_parent_is_only_a_direct_candidate_with_its_sender_id_and_conversation() {
+    use crate::relay::links::Endpoint;
+    let mut store = bound_store();
+    store.record_reply_route_for("a1", &dm_from_alice("m1", Some("dmch_alice_me")));
+    let route = store.reply_route("a1", "m1").unwrap();
+    let candidate = ReplyBinding::DirectCandidate {
+        peer_id: "agent_alice".into(),
+        channel: "dmch_alice_me".into(),
+    };
+    assert_eq!(route.binding(&Endpoint::Name("alice".into())), candidate);
+    assert_eq!(
+        route.binding(&Endpoint::Address("alice@node-1".into())),
+        candidate
+    );
+    for other in [
+        Endpoint::Name("bob".into()),
+        Endpoint::Address("alice@node-2".into()),
+        Endpoint::Address("bob@node-1".into()),
+        Endpoint::Name("alice2".into()),
+    ] {
+        assert_eq!(route.binding(&other), ReplyBinding::Mismatched, "{other:?}");
+    }
+    // `dm` covers groups: never direct before the conversation is confirmed.
+    assert_eq!(route.destination(), "dm_conversation");
+
+    // A DM in a non-1:1 channel (a group), or with no conversation or no
+    // sender id recorded, cannot be confirmed direct.
+    store.record_reply_route_for("a1", &dm_from_alice("g1", Some("gdm_team")));
+    store.record_reply_route_for("a1", &dm_from_alice("g2", None));
+    let mut no_id = dm_from_alice("g3", Some("dmch_alice_me"));
+    no_id.sender_id = None;
+    store.record_reply_route_for("a1", &no_id);
+    for id in ["g1", "g2", "g3"] {
+        assert_eq!(
+            store
+                .reply_route("a1", id)
+                .unwrap()
+                .binding(&Endpoint::Name("alice".into())),
+            ReplyBinding::Unverifiable,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn thread_parents_are_thread_replies_and_channel_posts_are_refused() {
+    use crate::relay::links::Endpoint;
+    let mut store = bound_store();
+    let mut mention = delivery("m2", "mention");
+    mention.channel_id = Some("ch_1".into());
+    store.record_reply_route_for("a1", &mention);
+    let route = store.reply_route("a1", "m2").unwrap();
+    assert_eq!(
+        route.binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Thread
+    );
+    assert_eq!(
+        route.binding(&Endpoint::Name("bob".into())),
+        ReplyBinding::Mismatched
+    );
+    assert_eq!(route.destination(), "channel_thread");
+
+    // A pushed thread reply names its sender but no address: an exact address
+    // cannot be confirmed from a name, while the name still matches.
+    let mut pushed = delivery("m3", "thread-reply");
+    pushed.channel_id = Some("ch_1".into());
+    store.record_reply_route_for("a1", &pushed);
+    let route = store.reply_route("a1", "m3").unwrap();
+    assert_eq!(
+        route.binding(&Endpoint::Address("alice@node-2".into())),
+        ReplyBinding::Unverifiable
+    );
+    assert_eq!(
+        route.binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Thread
+    );
+    assert_eq!(route.destination(), "parent_conversation");
+
+    // A thread reply inside a DM conversation is a DM candidate.
+    let mut dm_thread = dm_from_alice("m7", Some("dmch_alice_me"));
+    dm_thread.reason = Some("thread-reply".into());
+    store.record_reply_route_for("a1", &dm_thread);
+    assert!(matches!(
+        store
+            .reply_route("a1", "m7")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::DirectCandidate { .. }
+    ));
+
+    // A plain channel post, even answered as its own poster, and a channel
+    // thread root are refused as named replies.
+    let mut post = delivery("m6", "message");
+    post.channel_id = Some("ch_1".into());
+    store.record_reply_route_for("a1", &post);
+    store.record_channel_reply_route("a1", "root");
+    for id in ["m6", "root"] {
+        assert_eq!(
+            store
+                .reply_route("a1", id)
+                .unwrap()
+                .binding(&Endpoint::Name("alice".into())),
+            ReplyBinding::Mismatched,
+            "{id}"
+        );
+    }
+    assert!(store.reply_routes_for("a1").contains("root"));
+}
+
+#[test]
+fn unknown_parents_are_refused_and_old_stores_stay_readable() {
+    use crate::relay::links::Endpoint;
+    let mut store = bound_store();
+    // An old saved route has only its agent and message.
+    let old: ReplyRoute = serde_json::from_str(r#"{"agentID":"a1","messageID":"old"}"#).unwrap();
+    store.reply_routes = Some(vec![old]);
+    assert_eq!(
+        store
+            .reply_route("a1", "old")
+            .unwrap()
+            .binding(&Endpoint::Name("anyone".into())),
+        ReplyBinding::Unrecorded
+    );
+    // A delivery that named no sender is unknown too.
+    let mut anonymous = delivery("m4", "dm");
+    anonymous.sender = None;
+    store.record_reply_route_for("a1", &anonymous);
+    assert_eq!(
+        store
+            .reply_route("a1", "m4")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Unrecorded
+    );
+    // A later delivery naming the sender fills it in once (review: a
+    // senderless route must not stay unchecked forever)...
+    store.record_reply_route_for("a1", &dm_from_alice("m4", Some("dmch_alice_me")));
+    let learned = store.reply_route("a1", "m4").unwrap();
+    assert_eq!(learned.peer_id.as_deref(), Some("agent_alice"));
+    assert_eq!(
+        learned.binding(&Endpoint::Name("bob".into())),
+        ReplyBinding::Mismatched
+    );
+    // ...and is never rewritten after.
+    let mut mallory = dm_from_alice("m4", Some("dmch_mallory_me"));
+    mallory.sender = Some("mallory".into());
+    mallory.sender_id = Some("agent_mallory".into());
+    store.record_reply_route_for("a1", &mallory);
+    assert_eq!(store.reply_route("a1", "m4").unwrap(), learned);
+    // A name-only DM route (no sender id, no conversation) completes from a
+    // later delivery of the same parent, and replaying it changes nothing.
+    let mut name_only = delivery("m8", "dm");
+    name_only.sender_address = None;
+    store.record_reply_route_for("a1", &name_only);
+    assert_eq!(
+        store
+            .reply_route("a1", "m8")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::Unverifiable
+    );
+    let full = dm_from_alice("m8", Some("dmch_alice_me"));
+    store.record_reply_route_for("a1", &full);
+    store.record_reply_route_for("a1", &full);
+    assert!(matches!(
+        store
+            .reply_route("a1", "m8")
+            .unwrap()
+            .binding(&Endpoint::Name("alice".into())),
+        ReplyBinding::DirectCandidate { .. }
+    ));
+    // A senderless route of unknown reason learns both sender and kind.
+    let mut blank = delivery("m9", "dm");
+    blank.sender = None;
+    blank.reason = None;
+    store.record_reply_route_for("a1", &blank);
+    store.record_reply_route_for("a1", &dm_from_alice("m9", Some("dmch_alice_me")));
+    let route = store.reply_route("a1", "m9").unwrap();
+    assert_eq!(route.kind.as_deref(), Some("dm"));
+    assert_eq!(route.peer_id.as_deref(), Some("agent_alice"));
+    // The completed route round-trips through its saved (serde) form.
+    let reopened: ReplyRoute =
+        serde_json::from_value(serde_json::to_value(&route).unwrap()).unwrap();
+    assert_eq!(reopened, route);
+    // A delivery with no reason is not assumed to be a DM.
+    let mut unexplained = delivery("m5", "dm");
+    unexplained.reason = None;
+    store.record_reply_route_for("a1", &unexplained);
+    assert_eq!(
+        store.reply_route("a1", "m5").unwrap().destination(),
+        "parent_conversation"
+    );
+    // A later delivery of the same parent fills its destination in once...
+    store.record_reply_route_for("a1", &dm_from_alice("old", Some("dmch_alice_me")));
+    let learned = store.reply_route("a1", "old").unwrap();
+    assert_eq!(learned.peer_id.as_deref(), Some("agent_alice"));
+    // ...and a recorded destination is never rewritten.
+    let mut other = dm_from_alice("old", Some("dmch_mallory_me"));
+    other.sender = Some("mallory".into());
+    store.record_reply_route_for("a1", &other);
+    store.record_reply_route("a1", "old");
+    assert_eq!(store.reply_route("a1", "old").unwrap(), learned);
+    // Old stores without the new fields keep their exact saved shape.
+    let saved = serde_json::to_value(ReplyRoute {
+        agent_id: "a1".into(),
+        message_id: "m".into(),
+        ..ReplyRoute::default()
+    })
+    .unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"agentID": "a1", "messageID": "m"})
+    );
 }

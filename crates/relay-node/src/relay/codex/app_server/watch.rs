@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(crate) mod answer;
+
 /// How long the handshake and the first listing may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one read waits before the loop checks its retries and target.
@@ -68,6 +70,8 @@ const FIRST_ID: i64 = 1000;
 #[derive(Debug, Clone)]
 struct Announced {
     thread: String,
+    /// Provider-announced turn, never a tool process's environment claim.
+    turn: Option<String>,
     /// The command line Codex ran, split as a shell would.
     argv: Vec<String>,
     /// When Codex started it, in milliseconds since the epoch.
@@ -235,6 +239,7 @@ impl Watch {
                     call.to_string(),
                     Announced {
                         thread,
+                        turn: thread_id(&params["turnId"]),
                         argv,
                         started_ms,
                         bound: None,
@@ -310,6 +315,11 @@ impl Watch {
         }
     }
 
+    fn consuming_turn(&mut self, thread: &str, call: &str, spawned: &Spawned) -> Option<String> {
+        self.vouch(thread, call, spawned).then_some(())?;
+        self.running.get(call)?.turn.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn knows(&self, call: &str) -> bool {
         self.running.contains_key(call)
@@ -338,6 +348,10 @@ pub fn runs_command(announced: &[String], argv: &[String]) -> bool {
         && name(&argv[0]) == name(shell)
         && matches!(argv[argv.len() - 2].as_str(), "-c" | "-lc")
         && argv[argv.len() - 1] == *script;
+    #[cfg(target_os = "macos")]
+    if name(shell) == "zsh" && super::matches_retained_zsh_script(script, argv) {
+        return true;
+    }
     as_shell || shell_words::split(script).is_ok_and(|words| words == argv)
 }
 
@@ -365,6 +379,8 @@ struct Shared {
     changed: Condvar,
     /// The Codex to run `app-server proxy` with, and its homes.
     target: Mutex<Option<Target>>,
+    /// Advisory answer text for explicitly armed, exact Relay turns only.
+    answers: Mutex<answer::AnswerTap>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -381,6 +397,7 @@ fn shared() -> &'static Arc<Shared> {
             watch: Mutex::new(None),
             changed: Condvar::new(),
             target: Mutex::new(None),
+            answers: Mutex::new(answer::AnswerTap::default()),
         })
     })
 }
@@ -451,6 +468,46 @@ pub fn vouch(thread: &str, call: &str, spawned: &Spawned, wait: Duration) -> boo
     }
 }
 
+/// A live command's provider-confirmed turn after the same kernel/process
+/// proof as ordinary caller attribution. Missing turn metadata stays unknown.
+pub(crate) fn consuming_turn(thread: &str, call: &str, spawned: &Spawned) -> Option<String> {
+    shared()
+        .watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()?
+        .consuming_turn(thread, call, spawned)
+}
+
+/// Arm an exact turn after its `turn/start` response has confirmed the Relay
+/// `clientUserMessageId`. The caller must verify the person, workspace and
+/// pinned session before invoking this; the watcher never treats message
+/// metadata or text as authorization. No production caller exists yet.
+#[allow(dead_code)] // Awaiting the verified Cloud intent and host turn-ID integration.
+pub(crate) fn arm_answer(thread: &str, turn: &str, message_id: &str, request_id: &str) -> bool {
+    shared()
+        .answers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .arm(thread, turn, message_id, request_id)
+}
+
+/// Take advisory deltas for the exact request. An ingress must authorize its
+/// consumer separately; this internal seam cannot publish to a person.
+#[allow(dead_code)] // Awaiting the caller-scoped Cloud stream ingress.
+pub(crate) fn take_answer(
+    thread: &str,
+    turn: &str,
+    message_id: &str,
+    request_id: &str,
+) -> Vec<answer::AnswerDelta> {
+    shared()
+        .answers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(thread, turn, message_id, request_id)
+}
+
 /// Test only: the watch as connected and reporting `thread` running `call`
 /// as `argv`, started at `started_ms`.
 #[cfg(test)]
@@ -461,6 +518,7 @@ pub(crate) fn seed(thread: &str, call: &str, argv: &[&str], started_ms: i64) {
         call.to_string(),
         Announced {
             thread: thread.to_lowercase(),
+            turn: None,
             argv: argv.iter().map(|word| word.to_string()).collect(),
             started_ms,
             bound: None,
@@ -468,6 +526,19 @@ pub(crate) fn seed(thread: &str, call: &str, argv: &[&str], started_ms: i64) {
         },
     );
     shared.changed.notify_all();
+}
+
+#[cfg(test)]
+pub(crate) fn seed_turn(thread: &str, call: &str, argv: &[&str], started_ms: i64, turn: &str) {
+    seed(thread, call, argv, started_ms);
+    if let Some(watch) = shared()
+        .watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        watch.running.get_mut(call).unwrap().turn = Some(turn.to_string());
+    }
 }
 
 fn run(shared: &Shared, runner: &dyn CodexRunner) {
@@ -482,6 +553,11 @@ fn run(shared: &Shared, runner: &dyn CodexRunner) {
             None => Err(io::Error::new(ErrorKind::NotFound, "no Codex to ask")),
         };
         *shared.watch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        shared
+            .answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disconnect();
         shared.changed.notify_all();
         let retarget = matches!(&outcome, Err(error) if error.kind() == ErrorKind::Interrupted);
         if let Err(error) = outcome {
@@ -539,6 +615,12 @@ fn watch_until_closed(
             .drain(..)
             .chain(client.notifications.drain(..))
             .collect();
+        {
+            let mut answers = shared.answers.lock().unwrap_or_else(|e| e.into_inner());
+            for message in &messages {
+                answers.observe(message);
+            }
+        }
         // Server requests (approvals) are never this watcher's to answer.
         client.requests.clear();
         let now = Instant::now();

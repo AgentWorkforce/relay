@@ -6,6 +6,8 @@ mod journal;
 mod peer;
 use journal::{Entry, State};
 
+const T3_PENDING: &str = "T3 Code accepted the message and is waiting for Codex to record it.";
+
 pub(super) fn receipts(config: &CodexConfig) -> PathBuf {
     // SQLite homes can share a Codex home; neither may borrow the other's
     // native receipts. The path contains no user prompt or credentials.
@@ -45,6 +47,7 @@ fn outcome(state: &State) -> Option<InjectOutcome> {
         State::Peer => Some(InjectOutcome::InDoubt(
             "A prior peer handoff must be reconciled without a new native turn.".into(),
         )),
+        State::T3Accepted(_) => Some(InjectOutcome::Accepted(T3_PENDING.into())),
         State::Started => Some(InjectOutcome::Delivered),
         State::InDoubt => Some(InjectOutcome::InDoubt(
             "Codex has not confirmed this native message; it will not be sent again.".into(),
@@ -57,6 +60,81 @@ fn outcome(state: &State) -> Option<InjectOutcome> {
 }
 
 impl CodexRouter {
+    pub(super) fn t3_turn(&self, thread: &str, id: &str, text: &str) -> Option<InjectOutcome> {
+        let path = receipt_path(&self.routes.native_receipts()?, thread, id);
+        let key = thread.to_ascii_lowercase();
+        let mut admission = None;
+        let result = self.routes.t3_turn(thread, text, &mut || {
+            admission = Some(self.claim_t3_dispatch(&path, thread, id, text));
+            matches!(admission, Some(Ok(())))
+        });
+        match (admission, result) {
+            (Some(Err(outcome)), _) => Some(outcome),
+            (Some(Ok(())), result) => Some(match result {
+                Ok(Some(receipt)) => {
+                    match self.save_native(&path, &key, id, State::T3Accepted(receipt)) {
+                        Ok(State::Started) => InjectOutcome::Delivered,
+                        Ok(_) => InjectOutcome::Accepted(T3_PENDING.into()),
+                        Err(reason) => InjectOutcome::InDoubt(reason),
+                    }
+                }
+                Err(TurnError::Refused(reason)) => {
+                    match self.save_native(&path, &key, id, State::Refused) {
+                        Ok(_) => InjectOutcome::Refused(reason),
+                        Err(reason) => InjectOutcome::InDoubt(reason),
+                    }
+                }
+                Err(TurnError::InDoubt(reason)) => InjectOutcome::InDoubt(reason),
+                Ok(None) => {
+                    InjectOutcome::InDoubt("T3 Code did not confirm the turn handoff.".into())
+                }
+            }),
+            (None, Ok(None)) => None,
+            (None, Err(TurnError::Refused(reason))) => Some(InjectOutcome::Waiting(reason)),
+            _ => Some(InjectOutcome::InDoubt(
+                "T3 Code did not confirm the turn handoff.".into(),
+            )),
+        }
+    }
+
+    fn claim_t3_dispatch(
+        &self,
+        path: &Path,
+        thread: &str,
+        id: &str,
+        text: &str,
+    ) -> Result<(), InjectOutcome> {
+        if !valid_input(thread, id, text) {
+            return Err(InjectOutcome::Refused("Invalid T3 Code message.".into()));
+        }
+        let claim = self.claim_host_probe(id)?;
+        let key = thread.to_ascii_lowercase();
+        let entered = journal::edit(path, |store| {
+            let entry = store.claim(&key, id, &digest(text.as_bytes()))?;
+            if entry.state != State::Unsent {
+                return Ok(false);
+            }
+            let entry = store
+                .entry(&key, id)
+                .ok_or("T3 Code receipt disappeared.")?;
+            entry.t3 = true;
+            entry.state = State::InDoubt;
+            Ok(true)
+        });
+        match entered {
+            Ok(true) => Ok(()),
+            other => {
+                self.release_host_probe(id, claim)?;
+                Err(match other {
+                    Err(reason) => InjectOutcome::InDoubt(reason),
+                    Ok(_) => self.previous_native(thread, id).unwrap_or_else(|| {
+                        InjectOutcome::InDoubt("The T3 Code receipt is unavailable.".into())
+                    }),
+                })
+            }
+        }
+    }
+
     pub(crate) fn mobile_control(
         &self,
         config: &CodexConfig,
@@ -120,9 +198,35 @@ impl CodexRouter {
             Ok(Some(entry.state.clone()))
         }) {
             Ok(Some(State::Peer)) => Some(self.observe_peer(thread, id)),
+            Ok(Some(State::T3Accepted(receipt))) => {
+                Some(self.observe_t3(&path, thread, id, &receipt))
+            }
             Ok(value) => value.and_then(|state| outcome(&state)),
             Err(error) => Some(InjectOutcome::InDoubt(error)),
         }
+    }
+
+    fn observe_t3(
+        &self,
+        path: &Path,
+        thread: &str,
+        id: &str,
+        receipt: &T3Handoff,
+    ) -> InjectOutcome {
+        let key = thread.to_ascii_lowercase();
+        let reference = MessageRef::of(id);
+        if self.routes.recorded(thread, &reference) {
+            return match self.save_native(path, &key, id, State::Started) {
+                Ok(_) => self.delivered(thread, id, &reference),
+                Err(reason) => InjectOutcome::InDoubt(reason),
+            };
+        }
+        if self.routes.t3_run_ended(thread, receipt) {
+            return InjectOutcome::InDoubt(
+                "The T3 Code run ended without a confirmed Codex message.".into(),
+            );
+        }
+        InjectOutcome::Accepted(T3_PENDING.into())
     }
 
     #[cfg(test)]
@@ -137,7 +241,93 @@ impl CodexRouter {
         text: &str,
         admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> InjectOutcome {
-        match self.native_attempt(thread, id, text, admit) {
+        match self.native_attempt(thread, id, text, admit, false, None, None) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    pub fn inject_native_existing_guarded_with_receipt(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, false, None, Some(accepted)) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    /// The same native-window receipt and owner checks with an explicit
+    /// per-turn fast tier. Production uses the deadline-bearing variant.
+    #[allow(dead_code)]
+    pub(crate) fn inject_native_existing_fast_guarded(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, true, None, None) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn inject_native_existing_fast_guarded_with_receipt(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, true, None, Some(accepted)) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    /// Production Cloud-attested Fast turn. The deadline is checked again by
+    /// the exact window host immediately before its start-turn request.
+    pub(crate) fn inject_native_existing_fast_guarded_until(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+    ) -> InjectOutcome {
+        match self.native_attempt(thread, id, text, admit, true, Some(deadline), None) {
+            Ok(outcome) => outcome,
+            Err(error) => InjectOutcome::InDoubt(error),
+        }
+    }
+
+    /// Cloud-attested Fast turn with the exact native acceptance receipt.
+    /// The host checks the deadline after owner discovery, before start-turn.
+    pub(crate) fn inject_native_existing_fast_guarded_until_with_receipt(
+        &self,
+        thread: &str,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        deadline: std::time::Instant,
+        accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        match self.native_attempt(
+            thread,
+            id,
+            text,
+            admit,
+            true,
+            Some(deadline),
+            Some(accepted),
+        ) {
             Ok(outcome) => outcome,
             Err(error) => InjectOutcome::InDoubt(error),
         }
@@ -149,6 +339,9 @@ impl CodexRouter {
         id: &str,
         text: &str,
         admit: &(dyn Fn() -> bool + Send + Sync),
+        fast: bool,
+        fast_until: Option<std::time::Instant>,
+        accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
     ) -> Result<InjectOutcome, String> {
         if !valid_input(thread, id, text) {
             return Ok(InjectOutcome::Refused(
@@ -167,6 +360,9 @@ impl CodexRouter {
         let entry = self.claim_mode(&path, &key, thread, id, text)?;
         if entry.state == State::Peer {
             return Ok(self.observe_peer(thread, id));
+        }
+        if let State::T3Accepted(receipt) = &entry.state {
+            return Ok(self.observe_t3(&path, thread, id, receipt));
         }
         if self.routes.native_recorded(thread, id) {
             self.save_native(&path, &key, id, State::Started)?;
@@ -203,21 +399,25 @@ impl CodexRouter {
             return Ok(outcome);
         }
         if !self.routes.idle(thread) {
-            return Ok(InjectOutcome::WaitingForTurn(BEHIND_TURN.into()));
+            // This check precedes submit_native. The normal receipt caller
+            // can release its pre-dispatch reservation and retry safely.
+            return Ok(if accepted.is_some() {
+                InjectOutcome::Waiting(BEHIND_TURN.into())
+            } else {
+                InjectOutcome::WaitingForTurn(BEHIND_TURN.into())
+            });
         }
         if !self.routes.hidden_refs(thread).is_empty() {
             return Ok(InjectOutcome::Waiting(BEHIND_HIDDEN.into()));
         }
         match self.routes.relay_waiting(thread) {
             Some(false) => {}
-            Some(true) => {
-                return Ok(InjectOutcome::Waiting(
-                    "Waiting — earlier Codex queue messages must finish first.".into(),
-                ))
-            }
+            Some(true) => return Ok(InjectOutcome::Waiting(BEHIND_QUEUE.into())),
             None => return Ok(InjectOutcome::Waiting(QUEUE_UNREADABLE.into())),
         }
-        self.submit_native(&path, &key, thread, id, text, &bound, admit)
+        self.submit_native(
+            &path, &key, thread, id, text, &bound, admit, fast, fast_until, accepted,
+        )
     }
 
     fn missing_native_owner(
@@ -271,6 +471,9 @@ impl CodexRouter {
         text: &str,
         bound: &Entry,
         admit: &(dyn Fn() -> bool + Send + Sync),
+        fast: bool,
+        fast_until: Option<std::time::Instant>,
+        accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
     ) -> Result<InjectOutcome, String> {
         if !admit() {
             return self.cancel_unsent_native(path, key, id);
@@ -294,13 +497,59 @@ impl CodexRouter {
             .owner
             .as_deref()
             .ok_or("The original Codex window is unknown.")?;
-        let result = self.routes.native_window(thread, text, id, owner, admit);
+        let observed = Mutex::new(None);
+        let capture = |receipt: super::super::TurnReceipt| {
+            if receipt.thread_id == thread
+                && receipt.client_message_id == id
+                && !receipt.turn_id.is_empty()
+            {
+                *observed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(receipt);
+            }
+        };
+        let result = if let Some(deadline) = fast_until {
+            match accepted {
+                Some(_) => self.routes.native_window_fast_until_with_receipt(
+                    thread, text, id, owner, admit, deadline, &capture,
+                ),
+                None => self
+                    .routes
+                    .native_window_fast_until(thread, text, id, owner, admit, deadline),
+            }
+        } else if fast {
+            match accepted {
+                Some(_) => self
+                    .routes
+                    .native_window_fast_with_receipt(thread, text, id, owner, admit, &capture),
+                None => self
+                    .routes
+                    .native_window_fast(thread, text, id, owner, admit),
+            }
+        } else if accepted.is_some() {
+            self.routes
+                .native_window_with_receipt(thread, text, id, owner, admit, &capture)
+        } else {
+            self.routes.native_window(thread, text, id, owner, admit)
+        };
+        let confirmed = result == Ok(true);
         let state = match result {
             Ok(true) => State::Started,
             Ok(false) | Err(TurnError::Refused(_)) => State::Refused,
             Err(TurnError::InDoubt(_)) => State::InDoubt,
         };
         let state = self.save_native(path, key, id, state)?;
+        if confirmed && state == State::Started {
+            if let (Some(observer), Some(receipt)) = (
+                accepted,
+                observed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take(),
+            ) {
+                observer(receipt);
+            }
+        }
         outcome(&state).ok_or("Codex returned an invalid native receipt.".into())
     }
 

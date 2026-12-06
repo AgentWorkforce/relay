@@ -57,8 +57,8 @@ mod permission_tests;
 mod permissions;
 mod rollback;
 pub use output::{
-    claude_ancestor, has_person, hook_output, joining, nudge, question_hook_output, read_probe,
-    read_status, registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON,
+    claude_ancestor, has_person, hook_output, is_hosted_chat, joining, nudge, question_hook_output,
+    read_probe, read_status, registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON,
     OBSERVE_HEADER, OBSERVE_VALUE,
 };
 #[cfg(test)]
@@ -946,6 +946,123 @@ mod tests {
         table
     }
 
+    const APP: &str = "/Applications/Claude.app/Contents/MacOS/Claude";
+    const APP_CLAUDE: &str = "/Users/me/Library/Application Support/Claude/claude-code/2.1.331/x/claude.app/Contents/MacOS/claude";
+
+    /// A chat in Claude's desktop app, as macOS runs it: the app (10)
+    /// starts `disclaimer` (20), which runs the app's own Claude Code (100)
+    /// as a `stream-json` pipe with no terminal; Claude runs the hook (200)
+    /// through a shell. `nested` adds a `claude -p` (300) the chat started
+    /// from its Bash tool (250), with its hook (400).
+    fn app_chat_processes(nested: bool) -> crate::relay::process::FakeProcesses {
+        use crate::relay::process::{FakeProcess, FakeProcesses};
+        let at = |parent: i32, executable: &str, arguments: &[&str]| FakeProcess {
+            parent,
+            uid: 501,
+            executable: Some(executable.into()),
+            arguments: arguments.iter().map(|arg| arg.to_string()).collect(),
+            ..FakeProcess::default()
+        };
+        let table = FakeProcesses::default();
+        table.insert(10, at(1, APP, &[APP]));
+        table.insert(
+            20,
+            at(
+                10,
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                &[],
+            ),
+        );
+        let chat = [
+            APP_CLAUDE,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+        ];
+        table.insert(100, at(20, APP_CLAUDE, &chat));
+        let hook = ["/bin/sh", "-c", "agent-relay claude-session-hook"];
+        table.insert(200, at(100, "/bin/sh", &hook));
+        if nested {
+            table.insert(250, at(100, "/bin/zsh", &["/bin/zsh", "-c", "claude -p x"]));
+            table.insert(300, at(250, APP_CLAUDE, &[APP_CLAUDE, "-p", "x"]));
+            table.insert(400, at(300, "/bin/sh", &hook));
+        }
+        table
+    }
+
+    fn app_session(
+        pid: i32,
+        entrypoint: &str,
+        kind: &str,
+    ) -> crate::relay::claude::TerminalSession {
+        crate::relay::claude::TerminalSession {
+            session_id: format!("7f2a4cab-5d9e-4e3a-9b8c-3c4d5e6f{pid:04}"),
+            pid,
+            socket_path: "/s".into(),
+            peer_protocol: 1,
+            proc_start: None,
+            cwd: Some("/Users/me/project".into()),
+            name: None,
+            status: None,
+            entrypoint: Some(entrypoint.into()),
+            kind: Some(kind.into()),
+            updated_at_ms: None,
+            registry: None,
+        }
+    }
+
+    fn sessions(
+        sessions: Vec<crate::relay::claude::TerminalSession>,
+    ) -> crate::relay::claude::Registry {
+        crate::relay::claude::Registry {
+            sessions,
+            unreadable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_claude_desktop_app_chat_is_asked_like_a_terminal_session() {
+        let table = app_chat_processes(false);
+        // Its command line alone reads as automation...
+        assert!(!has_person(&table, 200));
+        let claude = claude_ancestor(&table, 200).expect("the app's Claude Code");
+        assert_eq!(claude, 100);
+        // ...but its registry entry and the app above it make it a chat.
+        let chat = sessions(vec![app_session(100, "claude-desktop", "interactive")]);
+        assert!(is_hosted_chat(&table, claude, &chat, 501));
+        // Without its registry entry (or with another process's), it is
+        // not recognized: the hook stays quiet as before.
+        assert!(!is_hosted_chat(&table, claude, &sessions(Vec::new()), 501));
+        let other = sessions(vec![app_session(101, "claude-desktop", "interactive")]);
+        assert!(!is_hosted_chat(&table, claude, &other, 501));
+        // An entry that is not the app's interactive chat stays automation.
+        for (entrypoint, kind) in [("claude-desktop", "background"), ("sdk-cli", "interactive")] {
+            let entry = sessions(vec![app_session(100, entrypoint, kind)]);
+            assert!(
+                !is_hosted_chat(&table, claude, &entry, 501),
+                "{entrypoint} {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_run_a_desktop_app_chat_starts_stays_automation() {
+        let table = app_chat_processes(true);
+        assert_eq!(claude_ancestor(&table, 400), Some(300));
+        assert!(!has_person(&table, 400));
+        // The nested run inherits the chat's entrypoint, but the chat's own
+        // session sits between it and the app.
+        let both = sessions(vec![
+            app_session(100, "claude-desktop", "interactive"),
+            app_session(300, "claude-desktop", "interactive"),
+        ]);
+        assert!(!is_hosted_chat(&table, 300, &both, 501));
+        // The chat itself is still recognized.
+        assert!(is_hosted_chat(&table, 100, &both, 501));
+    }
+
     #[test]
     fn only_a_session_with_a_person_is_asked() {
         assert!(has_person(&processes(&["claude"], true), 200));
@@ -998,6 +1115,19 @@ mod tests {
             read_status(200, skipped),
             StatusRead::Registered { .. }
         ));
+        // Another build on this computer puts the chat on: its hook speaks,
+        // and this one is silent rather than promising a second identity.
+        let elsewhere = br#"{"ok":true,"data":{"auto_activate":true,"allow_self_registration":true,"session":{"registered":false,"auto_activates":false,"activated_elsewhere":true}}}"#;
+        assert_eq!(read_status(200, elsewhere), StatusRead::Elsewhere);
+        assert_eq!(
+            hook_output(
+                Some(StatusRead::Elsewhere),
+                Path::new("/run/user/1000/agent-relay/relay.sock"),
+                true,
+                None
+            ),
+            json!({})
+        );
         // Already on the relay: the identity reminder, whatever the setting.
         let on = br#"{"ok":true,"data":{"auto_activate":true,"session":{"registered":true,"name":"n","address":"n@m"}}}"#;
         assert!(matches!(read_status(200, on), StatusRead::OnRelay { .. }));

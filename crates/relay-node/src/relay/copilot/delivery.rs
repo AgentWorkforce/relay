@@ -18,7 +18,8 @@ pub fn send(
 ) -> InjectOutcome {
     if !super::proof::SUPPORTED {
         return InjectOutcome::Refused(
-            "Copilot chat delivery is currently available only in VS Code on macOS.".into(),
+            "Copilot chat delivery is currently available only in VS Code on macOS and Windows."
+                .into(),
         );
     }
     if !crate::relay::store::is_uuid(sid) {

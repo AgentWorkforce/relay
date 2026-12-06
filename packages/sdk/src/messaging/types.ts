@@ -325,6 +325,73 @@ export interface RelayMessageDelegation {
   jws: string;
 }
 
+export interface RelayDeliveryRecipient {
+  agent_id: string;
+  agent_name: string;
+  delivery_id: string;
+}
+
+/** Provenance reported by Relaycast after a recipient writes v1 evidence. */
+export interface RelayRecordedDeliveryEvidence {
+  message_id: string;
+  delivery_id: string;
+  recipient_agent_id: string;
+  evidence_id: string;
+  adapter: string;
+  session_id: string;
+  turn_id: string | null;
+  source_at: string | null;
+  source_authority: string | null;
+  observed_at: string;
+  recorded_at: string;
+}
+
+/** Persisted sender-scoped evidence, using Relaycast's wire field names. */
+export interface RelaySentDelivery {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  status: string;
+  state: string;
+  created_at: string;
+  delivered_at: string | null;
+  accepted_at: string | null;
+  /** Legacy transport consumers can ACK automatically. This is not semantic acknowledgement. */
+  acked_at: string | null;
+  /** Relaycast's read marker, which can also be written by legacy auto-ACK. */
+  read_at: string | null;
+  /** Attested native acceptance with exact-row settlement. */
+  settlement?: (RelayRecordedDeliveryEvidence & { kind: 'native_accepted' }) | null;
+  /** Independently attested consumption, possibly in a later turn of the same session. */
+  explicit_consume?:
+    | (RelayRecordedDeliveryEvidence & {
+        kind: 'explicit_consume';
+        consume_turn_id?: string;
+      })
+    | null;
+  replied_at: string | null;
+  reply_message_id: string | null;
+  dead_lettered_at: string | null;
+  error: string | null;
+}
+
+/** Persisted disposition returned by a direct send. The response identifies the recipient. */
+export interface RelayDirectSendDelivery {
+  id: string;
+  status: string;
+  state: string;
+  accepted_at: string | null;
+  replied_at: string | null;
+  reply_message_id: string | null;
+  expires_at: string | null;
+  error: string | null;
+}
+
+export interface RelaySentDeliverySnapshot {
+  message_id: string;
+  deliveries: RelaySentDelivery[];
+}
+
 export interface RelayMessage {
   id: wire.MessageWithMeta['id'];
   /** Public identifier for the message; mirrors `id`. */
@@ -335,6 +402,8 @@ export interface RelayMessage {
   target?: RelayMessageTarget;
   channel?: RelayMessageChannelRef;
   conversationId?: string;
+  deliveryRecipients?: RelayDeliveryRecipient[];
+  delivery?: RelayDirectSendDelivery | null;
   threadId?: NonNullable<wire.MessageWithMeta['thread_id']>;
   parentId?: string;
   mode?: RelayMessageMode;
@@ -974,6 +1043,19 @@ export interface RelayMessageReadEvent {
   readAt?: wire.MessageReadEvent['read_at'];
 }
 
+/** A sender receipt is a snapshot invalidation hint. Query the persisted row for current state. */
+export interface RelaySentDeliveryEvent {
+  type: 'sentDelivery';
+  status: 'delivered' | 'acked' | 'replied';
+  deliveryId: string;
+  messageId: string;
+  recipientId: string;
+  recipientName: string;
+  at: string;
+  accepted?: boolean;
+  replyMessageId?: string;
+}
+
 export interface RelayReactionEvent {
   type: 'reactionAdded' | 'reactionRemoved';
   messageId: wire.MessageReactedEvent['message_id'];
@@ -1016,6 +1098,7 @@ export type RelayMessagingEvent =
   | RelayChannelArchivedEvent
   | RelayChannelMembershipEvent
   | RelayMessageReadEvent
+  | RelaySentDeliveryEvent
   | RelayReactionEvent
   | RelayActionInvokedEvent
   | RelayConnectionEvent
@@ -1085,6 +1168,14 @@ export interface RelayMessagingClient {
     send(input: RelaySendChannelMessageInput): Promise<RelayMessage>;
     list(channel: string, options?: RelayMessageListOptions): Promise<RelayMessage[]>;
     get(id: string): Promise<RelayMessage>;
+    /**
+     * Retrieve the persisted per-recipient delivery snapshot using the original
+     * sending agent's credential in the workspace where the message was sent.
+     *
+     * @param messageId - The message ID returned by the original send.
+     * @returns The message ID and its recipient delivery records.
+     */
+    sentDeliveries?(messageId: string): Promise<RelaySentDeliverySnapshot>;
     reply(input: RelayReplyMessageInput): Promise<RelayMessage>;
     direct(input: RelaySendDirectMessageInput): Promise<RelayMessage>;
     groupDirect(input: RelaySendGroupDirectMessageInput): Promise<RelayMessage>;

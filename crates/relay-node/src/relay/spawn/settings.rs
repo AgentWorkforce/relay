@@ -39,6 +39,12 @@ pub struct SpawnSettings {
     pub allow_teammates: bool,
     pub max_agents: u32,
     pub repositories: Vec<String>,
+    /// The name chosen for the spawn node (`spawn_node_name`); `None` for
+    /// the computer's own.
+    pub node_name: Option<String>,
+    /// Each harness's subscription usage is advertised (`spawn::usage`).
+    /// On unless turned off.
+    pub share_usage: bool,
     /// Every known harness's, in order.
     pub harnesses: Vec<(HarnessId, HarnessSettings)>,
 }
@@ -50,6 +56,8 @@ impl SpawnSettings {
             allow_teammates: store.spawn_allow_teammates == Some(true),
             max_agents: lifecycle::max_agents(store.spawn_max_agents),
             repositories: store.spawn_repositories.clone().unwrap_or_default(),
+            node_name: chosen_node_name(store),
+            share_usage: share_usage(store),
             harnesses: harnesses::of(store),
         }
     }
@@ -76,8 +84,9 @@ impl SpawnSettings {
 /// Every spawn setting the store keeps, as `settings.get` and
 /// `settings.set` name them, with `delegated_approvals_from` and
 /// `spawn_delegate_approvals` (`relay::delegation`), saved in the same write.
-pub const KEYS: [&str; 14] = [
+pub const KEYS: [&str; 16] = [
     "accept_spawns",
+    "spawn_share_usage",
     "spawn_full_access_codex",
     "spawn_full_access_claude",
     "spawn_allow_teammates",
@@ -90,18 +99,52 @@ pub const KEYS: [&str; 14] = [
     "spawn_billing_codex",
     "spawn_billing_claude",
     "spawn_repositories",
+    NODE_NAME,
     harnesses::KEY,
 ];
 
 /// The configured spawn settings that are not on/off: the store keeps them
 /// and `settings.set` checks them here.
-pub const CONFIGURED_KEYS: [&str; 5] = [
+pub const CONFIGURED_KEYS: [&str; 6] = [
     "spawn_max_agents",
     "spawn_billing_codex",
     "spawn_billing_claude",
     "spawn_repositories",
+    NODE_NAME,
     harnesses::KEY,
 ];
+
+/// The setting naming this computer's spawn node.
+pub const NODE_NAME: &str = "spawn_node_name";
+
+/// The longest node name: a DNS label's.
+pub const MAX_NODE_NAME: usize = 63;
+
+/// Whether `name` is a node name a person may choose: lowercase letters,
+/// digits and single dashes, starting and ending with a letter or digit,
+/// at most [`MAX_NODE_NAME`] characters.
+pub fn valid_node_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NODE_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+}
+
+/// The node name chosen in Settings, when it is a valid one; a stored value
+/// that is not (edited by hand) is ignored, so the node keeps the
+/// computer's own.
+pub fn chosen_node_name(store: &Store) -> Option<String> {
+    store
+        .spawn_node_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| valid_node_name(name))
+        .map(str::to_string)
+}
 
 /// The most repositories a node advertises.
 const MAX_REPOSITORIES: usize = 64;
@@ -119,6 +162,10 @@ pub fn configured_values(store: &Store) -> Map<String, Value> {
         );
     }
     values.insert("spawn_repositories".into(), json!(settings.repositories));
+    values.insert(
+        NODE_NAME.into(),
+        json!(settings.node_name.unwrap_or_default()),
+    );
     values
 }
 
@@ -128,6 +175,33 @@ pub struct ConfiguredChange {
     max_agents: Option<u32>,
     billing: Vec<(HarnessId, Billing)>,
     repositories: Option<Vec<String>>,
+    /// `Some("")` goes back to the computer's own name.
+    node_name: Option<String>,
+}
+
+fn node_name(changes: &Map<String, Value>) -> Result<Option<String>, String> {
+    changes
+        .get(NODE_NAME)
+        .map(|value| {
+            let name = value
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(node_name_invalid)?;
+            if name.is_empty() || valid_node_name(name) {
+                Ok(name.to_string())
+            } else {
+                Err(node_name_invalid())
+            }
+        })
+        .transpose()
+}
+
+fn node_name_invalid() -> String {
+    format!(
+        "{NODE_NAME} must be lowercase letters, digits and single dashes, starting and \
+         ending with a letter or digit, at most {MAX_NODE_NAME} characters; \"\" goes back \
+         to this computer's own name."
+    )
 }
 
 fn max_agents(changes: &Map<String, Value>) -> Result<Option<u32>, String> {
@@ -189,6 +263,7 @@ impl ConfiguredChange {
             max_agents: max_agents(changes)?,
             billing,
             repositories: repositories(changes)?,
+            node_name: node_name(changes)?,
         })
     }
 
@@ -210,6 +285,9 @@ impl ConfiguredChange {
         if let Some(repositories) = &self.repositories {
             store.spawn_repositories = (!repositories.is_empty()).then(|| repositories.clone());
         }
+        if let Some(name) = &self.node_name {
+            store.spawn_node_name = (!name.is_empty()).then(|| name.clone());
+        }
     }
 
     /// Puts back each field [`Self::apply`] wrote (see `put_back!`).
@@ -223,6 +301,9 @@ impl ConfiguredChange {
         }
         if self.repositories.is_some() {
             restored |= put_back!(store, write, spawn_repositories);
+        }
+        if self.node_name.is_some() {
+            restored |= put_back!(store, write, spawn_node_name);
         }
         restored
     }
@@ -258,6 +339,13 @@ pub fn leader_approvals(store: &Store) -> bool {
     store.extras.spawn_native_input != Some(false) && leader_approvals_setting(store)
 }
 
+/// `spawn_share_usage`: whether the spawn node advertises how much of each
+/// harness's subscription this computer's login has left. On unless the
+/// person (or an agent) turns it off.
+pub fn share_usage(store: &Store) -> bool {
+    store.extras.spawn_share_usage != Some(false)
+}
+
 /// `settings.get`'s spawn values: whether spawns are accepted, each
 /// harness's settings, whether teammates may spawn, and the rest of
 /// `CONFIGURED_KEYS`. `development` gives approvals from the spawning agent
@@ -280,6 +368,7 @@ pub fn values(store: &Store, development: bool) -> Map<String, Value> {
         "spawn_native_input".into(),
         json!(store.extras.spawn_native_input != Some(false)),
     );
+    values.insert("spawn_share_usage".into(), json!(share_usage(store)));
     values.insert(
         "spawn_requester_approvals".into(),
         json!(requester_approvals_setting(store, development)),
@@ -310,6 +399,7 @@ pub struct Change {
     native_input: Option<bool>,
     requester_approvals: Option<bool>,
     leader_approvals: Option<bool>,
+    share_usage: Option<bool>,
     /// `delegated_approvals_from` (`relay::delegation`).
     delegated_approvals_from: Option<crate::relay::delegation::Accept>,
     /// `spawn_delegate_approvals` (`relay::delegation`).
@@ -353,6 +443,10 @@ impl Change {
                         .ok_or("spawn_leader_approvals must be a boolean.")
                 })
                 .transpose()?,
+            share_usage: changes
+                .get("spawn_share_usage")
+                .map(|v| v.as_bool().ok_or("spawn_share_usage must be a boolean."))
+                .transpose()?,
             delegated_approvals_from: changes
                 .get(crate::relay::delegation::SETTING)
                 .map(crate::relay::delegation::Accept::read)
@@ -393,6 +487,9 @@ impl Change {
         if self.leader_approvals.is_some() {
             store.extras.spawn_leader_approvals = self.leader_approvals;
         }
+        if self.share_usage.is_some() {
+            store.extras.spawn_share_usage = self.share_usage;
+        }
         if let Some(accept) = self.delegated_approvals_from {
             store.extras.delegated_approvals_from = Some(accept.name().to_string());
         }
@@ -430,6 +527,9 @@ impl Change {
         if self.leader_approvals.is_some() {
             restored |= put_back!(store, write, extras.spawn_leader_approvals);
         }
+        if self.share_usage.is_some() {
+            restored |= put_back!(store, write, extras.spawn_share_usage);
+        }
         if self.delegated_approvals_from.is_some() {
             restored |= put_back!(store, write, extras.delegated_approvals_from);
         }
@@ -443,9 +543,13 @@ impl Change {
     }
 
     /// Whether the spawn node must be brought in line with the change:
-    /// teammates go out in a heartbeat at once, as the maximum does.
+    /// teammates go out in a heartbeat at once, as the maximum and
+    /// whether usage is shared do.
     fn moves_node(&self) -> bool {
-        self.accept.is_some() || self.allow_teammates.is_some() || !self.configured.is_empty()
+        self.accept.is_some()
+            || self.allow_teammates.is_some()
+            || self.share_usage.is_some()
+            || !self.configured.is_empty()
     }
 }
 
@@ -548,6 +652,9 @@ impl Core {
                     store.extras.session_send_tokens =
                         send_tokens.or(store.extras.session_send_tokens);
                     spawn.apply(store);
+                    if spawn.share_usage.is_some() || spawn.accept.is_some() {
+                        self.clear_subscription_usage();
+                    }
                     Some(StoreWrite {
                         previous,
                         written: store.clone(),
@@ -632,10 +739,14 @@ impl Core {
                 if send_tokens {
                     put_back!(store, write, extras.session_send_tokens);
                 }
+                let spawning = spawn.restore(store, write);
+                if spawning && (spawn.share_usage.is_some() || spawn.accept.is_some()) {
+                    self.clear_subscription_usage();
+                }
                 (
                     mobile_handoff && put_back!(store, write, mobile_claude_handoff),
                     native_continuation && put_back!(store, write, mobile_native_continuation),
-                    spawn.restore(store, write),
+                    spawning,
                 )
             })
             .map_err(|e| RpcError::store(&e))?;
@@ -671,6 +782,32 @@ mod native_input_tests {
         for invalid in [json!("true"), json!(null), json!(1)] {
             assert!(
                 Change::read(json!({"spawn_native_input": invalid}).as_object().unwrap()).is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod share_usage_tests {
+    use super::*;
+
+    #[test]
+    fn subscription_usage_defaults_on_and_survives_a_round_trip() {
+        let mut store = Store::default();
+        assert_eq!(values(&store, false)["spawn_share_usage"], true);
+        assert!(SpawnSettings::of(&store).share_usage);
+        for shared in [false, true] {
+            let change =
+                Change::read(json!({"spawn_share_usage": shared}).as_object().unwrap()).unwrap();
+            assert!(change.moves_node());
+            change.apply(&mut store);
+            store = serde_json::from_value(serde_json::to_value(&store).unwrap()).unwrap();
+            assert_eq!(values(&store, false)["spawn_share_usage"], shared);
+            assert_eq!(SpawnSettings::of(&store).share_usage, shared);
+        }
+        for invalid in [json!("false"), json!(null), json!(0)] {
+            assert!(
+                Change::read(json!({"spawn_share_usage": invalid}).as_object().unwrap()).is_err()
             );
         }
     }

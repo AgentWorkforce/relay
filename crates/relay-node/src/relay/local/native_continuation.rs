@@ -252,6 +252,15 @@ impl LocalInjector {
             );
         }
         match registration.target.kind {
+            SessionKind::Codex if route.voice_fast_until.is_some() => {
+                self.codex.inject_native_existing_fast_guarded_until(
+                    &registration.target.id,
+                    route.message_id,
+                    text,
+                    admit,
+                    route.voice_fast_until.unwrap(),
+                )
+            }
             SessionKind::Codex => self.codex.inject_native_existing_guarded(
                 &registration.target.id,
                 route.message_id,

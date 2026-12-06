@@ -61,7 +61,7 @@ libc = "0.2"
 md-5 = "0.10"
 same-file = "1"
 shell-words = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 relaycast = { git = "https://github.com/AgentWorkforce/relaycast.git", rev = "a7433eb24ab42d1106bf6a52edb956051a370cc5" }
 # Same HTTP/TLS stack as the SDK; its client is supplied our shared OS trust.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -76,7 +76,7 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 # The TLS configuration every WebSocket connect shares, with the platform's
 # roots read once (src/relay/websocket_tls.rs); the versions and features
 # tokio-tungstenite already links.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 # The local OpenClaw Gateway (src/relay/openclaw.rs): a blocking WebSocket
 # client on the version tokio-tungstenite already links, Ed25519 device
@@ -108,7 +108,7 @@ xattr = "1"
 # Windows platform APIs: the profile directory, consoles, job objects,
 # named pipes and the process table.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_System_ProcessStatus", "Wdk_System_SystemInformation"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Wdk_System_SystemInformation"] }
 
 # The core's Windows platform shims (src/platform, src/relay/process/windows.rs):
 # stopping processes and job objects; the process
@@ -125,5 +125,5 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 [dev-dependencies]
 # Tests read and write the agent CLIs' TOML config files.
 toml_edit = "0.25"
-rusqlite = { version = "0.32", features = ["hooks"] }
+rusqlite = { version = "0.41", features = ["hooks"] }
 tokio = { version = "1", features = ["test-util"] }

@@ -65,6 +65,22 @@ pub struct Cache {
     system: Mutex<Option<System>>,
 }
 
+/// Where Antigravity's Windows installer puts it: the one-click per-user
+/// install folder its NSIS script names, `%LOCALAPPDATA%\Programs\antigravity`,
+/// or the same name under Program Files for a machine-wide install.
+fn antigravity_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(local).join("Programs").join("antigravity"));
+    }
+    for variable in ["ProgramW6432", "ProgramFiles"] {
+        if let Some(programs) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(programs).join("antigravity"));
+        }
+    }
+    roots
+}
+
 /// A handle this module opened, closed on drop.
 struct Owned(HANDLE);
 
@@ -370,6 +386,12 @@ impl SystemProcesses {
         system.process(pid).map(read)
     }
 
+    /// Whether the kernel's image path for `pid` is `executable`.
+    fn runs(&self, pid: i32, executable: &Path) -> bool {
+        self.executable(pid)
+            .is_some_and(|image| super::windows_signing::same_path(&image, executable))
+    }
+
     /// When `pid` started, in microseconds since the epoch: the kernel's
     /// creation time, else sysinfo's whole seconds.
     fn start_micros(&self, pid: u32) -> Option<u64> {
@@ -496,6 +518,60 @@ impl ProcessTable for SystemProcesses {
                         && in_windows_apps(executable)
                 }
             }
+    }
+
+    /// VS Code (`Code.exe`, signed by Microsoft) or the Copilot SDK runtime
+    /// it bundles (signed by GitHub), still the image `pid` runs. See
+    /// `windows_signing` for what this does and does not prove on Windows.
+    fn is_trusted_vscode(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_vscode(executable)
+    }
+
+    /// A VS Code install folder: the one holding its signed `Code.exe`.
+    fn is_trusted_vscode_bundle(&self, bundle: &Path) -> bool {
+        self.windows_signatures
+            .trusted_vscode(&bundle.join("Code.exe"))
+    }
+
+    /// A copy of this program: unsigned on Windows, so the same file or the
+    /// same bytes as the running core's own executable.
+    fn is_trusted_relay_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_helper(executable)
+    }
+
+    fn is_trusted_hook_shell(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_shell(executable)
+    }
+
+    /// Antigravity's own `Antigravity.exe` or `language_server.exe`: the
+    /// running image of `pid`, inside Antigravity's install folder, and
+    /// Authenticode-signed by Google LLC.
+    fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
+        let named = executable
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("Antigravity.exe")
+                    || name.eq_ignore_ascii_case("language_server.exe")
+            });
+        named
+            && crate::relay::antigravity::proof::windows_in_install(
+                executable,
+                &antigravity_roots(),
+            )
+            && self.executable(pid).is_some_and(|running| {
+                crate::relay::antigravity::proof::windows_key(&running)
+                    == crate::relay::antigravity::proof::windows_key(executable)
+            })
+            && self.windows_signatures.trusted_antigravity(executable)
+    }
+
+    fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        let key = crate::relay::antigravity::proof::windows_key(bundle);
+        antigravity_roots()
+            .iter()
+            .any(|root| crate::relay::antigravity::proof::windows_key(root) == key)
+            && std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
     }
 
     fn command_line(&self, pid: i32) -> CommandLine {
@@ -685,19 +761,27 @@ mod tests {
     #[test]
     fn windows_a_codex_exe_holding_a_writer_lock_is_seen() {
         if let Some(lock) = std::env::var_os(FAKE_CODEX_LOCK) {
-            // The child: hold the lock until told to stop.
+            // Release the handle before the process exits, as a retained
+            // app-server does when its last subscriber unloads the thread.
             let lock = PathBuf::from(lock);
-            let _held = std::fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock)
-                .unwrap();
+            let mut held = Some(
+                std::fs::File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&lock)
+                    .unwrap(),
+            );
             let folder = lock.parent().unwrap();
+            let _witness = std::fs::File::create(folder.join("held-witness")).unwrap();
             std::fs::write(folder.join("ready"), b"").unwrap();
             let stop = folder.join("stop");
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             while !stop.exists() && std::time::Instant::now() < deadline {
+                if held.is_some() && folder.join("release").exists() {
+                    drop(held.take());
+                    std::fs::write(folder.join("released"), b"").unwrap();
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
             return;
@@ -766,6 +850,27 @@ mod tests {
             assert!(crate::relay::codex::processes::thread_is_live(
                 &table, uid, &thread
             ));
+            std::fs::write(locks.join("release"), b"").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !locks.join("released").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "writer did not unload"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(table.process(pid).is_some(), "the host stays alive");
+            assert!(lock.exists(), "the on-disk lock can remain after unload");
+            let files = table.open_files(pid);
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.file_name().is_some_and(|name| name == "held-witness")),
+                "the handle scan still sees the child's other held file"
+            );
+            assert!(files
+                .iter()
+                .all(|file| crate::relay::process::codex_thread_of_lock(file).is_none()));
         }));
         std::fs::write(locks.join("stop"), b"").unwrap();
         let _ = child.wait();

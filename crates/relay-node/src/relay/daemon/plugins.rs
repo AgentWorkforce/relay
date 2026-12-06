@@ -85,6 +85,14 @@ pub trait AccountPlugin: Send + Sync + 'static {
     fn auto_activate_by_default(&self) -> bool {
         false
     }
+    /// The folder every build of this app on the computer shares to agree
+    /// which one puts a session on the relay by itself, so one chat never
+    /// joins as an agent of each build; `home` is the person's home folder.
+    /// `None` (a core without such an account, the CLI's) decides alone, as
+    /// before.
+    fn auto_activation_claims_dir(&self, _home: &std::path::Path) -> Option<std::path::PathBuf> {
+        None
+    }
     /// The concrete account, for the build that made it.
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }
@@ -369,6 +377,10 @@ pub struct Plugins {
     /// The session-history library release this build carries, which
     /// `status.get` reports as `history_version`; none without one.
     pub history_version: Option<&'static str>,
+    /// How much of each harness's subscription this computer's login has
+    /// left, attached to its spawn advertisement (`spawn::usage`); none
+    /// advertises no usage.
+    pub subscription_usage: Option<Arc<dyn crate::relay::spawn::usage::SubscriptionUsage>>,
 }
 
 impl Default for Plugins {
@@ -390,6 +402,7 @@ impl Default for Plugins {
             trusted: None,
             processes: crate::relay::process::ProcessSnapshot::system(),
             history_version: None,
+            subscription_usage: None,
         }
     }
 }

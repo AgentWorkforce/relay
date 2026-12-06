@@ -1,0 +1,512 @@
+//! Antigravity's bundled `language_server` runtime and the open conversation
+//! databases (`conversations/<uuid>.db`) it holds in the kernel.
+//!
+//! Where Google's own packages put a genuine install (Antigravity 2.38, read
+//! from its update feed's `.zip`, `.deb` and NSIS installer):
+//! - macOS: `Antigravity.app/Contents/MacOS/Antigravity`, with its runtime at
+//!   `Contents/Resources/bin/language_server`, under Google's code signature.
+//! - Linux (`.deb`): `/opt/Antigravity/antigravity`, with its runtime at
+//!   `/opt/Antigravity/resources/bin/language_server`, both owned by root.
+//! - Windows (the per-user NSIS installer):
+//!   `%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe`, with its runtime
+//!   at `resources\bin\language_server.exe`, both Authenticode-signed by
+//!   Google LLC.
+//!
+//! How `language_server` runs a `hooks.json` command (its `hookexec`
+//! package): `sh -c <command>` on macOS and Linux, and on Windows `cmd` with
+//! the raw command line `cmd /s /c "<command>"`, in the folder that holds
+//! `hooks.json`.
+use super::AntigravityConfig;
+use crate::relay::process::{file_birth_ns, ProcessInfo, ProcessTable};
+use crate::relay::store::is_uuid;
+use std::path::{Path, PathBuf};
+
+/// The platform whose install layout and hook launch the proof follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Linux,
+    Windows,
+    Unsupported,
+}
+
+pub const PLATFORM: Platform = if cfg!(target_os = "macos") {
+    Platform::MacOs
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    // Google publishes Antigravity for Linux on x64 only.
+    Platform::Linux
+} else if cfg!(windows) {
+    Platform::Windows
+} else {
+    Platform::Unsupported
+};
+
+/// Each of macOS, Linux x64 and Windows has an installed-origin proof:
+/// Google's code signature on macOS, root-owned package folders on Linux, Google's
+/// Authenticode signature in its install folder on Windows.
+pub const SUPPORTED: bool = !matches!(PLATFORM, Platform::Unsupported);
+
+/// What a person is told where no proof exists.
+pub const UNSUPPORTED: &str =
+    "Antigravity hook delivery is available only on macOS, Linux (x64) and Windows.";
+
+/// The Windows environment variable `run_command` passes a tool command in
+/// (`cmd /d /v:off /c %_AGY_CMD%`). A hook launch never carries it, so a
+/// shell that does is a tool's, not the hook's.
+const TOOL_COMMAND_VAR: &str = "_AGY_CMD";
+
+/// An install's root folder (`Antigravity.app`, `/opt/Antigravity` or
+/// `…\Programs\antigravity`) and its main executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Install {
+    pub root: PathBuf,
+    pub main: PathBuf,
+}
+
+/// The install whose bundled runtime `runtime` is, by layout alone. Whether
+/// that install is Google's is the process table's to prove.
+pub fn install_of(platform: Platform, runtime: &Path) -> Option<Install> {
+    match platform {
+        Platform::MacOs => {
+            let contents = runtime
+                .ancestors()
+                .find(|p| p.file_name().is_some_and(|n| n == "Contents"))
+                .filter(|p| {
+                    p.parent()
+                        .is_some_and(|p| p.file_name().is_some_and(|n| n == "Antigravity.app"))
+                })?;
+            (runtime == contents.join("Resources/bin/language_server")).then(|| Install {
+                root: contents.parent().unwrap_or(contents).to_path_buf(),
+                main: contents.join("MacOS/Antigravity"),
+            })
+        }
+        Platform::Linux => {
+            let root = runtime.parent()?.parent()?.parent()?;
+            (runtime == root.join("resources/bin/language_server")).then(|| Install {
+                root: root.to_path_buf(),
+                main: root.join("antigravity"),
+            })
+        }
+        Platform::Windows => {
+            const SUFFIX: &str = "\\resources\\bin\\language_server.exe";
+            let path = runtime.to_string_lossy().replace('/', "\\");
+            let cut = path.len().checked_sub(SUFFIX.len())?;
+            if cut == 0 || !path.is_char_boundary(cut) || !path[cut..].eq_ignore_ascii_case(SUFFIX)
+            {
+                return None;
+            }
+            let root = &path[..cut];
+            Some(Install {
+                root: PathBuf::from(root),
+                main: PathBuf::from(format!("{root}\\Antigravity.exe")),
+            })
+        }
+        Platform::Unsupported => None,
+    }
+}
+
+/// `path` as Windows compares it: without a `\\?\` prefix, with backslashes,
+/// no trailing separator, in one case.
+pub(crate) fn windows_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    };
+    text.trim_end_matches('\\').to_lowercase()
+}
+
+/// Whether the Windows path `executable` lies inside one of the install
+/// folders `roots`, compared as Windows compares paths. A `..` step never
+/// counts.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_in_install(executable: &Path, roots: &[PathBuf]) -> bool {
+    let key = windows_key(executable);
+    !key.split('\\').any(|part| part == "..")
+        && roots.iter().any(|root| {
+            let root = windows_key(root);
+            !root.is_empty()
+                && key.len() > root.len() + 1
+                && key.starts_with(&root)
+                && key[root.len()..].starts_with('\\')
+        })
+}
+
+/// Whether two paths name the same place on `platform`: case and separators
+/// do not count on Windows.
+pub(crate) fn same_path(platform: Platform, left: &Path, right: &Path) -> bool {
+    match platform {
+        Platform::Windows => windows_key(left) == windows_key(right),
+        _ => left == right,
+    }
+}
+
+/// Whether `pid` is a trusted Antigravity `language_server` running under
+/// Antigravity's own installed desktop app.
+pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessInfo> {
+    runtime_on(PLATFORM, table, pid, uid)
+}
+
+pub(crate) fn runtime_on(
+    platform: Platform,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+) -> Option<ProcessInfo> {
+    let process = table.process(pid)?;
+    if process.uid != uid || table.zombie(pid) {
+        return None;
+    }
+    let exe = table.executable(pid)?;
+    let install = install_of(platform, &exe)?;
+    let args = table.arguments(pid);
+    let named_antigravity = args.windows(2).any(|pair| {
+        (pair[0] == "--override_ide_name" && pair[1] == "antigravity")
+            || (pair[0] == "--app_data_dir" && pair[1].starts_with("antigravity"))
+    });
+    if !named_antigravity
+        || args.iter().any(|a| a.starts_with("--inspect"))
+        || !table.is_trusted_antigravity(pid, &exe)
+    {
+        return None;
+    }
+    let main = trusted_main(platform, table, process.parent, uid, &install)?;
+    (table.process(main.pid) == Some(main) && table.process(process.pid) == Some(process))
+        .then_some(process)
+}
+
+fn trusted_main(
+    platform: Platform,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    install: &Install,
+) -> Option<ProcessInfo> {
+    let main = table.process(pid)?;
+    let main_exe = table.executable(main.pid)?;
+    if main.uid != uid
+        || !same_path(platform, &main_exe, &install.main)
+        || !table.is_trusted_antigravity(main.pid, &main_exe)
+        || !table.environment_readable(main.pid)
+        || table
+            .environment_var(main.pid, "ELECTRON_RUN_AS_NODE")
+            .is_some()
+        || table.arguments(main.pid).iter().any(|a| {
+            a.starts_with("--type=")
+                || a.starts_with("--inspect")
+                || a.starts_with("--remote-debugging")
+        })
+    {
+        return None;
+    }
+    table
+        .is_trusted_antigravity_bundle(&install.root)
+        .then_some(main)
+}
+
+pub fn is_antigravity_process(table: &dyn ProcessTable, pid: i32, uid: u32) -> bool {
+    runtime(table, pid, uid).is_some()
+}
+
+/// Conversation UUIDs whose `<conversations>/<uuid>.db` file `pid` holds open,
+/// verified against the current directory entry's inode birth time.
+pub fn held(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+) -> Vec<String> {
+    let Some(_) = runtime(table, pid, uid) else {
+        return Vec::new();
+    };
+    let conv_dir = config.conversations();
+    let roots = [
+        conv_dir.clone(),
+        std::fs::canonicalize(&conv_dir).unwrap_or(conv_dir),
+    ];
+    let mut sessions = Vec::new();
+    for file in table.opened_files(pid) {
+        let Some(name) = file.path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(sid) = name.strip_suffix(".db").filter(|s| is_uuid(s)) else {
+            continue;
+        };
+        let Some(parent) = file.path.parent() else {
+            continue;
+        };
+        if !roots.iter().any(|root| same_path(PLATFORM, parent, root)) {
+            continue;
+        }
+        if file.birth_ns.is_some() && file.birth_ns == file_birth_ns(&file.path) {
+            sessions.push(sid.to_owned());
+        }
+    }
+    sessions.sort();
+    sessions.dedup();
+    sessions
+}
+
+/// The Antigravity `language_server` that invoked the managed command hook
+/// process `pid` for `event` (`start`, `pre`, `post` or `stop`).
+///
+/// On macOS and Linux the managed hook uses `exec`, so `sh` replaces itself
+/// with the helper and `language_server` is its direct parent. Allowing a
+/// shell parent there would let a `run_command` pipeline invoke the helper
+/// and forge another conversation's hook payload.
+///
+/// Windows has no `exec`: `cmd` stays the helper's parent. That `cmd` must
+/// be the system's, a direct child of `language_server`, and started with
+/// exactly the command line Antigravity gives this event's managed hook
+/// (`cmd /s /c "<command>"`). `run_command` starts its shells as
+/// `cmd /d /v:off /c %_AGY_CMD%` or PowerShell, so a tool command, and any
+/// `cmd` it starts, has another command line or another parent.
+pub fn hook_runtime(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    event: &str,
+) -> Option<ProcessInfo> {
+    hook_runtime_on(PLATFORM, config, table, pid, uid, event)
+}
+
+pub(crate) fn hook_runtime_on(
+    platform: Platform,
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    event: &str,
+) -> Option<ProcessInfo> {
+    let hook = table
+        .process(pid)
+        .filter(|p| p.uid == uid && !table.zombie(p.pid))?;
+    let rt = if platform == Platform::Windows {
+        let command = super::settings::installed_command(config, event)?;
+        let shell = windows_hook_shell(table, hook.parent, uid, &command)?;
+        let rt = runtime_on(platform, table, shell.parent, uid)?;
+        (table.process(shell.pid) == Some(shell)).then_some(rt)?
+    } else {
+        runtime_on(platform, table, hook.parent, uid)?
+    };
+    (table.process(pid) == Some(hook)).then_some(rt)
+}
+
+/// The system `cmd.exe`, in the Windows folder the system reports rather
+/// than the one `SystemRoot` names, which any process environment can set.
+/// Off Windows (in tests) the folder is `C:\Windows`. None when the system
+/// does not say, so no shell passes.
+pub(crate) fn windows_cmd() -> Option<PathBuf> {
+    windows_folder().map(|folder| PathBuf::from(format!("{folder}\\System32\\cmd.exe")))
+}
+
+#[cfg(windows)]
+fn windows_folder() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is writable for its stated length in UTF-16 units.
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|n| *n > 0 && *n < buffer.len())?;
+    Some(String::from_utf16_lossy(&buffer[..length]))
+}
+
+#[cfg(not(windows))]
+fn windows_folder() -> Option<String> {
+    Some(r"C:\Windows".to_string())
+}
+
+/// The `cmd` Antigravity started for the managed hook `command`.
+fn windows_hook_shell(
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    command: &str,
+) -> Option<ProcessInfo> {
+    let shell = table
+        .process(pid)
+        .filter(|p| p.uid == uid && !table.zombie(p.pid))?;
+    let exe = table.executable(pid)?;
+    if !windows_cmd().is_some_and(|cmd| same_path(Platform::Windows, &exe, &cmd)) {
+        return None;
+    }
+    let line = table.command_line(pid);
+    let expected = windows_argv(&format!("cmd /s /c \"{command}\""));
+    (line.environment.is_some()
+        && line.arguments == expected
+        && line.var(TOOL_COMMAND_VAR).is_none()
+        && line.var("ANTIGRAVITY_SOURCE_METADATA").is_none())
+    .then_some(shell)
+}
+
+/// A Windows command line split as `CommandLineToArgvW` splits it, which is
+/// how the process table reads another process's arguments. The program
+/// name ends at the next quote if it starts with one, else at whitespace;
+/// the rest follow the documented backslash and quote rules, including a
+/// tripled quote inside a quoted argument.
+pub(crate) fn windows_argv(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut args = Vec::new();
+    let mut i = 0;
+    let mut program = String::new();
+    if chars.first() == Some(&'"') {
+        i = 1;
+        while i < chars.len() && chars[i] != '"' {
+            program.push(chars[i]);
+            i += 1;
+        }
+        i += 1;
+    } else {
+        while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
+            program.push(chars[i]);
+            i += 1;
+        }
+    }
+    args.push(program);
+    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return args;
+    }
+    let mut current = String::new();
+    let mut quotes = 0u32;
+    let mut backslashes = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if (c == ' ' || c == '\t') && quotes == 0 {
+            args.push(std::mem::take(&mut current));
+            backslashes = 0;
+            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+            if i >= chars.len() {
+                return args;
+            }
+            continue;
+        }
+        if c == '\\' {
+            current.push('\\');
+            backslashes += 1;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            if backslashes % 2 == 0 {
+                for _ in 0..backslashes / 2 {
+                    current.pop();
+                }
+                quotes += 1;
+            } else {
+                for _ in 0..backslashes / 2 + 1 {
+                    current.pop();
+                }
+                current.push('"');
+            }
+            i += 1;
+            backslashes = 0;
+            while i < chars.len() && chars[i] == '"' {
+                quotes += 1;
+                if quotes == 3 {
+                    current.push('"');
+                    quotes = 0;
+                }
+                i += 1;
+            }
+            if quotes == 2 {
+                quotes = 0;
+            }
+            continue;
+        }
+        current.push(c);
+        backslashes = 0;
+        i += 1;
+    }
+    args.push(current);
+    args
+}
+
+/// Confirm the hook process environment and working directory match an
+/// Antigravity `hooks.json` invocation rather than an agent `run_command` tool
+/// invocation:
+/// - the helper's environment must be readable (it is not an Apple SIP binary)
+/// - on macOS and Linux, the helper must not be attached to a terminal
+///   (`run_command` runs in a PTY whereas `hooks.json` invokes commands
+///   non-interactively). Windows cannot tell a console from a pipe from
+///   outside; its `cmd` parent's command line is checked instead.
+/// - `ANTIGRAVITY_SOURCE_METADATA` (set on `run_command` tool shells) and
+///   `_AGY_CMD` (Windows `run_command`'s command) must be absent
+/// - if `ANTIGRAVITY_CONVERSATION_ID` is present, it must match `sid`
+/// - the hook's working directory must be `config.config_dir` (`hooks.json`
+///   always executes with CWD set to the directory containing `hooks.json`)
+pub fn hook_environment_ok(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    pid: i32,
+    sid: &str,
+) -> bool {
+    hook_environment_ok_on(PLATFORM, config, table, pid, sid)
+}
+
+pub(crate) fn hook_environment_ok_on(
+    platform: Platform,
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    pid: i32,
+    sid: &str,
+) -> bool {
+    if !table.environment_readable(pid) {
+        return false;
+    }
+    if platform != Platform::Windows {
+        if table.has_terminal(pid) {
+            return false;
+        }
+        // Also reject if any open descriptor (e.g. stdout/stderr after
+        // redirecting stdin) is still attached to a TTY device.
+        if table.open_files(pid).iter().any(|path| {
+            let s = path.to_string_lossy();
+            s.starts_with("/dev/tty") || s.starts_with("/dev/pts/")
+        }) {
+            return false;
+        }
+    }
+    if table
+        .environment_var(pid, "ANTIGRAVITY_SOURCE_METADATA")
+        .is_some()
+        || table.environment_var(pid, TOOL_COMMAND_VAR).is_some()
+    {
+        return false;
+    }
+    if let Some(tagged) = table.environment_var(pid, "ANTIGRAVITY_CONVERSATION_ID") {
+        if tagged.trim() != sid {
+            return false;
+        }
+    }
+    let Some(cwd) = table.cwd(pid) else {
+        return false;
+    };
+    let expected =
+        std::fs::canonicalize(&config.config_dir).unwrap_or_else(|_| config.config_dir.clone());
+    let actual = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    same_path(platform, &actual, &expected)
+}
+
+pub fn hook_holds(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    sid: &str,
+    event: &str,
+) -> bool {
+    let Some(rt) = hook_runtime(config, table, pid, uid, event) else {
+        return false;
+    };
+    hook_environment_ok(config, table, pid, sid)
+        && held(config, table, rt.pid, uid).iter().any(|id| id == sid)
+        && table.process(rt.pid) == Some(rt)
+}

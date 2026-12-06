@@ -18,6 +18,146 @@ pub(super) fn window_native_turn(
     expected_owner: &str,
     admit: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        false,
+        None,
+        None,
+    )
+}
+
+pub(super) fn window_native_turn_with_receipt(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        false,
+        None,
+        Some(accepted),
+    )
+}
+
+/// Staged fast-tier form of the exact native window turn. Callers must verify
+/// the Cloud-issued binding before selecting it.
+#[allow(dead_code)]
+pub(super) fn window_native_turn_fast(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        true,
+        None,
+        None,
+    )
+}
+
+/// The host verifies expiry after discovering its exact owner and immediately
+/// before start-turn. Expiry changes only the service tier, never delivery.
+pub(super) fn window_native_turn_fast_until(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    deadline: std::time::Instant,
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        true,
+        Some(deadline),
+        None,
+    )
+}
+
+pub(super) fn window_native_turn_fast_until_with_receipt(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    deadline: std::time::Instant,
+    accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        true,
+        Some(deadline),
+        Some(accepted),
+    )
+}
+
+#[allow(dead_code)]
+pub(super) fn window_native_turn_fast_with_receipt(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
+) -> Result<bool, TurnError> {
+    window_native_turn_with_speed(
+        socket,
+        thread,
+        text,
+        message_id,
+        expected_owner,
+        admit,
+        true,
+        None,
+        Some(accepted),
+    )
+}
+
+fn window_native_turn_with_speed(
+    socket: &Path,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    expected_owner: &str,
+    admit: &(dyn Fn() -> bool + Send + Sync),
+    fast: bool,
+    deadline: Option<std::time::Instant>,
+    accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
+) -> Result<bool, TurnError> {
     let mut session = match ipc::Session::connect(socket) {
         Ok(session) => session,
         Err(_) => return Ok(false),
@@ -29,8 +169,20 @@ pub(super) fn window_native_turn(
     if owners.get(thread).map(String::as_str) != Some(expected_owner) || !admit() {
         return Ok(false);
     }
-    match session.start_turn(thread, text, message_id, expected_owner, None) {
-        Ok(_) => Ok(true),
+    let started = if fast && deadline.is_none_or(|until| std::time::Instant::now() < until) {
+        session.start_turn_fast(thread, text, message_id, expected_owner)
+    } else {
+        session.start_turn(thread, text, message_id, expected_owner, None)
+    };
+    match started {
+        Ok(turn) => {
+            if let (Some(observer), Some(turn)) = (accepted, turn.as_deref()) {
+                if let Some(receipt) = super::super::TurnReceipt::new(thread, turn, message_id) {
+                    observer(receipt);
+                }
+            }
+            Ok(true)
+        }
         Err(ipc::IpcError::Rejected(reason)) => Err(TurnError::Refused(reason)),
         Err(error) => Err(TurnError::InDoubt(error.to_string())),
     }

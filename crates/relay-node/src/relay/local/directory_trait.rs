@@ -4,6 +4,15 @@ mod mobile_claude_roots;
 mod session_activity;
 
 impl SessionDirectory for LocalSessions {
+    fn native_read_turn(
+        &self,
+        pid: i32,
+        target: &Target,
+        message_ref: &str,
+        helper: &Path,
+    ) -> Option<crate::relay::native_consumption::ReadTurn> {
+        self.native_read_command(pid, target, message_ref, helper)
+    }
     fn cursor_hook_matches(&self, pid: i32, conversation: &str) -> bool {
         self.openclaw_caller(pid).is_none()
             && cursor_cli::hook_caller(&self.config.cursor, &*self.table, pid, conversation)
@@ -25,6 +34,26 @@ impl SessionDirectory for LocalSessions {
             self.config.uid,
             pid,
             payload,
+        )
+    }
+
+    fn configure_antigravity_helper(&self, executable: PathBuf) {
+        self.config.antigravity.set_helper(executable);
+    }
+
+    fn antigravity_hook(
+        &self,
+        pid: i32,
+        payload: &serde_json::Value,
+        still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Option<serde_json::Value> {
+        crate::relay::antigravity::hook_answer(
+            &self.config.antigravity,
+            &*self.table,
+            self.config.uid,
+            pid,
+            payload,
+            still_current,
         )
     }
 
@@ -134,6 +163,7 @@ impl SessionDirectory for LocalSessions {
             SessionPartition::Droid,
             SessionPartition::CursorCli,
             SessionPartition::Copilot,
+            SessionPartition::Antigravity,
             SessionPartition::OpenClaw,
             SessionPartition::Hermes,
         ]
@@ -180,6 +210,9 @@ impl SessionDirectory for LocalSessions {
             if self.runtime_admitted(&session) {
                 found
                     .entry(session.target.clone())
+                    // A hook-backed live row still depends on this exact
+                    // runtime proof. Keep it for the admission recheck.
+                    .and_modify(|candidate| candidate.runtime = Some(proof.clone()))
                     .or_insert(AutomaticCandidate {
                         session,
                         runtime: Some(proof),
@@ -447,6 +480,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::Devin => "Devin session",
         SessionKind::CursorCli => "Cursor CLI session",
         SessionKind::Copilot => "Copilot chat",
+        SessionKind::Antigravity => "Antigravity session",
         SessionKind::OpenClaw => "OpenClaw agent",
         SessionKind::Hermes => "Hermes",
         SessionKind::Pi => "Pi session",
@@ -527,18 +561,33 @@ impl LocalSessions {
                 self.config.uid,
                 &target.id,
             ),
+            SessionKind::Antigravity => crate::relay::antigravity::session(
+                &self.config.antigravity,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            ),
             SessionKind::CursorCli => crate::relay::cursor_cli::session(
                 &self.config.cursor,
                 &*self.table,
                 self.config.uid,
                 &target.id,
             ),
+            // Its own flavor's bindings, the registries their holders keep
+            // open: never a process scan.
+            kind @ (SessionKind::Pi | SessionKind::Omp) => self
+                .config
+                .extension(kind)
+                .map(|extension| {
+                    crate::relay::pi::discover(extension, &*self.table, self.config.uid)
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .find(|row| row.target == target),
             SessionKind::ClaudeCloud
             | SessionKind::OpenCode
             | SessionKind::OpenClaw
-            | SessionKind::Hermes
-            | SessionKind::Pi
-            | SessionKind::Omp => None,
+            | SessionKind::Hermes => None,
         };
         found
             .map(|s| DiscoveredSession { live: true, ..s })
@@ -687,7 +736,7 @@ impl LocalSessions {
                 // A Cursor CLI row exists only while a `cursor-agent`
                 // holds its conversation open, which is also its caller
                 // proof; like Codex, it joins only with the opt-in.
-                SessionKind::CursorCli | SessionKind::Copilot => true,
+                SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
             }
         }

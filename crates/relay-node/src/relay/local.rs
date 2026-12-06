@@ -37,7 +37,7 @@ use crate::relay::sessions::{
 };
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use crate::relay::workspace;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -46,6 +46,7 @@ use std::time::Duration;
 mod codex_router;
 mod directory_trait;
 mod native_continuation;
+mod native_read;
 mod paths;
 use paths::{expand_path, is_under};
 mod registered;
@@ -94,6 +95,7 @@ pub struct LocalConfig {
     /// Cursor hooks drain.
     pub cursor: CursorConfig,
     pub copilot: crate::relay::copilot::CopilotConfig,
+    pub antigravity: crate::relay::antigravity::AntigravityConfig,
     /// What the build knows about sessions beyond this computer's discovery.
     pub sources: crate::relay::session_sources::SessionSources,
     /// The person's local OpenClaw Gateway and this core's state for it;
@@ -103,6 +105,9 @@ pub struct LocalConfig {
     /// The person's Hermes home and this core's state for it; `None` until
     /// `plugins_with` sets it, and while `AGENT_RELAY_ENABLE_HERMES=0`.
     pub hermes: Option<crate::relay::hermes::HermesConfig>,
+    /// Whether this core is an Agent Relay Dev build; used only for
+    /// backwards-compatible lookup of pre-upgrade `spawned-dev` runtimes.
+    pub(crate) development_build: bool,
 }
 
 impl LocalConfig {
@@ -144,9 +149,11 @@ impl LocalConfig {
             devin: DevinConfig::from_env(env, home),
             cursor: CursorConfig::from_env(env, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(env, home),
+            antigravity: crate::relay::antigravity::AntigravityConfig::from_env(env, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
         }
     }
 }
@@ -171,6 +178,8 @@ pub struct LocalSessions {
     codex_threads: std::sync::Mutex<session_directory::CodexDiscoveryCache>,
     /// The app-server's loaded threads as last read.
     codex_loaded: codex::LoadedThreads,
+    /// The installed, trusted hook reaches runtime-proven Codex user chats.
+    codex_hook: Option<Arc<codex::stop_hook::StopHookInbox>>,
     managed: Option<Arc<ManagedSessions>>,
     /// The Gateway's agents as last listed.
     openclaw: crate::relay::openclaw::Listing,
@@ -446,11 +455,49 @@ impl LocalSessions {
         if !locks.contains(thread) {
             return false;
         }
-        let Some(rollouts) = transcript::held_rollouts(&locks, &open) else {
-            crate::relay::diagnostics::write(format_args!(
-                "codex transcript witness: refused {thread}: a held chat has no open rollout"
-            ));
-            return false;
+        let history = |threads: &BTreeSet<String>| {
+            // The app-server may use a different CODEX_HOME or
+            // CODEX_SQLITE_HOME from the relay. Only its own inspectable
+            // stores can prove that these locked chats have no durable
+            // history requiring another pending-call check.
+            let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server.pid, None)
+            else {
+                return codex::rollout::DurableHistory::Uninspectable;
+            };
+            let Ok(sqlite_home) =
+                codex::stop_hook::trust::live::sqlite_home(table, app_server.pid, &home)
+            else {
+                return codex::rollout::DurableHistory::Uninspectable;
+            };
+            let config = CodexConfig {
+                home,
+                sqlite_home,
+                ..self.config.codex.clone()
+            };
+            codex::rollout::durable_history(&config, threads)
+        };
+        let held = match transcript::held_rollouts(&locks, &open, history) {
+            Ok(held) => held,
+            Err(refusal) => {
+                let detail = match refusal {
+                    transcript::HeldRolloutsRefusal::ConflictingRollouts => {
+                        "the open rollouts disagree"
+                    }
+                    transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof => {
+                        "a held chat has no rollout and store absence cannot prove shutdown"
+                    }
+                    transcript::HeldRolloutsRefusal::RecordedWithoutRollout => {
+                        "a recorded held chat has no open rollout"
+                    }
+                    transcript::HeldRolloutsRefusal::UninspectableStore => {
+                        "a held chat has no rollout and its Codex stores cannot prove it empty"
+                    }
+                };
+                crate::relay::diagnostics::write(format_args!(
+                    "codex transcript witness: refused {thread}: {detail}"
+                ));
+                return false;
+            }
         };
         // Linux reads its boot time in whole seconds, so a process's start
         // there can show up to a second early or late.
@@ -459,15 +506,15 @@ impl LocalSessions {
             crate::relay::process::StartClock::Micros
             | crate::relay::process::StartClock::Windows => 50,
         };
-        let held = |open: &[crate::relay::process::OpenedFile]| {
+        let reread = |open: &[crate::relay::process::OpenedFile]| {
             let locks: std::collections::BTreeSet<String> = open
                 .iter()
                 .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
                 .collect();
-            transcript::held_rollouts(&locks, open)
+            transcript::held_rollouts(&locks, open, history)
         };
         match transcript::vouch(
-            &rollouts,
+            held.rollouts(),
             thread,
             spawned,
             slack_ms,
@@ -475,7 +522,7 @@ impl LocalSessions {
         ) {
             // The chats the app-server holds must be the ones read: a chat
             // that opened meanwhile was never checked.
-            Ok(()) if held(&table.opened_files(app_server.pid)).as_ref() == Some(&rollouts) => true,
+            Ok(()) if reread(&table.opened_files(app_server.pid)).as_ref() == Ok(&held) => true,
             Ok(()) => {
                 crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: the held chats changed while reading"
@@ -577,6 +624,26 @@ impl LocalSessions {
                     .filter(|_| same)
                     .map(|session| Target::new(SessionKind::MuseOpen, session.session_id))
                     .ok_or(CallerMiss::Unattributed);
+            }
+            // A Pi or Oh My Pi harness running Agent Relay's extension: the
+            // one binding it is the proven live holder of, or nobody.
+            if let Some(caller) =
+                pi_caller::caller(&self.config, table, current, process, below.as_ref())
+            {
+                return caller;
+            }
+            if own && crate::relay::antigravity::proof::is_antigravity_process(table, current, uid)
+            {
+                return crate::relay::antigravity::caller::identify(
+                    &self.config.antigravity,
+                    table,
+                    uid,
+                    pid,
+                    process,
+                    below,
+                )
+                .map(|id| Target::new(SessionKind::Antigravity, id))
+                .ok_or(CallerMiss::Unattributed);
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;
@@ -1313,17 +1380,27 @@ impl LocalInjector {
 
     fn can_reply(&self, target: &Target) -> bool {
         match target.kind {
-            SessionKind::Codex => codex::thread_is_live(
+            // T3 reopens its exact thread before the reply command can run.
+            // When it runs, the socket still rechecks the caller's writer proof.
+            SessionKind::Codex => !codex::live_threads(
                 &self.config.codex,
                 &*self.table,
                 self.config.uid,
-                &target.id,
-            ),
+                [target.id.as_str()],
+            )
+            .is_empty(),
             SessionKind::ClaudeTerminal => {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
             }
             SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            SessionKind::Antigravity => crate::relay::antigravity::session(
+                &self.config.antigravity,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            )
+            .is_some(),
             SessionKind::OpenCode => self.managed.as_ref().is_some_and(|managed| {
                 crate::relay::opencode::managed::can_reply(
                     managed,
@@ -1384,11 +1461,17 @@ impl LocalInjector {
             SessionKind::Droid | SessionKind::Devin | SessionKind::CursorCli => {
                 lock_held::can_reply(&self.config, &*self.table, target)
             }
+            // A Pi or Oh My Pi session's tools run under the process holding
+            // its binding, which names the caller on the socket
+            // (`pi_caller`), so while that binding is live it can answer.
+            // Offered only where the caller rule names the session: its
+            // holder holds this one binding, across both flavors.
+            SessionKind::Pi | SessionKind::Omp => {
+                pi_caller::sole_binding(&self.config, &*self.table, target)
+            }
             // OpenClaw's tools never run under this core's socket: its
             // answer is read back from the Gateway (`final_answer`).
-            SessionKind::OpenClaw | SessionKind::Hermes | SessionKind::Pi | SessionKind::Omp => {
-                false
-            }
+            SessionKind::OpenClaw | SessionKind::Hermes => false,
         }
     }
 
@@ -1841,6 +1924,43 @@ impl Injector for LocalInjector {
     ) -> InjectOutcome {
         self.deliver_native_continuation(registration, route, text, admit)
     }
+    fn native_turn_receipts(&self, registration: &crate::relay::store::Registration) -> bool {
+        registration.target.kind == SessionKind::Codex
+            && crate::relay::native_continuation::eligible(registration)
+    }
+
+    fn inject_native_with_receipt(
+        &self,
+        registration: &crate::relay::store::Registration,
+        route: &crate::relay::inject::DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        if route.native && self.native_turn_receipts(registration) {
+            if let Some(deadline) = route.voice_fast_until {
+                return self
+                    .codex
+                    .inject_native_existing_fast_guarded_until_with_receipt(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                        deadline,
+                        accepted,
+                    );
+            }
+            return self.codex.inject_native_existing_guarded_with_receipt(
+                &registration.target.id,
+                route.message_id,
+                text,
+                admit,
+                accepted,
+            );
+        }
+        self.inject_native(registration, route, text, admit)
+    }
+
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         match target.kind {
             SessionKind::Codex | SessionKind::ClaudeTerminal => {
@@ -1864,6 +1984,9 @@ impl Injector for LocalInjector {
             ),
             SessionKind::Copilot => InjectOutcome::Refused(
                 "A Copilot chat takes messages only through its registered Relay identity.".into(),
+            ),
+            SessionKind::Antigravity => InjectOutcome::Refused(
+                "An Antigravity conversation takes messages only through its registered Relay identity.".into(),
             ),
             SessionKind::Droid | SessionKind::Devin | SessionKind::CursorCli => {
                 lock_held::inject(&self.config, &*self.table, target, message_id, text)
@@ -2005,6 +2128,11 @@ impl Injector for LocalInjector {
             SessionKind::Copilot => {
                 crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)
             }
+            SessionKind::Antigravity => crate::relay::antigravity::final_answer(
+                &self.config.antigravity,
+                &target.id,
+                message_ref,
+            ),
             SessionKind::OpenClaw | SessionKind::Hermes => self.gateway_answer(target, message_ref),
             SessionKind::Codex if is_uuid(&target.id) => {
                 codex::final_answer(&self.config.codex, &target.id, message_ref)
@@ -2093,6 +2221,7 @@ mod notice_observe;
 #[cfg(test)]
 pub(crate) use notice_observe::observe_codex_notice;
 mod opencode_reply;
+mod pi_caller;
 mod plugins;
 pub use plugins::{
     is_development, local_config, plugins, plugins_for, plugins_with, plugins_with_options,
@@ -2111,6 +2240,7 @@ mod runtime_registration;
 #[cfg(unix)]
 mod tests {
     mod automatic_admission;
+    mod pi_caller;
 
     mod spawned_delivery;
     use super::*;
@@ -2384,9 +2514,11 @@ mod tests {
             devin: DevinConfig::from_env(&|_| None, home),
             cursor: CursorConfig::from_env(&|_| None, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(&|_| None, home),
+            antigravity: crate::relay::antigravity::AntigravityConfig::from_env(&|_| None, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
         };
         World {
             sessions: LocalSessions::new(config, table.clone()),
@@ -3145,6 +3277,179 @@ mod tests {
             .table
             .insert(440, tool(400, elsewhere, theirs, shell_argv()));
         assert!(world.sessions.caller(440).is_err());
+
+        // A Python child can use the command witness only if the launching
+        // process still carries the whole script, including the heredoc.
+        let wrapped = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+        let call = "exec-shared-caller-python-settings";
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", wrapped], STARTED_MS);
+        let python = |parent| FakeProcess {
+            executable: Some("/usr/bin/python3".into()),
+            ..tool(parent, THREAD, call, vec!["python3".into(), "-".into()])
+        };
+        let settings = |parent| FakeProcess {
+            executable: Some("/opt/relay/agent-relay-probe".into()),
+            ..tool(
+                parent,
+                THREAD,
+                call,
+                vec!["agent-relay-probe".into(), "settings".into()],
+            )
+        };
+        world.table.insert(450, python(400));
+        world.table.insert(451, settings(450));
+        assert!(matches!(
+            world.sessions.caller(451),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Under the same complete announcement, the retained shell can
+        // establish caller identity for its ordinary descendant.
+        world.table.insert(
+            460,
+            tool(
+                400,
+                THREAD,
+                call,
+                vec!["/bin/zsh".into(), "-c".into(), wrapped.into()],
+            ),
+        );
+        world.table.insert(461, python(460));
+        world.table.insert(462, settings(461));
+        assert_eq!(target_of(&world, 462), Some(codex(THREAD)));
+        world.table.insert(
+            463,
+            FakeProcess {
+                uid: 0,
+                ..settings(461)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(463),
+            Err(CallerMiss::Unattributed)
+        ));
+    }
+
+    #[test]
+    fn native_read_turn_requires_a_trusted_read_helper_and_provider_turn() {
+        let world = world_with_clock(StartClock::Micros);
+        let helper = PathBuf::from("/opt/relay/agent-relay-probe");
+        let message_ref = "0123456789ab";
+        let call = "exec-native-explicit-read-proof";
+        let turn = "019a0000-0000-7000-8000-0000000000c2";
+        let script = "/opt/relay/agent-relay-probe read 0123456789ab --socket /socket";
+        let target = Target::new(SessionKind::Codex, THREAD);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec![
+                    "codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix://".into(),
+                ],
+                ..process(1, 130)
+            },
+        );
+        let tool = |parent, argv: Vec<String>| FakeProcess {
+            environment: [
+                ("CODEX_THREAD_ID".into(), THREAD.into()),
+                ("CODEX_TOOL_CALL_ID".into(), call.into()),
+            ]
+            .into(),
+            arguments: argv,
+            ..process(parent, 5_020_000)
+        };
+        world.table.insert(
+            410,
+            tool(400, vec!["/bin/zsh".into(), "-c".into(), script.into()]),
+        );
+        let helper_process = || FakeProcess {
+            executable: Some(helper.clone()),
+            ..tool(
+                410,
+                vec![
+                    helper.to_string_lossy().into(),
+                    "read".into(),
+                    message_ref.into(),
+                    "--socket".into(),
+                    "/socket".into(),
+                ],
+            )
+        };
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed_turn(
+            THREAD,
+            call,
+            &["/bin/zsh", "-lc", script],
+            5_000,
+            turn,
+        );
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_native_read_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        let proven = world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .unwrap();
+        assert_eq!(proven.turn_id, turn);
+        assert_eq!(proven.session_id, THREAD);
+        assert_eq!(proven.pid, 411);
+        world.table.executable_sequence.lock().unwrap().insert(
+            400,
+            vec![codex_exe(), PathBuf::from("/usr/bin/replaced-server")],
+        );
+        assert!(
+            world
+                .sessions
+                .native_read_turn(411, &target, message_ref, &helper)
+                .is_none(),
+            "an exec keeps PID/start but must invalidate provider proof"
+        );
+        world.table.executable_sequence.lock().unwrap().remove(&400);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, "aaaaaaaaaaaa", &helper)
+            .is_none());
+        assert!(world
+            .sessions
+            .native_read_turn(
+                411,
+                &Target::new(SessionKind::Codex, turn),
+                message_ref,
+                &helper
+            )
+            .is_none());
+        let mut other = helper_process();
+        other.arguments = vec!["probe".into(), "relay".into(), "socket-request".into()];
+        world.table.insert(411, other);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", script], 5_000);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
     }
 
     // An app-server another program runs over stdio (the ChatGPT desktop
@@ -3281,6 +3586,87 @@ mod tests {
                 ..process(1, 130)
             },
         );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+
+        // A different app-server CODEX_HOME cannot borrow the relay's store
+        // verdict. Even once every durable record is absent, that does not
+        // prove whether this is a never-written chat or a delete whose
+        // runtime shutdown timed out or failed to submit.
+        let ghost = "019a0000-0000-7000-8000-0000000000d3";
+        let relay_db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        relay_db
+            .execute_batch("create table if not exists threads (id text primary key)")
+            .unwrap();
+        assert_eq!(
+            codex::rollout::durable_history(
+                &world.sessions.config.codex,
+                &BTreeSet::from([ghost.to_string()]),
+            ),
+            codex::rollout::DurableHistory::Absent
+        );
+        let other_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();
+        let other_db =
+            rusqlite::Connection::open(other_home.path().join("state_5.sqlite")).unwrap();
+        other_db
+            .execute_batch("create table threads (id text primary key)")
+            .unwrap();
+        other_db
+            .execute("insert into threads (id) values (?1)", [ghost])
+            .unwrap();
+        world.table.remove(411);
+        world.table.remove(420);
+        world.table.remove(430);
+        world.table.remove(440);
+        write(THREAD, &[("call_stdio_own", script)]);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                environment: [(
+                    "CODEX_HOME".to_string(),
+                    other_home.path().to_string_lossy().into_owned(),
+                )]
+                .into(),
+                open_files: vec![lock(THREAD), rollout(THREAD), lock(ghost)],
+                ..process(1, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        other_db.execute("delete from threads", []).unwrap();
+        let archive = other_home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-25T16-29-28-{ghost}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archived).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archive).unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        world
+            .table
+            .unreadable_environment
+            .lock()
+            .unwrap()
+            .insert(400);
         assert!(matches!(
             world.sessions.caller(410),
             Err(CallerMiss::Unattributed)

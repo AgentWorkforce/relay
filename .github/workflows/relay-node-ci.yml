@@ -259,9 +259,31 @@ jobs:
         run: >-
           cargo test --locked --lib --
           relay::codex::tests::windows_
+          relay::codex::t3::tests::
+          relay::codex::runner::tests::t3_runner_
+          relay::claude::app::tests::windows_t3_
+          relay::codex::router::native::tests::windows_t3_
           relay::codex::tests::discovery_reports_each_running_signal
           relay::codex::tests::recent_and_open_threads
           relay::codex::ipc::
           relay::local::runtime_registration::
           relay::process::windows::
           relay::process::tests::writer_lock
+      # VS Code's bundled Copilot runtime: its install layout and process
+      # chain, hooks run through PowerShell, the Authenticode checks against
+      # real signed and unsigned files, and the journal's file identity.
+      - name: Test Windows Copilot proof
+        shell: bash
+        run: >-
+          cargo test --locked --lib --
+          relay::copilot::
+          relay::process::windows_signing::
+      # Antigravity hook delivery on Windows: the install layout and the
+      # `cmd /s /c` hook chain under the Windows process table's path forms
+      # (its Authenticode check runs with windows_signing above).
+      - name: Test Windows Antigravity proof
+        shell: bash
+        run: >-
+          cargo test --locked --lib --
+          relay::antigravity::tests::windows_
+          relay::antigravity::tests::install_layouts_

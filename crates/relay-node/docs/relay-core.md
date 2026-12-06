@@ -279,7 +279,7 @@ Events are notifications on the connection that subscribed:
 | `activity`    | `{"level":"info"\|"warning"\|"error","message":"…","at_ms":…}`                                                                               | Append-only log lines                                                                                                                                                                                            |
 | `shutdown`    | `{}`                                                                                                                                         | Sent to every greeted client, subscribed or not; the connection then closes                                                                                                                                      |
 | `invalidated` | `{"what":"sessions"\|"agents"\|"roster"\|"fleet"\|"messages"\|"people"\|"activity"\|"uploader"\|"chat"\|"projects"\|"settings"}` | Re-fetch that collection (2a; `sessions`, `fleet` 2b — compared every 5 s —; `uploader`, `chat`, `projects`, `incoming` 2c; `settings` when an agent changed one through the session socket's `PATCH /settings`) |
-| `sign_in`     | `status.account` plus `{"verification_url","verification_url_complete","user_code","expires_at","interval"}` (null when no link is waiting)  | After every sign-in step; the UI opens `verification_url_complete` when it appears                                                                                                                          |
+| `sign_in`     | `status.account` plus `{"verification_url","verification_url_complete","user_code","expires_at","interval"}` (null when no link is waiting), and `"web_session":"sha256:<12 hex>"` only for a device sign-in bound to a Claude Code on the web session (a hash of that session, never the id) | After every sign-in step; the UI opens `verification_url_complete` when it appears                                                                                                                          |
 | `notify`      | `{"title","body","link"}`                                                                                                                    | The UI shows a notification; `link` (nullable) opens on click, e.g. a provider's connect page, or a person alert's link (see Delivery)                                                                           |
 
 `seq` increases by one per event across all topics, so a client sees gaps
@@ -349,7 +349,7 @@ behind skips the backlog: if subscribed to `status`, it receives one fresh
 | `messages.history`                           | `{"endpoint","before"?}`                                                                                                             | `{"identity","messages":[{"id","sender","sender_id","sender_address","text","created_at","thread_id","mine"}]}` in reading order (replies beneath their parent); exact-address history fails closed without immutable proof                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 2a       |
 | `messages.send`                              | `{"to"\|"address","text","reply_to"?}`                                                                                               | `{"message_id","conversation_id","to","recipient":{…roster.get's answer for this message}}`, read just after the send; no agent at the name or address is `not_found`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | 2a       |
 | `messages.inbox`                             | —      | `{"identity","unread":[{"conversation_id","peer","unread_count","last_message":{"id","text","created_at"}\|null}],"unread_channels":[{"channel","unread_count"}]}`: Relaycast's own read state (`GET /v1/inbox`), shared by every device; counts only the other side's messages after your read position | 2a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `messages.mark_read`                         | `{"message_id"}` | `{}`; reads that message and everything before it in its conversation on every device (`POST /v1/messages/{id}/read`), then raises `invalidated` `messages`; `not_found` for a message in none of your conversations | 2a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `messages.mark_read`                         | `{"message_id"}` | `{}`; reads that message and everything before it in its conversation on every device (`POST /v1/messages/{id}/read`), then raises `invalidated` `messages` and acknowledges that conversation's deliveries up to it; `not_found` for a message in none of your conversations | 2a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `people.list`                                | —                                                                                                                                    | `{"people":[{"name","avatar_url","identity_hash","is_self"}]}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 2a       |
 
 `people.list` returns the avatar's https URL rather than a cached file: a
@@ -363,33 +363,32 @@ dashboard) fans `message.read` out on the person identity's push socket
 as a `deliver` frame, which raises `invalidated` `messages` here, as a
 reply does; clients then read `messages.inbox` again. Relaycast sends it
 best effort, only while the socket is up, and a socket that comes back up
-raises the invalidation too. On Relaycast acknowledging a delivery is also
-a read, so `messages.history` acknowledges only the deliveries of the
-conversation it read, up to its newest message; the others stay queued and
-unread until their own conversation is read.
+raises the invalidation too.
 
-`messages.history` returns its page first and reads the conversation on
-Relaycast afterwards, in the background, one conversation at a time per
-identity, so acknowledging never delays the answer. Reading the newest page
-(no `before`) also marks its newest message read
-(`POST /v1/messages/{id}/read`), so a conversation whose deliveries expired
-is read too. The delivery queue is listed after the page, so a reply that
-arrived during the read is acknowledged with it. The background read honours
-the workspace's Relaycast pause: it sends nothing while a pause lasts, waits
-it out and starts over (three tries at most). What it leaves queued is
-acknowledged by the conversation's next read.
+`messages.history` reads nothing on Relaycast: it neither moves your read
+position nor acknowledges a delivery, so an app that follows a conversation
+in the background leaves it unread on your phone. A client marks a
+conversation read with `messages.mark_read` when the person has seen it.
+On Relaycast acknowledging a delivery is also a read, so `messages.mark_read`
+then acknowledges only the deliveries of that message's conversation, up to
+it; the others stay queued and unread until their own conversation is marked
+read. If message details do not identify the channel, the worker can
+acknowledge only the marked message's delivery. That runs after the answer,
+in the background, one conversation at a
+time per identity. It honours the workspace's Relaycast pause: it sends
+nothing while a pause lasts, waits it out and starts over (three tries at
+most). What it leaves queued is acknowledged by the conversation's next
+mark.
 
 Limit: `GET /v1/deliveries` lists only your 200 oldest pending deliveries,
 with no cursor or channel filter. Acknowledged ones leave the list, so the
 core lists it again (20 times at most), but when all 200 belong to other
 conversations, the open conversation's deliveries cannot be reached without
-reading those others. They then stay queued and Relaycast keeps redriving
-them, while, on a newest-page read (no `before`), the conversation itself
-is still marked read by its newest message. An older-page read (`before`)
-moves no read position. A client that must read a conversation at a given
-message, for example from a notification, calls `messages.mark_read` with
-it, which reads it whatever the queue holds. Closing the limit needs a `channel_id`
-filter or a cursor on `GET /v1/deliveries` in Relaycast.
+reading those others. Relaycast keeps redriving the queued deliveries.
+`messages.mark_read` advances the conversation's read position even when
+the worker cannot reach its deliveries. Loading any page of history leaves
+the read position alone. Closing the queue limit needs a `channel_id` filter
+or a cursor on `GET /v1/deliveries` in Relaycast.
 
 **Platform services**
 
@@ -472,6 +471,15 @@ the bridge socket is for UIs, the relay-send socket for sessions
   OpenCode server holding several sessions, and a Cursor window with several
   live conversations, name none of them, and a Grok leader is recognised by
   its verified executable.
+- **Linux Codex shell calls.** When a Codex app-server hosts several chats, the
+  core checks the command Codex started for the calling chat. Bash and zsh can
+  replace themselves with the last command in a script. If the script first
+  computes a body and expands it into curl's arguments, the kernel may show
+  curl and the expanded body without the script Codex announced. Relay's Linux
+  Codex hints use the shell's `eval` builtin with a fully quoted command to keep
+  the full script visible while curl connects. For a hand-written curl
+  request, run it as its own tool call or add `&& true` after curl and its
+  redirections if the call also runs diagnostics or other commands.
 - **Kept messages.** `GET /messages?ref=…` (the probe's `read`) answers
   the kept text and its `framing` (`peer`, `owner`, `owner_authority`,
   `leader`, `delegate`); `read` prints the matching note. The framing is proven by an
@@ -1094,6 +1102,8 @@ upstream request and is deleted once the SDK has it.
 | `POST /v1/agent/node-token`                                         | `at_` | **gap**: no public method (`sdk_gaps::mint_node_token`, over the SDK's `HttpClient`)                                                                                                                                                                                               |
 | `WS /v1/node/ws`                                                    | `nt_` | **gap**: `WsClient` acks every `deliver` on the socket (terminal, before injection), omits `machine_id` from `node.register`, heartbeats every 30 s instead of 15 s, signals `Open` before the registration reply, and cannot send `origin_surface` (`sdk_gaps::open_node_socket`) |
 | `GET /v1/deliveries`                                                | `at_` | `AgentClient::deliveries` — **gap**: `DeliveryMessage` has no `agent_address` or `metadata` (relayfile path) (`sdk_gaps::deliveries`)                                                                                                                                              |
+| `GET /v1/deliveries/capabilities` | `at_` | **gap**: discover `delivery.settle_without_read.v1` as the recipient (`sdk_gaps::supports_delivery_settlement`). |
+| `POST /v1/deliveries/{id}/settle` | `at_` | **gap**: submit persisted native acceptance for one delivery as the recipient (`sdk_gaps::settle_native_delivery`). Retries reuse the original evidence. Settlement does not record explicit consumption. |
 | `POST /v1/deliveries/{id}/ack` / `fail`                             | `at_` | `AgentClient::ack_delivery` / `fail_delivery`                                                                                                                                                                                                                                      |
 | `POST /v1/channels`, `…/join`, `…/leave`, `GET /v1/channels/{name}` | `at_` | `AgentClient::ensure_joined_channel`, `join_channel`, `leave_channel`, `get_channel`                                                                                                                                                                                               |
 | `DELETE /v1/channels/{name}`                                        | `rk_` | `AgentClient::archive_channel`, built with the workspace key                                                                                                                                                                                                                       |
@@ -1222,6 +1232,44 @@ agent-relay-node call spawn.targets --json
 agent-relay-node call spawn.status --params '{"caller_name":"my-local-agent","action":"spawn","invocation_id":"invocation_id_from_receipt"}' --json
 ```
 
+### Subscription usage on spawn advertisements
+
+A spawn node can tell requesters how much of each harness's subscription
+this computer's login has used, so an agent can spawn where a Claude or Codex
+plan still has room. The core reads no credential and calls no vendor. The
+host's `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`)
+measures; each heartbeat reads its latest reading from memory and sends it
+under `metadata.live.usage` of that harness's `spawn:<harness>` capability.
+
+What is sent: per limit window, the percent used, the reset time and the
+length. Then the fullest window (`used_percent`) and whether one window is
+used up (`exhausted`). When every used-up window has a reset time,
+`limited_until` is the latest of them. Then the plan, an opaque account id
+(never an email address), `observed_at` and `source`. The summary covers every
+window, judged on the raw reading; only the list sent is cut to six windows. A
+window short of 100% never rounds up to 100.
+
+What is left out: a reading that is not current is omitted entirely, never
+sent with an error and never shown as 0%. That covers a reading the host does
+not have, one older than 330 seconds or dated in the future, one that
+failed, one with a window whose reset has passed, and one with an
+out-of-range or unnamed window. A harness with no current reading carries no
+`usage`, so unknown never reads as room.
+
+Demand: each heartbeat calls `set_offered` with the harnesses whose usage may
+be advertised: spawning is on, sharing is on, and the harness is not billed by
+API key. The host measures only those. An empty call revokes demand, and the
+host must drop what it has cached or pending. That happens when sharing or
+spawning is turned off, when a policy locks `spawn_share_usage`, and when a
+failed `settings.set` batch is put back. So a reading taken before sharing
+went off is never published after it comes back on. `set_offered` is
+required, so no host can skip revocation.
+
+**Share subscription usage** (`spawn_share_usage`) is on unless turned off.
+An agent may turn it off; only the person turns it on, and an operator
+widening it needs consent. Turning it off stops usage at once: the next
+heartbeat goes out without it.
+
 ### Who asked for a spawn
 
 At a spawn the core reads the invocation back from Relaycast
@@ -1260,7 +1308,17 @@ included. Otherwise the line keeps its limits: within the task, nothing
 destructive, and no such changes. Either line is only ever written by the
 core, on the second line of the message; a body that copies it is still the
 body. Who may answer the session's permission requests is separate
-(`spawn_requester_approvals`). Ids
+(`spawn_requester_approvals`). Who is sent a request's approval DM follows
+what each may answer. When the spawning agent may answer, an approvable
+request (a permission prompt it may `approve` or `deny`) goes to it alone:
+the signed-in person is not sent one, though they can still answer from the
+session, and an unanswered one expires as a refusal. A request that is not
+approvable (a choice, form, input, dialog or local verification, where
+`choose` or input is the owner's alone) keeps the owner's copy beside the
+spawning agent's. With no spawning agent, or one that may not answer, the DM
+goes to the signed-in person. A spawning agent whose saved name Relaycast now
+gives another id cannot answer, so the owner is sent it instead; a name
+lookup that fails is tried again. Ids
 are compared, never names. Release ownership and fork authorization accept
 either id too.
 
@@ -1395,7 +1453,7 @@ What the exclusions cover, and what they do not:
 
 With the setting on, each approvable request's approval DM also goes to
 every listed leader (not the session, nor the requester, which has its own
-copy, nor the signed-in person, who has the owner's) while Relaycast still
+copy, nor the signed-in person) while Relaycast still
 gives the leader's listed name its listed id, under the same per-recipient
 idempotency key. Each leader's copy is the owner's text, with the MCP
 server, tool and argument names where the owner's copy has them. The notice
@@ -1694,3 +1752,31 @@ message. An unconfirmed webhook is journaled and deleted immediately; events
 received during setup stay queued until its result is committed. Pending, failed or
 rejected filtered subscriptions cannot authorize delivery on the shared event
 channel.
+
+### Sender delivery snapshots
+
+The session socket's direct `POST /send` result includes Relaycast's
+`delivery` disposition and `recipients` identifiers when available. Keep
+the returned `message_id` to query the current persisted state after
+reconnecting. Use `agent-relay-probe sent-deliveries MESSAGE_ID` or the
+session socket's `GET /messages?sent_message_id=MESSAGE_ID`. Core forwards
+the query as the authenticated native session's registered agent. Relaycast
+restricts the snapshot to messages that agent sent in its workspace. In the
+TypeScript SDK, the corresponding method is `agent.messages.sentDeliveries`.
+The SDK also surfaces sender-scoped `delivery.delivered`, `delivery.acked` and
+`delivery.replied` as typed listener events. Fetch the snapshot when a receipt
+arrives or after reconnect so missed, duplicated or reordered events do not
+overwrite the persisted state.
+
+| Ingress | Current evidence | Explicit read capability |
+| --- | --- | --- |
+| Codex app-server | A successful `thread/inject_items` confirms the host stored an item. A `turn/start` response with a turn ID supports a pinned thread and turn receipt. | Unknown from either response. |
+| Claude Code mobile handoff | The plugin's reported outcome describes its own handoff. | Unknown from handoff alone. |
+| Other native adapters | The adapter's local handoff outcome is specific to its provider and route. | Unknown from handoff alone. |
+
+Legacy Core paths automatically ACK after handoff. Relaycast also writes a read
+marker for that ACK, so `acked_at` and `read_at` in legacy snapshots can reflect
+software settlement. Neither is a semantic response. Use the persisted linked
+`reply_message_id` to identify a recorded reply. The snapshot exposes engine
+evidence as received. Independent native acceptance, explicit consumption and
+trusted SLA enrollment require separately scoped ingress and settlement seams.

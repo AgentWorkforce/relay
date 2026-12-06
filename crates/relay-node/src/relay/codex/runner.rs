@@ -21,6 +21,8 @@ pub enum RunOutcome {
     },
     /// It did not finish in time and was stopped; what it did is unknown.
     TimedOut,
+    /// The command started, but writing the complete input could not be confirmed.
+    InputIncomplete,
     /// It could not be started.
     NotStarted(String),
 }
@@ -227,7 +229,7 @@ fn write_input(input: &mut ProxyInput, bytes: &[u8], deadline: Instant) -> io::R
 
 impl CodexRunner for SystemRunner {
     fn run(&self, executable: &Path, arguments: &[String], timeout: Duration) -> RunOutcome {
-        self.run_command(command(executable, arguments), timeout)
+        self.run_command(command(executable, arguments), timeout, None)
     }
 
     fn run_in_home(
@@ -245,7 +247,7 @@ impl CodexRunner for SystemRunner {
         // The daemon this may start outlives the core (on Linux, a
         // systemd-run scope does the same).
         crate::platform::process::leave_job(&mut command);
-        self.run_command(command, timeout)
+        self.run_command(command, timeout, None)
     }
 
     fn proxy(&self, executable: &Path) -> io::Result<Box<dyn ProxyStream>> {
@@ -277,10 +279,29 @@ impl SystemRunner {
     ) -> RunOutcome {
         let mut command = command(executable, arguments);
         command.envs(env.iter().map(|(key, value)| (*key, value)));
-        self.run_command(command, timeout)
+        self.run_command(command, timeout, None)
     }
 
-    fn run_command(&self, mut command: Command, timeout: Duration) -> RunOutcome {
+    pub(super) fn run_t3_thread(
+        &self,
+        executable: &Path,
+        arguments: &[String],
+        timeout: Duration,
+        input: &str,
+    ) -> RunOutcome {
+        let mut command = command(executable, arguments);
+        command
+            .env("ELECTRON_RUN_AS_NODE", "1")
+            .stdin(Stdio::piped());
+        self.run_command(command, timeout, Some(input))
+    }
+
+    fn run_command(
+        &self,
+        mut command: Command,
+        timeout: Duration,
+        input: Option<&str>,
+    ) -> RunOutcome {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -296,12 +317,30 @@ impl SystemRunner {
             Err(error) => return RunOutcome::NotStarted(error.to_string()),
         };
         let group = Group::of(&child);
+        let input_written = input.map(|input| {
+            let (sender, receiver) = mpsc::channel();
+            if let Some(mut stdin) = child.stdin.take() {
+                let input = input.as_bytes().to_owned();
+                std::thread::spawn(move || {
+                    let written = stdin.write_all(&input).is_ok();
+                    drop(stdin);
+                    let _ = sender.send(written);
+                });
+            }
+            receiver
+        });
         let stdout = collect(child.stdout.take());
         let stderr = collect(child.stderr.take());
         let Some(code) = wait_until(&mut child, Instant::now() + timeout) else {
             stop(&mut child, &group);
             return RunOutcome::TimedOut;
         };
+        if input_written
+            .is_some_and(|result| result.recv_timeout(Duration::from_secs(2)) != Ok(true))
+        {
+            group.kill();
+            return RunOutcome::InputIncomplete;
+        }
         RunOutcome::Exited {
             code,
             stdout: output(&stdout, &group),
@@ -524,6 +563,69 @@ pub(crate) mod tests {
             matches!(outcome, RunOutcome::Exited { code: 3, .. }),
             "{outcome:?}"
         );
+    }
+
+    const ECHO_CHILD: &str = "relay::codex::runner::tests::t3_runner_echo_child";
+    // A nonmatching skip filter is accepted by libtest and marks only the
+    // parent-spawned fixture. Ordinary exact/nocapture runs must not read stdin.
+    const ECHO_CHILD_MARKER: &str = "--skip=relay-t3-echo-child-only";
+    const ECHO_START: &str = "\0relay-t3-echo-start\0";
+    const ECHO_END: &str = "\0relay-t3-echo-end\0";
+
+    #[test]
+    fn t3_runner_echo_child() {
+        let args: Vec<_> = std::env::args().collect();
+        if !["--exact", "--nocapture", ECHO_CHILD, ECHO_CHILD_MARKER]
+            .iter()
+            .all(|required| args.iter().any(|arg| arg == required))
+        {
+            return;
+        }
+        // A native fixture, not a shell/PowerShell startup measurement.
+        // Framing separates exact echoed bytes from libtest's own output.
+        let mut input = Vec::new();
+        io::stdin().read_to_end(&mut input).unwrap();
+        let mut output = io::stdout().lock();
+        output.write_all(ECHO_START.as_bytes()).unwrap();
+        output.write_all(&input).unwrap();
+        output.write_all(ECHO_END.as_bytes()).unwrap();
+        output.flush().unwrap();
+    }
+
+    #[test]
+    fn t3_runner_writes_the_entire_message_and_closes_stdin() {
+        let program = std::env::current_exe().unwrap();
+        let args = [
+            "--exact",
+            ECHO_CHILD,
+            "--nocapture",
+            "--test-threads=1",
+            ECHO_CHILD_MARKER,
+        ]
+        .map(String::from);
+        let message = "relay message\nsecond line\n".repeat(500);
+        let outcome =
+            SystemRunner.run_t3_thread(&program, &args, Duration::from_secs(15), &message);
+        let RunOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+        } = outcome
+        else {
+            panic!("native echo child did not complete: {outcome:?}");
+        };
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_eq!(stdout.matches(ECHO_START).count(), 1);
+        assert_eq!(stdout.matches(ECHO_END).count(), 1);
+        let echoed = stdout
+            .split_once(ECHO_START)
+            .unwrap()
+            .1
+            .split_once(ECHO_END)
+            .unwrap()
+            .0;
+        assert_eq!(echoed, message);
     }
 
     /// Two connected byte streams: a Unix socket pair, or a loopback TCP

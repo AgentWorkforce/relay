@@ -105,6 +105,7 @@ pub enum SessionPartition {
     Devin,
     CursorCli,
     Copilot,
+    Antigravity,
     OpenClaw,
     Hermes,
 }
@@ -122,6 +123,7 @@ impl SessionPartition {
             SessionKind::Devin => Self::Devin,
             SessionKind::CursorCli => Self::CursorCli,
             SessionKind::Copilot => Self::Copilot,
+            SessionKind::Antigravity => Self::Antigravity,
             SessionKind::OpenClaw => Self::OpenClaw,
             SessionKind::Hermes => Self::Hermes,
         }
@@ -136,7 +138,20 @@ impl SessionPartition {
 /// (`SessionDirectory::forced_repositories_from`).
 pub type ForcedRepositories = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+pub use crate::relay::native_consumption::ReadTurn as NativeReadTurn;
+
 pub trait SessionDirectory: Send + Sync + 'static {
+    /// Trusted helper read in an exact provider-announced turn. Default is
+    /// unknown; session tags or a successful GET alone cannot establish it.
+    fn native_read_turn(
+        &self,
+        _pid: i32,
+        _target: &Target,
+        _message_ref: &str,
+        _helper: &std::path::Path,
+    ) -> Option<NativeReadTurn> {
+        None
+    }
     /// Whether this native chat acknowledged the current identity context.
     fn copilot_context_accepted(&self, _sid: &str, _context: &str) -> bool {
         false
@@ -148,6 +163,21 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// A peer-authenticated Copilot hook; ordinary callers cannot name chats
     /// held by a multiplexing runtime.
     fn copilot_hook(&self, _pid: i32, _payload: &serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// The trusted command-line helper for Antigravity hooks.
+    fn configure_antigravity_helper(&self, _executable: std::path::PathBuf) {}
+
+    /// A peer-authenticated Antigravity lifecycle hook request. `still_current`
+    /// fences workspace/identity-generation changes immediately before claiming
+    /// an inbox message.
+    fn antigravity_hook(
+        &self,
+        _pid: i32,
+        _payload: &serde_json::Value,
+        _still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Option<serde_json::Value> {
         None
     }
 
