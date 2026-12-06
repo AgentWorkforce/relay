@@ -114,3 +114,15 @@ identical to the previously validated 5a51a8dda tree. The changelog and prior
 validation record are retained. Final rebased checks and the full fifteen
 GraphQL thread-ID disposition are recorded in the shared result artifact.
 The merge hold, production integration and live-proof gates remain in force.
+
+Current-head review on e8e559a59 found alias retirement missed native-input
+pins (thread PRRT_kwDOQqeBuc7AYdVT, comment 4818777102). Expired aliases
+and explicitly removed aliases now retire their native-input recipient in
+the same store save that removes their credentials. The regression starts
+at the 1,000-pin limit, preserves canonical/current/forwarding and other-
+origin pins, and checks both stale merge orders, an actual stale writer,
+restart and restored admission capacity. Agent tests 28, owner-input 15,
+store 101 and the default-feature all-targets check passed through aw-heavy.
+All eight GitHub Actions workflows on e8e559a59 completed successfully;
+third-party review status is reported separately in the shared handoff.
+Root still owns the local successor's push and review writebacks.

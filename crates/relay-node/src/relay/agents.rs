@@ -3245,4 +3245,114 @@ mod tests {
         core.set_settings(&off).unwrap();
         assert!(core.store.read(Store::hides_relay_messages), "hidden again");
     }
+
+    #[tokio::test]
+    async fn released_aliases_retire_only_their_native_pins_and_free_capacity() {
+        use crate::relay::delivery::policy::Delivery;
+        use crate::relay::owner_input::Intent;
+        use crate::relay::store::{RetiredAlias, REMEMBERED_DELIVERIES};
+
+        for expired in [true, false] {
+            let (core, _temp) = test_core();
+            let mut registration = automatic_registration("worker", THREAD, "now");
+            registration.base_url = "http://127.0.0.1:1".into();
+            registration.workspace_key = Some(Secret::new("saved-workspace-key"));
+            let alias = |name: &str| AgentAlias {
+                name: name.into(),
+                agent_id: format!("id-{name}"),
+                token: Secret::new(format!("token-{name}")),
+                registered_at: chrono::Utc::now().to_rfc3339(),
+                gate: None,
+            };
+            let gone = alias("gone");
+            let current = alias("current");
+            let forwarding = alias("forwarding");
+            registration.alias = Some(current.clone());
+            registration.retired_aliases = Some(vec![
+                RetiredAlias {
+                    alias: gone.clone(),
+                    retired_at: (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339(),
+                },
+                RetiredAlias {
+                    alias: forwarding.clone(),
+                    retired_at: chrono::Utc::now().to_rfc3339(),
+                },
+            ]);
+            let pin = |id: usize, recipient: &str| Intent {
+                delivery_id: format!("d-{id}"),
+                recipient_id: recipient.into(),
+                base_url: registration.base_url.clone(),
+                target: registration.target.clone(),
+                message_id: format!("m-{id}"),
+                sender_id: Some("owner".into()),
+            };
+            let mut pins: Vec<_> = (0..REMEMBERED_DELIVERIES - 4)
+                .map(|i| pin(i, &gone.agent_id))
+                .collect();
+            let mut kept = vec![
+                pin(REMEMBERED_DELIVERIES, &registration.agent_id),
+                pin(REMEMBERED_DELIVERIES + 1, &current.agent_id),
+                pin(REMEMBERED_DELIVERIES + 2, &forwarding.agent_id),
+                pin(REMEMBERED_DELIVERIES + 3, &gone.agent_id),
+            ];
+            kept[3].base_url = "https://other-workspace.example".into();
+            pins.extend(kept.clone());
+            core.store
+                .update(|store| {
+                    assert!(store.add(registration.clone(), Secret::new("canonical-token")));
+                    store.owner_input_intents = Some(pins);
+                })
+                .unwrap();
+            let delivery = Delivery {
+                id: "new-after-release".into(),
+                message_id: "m-new-after-release".into(),
+                sender_id: Some("owner".into()),
+                ..Default::default()
+            };
+            assert!(
+                !core.pin_native_input(&registration, &delivery),
+                "journal starts full"
+            );
+            let before = core.store.snapshot();
+            let (stale_writer, _) = Core::new(core.config.clone());
+            if expired {
+                core.retry_name_markers().await;
+            } else {
+                core.forget_removed_alias(&registration.name, &gone.name);
+            }
+            let retired = core.store.snapshot();
+            assert_eq!(retired.owner_input_intents.as_ref().unwrap(), &kept);
+            assert!(retired.credential_for_agent_id(&gone.agent_id).is_none());
+            for (ours, theirs) in [(&before, &retired), (&retired, &before)] {
+                assert_eq!(
+                    Store::merged(&before, ours, theirs).owner_input_intents,
+                    Some(kept.clone())
+                );
+            }
+            // An actual stale process saves after alias release, then a new
+            // process reloads. Neither may resurrect the abandoned pins.
+            stale_writer
+                .store
+                .remember(|store| {
+                    store.pending_name_markers = Some(vec!["unrelated-dirty-marker".into()])
+                })
+                .unwrap();
+            let (restarted, _) = Core::new(core.config.clone());
+            assert_eq!(
+                restarted.store.read(|s| s.owner_input_intents.clone()),
+                Some(kept)
+            );
+            assert!(
+                restarted.pin_native_input(&registration, &delivery),
+                "alias release frees native admission capacity"
+            );
+            if expired {
+                assert!(retired
+                    .pending_cleanups
+                    .iter()
+                    .flatten()
+                    .any(|cleanup| cleanup.name == gone.name));
+            }
+        }
+    }
 }

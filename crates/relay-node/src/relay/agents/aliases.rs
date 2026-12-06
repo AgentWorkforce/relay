@@ -258,6 +258,9 @@ impl Core {
                 .map(|record| record.agent_id.clone())
                 .collect();
             store.retire_native_read_recipients(&current, &removed);
+            for id in &removed {
+                store.retire_owner_input_recipient(&current.base_url, id);
+            }
             if current.alias_name() == Some(alias) {
                 current.alias = None;
             }
@@ -570,6 +573,7 @@ impl Core {
                 current.retired_aliases = None;
             }
             s.retire_native_read_recipients(&current, &[expired.alias.agent_id.clone()]);
+            s.retire_owner_input_recipient(&current.base_url, &expired.alias.agent_id);
             if let Some(key) = key.clone() {
                 s.add_pending_cleanup(PendingCleanup {
                     kind: CleanupKind::Agent,
