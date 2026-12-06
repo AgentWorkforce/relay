@@ -1329,6 +1329,10 @@ impl Core {
             settings.remove(crate::relay::delegation::SETTING);
             settings.remove(crate::relay::delegation::SPAWN_SETTING);
         }
+        // Likewise naming the spawn node (`spawn::settings::NODE_NAME_GATE_ONLY`).
+        if self.node_name_unavailable().is_some() {
+            settings.remove(crate::relay::spawn::settings::NODE_NAME);
+        }
         settings.extend(self.store.read(crate::relay::question::settings::values));
         for extension in &self.plugins.settings {
             settings.extend(extension.get());
@@ -1396,7 +1400,21 @@ impl Core {
                     return Err(RpcError::setting_refused(reason.to_string()));
                 }
             }
-            if !known.contains_key(key) && !write_only(key) && !leader_approvals && !delegated {
+            // Naming the spawn node likewise: only clearing it is taken.
+            let node_name = key == crate::relay::spawn::settings::NODE_NAME;
+            if let Some(reason) = self.node_name_unavailable().filter(|_| node_name) {
+                // A name is refused; clearing it, or a value of the wrong
+                // type, takes the usual path.
+                if value.as_str().is_some_and(|name| !name.trim().is_empty()) {
+                    return Err(RpcError::setting_refused(reason.to_string()));
+                }
+            }
+            if !known.contains_key(key)
+                && !write_only(key)
+                && !leader_approvals
+                && !delegated
+                && !node_name
+            {
                 return Err(RpcError::invalid_params(format!(
                     "There is no setting named {key}."
                 )));

@@ -222,6 +222,9 @@ fn unavailable(key: &str) -> String {
     if key == crate::relay::delegation::SETTING || key == crate::relay::delegation::SPAWN_SETTING {
         return crate::relay::delegation::GATE_ONLY.to_string();
     }
+    if key == crate::relay::spawn::settings::NODE_NAME {
+        return crate::relay::spawn::settings::NODE_NAME_GATE_ONLY.to_string();
+    }
     if key == crate::relay::antigravity::DIRECT_DELIVERY_SETTING
         && !crate::relay::antigravity::proof::SUPPORTED
     {
