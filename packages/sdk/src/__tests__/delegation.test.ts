@@ -272,6 +272,57 @@ describe('delegate approvals', () => {
       ]);
     });
 
+    it('passes on an approver claim, rebuilt with its known fields', async () => {
+      const claim = {
+        grant_id: 'dgr_1',
+        agent_id: 'agent_sender',
+        address: 'sender@host',
+        granted_by: 'user_owner',
+        granted_by_standing: 'code_owner',
+      };
+      const socketPath = await socket({ ok: true, consumed: true, approver: { ...claim, note: 'x' } }, []);
+      await expect(
+        redeemOwnerApproval('apv_7Q2abcdEF', { class: 'release', target: 'pkg' }, { socketPath })
+      ).resolves.toEqual({ ok: true, consumed: true, approver: claim });
+    });
+
+    it('drops a malformed approver claim whole', async () => {
+      const base = {
+        grant_id: 'dgr_1',
+        agent_id: 'agent_sender',
+        address: 'sender@host',
+        granted_by: 'user_owner',
+      };
+      for (const approver of [
+        { ...base, granted_by_standing: 'owner' },
+        { ...base, grant_id: '' },
+        { ...base, agent_id: 7 },
+        { ...base, address: 'a\nb' },
+        { grant_id: 'dgr_1', agent_id: 'agent_sender', granted_by: 'user_owner' },
+        'dgr_1',
+      ]) {
+        server?.close();
+        if (dir) rmSync(dir, { recursive: true, force: true });
+        const socketPath = await socket({ ok: true, consumed: true, approver }, []);
+        await expect(
+          redeemOwnerApproval('apv_7Q2abcdEF', { class: 'release', target: 'pkg' }, { socketPath })
+        ).resolves.toEqual({ ok: true, consumed: true });
+      }
+    });
+
+    it('keeps an approver claim without a standing, without one', async () => {
+      const claim = {
+        grant_id: 'dgr_1',
+        agent_id: 'agent_sender',
+        address: 'sender@host',
+        granted_by: 'user_owner',
+      };
+      const socketPath = await socket({ ok: true, consumed: false, approver: claim }, []);
+      await expect(
+        redeemOwnerApproval('apv_7Q2abcdEF', { class: 'release', target: 'pkg' }, { socketPath })
+      ).resolves.toEqual({ ok: true, consumed: false, approver: claim });
+    });
+
     it('reports a consumed approval', async () => {
       const socketPath = await socket({ ok: true, consumed: true }, []);
       await expect(

@@ -810,10 +810,13 @@ pub fn owner_approval_json(raw: &str) -> Result<serde_json::Map<String, Value>, 
 pub enum Redeemed {
     /// Met: `consumed` when a single-use approval was used up by it;
     /// `checked`, for a pull request, the commit Cloud checked
-    /// (`{head_sha}`), to pin the merge to.
+    /// (`{head_sha}`), to pin the merge to; `approver`, when the approval
+    /// came from a granted approver, who it is and who granted it
+    /// (see [`approver_claim`]).
     Ok {
         consumed: bool,
         checked: Option<Value>,
+        approver: Option<Value>,
     },
     /// Cloud's reason code, or `unavailable`; with `condition_unmet`, the
     /// conditions that do not hold yet (the approval is not consumed).
@@ -832,9 +835,18 @@ impl Redeemed {
         match self {
             Redeemed::Ok {
                 consumed,
-                checked: Some(checked),
-            } => json!({"ok": true, "consumed": consumed, "checked": checked}),
-            Redeemed::Ok { consumed, .. } => json!({"ok": true, "consumed": consumed}),
+                checked,
+                approver,
+            } => {
+                let mut value = json!({"ok": true, "consumed": consumed});
+                if let Some(checked) = checked {
+                    value["checked"] = checked.clone();
+                }
+                if let Some(approver) = approver {
+                    value["approver"] = approver.clone();
+                }
+                value
+            }
             Redeemed::Refused { reason, unmet } if unmet.is_empty() => {
                 json!({"ok": false, "reason": reason})
             }
@@ -843,6 +855,42 @@ impl Redeemed {
             }
         }
     }
+}
+
+/// Cloud's `approver` claim on a redeemed approval from a granted approver
+/// (`{grant_id, agent_id, address, granted_by, granted_by_standing?}`),
+/// rebuilt with only those fields. Agents read it to tell whether an
+/// approver counts (the approval rules require it, with
+/// `granted_by_standing: "code_owner"`), so a malformed claim is dropped
+/// whole, never repaired: a missing or empty id, a field that is not a
+/// short printable string, or a standing other than `code_owner` or `none`.
+/// An absent standing stays absent; it is not a code owner's OK.
+pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
+    let claim = answer.get("approver")?.as_object()?;
+    let field = |name: &str| {
+        claim
+            .get(name)?
+            .as_str()
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 256 && value.chars().all(|c| !c.is_control())
+            })
+            .map(str::to_string)
+    };
+    let mut rebuilt = serde_json::Map::new();
+    for name in ["grant_id", "agent_id", "address", "granted_by"] {
+        rebuilt.insert(name.into(), Value::String(field(name)?));
+    }
+    match claim.get("granted_by_standing") {
+        None => {}
+        Some(Value::String(standing)) if standing == "code_owner" || standing == "none" => {
+            rebuilt.insert(
+                "granted_by_standing".into(),
+                Value::String(standing.clone()),
+            );
+        }
+        Some(_) => return None,
+    }
+    Some(Value::Object(rebuilt))
 }
 
 /// An approval id as Cloud issues them: `apv_` and 8 to 64 letters and
@@ -1053,6 +1101,7 @@ impl Core {
                 Redeemed::Ok {
                     consumed: answer["consumed"].as_bool() == Some(true),
                     checked,
+                    approver: approver_claim(&answer),
                 }
             }
             Ok(answer) => {

@@ -358,10 +358,60 @@ export function sessionSocketEndpoint(path: string, platform: NodeJS.Platform = 
   return `\\\\.\\pipe\\agent-relay-${hex}`;
 }
 
+/**
+ * Cloud's claim on an approval redeemed from a granted approver: who it is,
+ * which grant, who granted it and, judged fresh at redeem, whether that
+ * person is a code owner. An absent `granted_by_standing` is not a code
+ * owner's OK.
+ */
+export interface RelayRedeemApprover {
+  grant_id: string;
+  agent_id: string;
+  address: string;
+  granted_by: string;
+  granted_by_standing?: 'code_owner' | 'none';
+}
+
 /** What redeeming an approval came to. */
 export type RelayRedeemResult =
-  | { ok: true; consumed: boolean; checked?: { head_sha: string } }
+  | { ok: true; consumed: boolean; checked?: { head_sha: string }; approver?: RelayRedeemApprover }
   | { ok: false; reason: string; unmet?: unknown[] };
+
+/**
+ * The approver claim, rebuilt with only its known fields, or undefined when
+ * it is absent or malformed. A malformed claim is dropped whole, never
+ * repaired: callers decide from it whether an approver counts.
+ * @param value - The `approver` field of the node's answer
+ * @returns The claim, or undefined
+ */
+function approverClaim(value: unknown): RelayRedeemApprover | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const claim = value as Record<string, unknown>;
+  const field = (name: string): string | undefined => {
+    const text = claim[name];
+    // eslint-disable-next-line no-control-regex
+    return typeof text === 'string' &&
+      text.length > 0 &&
+      text.length <= 256 &&
+      !/[\u0000-\u001f\u007f-\u009f]/u.test(text)
+      ? text
+      : undefined;
+  };
+  const grantId = field('grant_id');
+  const agentId = field('agent_id');
+  const address = field('address');
+  const grantedBy = field('granted_by');
+  if (!grantId || !agentId || !address || !grantedBy) return undefined;
+  const standing = claim.granted_by_standing;
+  if (standing !== undefined && standing !== 'code_owner' && standing !== 'none') return undefined;
+  return {
+    grant_id: grantId,
+    agent_id: agentId,
+    address,
+    granted_by: grantedBy,
+    ...(standing ? { granted_by_standing: standing } : {}),
+  };
+}
 
 export interface RelayRedeemOptions {
   /**
@@ -385,7 +435,7 @@ export interface RelayRedeemOptions {
  * @param approvalId - The approval id from the delegate line (`apv_…`)
  * @param action - The exact class and target about to be acted on
  * @param options - Where the node's session socket is
- * @returns `{ok: true, consumed}` or `{ok: false, reason, unmet?}`
+ * @returns `{ok: true, consumed, checked?, approver?}` or `{ok: false, reason, unmet?}`
  */
 export async function redeemOwnerApproval(
   approvalId: string,
@@ -401,10 +451,12 @@ export async function redeemOwnerApproval(
   if (answer.ok === true) {
     const checked = answer.checked as Record<string, unknown> | undefined;
     const sha = checked && typeof checked.head_sha === 'string' ? checked.head_sha : undefined;
+    const approver = approverClaim(answer.approver);
     return {
       ok: true,
       consumed: answer.consumed === true,
       ...(sha && /^[0-9a-f]{40}$/.test(sha) ? { checked: { head_sha: sha } } : {}),
+      ...(approver ? { approver } : {}),
     };
   }
   return {

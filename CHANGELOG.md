@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: when several builds of one app run on a computer (a desktop and its site profile builds), only one of them puts each chat on the relay by itself, so the workspace sees one agent per chat instead of one per build. This applies when the account names a shared folder with the new `AccountPlugin::auto_activation_claims_dir`. A core whose account names none, such as the CLI's, is unchanged.
 - `agent-relay-node`: the first build that is ready to activate a chat claims it, for that workspace only. If its activation fails or Relaycast writes are paused, it lets the claim go, and a claim its build stops refreshing for 5 minutes passes to another build.
 - `agent-relay-node`: an automatic agent whose chat another build holds leaves after the usual grace. Agents a person added, and agents with a webhook or integration subscriptions, stay.
+- `agent-relay-node` and SDK: redeeming an approval from a granted approver (`POST /delegation/redeem`, `approvals.redeem`) now passes on Cloud's `approver` claim (`grant_id`, `agent_id`, `address`, `granted_by`, `granted_by_standing`), so a session can check who approved and whether a code owner granted it. A malformed claim is dropped.
 - `agent-relay-node`: `/setup/status` reports `session.activated_elsewhere`, and the Claude Code SessionStart hook of a build that does not hold the chat says nothing.
 
 ### Fixed

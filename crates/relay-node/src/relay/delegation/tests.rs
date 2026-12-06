@@ -705,7 +705,8 @@ async fn a_session_redeems_as_its_own_agent() {
         ok,
         Redeemed::Ok {
             consumed: true,
-            checked: None
+            checked: None,
+            approver: None
         }
     );
     assert_eq!(ok.to_value(), json!({"ok": true, "consumed": true}));
@@ -753,6 +754,85 @@ async fn a_session_redeems_as_its_own_agent() {
         .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
         .await;
     assert_eq!(unreachable, Redeemed::refused("unavailable"));
+}
+
+#[tokio::test]
+async fn a_redeem_passes_on_cloud_s_approver_claim() {
+    let f = fixture_with(true);
+    let action = Action {
+        class: "release".into(),
+        target: format!("AgentWorkforce/cloud:land:main:{}", "a".repeat(40)),
+        conditions: Vec::new(),
+        note: None,
+    };
+    let token = Secret::new("at_relay");
+    let claim = json!({"grant_id": "dgr_1", "agent_id": "agent_sender",
+        "address": "sender@host", "granted_by": "user_owner", "granted_by_standing": "code_owner"});
+    *f.cloud.redeem.lock().unwrap() = json!({"ok": true, "consumed": true,
+        "approver": claim.clone(), "extra": "ignored"});
+    let ok = f
+        .core
+        .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
+        .await;
+    assert_eq!(
+        ok.to_value(),
+        json!({"ok": true, "consumed": true, "approver": claim})
+    );
+    // With `checked` too, both are passed on.
+    let sha = "b".repeat(40);
+    *f.cloud.redeem.lock().unwrap() = json!({"ok": true, "consumed": true,
+        "checked": {"head_sha": sha}, "approver": claim.clone()});
+    let both = f
+        .core
+        .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
+        .await;
+    assert_eq!(
+        both.to_value(),
+        json!({"ok": true, "consumed": true, "checked": {"head_sha": sha}, "approver": claim})
+    );
+}
+
+#[test]
+fn an_approver_claim_is_rebuilt_or_dropped_whole() {
+    let full = json!({"grant_id": "dgr_1", "agent_id": "agent_sender", "address": "sender@host",
+        "granted_by": "user_owner", "granted_by_standing": "none", "note": "<b>x</b>"});
+    // Only the known fields are kept.
+    assert_eq!(
+        approver_claim(&json!({"approver": full})),
+        Some(
+            json!({"grant_id": "dgr_1", "agent_id": "agent_sender", "address": "sender@host",
+            "granted_by": "user_owner", "granted_by_standing": "none"})
+        )
+    );
+    // An absent standing stays absent.
+    let unjudged = json!({"grant_id": "dgr_1", "agent_id": "agent_sender",
+        "address": "sender@host", "granted_by": "user_owner"});
+    assert_eq!(
+        approver_claim(&json!({"approver": unjudged})),
+        Some(unjudged.clone())
+    );
+    // Anything malformed drops the whole claim.
+    let mut malformed = Vec::new();
+    for (name, value) in [
+        ("granted_by_standing", json!("owner")),
+        ("granted_by_standing", json!(true)),
+        ("grant_id", json!("")),
+        ("agent_id", json!(7)),
+        ("address", json!("a\nb")),
+        ("granted_by", json!("x".repeat(257))),
+    ] {
+        let mut claim = unjudged.clone();
+        claim[name] = value;
+        malformed.push(claim);
+    }
+    let mut missing = unjudged.clone();
+    missing.as_object_mut().unwrap().remove("address");
+    malformed.push(missing);
+    malformed.push(json!("dgr_1"));
+    for claim in malformed {
+        assert_eq!(approver_claim(&json!({"approver": claim})), None, "{claim}");
+    }
+    assert_eq!(approver_claim(&json!({"ok": true})), None);
 }
 
 #[test]
