@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: an automatic agent whose chat another build holds leaves after the usual grace. Agents a person added, and agents with a webhook or integration subscriptions, stay.
 - `agent-relay-node`: `/setup/status` reports `session.activated_elsewhere`, and the Claude Code SessionStart hook of a build that does not hold the chat says nothing.
 
+### Fixed
+
+- `agent-relay-node`: on a gate-only install, `spawn_node_name` is not offered: its spawn node's credential is bound to the name it was given, so the node cannot be renamed there. `GET /settings` lists the setting as unavailable and says why, and a name is refused instead of being kept without effect.
+
 ## [18.20.0] - 2026-12-05
 
 ### Added
