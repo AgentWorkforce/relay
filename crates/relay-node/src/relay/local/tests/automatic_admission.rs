@@ -614,6 +614,47 @@ async fn a_build_whose_activation_fails_lets_its_claim_go() {
     assert!(skip.store.read(|s| s.registration_for(&target).is_some()));
 }
 
+// A build whose activation failed, and that then leaves the chat to another
+// build which put it on, no longer reports the chat as blocked.
+#[tokio::test]
+async fn a_failure_is_cleared_once_another_build_holds_the_session() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+    let blocked = |core: &Core| {
+        core.store.read(|s| {
+            s.auto_activation_failures
+                .as_ref()
+                .is_some_and(|failures| failures.contains_key(&target.key()))
+        })
+    };
+
+    fake.set_api_error("POST /v1/agents", Some((400, "invalid_request")));
+    assert!(!main.activate_new_sessions().await.is_empty());
+    assert!(blocked(&main), "the failure is journaled");
+    fake.set_api_error("POST /v1/agents", None);
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert!(skip.store.read(|s| s.registration_for(&target).is_some()));
+
+    main.activate_new_sessions().await;
+    assert!(
+        !blocked(&main),
+        "the other build holds it: nothing blocks it here"
+    );
+    assert!(main.store.read(|s| s.registration_for(&target).is_none()));
+}
+
 // An earlier duplicate that carries a webhook stays: leaving would delete
 // the webhook and its channel rather than hand them to the kept agent.
 #[tokio::test]
