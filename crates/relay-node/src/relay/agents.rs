@@ -50,7 +50,7 @@ pub(crate) use roster_publication::present_registration_names;
 pub const NAME_MAX: usize = 48;
 const AUTO_ACTIVATE_GRACE_SECONDS: i64 = 5 * 60;
 const AUTO_ACTIVATE_WINDOW_SECONDS: i64 = 60;
-const AUTO_ACTIVATE_MAX_PER_WINDOW: usize = 5;
+pub(crate) const AUTO_ACTIVATE_MAX_PER_WINDOW: usize = 5;
 /// Bound automatic name allocation even when many matching names are taken.
 const NAME_ATTEMPTS: usize = 100;
 
