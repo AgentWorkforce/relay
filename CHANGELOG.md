@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: on a gate-only install, `GET /settings` and `settings.get` leave out `spawn_node_name`, and the settings list marks it unavailable with the reason.
-- `agent-relay-node`: on a gate-only install, setting a name through `settings.set`, `PATCH /settings` or `agent-relay-probe settings spawn_node_name=<name>` is refused with that reason, instead of being saved without effect. Clearing it (`""`) is still accepted.
+- `agent-relay-node`: on a gate-only install, the settings values leave out `spawn_node_name`, and `GET /settings` lists it with a `null` value, unavailable, and the reason.
+- `agent-relay-node`: on a gate-only install, setting a name through `settings.set`, `PATCH /settings` or `agent-relay-probe settings spawn_node_name=<name>` is refused with that reason, instead of being saved without effect. Clearing it (`""`) is still accepted. A value that is not a string, such as `spawn_node_name=123` (which the probe reads as a number), gets the usual invalid-name refusal.
 
 ## [18.20.0] - 2026-12-05
 
