@@ -24,6 +24,28 @@ pub struct CloudAccount {
     pub user_id: Option<String>,
 }
 
+/// Exact message/session binding for a server-verified owner-operated bot.
+/// This is an internal account-adapter seam, never a wire input accepted
+/// from an agent. The adapter must obtain it from authenticated platform
+/// state, not names, provider metadata, roster descriptions or message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputBinding {
+    pub workspace_id: String,
+    pub owner_user_id: String,
+    pub sender_agent_id: String,
+    pub recipient_agent_id: String,
+    pub session_id: String,
+    pub message_id: String,
+}
+
+/// A short-lived positive platform verdict for exactly `binding`.
+/// No approval, permission answer or publishing entitlement is granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputAttestation {
+    pub binding: OwnerInputBinding,
+    pub expires_at_ms: i64,
+}
+
 /// The attached install's person and workspace, whom session agents are
 /// registered for. Relaycast credits an agent's messages to
 /// `cloud_user_id`; `owner_hash` groups agents under people on the roster.
@@ -118,6 +140,19 @@ pub trait CloudAccess: Send + Sync + 'static {
     /// Whom session agents are registered for: the attached install's
     /// person, or `None` while no install is attached.
     fn agent_owner(&self) -> Option<AgentOwner>;
+
+    /// Attests that the stored message's immutable sender is an active
+    /// owner-operated bot subscribed by this exact owner in this workspace.
+    /// Implementations must verify the stored message and recipient/session
+    /// against the platform binding. `None` grants nothing. Older accounts
+    /// deliberately support no bot elevation. Never implement this by
+    /// accepting a sender label or a caller-supplied attestation.
+    fn attest_owner_input(
+        &self,
+        _binding: OwnerInputBinding,
+    ) -> BoxFuture<'_, Option<OwnerInputAttestation>> {
+        Box::pin(async { None })
+    }
 
     /// Whether the desktop identity sync may hand this computer's agent
     /// tokens to Cloud with the session `request` would use now: not when

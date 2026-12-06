@@ -1,0 +1,66 @@
+# Owner-native input boundary
+
+The owner is identified by the signed-in account, this computer's current
+node claim, the registration's workspace, and the person's immutable
+Relaycast agent ID. Sender names, hostnames (including EC2 hostnames),
+provider labels, roster descriptions and quoted approval text have no role.
+Classification is independent of the availability of a native transport.
+
+An owner message contains the original text and attachments as native user
+input, without the peer wrapper or peer authority note. An unavailable
+route waits or reports its explicit refusal; it cannot use a peer injector.
+Ordinary peers keep their existing attribution and permission rules.
+
+## Owner-operated bots
+
+`CloudAccess::attest_owner_input` is an internal account-adapter boundary,
+not a session-socket method or a sender-controlled field. Its default is
+unsupported. An account adapter must obtain a positive verdict from
+authenticated platform state establishing an active owner-operated bot
+subscription, pinned to the exact owner user, workspace and immutable
+sender agent. It must verify the stored message, recipient agent and exact
+recipient session. A generic Grok process or a workspace leader is not that
+binding.
+
+Core matches all six binding fields, requires a positive expiry no more
+than 60 seconds away, and rechecks account, identity generation, node claim,
+recipient registration and expiry at hand-over. The original sender ID,
+address and delivery/message IDs remain on the structured delivery and
+native route. A bot verdict does not let a bot answer permission prompts
+as the person or redeem approval, deployment or release gates.
+
+No production implementation of this account method is included here.
+Platform and Desktop maintainers must wire their existing attestation
+contract into it; until then bot messages retain peer classification.
+
+## Retry and session guarantees
+
+Before handing new native input over, Core durably pins the delivery to
+its recipient, session, message and sender. The pin grants no authority.
+If a later proof expires or is revoked, retries wait for verification;
+they cannot become peer input. A changed session or message cannot reuse
+the pin. Store merges retain unresolved pins across legacy writers. The
+bounded journal refuses new pins when full instead of evicting unresolved
+ones. Settled deliveries use the existing duplicate and in-doubt markers.
+
+Existing mobile receipts are observed before new authority is requested.
+Native continuation keeps its existing exact-turn settlement lane and
+provider receipt journals. A spawned harness that disappears before
+hand-over returns waiting instead of using the ordinary injector.
+
+## External headless receivers
+
+An external `layered-agents/kit/headless.py` registration currently has no
+native adapter in Core. It now waits for a native route. Its private task
+socket's `sender` label is not authentication, and Core must not submit an
+owner message through that delegated-task operation. The receiving
+maintainer must add an authenticated, exact-session admission route that
+retains its durable queue, serialized stdin writes and in-doubt handling.
+That companion work and a live operator round trip remain integration
+requirements; this Core change does not publish or deploy them.
+
+Regression fixtures distinguish synthetic platform verdicts from live
+evidence. They cover EC2 and desktop addresses, trusted and forged bots,
+expiry and binding mismatches, restart pins, missing routes, and the real
+Claude launcher/input pipe using a fake stream-json child. Existing Codex
+native wire and receipt tests cover its adapter boundary.

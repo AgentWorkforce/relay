@@ -228,7 +228,7 @@ async fn failed_ack_persists_reason_revokes_provisional_control_and_never_falls_
 }
 
 #[tokio::test]
-async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
+async fn sdk_owners_wait_for_native_input_while_peers_keep_the_inbox() {
     let f = fixture(true).await;
     for (round, enabled) in [true, false, true].into_iter().enumerate() {
         f.core
@@ -243,15 +243,20 @@ async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
         {
             let mut delivery = f.delivery.clone();
             delivery.id = format!("sdk-{round}-{index}");
-            assert_eq!(
-                f.core
-                    .deliver_session_text(&f.registration, &delivery, "SDK inbox".into(), source)
-                    .await,
-                InjectOutcome::Delivered
-            );
+            let outcome = f
+                .core
+                .deliver_session_text(&f.registration, &delivery, "SDK inbox".into(), source)
+                .await;
+            if source == InputSource::Owner {
+                assert!(
+                    matches!(outcome, InjectOutcome::Waiting(reason) if reason.contains("Native owner input is unavailable"))
+                );
+            } else {
+                assert_eq!(outcome, InjectOutcome::Delivered);
+            }
         }
     }
-    assert_eq!(f.inbox.0.lock().unwrap().len(), 9);
+    assert_eq!(f.inbox.0.lock().unwrap().len(), 6);
     assert!(
         !f.core
             .config

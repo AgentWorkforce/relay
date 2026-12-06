@@ -21,6 +21,7 @@ impl Store {
                 && (base.pending_native_settlements.is_none()
                     || side.pending_native_settlements.is_some())
                 && (base.native_reads.is_none() || side.native_reads.is_some())
+                && (base.owner_input_intents.is_none() || side.owner_input_intents.is_some())
                 && (base.retired_native_reads.is_none() || side.retired_native_reads.is_some())
                 && (base.auto_activation_failures.is_none()
                     || side.auto_activation_failures.is_some())
@@ -30,6 +31,27 @@ impl Store {
             ours.ingress_records.as_ref(),
             theirs.ingress_records.as_ref(),
         ]);
+        let owner_input_intents = if [base, ours, theirs]
+            .iter()
+            .all(|s| s.owner_input_intents.is_none())
+        {
+            None
+        } else {
+            let mut pending = Vec::new();
+            for intent in [base, ours, theirs]
+                .into_iter()
+                .flat_map(|s| s.owner_input_intents.iter().flatten())
+            {
+                if ![base, ours, theirs]
+                    .iter()
+                    .any(|s| s.was_handled(&intent.delivery_id))
+                    && !pending.contains(intent)
+                {
+                    pending.push(intent.clone());
+                }
+            }
+            Some(pending)
+        };
         let retired_native_reads = if [base, ours, theirs]
             .iter()
             .all(|s| s.retired_native_reads.is_none())
@@ -54,6 +76,7 @@ impl Store {
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.ingress_records = ingress_records;
+            result.owner_input_intents = owner_input_intents;
             result.native_reads = native_reads;
             result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
@@ -67,6 +90,7 @@ impl Store {
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
             result.ingress_records = ingress_records;
+            result.owner_input_intents = owner_input_intents;
             result.native_reads = native_reads;
             result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
@@ -82,6 +106,7 @@ impl Store {
             registrations,
             tokens,
             ingress_records,
+            owner_input_intents,
             native_reads,
             retired_native_reads,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),

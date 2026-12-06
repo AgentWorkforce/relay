@@ -170,8 +170,12 @@ impl Core {
         let Some((_, owner)) = self.verified_owner(&canonical).await else {
             return InjectOutcome::Waiting("Waiting to verify the signed-in machine owner.".into());
         };
-        if !direct_from(delivery, Some(&owner))
-            || !self.native_account_current(&account)
+        let Some(authority) = self.native_input_authority(registration, delivery).await else {
+            return InjectOutcome::Refused(
+                "The native message's sender could not be verified.".into(),
+            );
+        };
+        if !self.native_account_current(&account)
             || self.native_continuation_registration(registration).as_ref() != Some(&canonical)
         {
             return InjectOutcome::Refused(
@@ -282,7 +286,8 @@ impl Core {
             delivery.message_id.clone(),
         );
         let outcome = tokio::task::spawn_blocking(move || {
-            if !core.native_account_current(&account)
+            if !authority.current(&core, &canonical)
+                || !core.native_account_current(&account)
                 || core.native_continuation_registration(&canonical).as_ref() != Some(&canonical)
                 || !core.native_managed_binding_current(&canonical)
             {
@@ -297,10 +302,11 @@ impl Core {
             // Adapter revalidates its pinned runtime and durable receipt. It
             // must never fall back to a different route or peer submission.
             let route = DeliveryRoute::of(&delivery)
-                .native(true)
+                .require_native()
                 .voice_fast_until(voice_fast_until);
             let admit = || {
-                core.native_managed_binding_current(&canonical)
+                authority.current(&core, &canonical)
+                    && core.native_managed_binding_current(&canonical)
                     && core.native_account_current(&account)
                     && core.native_continuation_registration(&canonical).as_ref()
                         == Some(&canonical)

@@ -44,6 +44,7 @@
 
 use crate::relay::delivery::policy::{Delivery, MessageRef};
 use crate::relay::links::Endpoint;
+pub use crate::relay::owner_input::Intent as OwnerInputIntent;
 use crate::relay::workspace::{Secret, DEFAULT_BASE_URL};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -1194,6 +1195,9 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
+    /// Native selection is not authority and cannot be downgraded on retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_input_intents: Option<Vec<OwnerInputIntent>>,
     /// Explicit helper-read bindings and their durable consumption outbox.
     /// An omitted journal cannot create consumption evidence for old deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]

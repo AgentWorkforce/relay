@@ -1099,18 +1099,79 @@ impl Core {
             .is_some_and(|(_, owner_id)| direct_from(delivery, Some(&owner_id)))
     }
 
-    /// Whether `delivery` is the owner's message, which starts a plain user
-    /// turn rather than a peer-framed one.
+    /// Whether `delivery` selects owner-native input (the owner or an
+    /// account-attested owner bot), including a pinned selection on retry.
     pub(crate) async fn owner_native_turn(
         &self,
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        self.owner_sent(registration, delivery).await.is_some()
-            || self.mobile_owner_turn(registration, delivery).await
-            || self
-                .native_continuation_owner_turn(registration, delivery)
-                .await
+        self.native_input_pinned(registration, delivery)
+            || self.verified_native_input(registration, delivery).await
+    }
+
+    /// Sender trust is independent of the availability of a native route.
+    /// A verified sender must wait for that route, never become a peer
+    /// because its runtime is busy, unsupported or temporarily unreachable.
+    pub(crate) async fn verified_native_input(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        self.native_input_authority(registration, delivery)
+            .await
+            .is_some()
+    }
+
+    pub(crate) async fn native_input_authority(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Option<crate::relay::owner_input::Authority> {
+        if !direct_from(delivery, delivery.sender_id.as_deref()) {
+            return None;
+        }
+        let account = self
+            .plugins
+            .cloud
+            .account()
+            .filter(|account| account.user_id.as_ref().is_some_and(|id| !id.is_empty()))?;
+        let generation = self.plugins.cloud.identity_sync_generation();
+        let (_, owner_id) = self.verified_owner(registration).await?;
+        let expires_at_ms = if direct_from(delivery, Some(&owner_id)) {
+            None
+        } else {
+            let user = account.user_id.as_ref().filter(|id| !id.is_empty())?;
+            let binding = crate::relay::cloud_session::OwnerInputBinding {
+                workspace_id: account.workspace_id.clone(),
+                owner_user_id: user.clone(),
+                sender_agent_id: delivery.sender_id.clone().unwrap_or_default(),
+                recipient_agent_id: registration.agent_id.clone(),
+                session_id: registration.target.id.clone(),
+                message_id: delivery.message_id.clone(),
+            };
+            let proof = tokio::time::timeout(
+                super::report_back::REQUESTER_WAIT,
+                self.plugins.cloud.attest_owner_input(binding.clone()),
+            )
+            .await
+            .ok()??;
+            let now = crate::relay::state::now_ms();
+            if proof.binding != binding
+                || proof.expires_at_ms <= now
+                || proof.expires_at_ms > now.saturating_add(60_000)
+            {
+                return None;
+            }
+            Some(proof.expires_at_ms)
+        };
+        let authority = crate::relay::owner_input::Authority {
+            account,
+            generation,
+            expires_at_ms,
+            recipient: registration.clone(),
+        };
+        authority.current(self, registration).then_some(authority)
     }
 
     /// Answers a pending request when `delivery` is the owner's (or an

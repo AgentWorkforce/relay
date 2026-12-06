@@ -17,13 +17,22 @@ mod fake_relaycast;
 
 #[cfg(unix)]
 mod explicit_consume;
+#[cfg(unix)]
+mod owner_input;
 
 struct SignedIn {
     base: String,
     owner: String,
     user: Mutex<Option<String>>,
+    owner_input: Mutex<Option<crate::relay::cloud_session::OwnerInputAttestation>>,
 }
 impl CloudAccess for SignedIn {
+    fn attest_owner_input(
+        &self,
+        _: crate::relay::cloud_session::OwnerInputBinding,
+    ) -> BoxFuture<'_, Option<crate::relay::cloud_session::OwnerInputAttestation>> {
+        Box::pin(async { self.owner_input.lock().unwrap().clone() })
+    }
     fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
         None
     }
@@ -97,6 +106,7 @@ struct Native {
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
+    origins: Mutex<Vec<(Option<String>, Option<String>, String, String)>>,
     fast_routes: Mutex<Vec<bool>>,
 }
 impl Injector for Native {
@@ -182,6 +192,12 @@ impl Injector for Native {
             .lock()
             .unwrap()
             .push((route.message_id.into(), text.into()));
+        self.origins.lock().unwrap().push((
+            route.sender_id.map(str::to_string),
+            route.sender_address.map(str::to_string),
+            route.delivery_id.into(),
+            route.message_id.into(),
+        ));
         self.fast_routes
             .lock()
             .unwrap()
@@ -236,6 +252,7 @@ async fn fixture_with_poll(kind: &str, cadence: Option<Duration>) -> Fixture {
         base: server.base_url.clone(),
         owner: owner.id.clone(),
         user: Mutex::new(Some("person".into())),
+        owner_input: Mutex::new(None),
     });
     let mut config = config(home.path());
     if let Some(cadence) = cadence {
@@ -977,8 +994,8 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     }
 
     if opt_out {
-        // The background drain may route the later message as soon as the original fails.
-        *native.allowed_peer.lock().unwrap() = Some(later_message);
+        // Disabling native continuation must not send the owner's later
+        // message through the peer injector. That route panics in this fixture.
         core.store
             .update(|store| store.mobile_native_continuation = Some(false))
             .unwrap();
@@ -1011,7 +1028,7 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
             .is_empty());
     }
 
-    let expected = if opt_out { "acked" } else { "settled" };
+    let expected = if opt_out { "failed" } else { "settled" };
     tokio::time::timeout(Duration::from_secs(10), async {
         while server.delivery_state(&later_id).unwrap().state == "queued" {
             core.handle_native_fixture(&later, &registration).await;
@@ -1021,6 +1038,12 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     .await
     .unwrap();
     assert_eq!(server.delivery_state(&later_id).unwrap().state, expected);
+    if opt_out {
+        assert!(native.calls.lock().unwrap().is_empty());
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{later_id}/ack"))
+            .is_empty());
+    }
 }
 
 #[cfg(unix)]

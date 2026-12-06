@@ -422,10 +422,16 @@ impl Core {
         text: &str,
         owner_only: bool,
     ) -> InjectOutcome {
+        let authority = if owner_only {
+            self.native_input_authority(registration, delivery).await
+        } else {
+            None
+        };
+        let trusted = !owner_only || authority.is_some();
         let Some(binding) = self
             .mobile_handoff_binding(registration)
             .await
-            .filter(|binding| !owner_only || direct_from(delivery, Some(&binding.owner)))
+            .filter(|_| trusted)
         else {
             return InjectOutcome::Refused(
                 "The signed-in machine owner could not be verified.".into(),
@@ -433,6 +439,14 @@ impl Core {
         };
         // The organization's hand-over gate, with no await before the journal
         // takes the turn.
+        if authority
+            .as_ref()
+            .is_some_and(|authority| !authority.current(self, registration))
+        {
+            return InjectOutcome::Waiting(
+                "Native input authority changed before hand-over.".into(),
+            );
+        }
         if let Some(waiting) = self.hand_over_held(registration, delivery) {
             return waiting;
         }

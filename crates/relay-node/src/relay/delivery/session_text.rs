@@ -24,6 +24,8 @@ pub(crate) const HELD_SINCE: &str =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputSource {
     Peer,
+    /// Verified owner/owner-bot input, or a durable native selection whose
+    /// authority must be reverified before any new hand-over.
     Owner,
     Requester,
     /// A teammate's direct message, started as a user turn by the
@@ -131,10 +133,14 @@ impl Core {
             return InjectOutcome::Waiting(HELD_SINCE.into());
         }
         if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
-            let opted_out = !self.store.read(|store| store.mobile_native_continuation_on());
+            let opted_out = !self
+                .store
+                .read(|store| store.mobile_native_continuation_on());
             if opted_out && reservation.ready_to_submit {
                 return if self.remove_unsubmitted_native_reservation(&reservation) {
-                    InjectOutcome::Refused("Native continuation was turned off before submission.".into())
+                    InjectOutcome::Refused(
+                        "Native continuation was turned off before submission.".into(),
+                    )
                 } else {
                     InjectOutcome::Waiting("Waiting to save the native cancellation.".into())
                 };
@@ -142,7 +148,9 @@ impl Core {
             if source != InputSource::Owner {
                 return InjectOutcome::Waiting("Waiting for the pinned native owner route.".into());
             }
-            return self.deliver_native_continuation(registration, delivery, text).await;
+            return self
+                .deliver_native_continuation(registration, delivery, text)
+                .await;
         }
         if let Some(outcome) = self
             .previous_mobile_delivery(registration, delivery, source.mobile_turn())
@@ -154,6 +162,21 @@ impl Core {
                 let _ = self.native_turn_text(registration, delivery, text).await;
             }
             return outcome;
+        }
+        // Existing receipts above are observations, not new submissions.
+        // Only a fresh hand-over needs a current sender verdict.
+        let authority = if source == InputSource::Owner {
+            let Some(authority) = self.native_input_authority(registration, delivery).await else {
+                return InjectOutcome::Waiting("Waiting to reverify native owner input.".into());
+            };
+            Some(authority)
+        } else {
+            None
+        };
+        if source == InputSource::Owner && !self.pin_native_input(registration, delivery) {
+            return InjectOutcome::Waiting(
+                "Waiting to save the exact native input binding.".into(),
+            );
         }
         if source.mobile_turn() && self.mobile_handoff_enabled(registration) {
             // A teammate's turn shows the same pointer a peer message does;
@@ -172,6 +195,18 @@ impl Core {
             return self
                 .deliver_native_continuation(registration, delivery, text)
                 .await;
+        }
+        if source == InputSource::Owner
+            && (!registration
+                .spawn
+                .as_ref()
+                .is_some_and(|spawn| spawn.taken_over_at.is_none())
+                || !self.plugins.spawner.native_input(&registration.target))
+        {
+            return InjectOutcome::Waiting(
+                "Native owner input is unavailable for this session; waiting for a native route."
+                    .into(),
+            );
         }
         if matches!(source, InputSource::Peer | InputSource::Leader) {
             if let Some(outcome) = self
@@ -203,6 +238,14 @@ impl Core {
             _ => text,
         };
         tokio::task::spawn_blocking(move || {
+            if authority
+                .as_ref()
+                .is_some_and(|authority| !authority.current(&core, &held))
+            {
+                return InjectOutcome::Waiting(
+                    "Native input authority changed before hand-over.".into(),
+                );
+            }
             // The hand-over gate, on the thread that hands it over: a hold
             // that began while this waited for a blocking thread holds it.
             if let Some(waiting) = core.hand_over_held(&held, &routed) {
@@ -214,7 +257,11 @@ impl Core {
                 source,
                 InputSource::Owner | InputSource::Requester | InputSource::Leader
             );
-            let route = DeliveryRoute::of(&routed).native(native);
+            let route = if source == InputSource::Owner {
+                DeliveryRoute::of(&routed).require_native()
+            } else {
+                DeliveryRoute::of(&routed).native(native)
+            };
             spawner.deliver_registered(&*injector, &registered, &route, &text)
         })
         .await
@@ -365,10 +412,9 @@ impl Core {
     /// The text for `delivery` (as `saved`, with its attachments saved,
     /// when they were), the reply hint in it, and whether it is a native
     /// turn (`DeliveryRoute::native`). The verified owner's
-    /// message is a plain user turn, as they wrote it, in Codex and Claude;
-    /// to any other agent spawned here whose harness takes native input
-    /// (Grok, Devin, OpenCode) it is native input that keeps the reply
-    /// context. Everyone else's, the spawn's requester unless opted in,
+    /// message (and platform-attested owner-bot input) is plain native user
+    /// input as written. A missing native route never changes that selection
+    /// to peer input. Everyone else's, the spawn's requester unless opted in,
     /// keeps the attribution, the reply hint and the host's note. Opted-in
     /// requester input retains reply context, as does a teammate's direct
     /// message that the session's
