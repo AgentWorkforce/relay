@@ -614,6 +614,63 @@ async fn a_build_whose_activation_fails_lets_its_claim_go() {
     assert!(skip.store.read(|s| s.registration_for(&target).is_some()));
 }
 
+// With this pass's admission budget spent, a chat no build holds is still
+// journaled as waiting for the rate limit, and one another build holds is
+// cleared instead: nothing here blocks it.
+#[tokio::test]
+async fn with_the_budget_spent_only_an_unheld_session_waits() {
+    let mut world = world();
+    let target = live_pi_session(&mut world);
+    let home = world._temp.path().to_path_buf();
+    let claims = home.join("claims");
+    let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let sessions = Arc::new(world.sessions);
+    let main = build_over(&home, "desktop", Some(&claims), &fake, sessions.clone());
+    let skip = build_over(
+        &home,
+        "desktop.skip",
+        Some(&claims),
+        &fake,
+        sessions.clone(),
+    );
+    let failure = |core: &Core| {
+        core.store.read(|s| {
+            s.auto_activation_failures
+                .as_ref()
+                .and_then(|failures| failures.get(&target.key()))
+                .map(|failure| failure.message.clone())
+        })
+    };
+    let spend_budget = |core: &Core| {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        core.store
+            .update(|s| {
+                s.auto_activation_events =
+                    Some(vec![
+                        now;
+                        crate::relay::agents::AUTO_ACTIVATE_MAX_PER_WINDOW
+                    ])
+            })
+            .unwrap();
+    };
+
+    spend_budget(&main);
+    assert!(main.activate_new_sessions().await.is_empty());
+    assert_eq!(
+        failure(&main).as_deref(),
+        Some("Waiting for the auto-activation rate limit."),
+        "nobody holds it: it waits"
+    );
+    assert!(main.store.read(|s| s.registration_for(&target).is_none()));
+
+    assert!(skip.activate_new_sessions().await.is_empty());
+    assert!(skip.store.read(|s| s.registration_for(&target).is_some()));
+    spend_budget(&main);
+    assert!(main.activate_new_sessions().await.is_empty());
+    assert_eq!(failure(&main), None, "the other build holds it: cleared");
+    assert!(main.store.read(|s| s.registration_for(&target).is_none()));
+}
+
 // A build whose activation failed, and that then leaves the chat to another
 // build which put it on, no longer reports the chat as blocked.
 #[tokio::test]
