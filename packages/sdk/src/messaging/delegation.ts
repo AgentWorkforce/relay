@@ -378,9 +378,19 @@ export type RelayRedeemResult =
   | { ok: false; reason: string; unmet?: unknown[] };
 
 /**
+ * Control, line-separator and invisible format characters: the set the
+ * node's `is_control_or_newline` refuses, so both drop the same claims.
+ */
+// eslint-disable-next-line no-control-regex
+const INVISIBLE_OR_CONTROL =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u2028\u2029\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/u;
+
+/**
  * The approver claim, rebuilt with only its known fields, or undefined when
  * it is absent or malformed. A malformed claim is dropped whole, never
- * repaired: callers decide from it whether an approver counts.
+ * repaired: callers decide from it whether an approver counts. A field must
+ * be a non-empty string of at most 256 characters (code points, as the node
+ * counts) with none of the characters above.
  * @param value - The `approver` field of the node's answer
  * @returns The claim, or undefined
  */
@@ -389,11 +399,10 @@ function approverClaim(value: unknown): RelayRedeemApprover | undefined {
   const claim = value as Record<string, unknown>;
   const field = (name: string): string | undefined => {
     const text = claim[name];
-    // eslint-disable-next-line no-control-regex
     return typeof text === 'string' &&
       text.length > 0 &&
-      text.length <= 256 &&
-      !/[\u0000-\u001f\u007f-\u009f]/u.test(text)
+      [...text].length <= 256 &&
+      !INVISIBLE_OR_CONTROL.test(text)
       ? text
       : undefined;
   };

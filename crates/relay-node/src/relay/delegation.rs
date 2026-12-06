@@ -32,7 +32,7 @@
 
 use crate::relay::cloud_session::{segment, CloudError};
 use crate::relay::daemon::Core;
-use crate::relay::delivery::policy::Delivery;
+use crate::relay::delivery::policy::{is_control_or_newline, Delivery};
 use crate::relay::store::{Registration, Store};
 use crate::relay::workspace::Secret;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -863,7 +863,9 @@ impl Redeemed {
 /// approver counts (the approval rules require it, with
 /// `granted_by_standing: "code_owner"`), so a malformed claim is dropped
 /// whole, never repaired: a missing or empty id, a field that is not a
-/// short printable string, or a standing other than `code_owner` or `none`.
+/// string of at most 256 characters, a control, line-separator or invisible
+/// format character (as [`is_control_or_newline`]), or a standing other than
+/// `code_owner` or `none`.
 /// An absent standing stays absent; it is not a code owner's OK.
 pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
     let claim = answer.get("approver")?.as_object()?;
@@ -872,7 +874,9 @@ pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
             .get(name)?
             .as_str()
             .filter(|value| {
-                !value.is_empty() && value.len() <= 256 && value.chars().all(|c| !c.is_control())
+                !value.is_empty()
+                    && value.chars().count() <= 256
+                    && !value.chars().any(is_control_or_newline)
             })
             .map(str::to_string)
     };

@@ -298,6 +298,10 @@ describe('delegate approvals', () => {
         { ...base, grant_id: '' },
         { ...base, agent_id: 7 },
         { ...base, address: 'a\nb' },
+        { ...base, address: 'a\u2028b' },
+        { ...base, agent_id: 'agent\u202ex' },
+        { ...base, grant_id: 'dgr\u200b1' },
+        { ...base, granted_by: 'é'.repeat(257) },
         { grant_id: 'dgr_1', agent_id: 'agent_sender', granted_by: 'user_owner' },
         'dgr_1',
       ]) {
@@ -308,6 +312,19 @@ describe('delegate approvals', () => {
           redeemOwnerApproval('apv_7Q2abcdEF', { class: 'release', target: 'pkg' }, { socketPath })
         ).resolves.toEqual({ ok: true, consumed: true });
       }
+    });
+
+    it('counts the 256 limit in characters, as the node does', async () => {
+      const claim = {
+        grant_id: 'dgr_1',
+        agent_id: 'agent_sender',
+        address: 'sender@host',
+        granted_by: 'é'.repeat(256),
+      };
+      const socketPath = await socket({ ok: true, consumed: true, approver: claim }, []);
+      await expect(
+        redeemOwnerApproval('apv_7Q2abcdEF', { class: 'release', target: 'pkg' }, { socketPath })
+      ).resolves.toEqual({ ok: true, consumed: true, approver: claim });
     });
 
     it('keeps an approver claim without a standing, without one', async () => {
