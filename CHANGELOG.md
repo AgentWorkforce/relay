@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: on a gate-only install, `spawn_node_name` is not offered: its spawn node's credential is bound to the name it was given, so the node cannot be renamed there. `GET /settings` lists the setting as unavailable and says why, and a name is refused instead of being kept without effect.
+- `agent-relay-node`: on a gate-only install, `GET /settings` and `settings.get` leave out `spawn_node_name`, and the settings list marks it unavailable with the reason.
+- `agent-relay-node`: on a gate-only install, setting a name through `settings.set`, `PATCH /settings` or `agent-relay-probe settings spawn_node_name=<name>` is refused with that reason, instead of being saved without effect. Clearing it (`""`) is still accepted.
 
 ## [18.20.0] - 2026-12-05
 

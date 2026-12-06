@@ -1403,7 +1403,9 @@ impl Core {
             // Naming the spawn node likewise: only clearing it is taken.
             let node_name = key == crate::relay::spawn::settings::NODE_NAME;
             if let Some(reason) = self.node_name_unavailable().filter(|_| node_name) {
-                if value.as_str().map(str::trim) != Some("") {
+                // A name is refused; clearing it, or a value of the wrong
+                // type, takes the usual path.
+                if value.as_str().is_some_and(|name| !name.trim().is_empty()) {
                     return Err(RpcError::setting_refused(reason.to_string()));
                 }
             }
