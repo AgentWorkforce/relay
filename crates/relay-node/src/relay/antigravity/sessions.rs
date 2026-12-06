@@ -143,13 +143,13 @@ fn read_summary(config: &AntigravityConfig, sid: &str) -> Option<Option<Summary>
     ))
 }
 
-/// Collect child subagent conversation IDs recorded under any held parent's
+/// Collect child subagent conversation IDs recorded under any live parent's
 /// `<brain>/<sid>/.system_generated/subagents/*.json` directory.
 /// Returns `None` if an existing subagents directory or entry cannot be read,
 /// so discovery fails closed rather than exposing an unclassified subagent.
-fn subagent_ids(config: &AntigravityConfig, held_sids: &[String]) -> Option<HashSet<String>> {
+fn subagent_ids(config: &AntigravityConfig, live_sids: &[String]) -> Option<HashSet<String>> {
     let mut children = HashSet::new();
-    for sid in held_sids {
+    for sid in live_sids {
         if !is_uuid(sid) {
             continue;
         }
@@ -263,8 +263,84 @@ fn build_row(sid: &str, summary: Option<&Summary>, record: Option<&Record>) -> D
     }
 }
 
-/// Discover every live non-subagent Antigravity conversation held by a running
-/// trusted `language_server` of `uid`.
+/// The conversation's database is still in `<conversations>`: deleting a
+/// conversation removes it.
+fn conversation_on_disk(config: &AntigravityConfig, sid: &str) -> bool {
+    is_uuid(sid)
+        && std::fs::metadata(config.conversations().join(format!("{sid}.db")))
+            .is_ok_and(|meta| meta.is_file())
+}
+
+/// Conversation UUIDs that have a hook record in the state folder.
+fn recorded_sids(config: &AntigravityConfig) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(config.state()) else {
+        return Vec::new();
+    };
+    let mut sids: Vec<String> = entries
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name();
+            let sid = name.to_str()?.strip_suffix(".json")?;
+            is_uuid(sid).then(|| sid.to_owned())
+        })
+        .collect();
+    sids.sort();
+    sids
+}
+
+/// Every live Antigravity conversation of `uid` and the trusted
+/// `language_server` it lives in, subagents not yet removed.
+///
+/// `language_server` holds `<conversations>/<uuid>.db` open only while a
+/// turn runs, so a conversation is live while either:
+/// - a running runtime holds its database open; or
+/// - its hook record names a runtime that is still running (same pid and
+///   start time) and its database is still on disk.
+///
+/// The second keeps an open conversation live between turns. It ends when
+/// Antigravity quits (the runtime is gone, or a new one has another start
+/// time) or the conversation is deleted.
+fn live_entries(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Vec<(ProcessInfo, String)> {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    let mut runtimes = Vec::new();
+    for pid in table.all_pids() {
+        let Some(runtime) = proof::runtime(table, pid, uid) else {
+            continue;
+        };
+        runtimes.push(runtime);
+        for sid in proof::held(config, table, runtime.pid, uid) {
+            if seen.insert(sid.clone()) {
+                entries.push((runtime, sid));
+            }
+        }
+    }
+    if runtimes.is_empty() {
+        return entries;
+    }
+    for sid in recorded_sids(config) {
+        if seen.contains(&sid) || !conversation_on_disk(config, &sid) {
+            continue;
+        }
+        let Some(record) = read_record(config, &sid).ok().flatten() else {
+            continue;
+        };
+        if let Some(runtime) = runtimes
+            .iter()
+            .find(|rt| rt.pid == record.pid && rt.start == record.start)
+        {
+            seen.insert(sid.clone());
+            entries.push((*runtime, sid));
+        }
+    }
+    entries
+}
+
+/// Discover every live non-subagent Antigravity conversation of `uid` (see
+/// `live_entries`).
 pub fn discover(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -274,22 +350,11 @@ pub fn discover(
         return Some(Vec::new());
     }
     let summaries = read_summaries(config)?;
-    let mut seen = HashSet::new();
-    let mut held_entries = Vec::new();
-    for pid in table.all_pids() {
-        let Some(runtime) = proof::runtime(table, pid, uid) else {
-            continue;
-        };
-        for sid in proof::held(config, table, runtime.pid, uid) {
-            if seen.insert(sid.clone()) {
-                held_entries.push((runtime, sid));
-            }
-        }
-    }
-    let held_sids: Vec<String> = held_entries.iter().map(|(_, sid)| sid.clone()).collect();
-    let children = subagent_ids(config, &held_sids)?;
+    let entries = live_entries(config, table, uid);
+    let live_sids: Vec<String> = entries.iter().map(|(_, sid)| sid.clone()).collect();
+    let children = subagent_ids(config, &live_sids)?;
     let mut sessions = Vec::new();
-    for (runtime, sid) in held_entries {
+    for (runtime, sid) in entries {
         if children.contains(&sid) {
             continue;
         }
@@ -303,24 +368,8 @@ pub fn discover(
     Some(sessions)
 }
 
-fn all_held_sids(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut sids = Vec::new();
-    for pid in table.all_pids() {
-        let Some(runtime) = proof::runtime(table, pid, uid) else {
-            continue;
-        };
-        for sid in proof::held(config, table, runtime.pid, uid) {
-            if seen.insert(sid.clone()) {
-                sids.push(sid);
-            }
-        }
-    }
-    sids
-}
-
-/// Look up one live Antigravity conversation by UUID without scanning every
-/// process when its cached hook record already names its live holder.
+/// Look up one live non-subagent Antigravity conversation by UUID (see
+/// `live_entries`).
 pub fn session(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -330,53 +379,21 @@ pub fn session(
     if !proof::SUPPORTED || !is_uuid(sid) {
         return None;
     }
-    let record = read_record(config, sid).ok().flatten();
-    if let Some(ref rec) = record {
-        if let Some(runtime) = proof::runtime(table, rec.pid, uid) {
-            if runtime.start == rec.start {
-                let held = proof::held(config, table, runtime.pid, uid);
-                if held.iter().any(|id| id == sid) {
-                    let all_sids = all_held_sids(config, table, uid);
-                    if subagent_ids(config, &all_sids)?.contains(sid) {
-                        return None;
-                    }
-                    let summary = read_summary(config, sid)?;
-                    if summary.as_ref().is_some_and(|s| s.is_subagent) {
-                        return None;
-                    }
-                    return Some(build_row(sid, summary.as_ref(), Some(rec)));
-                }
-            }
-        }
-    }
-    let mut matched_runtime = None;
-    let mut all_sids = Vec::new();
-    let mut seen = HashSet::new();
-    for pid in table.all_pids() {
-        let Some(runtime) = proof::runtime(table, pid, uid) else {
-            continue;
-        };
-        for held_sid in proof::held(config, table, runtime.pid, uid) {
-            if held_sid == sid && matched_runtime.is_none() {
-                matched_runtime = Some(runtime);
-            }
-            if seen.insert(held_sid.clone()) {
-                all_sids.push(held_sid);
-            }
-        }
-    }
-    let runtime = matched_runtime?;
-    if subagent_ids(config, &all_sids)?.contains(sid) {
+    let entries = live_entries(config, table, uid);
+    let runtime = entries
+        .iter()
+        .find(|(_, id)| id == sid)
+        .map(|(runtime, _)| *runtime)?;
+    let live_sids: Vec<String> = entries.into_iter().map(|(_, sid)| sid).collect();
+    if subagent_ids(config, &live_sids)?.contains(sid) {
         return None;
     }
     let summary = read_summary(config, sid)?;
     if summary.as_ref().is_some_and(|s| s.is_subagent) {
         return None;
     }
-    let fresh = record
-        .as_ref()
-        .filter(|rec| rec.pid == runtime.pid && rec.start == runtime.start);
-    Some(build_row(sid, summary.as_ref(), fresh))
+    let record = fresh_record(config, sid, runtime);
+    Some(build_row(sid, summary.as_ref(), record.as_ref()))
 }
 
 fn record_lock(config: &AntigravityConfig, sid: &str) -> io::Result<std::fs::File> {
