@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: the first build that is ready to activate a chat claims it, for that workspace only. If its activation fails or Relaycast writes are paused, it lets the claim go, and a claim its build stops refreshing for 5 minutes passes to another build. A build does not list a chat another build holds among its blocked sessions (`blocked_sessions`), even after its own attempt failed.
 - `agent-relay-node`: an automatic agent whose chat another build holds leaves after the usual grace. Agents a person added, and agents with a webhook or integration subscriptions, stay.
 - `agent-relay-node`: `/setup/status` reports `session.activated_elsewhere`, and the Claude Code SessionStart hook of a build that does not hold the chat says nothing.
+- `agent-relay-node`: `messages.send`, `messages.history` and `messages.mark_read` take an optional `expect` account (`site_url`, `workspace_id`, `user_id`). With it, a message or read an app started for one account is refused with `conflict` if another account is signed in by then, instead of being sent as, or showing, that other account. Calls without `expect` skip these account checks, but are covered by the late-credential fix below.
+- `agent-relay-node`: messaging can no longer use the wrong account's identity after you sign out or switch account mid-request: the `messages.*` calls made as you ignore a credential that arrives late, and fail with `not_signed_in`.
 
 ### Fixed
 
