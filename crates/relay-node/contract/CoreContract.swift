@@ -1906,27 +1906,33 @@ public struct HistoryParams: Codable, Equatable, Hashable, Sendable {
     /// A name (`alice` or `@alice`) or an `agent@machine` address: the 1:1
     /// conversation with it.
     public let endpoint: String
+    /// Read only as this account; see `MessagingOwner`.
+    public let expect: MessagingOwner?
 
-    public init(before: String? = nil, endpoint: String) {
+    public init(before: String? = nil, endpoint: String, expect: MessagingOwner? = nil) {
         self.before = before
         self.endpoint = endpoint
+        self.expect = expect
     }
 
     enum CodingKeys: String, CodingKey {
         case before
         case endpoint
+        case expect
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.before = try c.decodeIfPresent(String.self, forKey: .before)
         self.endpoint = try c.decode(String.self, forKey: .endpoint)
+        self.expect = try c.decodeIfPresent(MessagingOwner.self, forKey: .expect)
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(self.before, forKey: .before)
         try c.encode(self.endpoint, forKey: .endpoint)
+        try c.encodeIfPresent(self.expect, forKey: .expect)
     }
 }
 
@@ -2693,25 +2699,31 @@ public struct ManagedSessionStarted: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct MarkReadParams: Codable, Equatable, Hashable, Sendable {
+    /// Mark read only as this account; see `MessagingOwner`.
+    public let expect: MessagingOwner?
     /// A message in one of your conversations: it and everything before it
     /// there are read.
     public let messageId: String
 
-    public init(messageId: String) {
+    public init(expect: MessagingOwner? = nil, messageId: String) {
+        self.expect = expect
         self.messageId = messageId
     }
 
     enum CodingKeys: String, CodingKey {
+        case expect
         case messageId = "message_id"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.expect = try c.decodeIfPresent(MessagingOwner.self, forKey: .expect)
         self.messageId = try c.decode(String.self, forKey: .messageId)
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.expect, forKey: .expect)
         try c.encode(self.messageId, forKey: .messageId)
     }
 }
@@ -2776,6 +2788,45 @@ public enum MessageState: String, Codable, CaseIterable, Hashable, Sendable {
     /// A value this build does not know reads as `queued`.
     public init(from decoder: Decoder) throws {
         self = MessageState(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .queued
+    }
+}
+
+/// The signed-in account a call to read or send as yourself is meant for.
+/// Given, the core refuses the call with `conflict` before it reaches
+/// Relaycast unless this account is signed in and the identity it would use
+/// was issued for it, so a call made just before an account switch never
+/// reads or sends as the next account.
+public struct MessagingOwner: Codable, Equatable, Hashable, Sendable {
+    /// The Agent Relay site, as the state snapshot's account reports it.
+    public let siteUrl: String
+    /// The signed-in person's Cloud user id.
+    public let userId: String
+    public let workspaceId: String
+
+    public init(siteUrl: String, userId: String, workspaceId: String) {
+        self.siteUrl = siteUrl
+        self.userId = userId
+        self.workspaceId = workspaceId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case siteUrl = "site_url"
+        case userId = "user_id"
+        case workspaceId = "workspace_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.siteUrl = try c.decode(String.self, forKey: .siteUrl)
+        self.userId = try c.decode(String.self, forKey: .userId)
+        self.workspaceId = try c.decode(String.self, forKey: .workspaceId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.siteUrl, forKey: .siteUrl)
+        try c.encode(self.userId, forKey: .userId)
+        try c.encode(self.workspaceId, forKey: .workspaceId)
     }
 }
 
@@ -3912,14 +3963,17 @@ public struct RpcError: Codable, Equatable, Hashable, Sendable {
 public struct SendParams: Codable, Equatable, Hashable, Sendable {
     /// An exact `agent@machine` address.
     public let address: String?
+    /// Send only as this account; see `MessagingOwner`.
+    public let expect: MessagingOwner?
     /// Answers beneath this message instead.
     public let replyTo: String?
     public let text: String
     /// A name or address; give exactly one of `to` and `address`.
     public let to: String?
 
-    public init(address: String? = nil, replyTo: String? = nil, text: String, to: String? = nil) {
+    public init(address: String? = nil, expect: MessagingOwner? = nil, replyTo: String? = nil, text: String, to: String? = nil) {
         self.address = address
+        self.expect = expect
         self.replyTo = replyTo
         self.text = text
         self.to = to
@@ -3927,6 +3981,7 @@ public struct SendParams: Codable, Equatable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case address
+        case expect
         case replyTo = "reply_to"
         case text
         case to
@@ -3935,6 +3990,7 @@ public struct SendParams: Codable, Equatable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.address = try c.decodeIfPresent(String.self, forKey: .address)
+        self.expect = try c.decodeIfPresent(MessagingOwner.self, forKey: .expect)
         self.replyTo = try c.decodeIfPresent(String.self, forKey: .replyTo)
         self.text = try c.decode(String.self, forKey: .text)
         self.to = try c.decodeIfPresent(String.self, forKey: .to)
@@ -3943,6 +3999,7 @@ public struct SendParams: Codable, Equatable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(self.address, forKey: .address)
+        try c.encodeIfPresent(self.expect, forKey: .expect)
         try c.encodeIfPresent(self.replyTo, forKey: .replyTo)
         try c.encode(self.text, forKey: .text)
         try c.encodeIfPresent(self.to, forKey: .to)
