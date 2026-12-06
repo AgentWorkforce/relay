@@ -875,7 +875,7 @@ pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
             .as_str()
             .filter(|value| {
                 !value.is_empty()
-                    && value.chars().count() <= 256
+                    && value.chars().nth(256).is_none()
                     && !value.chars().any(is_control_or_newline)
             })
             .map(str::to_string)

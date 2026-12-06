@@ -824,6 +824,7 @@ fn an_approver_claim_is_rebuilt_or_dropped_whole() {
         ("grant_id", json!("dgr\u{200B}1")),
         ("granted_by", json!("x".repeat(257))),
         ("granted_by", json!("é".repeat(257))),
+        ("granted_by", json!("😀".repeat(257))),
     ] {
         let mut claim = unjudged.clone();
         claim[name] = value;
@@ -839,7 +840,7 @@ fn an_approver_claim_is_rebuilt_or_dropped_whole() {
     assert_eq!(approver_claim(&json!({"ok": true})), None);
     // The limit is 256 characters, not bytes: as the SDK counts.
     let mut wide = unjudged.clone();
-    wide["granted_by"] = json!("é".repeat(256));
+    wide["granted_by"] = json!("😀".repeat(256));
     assert_eq!(
         approver_claim(&json!({"approver": wide.clone()})),
         Some(wide)

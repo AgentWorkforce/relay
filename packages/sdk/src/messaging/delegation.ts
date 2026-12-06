@@ -386,6 +386,24 @@ const INVISIBLE_OR_CONTROL =
   /[\u0000-\u001f\u007f-\u009f\u00ad\u2028\u2029\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/u;
 
 /**
+ * Whether `text` has at most `max` code points, without materializing them:
+ * a string longer than `2 * max` UTF-16 units cannot fit, and the count
+ * stops at `max + 1`.
+ * @param text - The string to measure
+ * @param max - The most code points allowed
+ * @returns True when it fits
+ */
+function withinCodePoints(text: string, max: number): boolean {
+  if (text.length <= max) return true;
+  if (text.length > 2 * max) return false;
+  let count = 0;
+  for (const _ of text) {
+    if (++count > max) return false;
+  }
+  return true;
+}
+
+/**
  * The approver claim, rebuilt with only its known fields, or undefined when
  * it is absent or malformed. A malformed claim is dropped whole, never
  * repaired: callers decide from it whether an approver counts. A field must
@@ -401,7 +419,7 @@ function approverClaim(value: unknown): RelayRedeemApprover | undefined {
     const text = claim[name];
     return typeof text === 'string' &&
       text.length > 0 &&
-      [...text].length <= 256 &&
+      withinCodePoints(text, 256) &&
       !INVISIBLE_OR_CONTROL.test(text)
       ? text
       : undefined;

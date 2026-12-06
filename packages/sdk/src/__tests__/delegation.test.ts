@@ -302,6 +302,7 @@ describe('delegate approvals', () => {
         { ...base, agent_id: 'agent\u202ex' },
         { ...base, grant_id: 'dgr\u200b1' },
         { ...base, granted_by: 'é'.repeat(257) },
+        { ...base, granted_by: '😀'.repeat(257) },
         { grant_id: 'dgr_1', agent_id: 'agent_sender', granted_by: 'user_owner' },
         'dgr_1',
       ]) {
@@ -315,11 +316,12 @@ describe('delegate approvals', () => {
     });
 
     it('counts the 256 limit in characters, as the node does', async () => {
+      // An astral character is two UTF-16 units: 256 of them are 512 units but 256 characters.
       const claim = {
         grant_id: 'dgr_1',
         agent_id: 'agent_sender',
         address: 'sender@host',
-        granted_by: 'é'.repeat(256),
+        granted_by: '😀'.repeat(256),
       };
       const socketPath = await socket({ ok: true, consumed: true, approver: claim }, []);
       await expect(
