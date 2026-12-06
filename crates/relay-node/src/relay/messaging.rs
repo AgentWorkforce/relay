@@ -66,8 +66,8 @@
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::client::{self, Sent};
 use crate::relay::cloud_session::{segment, CloudAccount, CloudError};
-use crate::relay::contract::directory::Recipient;
 use crate::relay::contract::directory::{Conversation, ConversationPeer, Conversations, History};
+use crate::relay::contract::directory::{MessagingOwner, Recipient};
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::Attachment;
 use crate::relay::links::Endpoint;
@@ -389,6 +389,7 @@ mod history_tests;
 mod inbox;
 #[cfg(test)]
 mod inbox_tests;
+mod owner;
 pub use conversations::{direct_conversations, find_conversation};
 
 /// The agent id a desktop address carries: `name@<machine prefix>-<id>`,
@@ -973,6 +974,19 @@ impl Core {
         text_: &str,
         reply_to: Option<&str>,
     ) -> Result<Sent, RpcError> {
+        self.send_as_person_for(None, endpoint, text_, reply_to)
+            .await
+    }
+
+    /// Sends as you, and only as `expect` when it is given
+    /// (`MessagingOwner`).
+    pub async fn send_as_person_for(
+        &self,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        text_: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Sent, RpcError> {
         let body = text_.trim();
         if body.is_empty() {
             return Err(RpcError::invalid_params("Type a message first."));
@@ -987,10 +1001,12 @@ impl Core {
                 }
             }
         };
-        let identity = self.person_identity(false).await?;
+        let identity = self.person_identity_as(expect, false).await?;
         let (identity, sent) = match send(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 (fresh.clone(), send(fresh).await)
             }
             other => (identity, other),
@@ -1121,14 +1137,27 @@ impl Core {
         endpoint: &Endpoint,
         before: Option<&str>,
     ) -> Result<History, RpcError> {
-        let identity = self.person_identity(false).await?;
+        self.history_for(None, endpoint, before).await
+    }
+
+    /// Your conversation with `endpoint`, as `history`, read only as
+    /// `expect` when it is given (`MessagingOwner`).
+    pub async fn history_for(
+        self: &Arc<Self>,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        before: Option<&str>,
+    ) -> Result<History, RpcError> {
+        let identity = self.person_identity_as(expect, false).await?;
         let scope = self.person_scope(&identity);
         self.person_read_allowed(&scope)?;
         let result = match self.history_as(&identity, endpoint, before).await {
             Err(error) if error.is_auth_rejection() => {
                 // Nothing read with the refused token is used again.
                 self.messaging.lock().unwrap().drop_listing();
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 self.history_as(&fresh, endpoint, before)
                     .await
                     .map(|m| (fresh, m))

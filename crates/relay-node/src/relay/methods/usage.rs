@@ -41,7 +41,12 @@ pub(super) async fn send(
         admit_person_send(core, context).await?;
         let target = recipient_endpoint(request.to.as_deref(), request.address.as_deref())?;
         let sent = core
-            .send_as_person(&target, &request.text, request.reply_to.as_deref())
+            .send_as_person_for(
+                request.expect.as_ref(),
+                &target,
+                &request.text,
+                request.reply_to.as_deref(),
+            )
             .await?;
         let recipient = core.recipient_after_send(&target, &sent).await;
         Ok(SentMessage {

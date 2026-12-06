@@ -239,7 +239,8 @@ pub async fn call(
         method::MessagesHistory::NAME => {
             answer::<method::MessagesHistory, _>(raw, |request| async move {
                 let peer = endpoint(&request.endpoint)?;
-                core.history(&peer, request.before.as_deref()).await
+                core.history_for(request.expect.as_ref(), &peer, request.before.as_deref())
+                    .await
             })
             .await
         }
@@ -254,7 +255,8 @@ pub async fn call(
         }
         method::MessagesMarkRead::NAME => {
             answer::<method::MessagesMarkRead, _>(raw, |request| async move {
-                core.mark_read(&request.message_id).await
+                core.mark_read_for(request.expect.as_ref(), &request.message_id)
+                    .await
             })
             .await
         }
