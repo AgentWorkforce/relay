@@ -56,6 +56,7 @@ pub fn has_input(logs: &Path, session: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError {
+    Admission(crate::relay::inject::InjectOutcome),
     /// Nothing reads the input: Claude ended.
     Closed,
     /// Nothing was written.
@@ -129,7 +130,17 @@ static WRITING: OnceLock<Mutex<()>> = OnceLock::new();
 /// earlier one still unfinished) is `NotWritten`.
 #[cfg(windows)]
 pub fn send(fifo: &Path, line: &str) -> Result<(), SendError> {
+    send_checked(fifo, line, &|| true)
+}
+
+#[cfg(windows)]
+pub fn send_checked(
+    fifo: &Path,
+    line: &str,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+) -> Result<(), SendError> {
     let _one = lock(&WRITING);
+    admit.check().map_err(SendError::Admission)?;
     let start = Instant::now() + WRITE_WAIT;
     let bytes = format!("{line}\n").into_bytes();
     match crate::relay::spawn::launch::write_input(fifo, &bytes, start, start + FINISH_WAIT) {
@@ -155,11 +166,24 @@ pub fn send(fifo: &Path, line: &str) -> Result<(), SendError> {
 /// pipe nobody reads.
 #[cfg(unix)]
 pub fn send(fifo: &Path, line: &str) -> Result<(), SendError> {
+    send_checked(fifo, line, &|| true)
+}
+
+#[cfg(unix)]
+pub fn send_checked(
+    fifo: &Path,
+    line: &str,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+) -> Result<(), SendError> {
     let _one = lock(&WRITING);
+    admit.check().map_err(SendError::Admission)?;
     let mut file = open(fifo)?;
     let bytes = format!("{line}\n").into_bytes();
     let (mut written, deadline) = (0, Instant::now() + WRITE_WAIT);
     while written < bytes.len() {
+        if written == 0 {
+            admit.check().map_err(SendError::Admission)?;
+        }
         match file.write(&bytes[written..]) {
             Ok(count) => written += count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -343,9 +367,23 @@ pub fn user_turn(text: &str, message_id: &str) -> String {
 /// Writes a user turn into `session`'s input. A turn written is held to be
 /// running until Claude's output shows it start, so a second one waits.
 pub fn submit(logs: &Path, session: &str, text: &str, message_id: &str) -> Result<(), SendError> {
+    submit_checked(logs, session, text, message_id, &|| true)
+}
+
+pub fn submit_checked(
+    logs: &Path,
+    session: &str,
+    text: &str,
+    message_id: &str,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+) -> Result<(), SendError> {
     let at = length(&log_path(logs, session));
     let uuid = MessageRef::native_uuid(&MessageRef::of(message_id));
-    send(&input_path(logs, session), &user_turn(text, message_id))?;
+    send_checked(
+        &input_path(logs, session),
+        &user_turn(text, message_id),
+        admit,
+    )?;
     submitted().insert(session.to_string(), (at, uuid, Instant::now()));
     Ok(())
 }

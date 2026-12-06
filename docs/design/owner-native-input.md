@@ -47,16 +47,32 @@ Mobile admission uses that result and the captured human owner binding, rather
 than treating an unavailable lookup as a permanent rejection. An input lease
 that expires during native preparation waits before submission. Existing
 provider acceptance, in-doubt and refusal receipts retain their meanings.
+Native admission carries a typed waiting/permanent-denial verdict through
+provider preflight. A retryable pre-send denial leaves Codex Unsent and
+releases OpenCode's unsent attempt; it creates no terminal refusal. The
+Claude input writer rechecks after its process-wide write lock, and mobile
+admission rechecks after acquiring its journal lock, before adding input.
+Once a write begins, its partial-write/in-doubt contract still applies.
 If a later proof expires or is revoked, retries wait for verification;
 they cannot become peer input. A changed session or message cannot reuse
 the pin. Store merges retain unresolved pins across legacy writers. The
 bounded journal refuses new pins when full instead of evicting unresolved
-ones. Settled deliveries use the existing duplicate and in-doubt markers.
-The locked store save also rejects an over-cap union from concurrent writers.
+ones. Native pins retain the exact terminal outcome until Relaycast acknowledges
+the item, even if the bounded ordinary history evicts its ID. An injected,
+in-doubt or refused native item cannot turn into a fresh submission while
+its acknowledgement is outstanding. Successful acknowledgement retires its
+exact recipient/message pin; complete queue reads also confirm removal.
+Both locked save paths reject an over-cap union from concurrent writers,
+and a failed pin admission restores this writer's prior in-memory state.
 Recipient removal and confirmed absence from a complete authenticated pending
 queue retire pins using monotone hashed keys, so stale writers cannot revive
-them. Only pins captured before that queue read are considered; a full,
-potentially truncated page cannot retire an absent pin.
+them. Expired aliases, explicit alias removal and displaced registrations
+retire their scopes in the same save. Re-enrollment of a retired immutable
+recipient gets a fresh local instance nonce; old-instance pins remain
+retired without blocking new input. This nonce grants no sender authority.
+Only pins captured before that queue read are considered. Completeness
+uses the raw server row count, so malformed rows cannot turn a full page
+into an apparently complete snapshot.
 
 Existing mobile receipts are observed before new authority is requested.
 Native continuation keeps its existing exact-turn settlement lane and

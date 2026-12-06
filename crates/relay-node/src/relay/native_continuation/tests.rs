@@ -145,7 +145,7 @@ impl Injector for Native {
         registration: &Registration,
         route: &DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         if self.busy.load(Ordering::SeqCst) {
@@ -176,12 +176,12 @@ impl Injector for Native {
         _: &Registration,
         route: &DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         assert!(route.native);
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        if !admit() {
-            return InjectOutcome::Refused("authority changed".into());
+        if let Err(outcome) = admit.check() {
+            return outcome;
         }
         if !self.ready.load(Ordering::SeqCst) {
             return if self.reserved.load(Ordering::SeqCst) {
@@ -376,6 +376,7 @@ async fn cloud_attestation_for_renamed_alias_enables_fast_on_canonical_native_se
                 .find(|item| item.agent_id == registration.agent_id)
                 .unwrap();
             original.alias = Some(crate::relay::store::AgentAlias {
+                owner_input_generation: None,
                 name: alias.name.clone(),
                 agent_id: alias.id.clone(),
                 token: Secret::new(alias.token.clone()),

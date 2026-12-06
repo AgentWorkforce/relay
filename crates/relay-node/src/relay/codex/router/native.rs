@@ -239,7 +239,7 @@ impl CodexRouter {
         thread: &str,
         id: &str,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         match self.native_attempt(thread, id, text, admit, false, None, None) {
             Ok(outcome) => outcome,
@@ -252,7 +252,7 @@ impl CodexRouter {
         thread: &str,
         id: &str,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         match self.native_attempt(thread, id, text, admit, false, None, Some(accepted)) {
@@ -269,7 +269,7 @@ impl CodexRouter {
         thread: &str,
         id: &str,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         match self.native_attempt(thread, id, text, admit, true, None, None) {
             Ok(outcome) => outcome,
@@ -283,7 +283,7 @@ impl CodexRouter {
         thread: &str,
         id: &str,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         match self.native_attempt(thread, id, text, admit, true, None, Some(accepted)) {
@@ -299,7 +299,7 @@ impl CodexRouter {
         thread: &str,
         id: &str,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         deadline: std::time::Instant,
     ) -> InjectOutcome {
         match self.native_attempt(thread, id, text, admit, true, Some(deadline), None) {
@@ -315,7 +315,7 @@ impl CodexRouter {
         thread: &str,
         id: &str,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         deadline: std::time::Instant,
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
@@ -338,7 +338,7 @@ impl CodexRouter {
         thread: &str,
         id: &str,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         fast: bool,
         fast_until: Option<std::time::Instant>,
         accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
@@ -470,12 +470,18 @@ impl CodexRouter {
         id: &str,
         text: &str,
         bound: &Entry,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         fast: bool,
         fast_until: Option<std::time::Instant>,
         accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
     ) -> Result<InjectOutcome, String> {
-        if !admit() {
+        if let Err(outcome) = admit.check() {
+            if matches!(
+                &outcome,
+                InjectOutcome::Waiting(_) | InjectOutcome::Retry(_)
+            ) {
+                return Ok(outcome);
+            }
             return self.cancel_unsent_native(path, key, id);
         }
         let begun = journal::edit(path, |store| {
@@ -497,6 +503,15 @@ impl CodexRouter {
             .owner
             .as_deref()
             .ok_or("The original Codex window is unknown.")?;
+        let denied = Mutex::new(None);
+        let guarded = crate::relay::inject::CheckedAdmission(|| {
+            let result = admit.check();
+            if let Err(outcome) = &result {
+                *denied.lock().unwrap() = Some(outcome.clone());
+            }
+            result
+        });
+        let admit = &guarded;
         let observed = Mutex::new(None);
         let capture = |receipt: super::super::TurnReceipt| {
             if receipt.thread_id == thread
@@ -532,6 +547,14 @@ impl CodexRouter {
         } else {
             self.routes.native_window(thread, text, id, owner, admit)
         };
+        if result == Ok(false) {
+            if let Some(waiting @ (InjectOutcome::Waiting(_) | InjectOutcome::Retry(_))) =
+                denied.into_inner().unwrap()
+            {
+                let state = self.save_native(path, key, id, State::Unsent)?;
+                return Ok(outcome(&state).unwrap_or(waiting));
+            }
+        }
         let confirmed = result == Ok(true);
         let state = match result {
             Ok(true) => State::Started,

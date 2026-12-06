@@ -1106,7 +1106,7 @@ impl Core {
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        self.native_input_pinned(registration, delivery)
+        self.native_input_selected(registration, delivery)
             || self.verified_native_input(registration, delivery).await
     }
 
@@ -1190,13 +1190,13 @@ impl Core {
             .await
             .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?
             .ok_or_else(|| {
-                if self.native_input_pinned(registration, delivery) {
+                if self.native_input_selected(registration, delivery) {
                     Waiting("Waiting to reverify the selected owner-bot input.")
                 } else {
                     Refused("This sender has no verified owner-bot binding.")
                 }
             })?;
-            let now = crate::relay::state::now_ms();
+            let now = self.owner_input_now_ms();
             if proof.binding != binding || proof.expires_at_ms > now.saturating_add(60_000) {
                 return Err(Refused(
                     "The owner-bot proof names a different binding or invalid expiry.",

@@ -427,6 +427,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     let alias = server.seed_agent("renamed-claude", "agent", json!({}));
     let mut renamed = registration.clone();
     renamed.alias = Some(crate::relay::store::AgentAlias {
+        owner_input_generation: None,
         name: alias.name.clone(),
         agent_id: alias.id.clone(),
         token: Secret::new(alias.token.clone()),
@@ -812,6 +813,7 @@ async fn renamed_disabled_registration_preserves_native_receipts_and_never_falls
     })
     .unwrap();
     registration.alias = Some(crate::relay::store::AgentAlias {
+        owner_input_generation: None,
         name: "renamed".into(),
         agent_id: "alias-agent".into(),
         token: Secret::new("at_alias"),

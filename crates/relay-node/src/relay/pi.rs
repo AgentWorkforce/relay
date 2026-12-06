@@ -499,7 +499,7 @@ pub fn send_native_guarded(
     registration: &crate::relay::store::Registration,
     message_id: &str,
     text: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
 ) -> InjectOutcome {
     let guard = Some(admit);
     send_with(config, table, uid, registration, message_id, text, guard)
@@ -512,7 +512,7 @@ fn send_with(
     registration: &crate::relay::store::Registration,
     message_id: &str,
     text: &str,
-    admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
 ) -> InjectOutcome {
     let native = admit.is_some();
     let name = config.name();
@@ -607,8 +607,20 @@ fn send_with(
                 "This message is too large for {name}'s inbox."
             )));
         }
-        let published =
-            atomic_write_guarded(&path, &bytes, &|| admit.is_none_or(|admit| admit())).ok()?;
+        let failure = std::sync::Mutex::new(None);
+        let published = atomic_write_guarded(&path, &bytes, &|| {
+            if let Some(admit) = admit {
+                if let Err(outcome) = admit.check() {
+                    *failure.lock().unwrap() = Some(outcome);
+                    return false;
+                }
+            }
+            true
+        })
+        .ok()?;
+        if let Some(outcome) = failure.into_inner().unwrap() {
+            return Some(outcome);
+        }
         if !published {
             return Some(InjectOutcome::Refused(format!(
                 "{name} owner authorization changed."

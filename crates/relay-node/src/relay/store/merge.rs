@@ -45,28 +45,32 @@ impl Store {
                     .collect(),
             )
         };
-        let owner_input_intents = if [base, ours, theirs]
-            .iter()
-            .all(|s| s.owner_input_intents.is_none())
-        {
-            None
-        } else {
-            let mut pending = Vec::new();
-            for intent in [base, ours, theirs]
-                .into_iter()
-                .flat_map(|s| s.owner_input_intents.iter().flatten())
+        let owner_input_intents =
+            if [base, ours, theirs]
+                .iter()
+                .all(|s| s.owner_input_intents.is_none())
             {
-                if ![base, ours, theirs]
-                    .iter()
-                    .any(|s| s.was_handled(&intent.delivery_id))
-                    && !intent.retired(retired_owner_inputs.as_ref())
-                    && !pending.contains(intent)
+                None
+            } else {
+                let mut pending = Vec::new();
+                for intent in [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.owner_input_intents.iter().flatten())
                 {
-                    pending.push(intent.clone());
+                    if !intent.retired(retired_owner_inputs.as_ref()) {
+                        if let Some(prior) = pending.iter_mut().find(
+                            |prior: &&mut crate::relay::owner_input::Intent| {
+                                prior.same_selection(intent)
+                            },
+                        ) {
+                            prior.terminal = prior.terminal.max(intent.terminal);
+                        } else {
+                            pending.push(intent.clone());
+                        }
+                    }
                 }
-            }
-            Some(pending)
-        };
+                Some(pending)
+            };
         let retired_native_reads = if [base, ours, theirs]
             .iter()
             .all(|s| s.retired_native_reads.is_none())
@@ -101,6 +105,7 @@ impl Store {
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
         if theirs == base && preserves_journals(ours) {
@@ -116,6 +121,7 @@ impl Store {
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
         let (registrations, tokens) = merge_agents(base, ours, theirs);
@@ -438,6 +444,7 @@ impl Store {
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
         result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+        result.retire_displaced_owner_inputs(&[base, ours, theirs]);
         result
     }
 

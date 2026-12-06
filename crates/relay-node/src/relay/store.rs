@@ -179,6 +179,10 @@ impl Webhook {
 /// One session made reachable: the Relaycast agent that stands for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
+    /// Local native-input instance. Assigned on registration, retained on
+    /// renewal, and never an authority grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_input_generation: Option<String>,
     pub name: String,
     #[serde(rename = "agentID")]
     pub agent_id: String,
@@ -1378,13 +1382,19 @@ impl Store {
 
     /// Adds `registration`, replacing only the same session's earlier one.
     /// Refused (false) when another session holds the name.
-    pub fn add(&mut self, registration: Registration, token: Secret) -> bool {
+    pub fn add(&mut self, mut registration: Registration, token: Secret) -> bool {
         if self
             .name_holder(&registration.name, &registration.target)
             .is_some()
         {
             return false;
         }
+        registration.reconcile_owner_input_generations(
+            self.registrations.iter().find(|r| {
+                r.agent_id == registration.agent_id && r.base_url == registration.base_url
+            }),
+            self.retired_owner_inputs.as_ref(),
+        );
         let replaced: Vec<String> = self
             .registrations
             .iter()
@@ -1397,7 +1407,7 @@ impl Store {
             .filter(|r| r.target == registration.target)
             .cloned()
             .collect();
-        for old in replaced_registrations {
+        for old in &replaced_registrations {
             self.retire_replaced_native_reads(&old, std::slice::from_ref(&registration));
         }
         let retired: Vec<String> = self
@@ -1427,16 +1437,21 @@ impl Store {
         }
         self.tokens.insert(registration.name.clone(), token);
         self.registrations.push(registration);
+        self.retire_displaced_owner_input_registrations(&replaced_registrations);
         true
     }
 
     /// Replaces a registration in place, by name.
-    pub fn update(&mut self, registration: Registration) {
+    pub fn update(&mut self, mut registration: Registration) {
         if let Some(existing) = self
             .registrations
             .iter_mut()
             .find(|r| r.name == registration.name)
         {
+            registration.reconcile_owner_input_generations(
+                Some(existing),
+                self.retired_owner_inputs.as_ref(),
+            );
             *existing = registration;
         }
     }
@@ -1501,18 +1516,34 @@ impl Store {
     }
 
     pub fn was_injected(&self, delivery_id: &str) -> bool {
+        if self.native_input_terminal(delivery_id)
+            == Some(crate::relay::owner_input::NativeTerminal::Injected)
+        {
+            return true;
+        }
         self.injected_delivery_ids
             .iter()
             .any(|id| id == delivery_id)
     }
 
     pub fn was_in_doubt(&self, delivery_id: &str) -> bool {
+        if self
+            .native_input_terminal(delivery_id)
+            .is_some_and(|terminal| terminal >= crate::relay::owner_input::NativeTerminal::InDoubt)
+        {
+            return true;
+        }
         self.in_doubt_delivery_ids
             .iter()
             .any(|id| id == delivery_id)
     }
 
     pub fn was_refused(&self, delivery_id: &str) -> bool {
+        if self.native_input_terminal(delivery_id)
+            == Some(crate::relay::owner_input::NativeTerminal::Refused)
+        {
+            return true;
+        }
         self.refused_delivery_ids.iter().any(|id| id == delivery_id)
             || self
                 .injected_delivery_ids
@@ -1567,6 +1598,10 @@ impl Store {
     }
 
     pub fn record_injected(&mut self, delivery_id: &str) {
+        self.record_owner_input_terminal(
+            delivery_id,
+            crate::relay::owner_input::NativeTerminal::Injected,
+        );
         if !self
             .injected_delivery_ids
             .iter()
@@ -1580,6 +1615,10 @@ impl Store {
     pub fn record_in_doubt(&mut self, delivery_id: &str) {
         self.record_injected(delivery_id);
         remember(&mut self.in_doubt_delivery_ids, delivery_id);
+        self.record_owner_input_terminal(
+            delivery_id,
+            crate::relay::owner_input::NativeTerminal::InDoubt,
+        );
     }
 
     pub fn record_refused(&mut self, delivery_id: &str) {
@@ -1587,6 +1626,10 @@ impl Store {
         // A plain ID protects older injectors; a versioned local marker in
         // the same established field keeps restart settlement fail-only.
         self.record_in_doubt(delivery_id);
+        self.record_owner_input_terminal(
+            delivery_id,
+            crate::relay::owner_input::NativeTerminal::Refused,
+        );
     }
 
     /// Independent windows: 1,000 ordinary injections and 1,000 refusals
@@ -2557,21 +2600,25 @@ impl StoreFile {
                     })
                 }
             };
-            if merged
-                .owner_input_intents
-                .as_ref()
-                .is_some_and(|pins| pins.len() > REMEMBERED_DELIVERIES)
-            {
-                return Err(StoreError::Write {
-                    path: file.path.clone(),
-                    reason: "The unresolved native input journal is full; no pins were evicted."
-                        .into(),
-                });
-            }
+            file.check_owner_input_capacity(&merged)?;
             file.write(&merged)?;
             file.baseline = merged.clone();
             Ok(merged)
         })
+    }
+
+    fn check_owner_input_capacity(&self, store: &Store) -> Result<(), StoreError> {
+        if store
+            .owner_input_intents
+            .as_ref()
+            .is_some_and(|pins| pins.len() > REMEMBERED_DELIVERIES)
+        {
+            return Err(StoreError::Write {
+                path: self.path.clone(),
+                reason: "The unresolved native input journal is full; no pins were evicted.".into(),
+            });
+        }
+        Ok(())
     }
 
     fn read(&self) -> Contents {

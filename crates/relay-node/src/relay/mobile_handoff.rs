@@ -460,16 +460,35 @@ impl Core {
         if let Some(waiting) = self.hand_over_held(registration, delivery) {
             return waiting;
         }
+        #[cfg(test)]
+        if let Some(before) = self
+            .owner_input_before_mobile_journal
+            .lock()
+            .unwrap()
+            .take()
+        {
+            before();
+        }
         let result = journal::edit(&self.config.app_data_dir, |queue| {
             let key = binding.scope.clone();
             let before = (queue.status(&key), queue.notice(&key));
             queue.prune(|id| self.store.read(|store| store.was_handled(id)));
             let now = crate::relay::state::now_ms();
+            if let Some(authority) = &authority {
+                if let Err(failure) = authority.check(self, registration) {
+                    return Ok(Err(failure.outcome()));
+                }
+            }
             let new = !queue.contains_delivery(&delivery.id);
             let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
             let changed = before != (queue.status(&key), queue.notice(&key));
-            Ok((outcome, changed, new))
+            Ok(Ok((outcome, changed, new)))
         });
+        let result = match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(outcome)) => return outcome,
+            Err(error) => Err(error),
+        };
         if result.as_ref().is_ok_and(|(_, changed, _)| *changed) {
             self.mobile_handoff_changed(registration);
         }

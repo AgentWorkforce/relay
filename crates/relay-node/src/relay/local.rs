@@ -1920,7 +1920,7 @@ impl Injector for LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         self.deliver_native_continuation(registration, route, text, admit)
     }
@@ -1934,7 +1934,7 @@ impl Injector for LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         if route.native && self.native_turn_receipts(registration) {

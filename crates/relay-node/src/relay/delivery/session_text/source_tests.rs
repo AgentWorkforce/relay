@@ -101,10 +101,10 @@ impl Injector for Routes {
         _: &Registration,
         route: &DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         assert!(route.native);
-        if !admit() {
+        if !admit.check().is_ok() {
             return InjectOutcome::Refused("owner authority changed".into());
         }
         self.owner.lock().unwrap().push(text.into());

@@ -13,6 +13,7 @@ fn target(id: &str) -> Target {
 
 fn registration(name: &str, target: Target) -> Registration {
     Registration {
+        owner_input_generation: None,
         name: name.into(),
         agent_id: format!("id-{name}"),
         target,
@@ -2493,6 +2494,7 @@ fn a_legacy_pending_key_migration_decodes_into_the_list() {
 fn aliased(name: &str, alias: &str, target: Target) -> Registration {
     Registration {
         alias: Some(AgentAlias {
+            owner_input_generation: None,
             name: alias.into(),
             agent_id: format!("id-{alias}"),
             token: token(&format!("at_{alias}")),
@@ -2681,6 +2683,7 @@ fn a_replaced_alias_forwards_and_is_held_until_its_day_is_up() {
     let mut renamed = aliased("original", "current", first.clone());
     let retired = RetiredAlias {
         alias: AgentAlias {
+            owner_input_generation: None,
             name: "earlier".into(),
             agent_id: "id-earlier".into(),
             token: token("at_earlier"),

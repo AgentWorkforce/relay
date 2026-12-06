@@ -292,6 +292,19 @@ pub trait SpawnFacet: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    /// Carry the owner's last-admission verdict through harness preflight.
+    /// Facets that wait on a writer override this and check after that wait.
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        if let Err(outcome) = admit.check() {
+            return Some(outcome);
+        }
+        self.deliver(target, message)
+    }
     /// Whether a message may reach `target`'s agent as its own user turn,
     /// over a channel of its harness (`Message::native`).
     fn native_input(&self, _target: &Target) -> bool {

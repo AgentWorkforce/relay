@@ -72,8 +72,9 @@ async fn proof_expiring_while_preparing_native_input_waits_and_can_reverify() {
             .seed_agent("trusted-expiring-bot", "agent", json!({}))
             .id,
     );
+    core.owner_input_clock.store(100_000, Ordering::SeqCst);
     let mut proof = bot_proof(&registration, &delivery);
-    proof.expires_at_ms = crate::relay::state::now_ms() + 1_000;
+    proof.expires_at_ms = core.owner_input_now_ms() + 1_000;
     *cloud.owner_input.lock().unwrap() = Some(proof);
     let (text, _, source) = core
         .session_text(&registration, (&delivery, None), false, false)
@@ -95,7 +96,7 @@ async fn proof_expiring_while_preparing_native_input_waits_and_can_reverify() {
     server
         .wait_for("held native preparation", |server| server.held(path) > 0)
         .await;
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    core.owner_input_clock.store(102_000, Ordering::SeqCst);
     release.send_replace(true);
     assert!(matches!(pending.await.unwrap(), InjectOutcome::Waiting(_)));
     assert_eq!(
@@ -105,7 +106,9 @@ async fn proof_expiring_while_preparing_native_input_waits_and_can_reverify() {
     );
     assert!(native.calls.lock().unwrap().is_empty());
     delivery.cloud_voice_request_id = None;
-    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let mut fresh = bot_proof(&registration, &delivery);
+    fresh.expires_at_ms = core.owner_input_now_ms() + 30_000;
+    *cloud.owner_input.lock().unwrap() = Some(fresh);
     assert_eq!(
         core.deliver_native_continuation(&registration, &delivery, text)
             .await,
@@ -556,4 +559,167 @@ async fn verified_owner_and_bot_reach_actual_claude_stdin_once_as_plain_user_tur
             tokio::task::yield_now().await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_failed_concurrent_pin_rolls_back_memory_and_does_not_poison_later_saves() {
+    let (_home, _server, core, _native, registration, delivery, _cloud) =
+        fixture_kind("codex").await;
+    let (stale, _) = Core::with_plugins(core.config.clone(), Plugins::default());
+    core.store
+        .update(|store| {
+            store.owner_input_intents = Some(
+                (0..crate::relay::store::REMEMBERED_DELIVERIES)
+                    .map(|i| crate::relay::owner_input::Intent {
+                        delivery_id: format!("filled-{i}"),
+                        message_id: format!("message-{i}"),
+                        recipient_id: registration.agent_id.clone(),
+                        base_url: registration.base_url.clone(),
+                        target: registration.target.clone(),
+                        sender_id: Some("owner".into()),
+                        owner_input_generation: None,
+                        terminal: None,
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap();
+    assert!(!stale.pin_native_input(&registration, &delivery));
+    assert!(!stale.native_input_pinned(&registration, &delivery));
+    stale
+        .store
+        .update(|store| store.pending_name_markers = Some(vec!["unrelated".into()]))
+        .unwrap();
+    assert_eq!(
+        stale
+            .store
+            .read(|s| s.owner_input_intents.as_ref().unwrap().len()),
+        crate::relay::store::REMEMBERED_DELIVERIES
+    );
+}
+
+#[tokio::test]
+async fn mobile_journal_admission_waits_if_proof_expires_after_the_outer_check() {
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("claude-terminal").await;
+    core.mobile_claude_plugins
+        .fixture_target(registration.target.clone());
+    core.owner_input_clock.store(100_000, Ordering::SeqCst);
+    delivery.sender_id = Some(
+        server
+            .seed_agent("expiring-mobile-bot", "agent", json!({}))
+            .id,
+    );
+    let mut proof = bot_proof(&registration, &delivery);
+    proof.expires_at_ms = 101_000;
+    *cloud.owner_input.lock().unwrap() = Some(proof);
+    let weak = Arc::downgrade(&core);
+    *core.owner_input_before_mobile_journal.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade()
+            .unwrap()
+            .owner_input_clock
+            .store(102_000, Ordering::SeqCst);
+    }));
+    assert!(matches!(
+        core.deliver_mobile_turn(&registration, &delivery, "raw owner turn", true)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    let path = core
+        .config
+        .app_data_dir
+        .join("mobile-claude-handoff/queue.json");
+    assert!(!path.exists(), "expired proof must add no queued user turn");
+    assert!(native.calls.lock().unwrap().is_empty());
+    let mut fresh = bot_proof(&registration, &delivery);
+    fresh.expires_at_ms = 130_000;
+    *cloud.owner_input.lock().unwrap() = Some(fresh);
+    assert!(matches!(
+        core.deliver_mobile_turn(&registration, &delivery, "raw owner turn", true)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(path.exists(), "fresh authority queues the same exact input");
+}
+
+#[tokio::test]
+async fn a_full_raw_page_with_a_malformed_row_does_not_retire_a_later_native_pin() {
+    let (_home, server, core, _native, registration, mut later, _cloud) =
+        fixture_kind("codex").await;
+    let mut first = None;
+    for _ in 0..crate::relay::client::QUEUE_PAGE {
+        let (id, _) = server.send_dm("owner", &registration.name, "older pending input");
+        first.get_or_insert(id);
+    }
+    server.clear_delivery_message_id(first.as_deref().unwrap());
+    let (id, message) = server.send_dm(
+        "owner",
+        &registration.name,
+        "owner input beyond the first page",
+    );
+    later.id = id;
+    later.message_id = message;
+    assert!(core.pin_native_input(&registration, &later));
+    core.drain_native_fixture(&registration).await;
+    assert!(!core.native_input_retired(&registration, &later));
+    assert!(core.native_input_pinned(&registration, &later));
+}
+
+#[tokio::test]
+async fn definite_account_rejection_is_not_retried_as_missing_proof() {
+    let (_home, _server, core, _native, registration, delivery, cloud) =
+        fixture_kind("codex").await;
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    *cloud.user.lock().unwrap() = None;
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text.clone(), source)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    assert!(matches!(
+        core.deliver_managed_spawn_owner(&registration, &delivery, text)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+}
+
+#[tokio::test]
+async fn failed_pin_save_and_missing_bot_proof_never_reclassify_as_peer() {
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    delivery.sender_id = Some(server.seed_agent("save-failure-bot", "agent", json!({})).id);
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let blocked = BlockFixtureStore::new(core.config.app_data_dir.join("injectable-agents.json"));
+    let (_, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(!core.native_input_pinned(&registration, &delivery));
+    *cloud.owner_input.lock().unwrap() = None;
+    drop(blocked);
+    let (text, _, retry_source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(retry_source, InputSource::Owner);
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, retry_source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert!(!core.store.read(|s| s.was_refused(&delivery.id)));
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+    assert!(core.owner_input_unsaved.lock().unwrap().is_empty());
 }

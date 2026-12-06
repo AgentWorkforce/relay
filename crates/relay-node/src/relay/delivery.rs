@@ -1377,11 +1377,24 @@ impl Core {
                 .cloned()
                 .collect::<Vec<_>>()
         });
+        let unsaved_before_read: Vec<_> = self
+            .owner_input_unsaved
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(base, recipient, _)| {
+                base == &registration.base_url && recipient == &registration.agent_id
+            })
+            .cloned()
+            .collect();
         let started = Instant::now();
-        let result = client::deliveries(&registration.base_url, &token).await;
+        let result =
+            client::deliveries_up_to(&registration.base_url, &token, client::QUEUE_PAGE).await;
         self.observe_relaycast_result(&workspace, &result);
         match result {
-            Ok(deliveries) => {
+            Ok(page) => {
+                let full = page.raw_count >= client::QUEUE_PAGE as usize;
+                let deliveries = page.items;
                 self.credit_queue_read_if_current(
                     &registration,
                     &token,
@@ -1405,8 +1418,16 @@ impl Core {
                         )),
                     ),
                 }
-                let full = deliveries.len() >= client::QUEUE_PAGE as usize;
                 if !full {
+                    // Release failed-save retry fences only for pre-read
+                    // selections confirmed absent by this complete snapshot.
+                    let mut unsaved = self.owner_input_unsaved.lock().unwrap();
+                    for key in unsaved_before_read {
+                        if !queued.contains(key.2.as_str()) {
+                            unsaved.remove(&key);
+                        }
+                    }
+                    drop(unsaved);
                     // A complete authenticated snapshot confirms these
                     // pre-existing pending deliveries have settled/expired.
                     // Never infer retirement from a truncated queue page or

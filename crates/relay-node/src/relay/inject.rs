@@ -102,6 +102,29 @@ impl<'a> DeliveryRoute<'a> {
     }
 }
 
+/// The last pre-submission admission can wait without creating a terminal
+/// refusal. Legacy Boolean guards retain their permanent-denial contract.
+pub trait NativeAdmission {
+    fn check(&self) -> Result<(), InjectOutcome>;
+}
+impl<F: Fn() -> bool + ?Sized> NativeAdmission for F {
+    fn check(&self) -> Result<(), InjectOutcome> {
+        if self() {
+            Ok(())
+        } else {
+            Err(InjectOutcome::Refused(
+                "Native input authorization changed.".into(),
+            ))
+        }
+    }
+}
+pub struct CheckedAdmission<F>(pub F);
+impl<F: Fn() -> Result<(), InjectOutcome>> NativeAdmission for CheckedAdmission<F> {
+    fn check(&self) -> Result<(), InjectOutcome> {
+        (self.0)()
+    }
+}
+
 /// The session side of delivery, implemented per session kind.
 ///
 /// Every method may block (process spawns, socket I/O, transcript reads);
@@ -143,7 +166,7 @@ pub trait Injector: Send + Sync + 'static {
         _registration: &Registration,
         _route: &DeliveryRoute<'_>,
         _text: &str,
-        _admit: &(dyn Fn() -> bool + Send + Sync),
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         InjectOutcome::Refused("Native mobile continuation is unavailable for this session.".into())
     }
@@ -158,7 +181,7 @@ pub trait Injector: Send + Sync + 'static {
         registration: &Registration,
         route: &DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         _accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         self.inject_native(registration, route, text, admit)

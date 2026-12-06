@@ -76,7 +76,10 @@ impl Core {
         scope: &WorkspaceScope,
     ) -> Option<Vec<Delivery>> {
         let pending = client::deliveries_up_to(&identity.base_url, &identity.token, QUEUE_PAGE);
-        self.person_read(scope, pending).await.ok()
+        self.person_read(scope, pending)
+            .await
+            .ok()
+            .map(|page| page.items)
     }
 
     /// Whether `pending` holds a delivery no history read saw before.
@@ -197,8 +200,9 @@ impl Core {
                     break;
                 }
             };
-            let full = listed.len() >= QUEUE_PAGE as usize;
+            let full = listed.raw_count >= QUEUE_PAGE as usize;
             let due: Vec<&Delivery> = listed
+                .items
                 .iter()
                 .filter(|d| !tried.contains(&d.id) && ours(d))
                 .collect();

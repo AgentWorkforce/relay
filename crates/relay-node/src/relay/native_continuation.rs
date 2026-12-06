@@ -169,8 +169,12 @@ impl Core {
         delivery: &Delivery,
         text: String,
     ) -> InjectOutcome {
-        let Some(authority) = self.native_input_authority(registration, delivery).await else {
-            return InjectOutcome::Waiting("Waiting to reverify native spawn input.".into());
+        let authority = match self
+            .native_input_authority_checked(registration, delivery)
+            .await
+        {
+            Ok(authority) => authority,
+            Err(failure) => return failure.outcome(),
         };
         let Some(core) = self.arc() else {
             return InjectOutcome::Waiting("Agent Relay is stopping.".into());
@@ -179,19 +183,25 @@ impl Core {
         let delivery = delivery.clone();
         let injector = self.plugins.injector.clone();
         tokio::task::spawn_blocking(move || {
-            let admit = || {
-                authority.current(&core, &registration)
-                    && core.native_managed_binding_current(&registration)
-                    && core.store.read(|store| {
+            let admit = crate::relay::inject::CheckedAdmission(|| {
+                authority
+                    .check(&core, &registration)
+                    .map_err(|failure| failure.outcome())?;
+                if !core.native_managed_binding_current(&registration)
+                    || !core.store.read(|store| {
                         store
                             .credential_for_agent_id(&registration.agent_id)
                             .is_some_and(|(current, _)| active_managed_spawn(&current))
                     })
-            };
-            if !admit() {
-                return InjectOutcome::Waiting(
-                    "The managed spawn's native binding changed.".into(),
-                );
+                {
+                    return Err(InjectOutcome::Refused(
+                        "The managed spawn's native binding changed.".into(),
+                    ));
+                }
+                Ok(())
+            });
+            if let Err(outcome) = crate::relay::inject::NativeAdmission::check(&admit) {
+                return outcome;
             }
             if let Some(held) = core.hand_over_held(&registration, &delivery) {
                 return held;
@@ -366,13 +376,21 @@ impl Core {
             let route = DeliveryRoute::of(&delivery)
                 .require_native()
                 .voice_fast_until(voice_fast_until);
-            let admit = || {
-                authority.current(&core, &authority.recipient)
-                    && core.native_managed_binding_current(&canonical)
-                    && core.native_account_current(&account)
-                    && core.native_continuation_registration(&canonical).as_ref()
-                        == Some(&canonical)
-            };
+            let admit = crate::relay::inject::CheckedAdmission(|| {
+                authority
+                    .check(&core, &authority.recipient)
+                    .map_err(|failure| failure.outcome())?;
+                if !core.native_managed_binding_current(&canonical)
+                    || !core.native_account_current(&account)
+                    || core.native_continuation_registration(&canonical).as_ref()
+                        != Some(&canonical)
+                {
+                    return Err(InjectOutcome::Refused(
+                        "Native continuation authority changed.".into(),
+                    ));
+                }
+                Ok(())
+            });
             if !settlement {
                 return injector.inject_native(&canonical, &route, &text, &admit);
             }

@@ -312,6 +312,7 @@ impl Core {
             }
         })?;
         Ok(AgentAlias {
+            owner_input_generation: None,
             name: agent.name,
             agent_id: agent.id,
             token: agent.token,
@@ -658,6 +659,7 @@ mod tests {
         }))
         .unwrap();
         registration.alias = Some(AgentAlias {
+            owner_input_generation: None,
             name: "nickname".into(),
             agent_id: "a2".into(),
             token: Secret::new("at_alias"),

@@ -75,6 +75,7 @@ impl StoreFile {
                 }
             };
             let result = change(&mut merged);
+            file.check_owner_input_capacity(&merged)?;
             if theirs.as_ref() != Some(&merged) {
                 file.write(&merged)?;
             }

@@ -855,6 +855,7 @@ impl Core {
             }
         };
         let registration = Registration {
+            owner_input_generation: None,
             name: agent.name.clone(),
             agent_id: agent.id.clone(),
             target: session.target.clone(),
@@ -2222,6 +2223,7 @@ mod tests {
 
     fn automatic_registration(name: &str, id: &str, registered_at: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: name.into(),
             agent_id: format!("agent-{name}"),
             target: Target::new(SessionKind::Codex, id),
@@ -3258,6 +3260,7 @@ mod tests {
             registration.base_url = "http://127.0.0.1:1".into();
             registration.workspace_key = Some(Secret::new("saved-workspace-key"));
             let alias = |name: &str| AgentAlias {
+                owner_input_generation: None,
                 name: name.into(),
                 agent_id: format!("id-{name}"),
                 token: Secret::new(format!("token-{name}")),
@@ -3279,6 +3282,8 @@ mod tests {
                 },
             ]);
             let pin = |id: usize, recipient: &str| Intent {
+                terminal: None,
+                owner_input_generation: None,
                 delivery_id: format!("d-{id}"),
                 recipient_id: recipient.into(),
                 base_url: registration.base_url.clone(),

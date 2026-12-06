@@ -172,6 +172,19 @@ pub trait Spawner: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    /// Carry the owner's last-admission verdict through harness preflight.
+    /// Facets that wait on a writer override this and check after that wait.
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        if let Err(outcome) = admit.check() {
+            return Some(outcome);
+        }
+        self.deliver(target, message)
+    }
     /// Whether a message may reach a spawned agent as its own user turn.
     fn native_input(&self, _target: &Target) -> bool {
         false
@@ -198,6 +211,24 @@ pub trait Spawner: Send + Sync {
         };
         injector.inject_spawned(registration, route, text, &|| {
             self.deliver(&registration.target, &message)
+        })
+    }
+    fn deliver_registered_checked(
+        &self,
+        injector: &dyn Injector,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> InjectOutcome {
+        let message = Message {
+            delivery_id: route.delivery_id,
+            message_id: route.message_id,
+            text,
+            native: route.native,
+        };
+        injector.inject_spawned(registration, route, text, &|| {
+            self.deliver_checked(&registration.target, &message, admit)
         })
     }
     /// Whether `target`'s agent can be taken over (`HandoverFacet`).
@@ -344,6 +375,16 @@ impl Spawner for RegistrySpawner {
 
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
         self.0.spawner_of(target)?.deliver(target, message)
+    }
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        self.0
+            .spawner_of(target)?
+            .deliver_checked(target, message, admit)
     }
 
     fn native_input(&self, target: &Target) -> bool {

@@ -11,8 +11,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum NativeTerminal {
+    Injected,
+    InDoubt,
+    Refused,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Intent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<NativeTerminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_input_generation: Option<String>,
     pub delivery_id: String,
     pub recipient_id: String,
     pub base_url: String,
@@ -46,6 +57,7 @@ impl Failure {
 }
 
 impl Authority {
+    #[cfg(test)]
     pub(crate) fn current(&self, core: &Core, registration: &Registration) -> bool {
         self.check(core, registration).is_ok()
     }
@@ -58,11 +70,14 @@ impl Authority {
             && registration.base_url == self.recipient.base_url
             && registration.workspace_key == self.recipient.workspace_key
             && registration.target == self.recipient.target
+            && registration.owner_input_generation == self.recipient.owner_input_generation
             && core.store.read(|store| {
                 store
                     .credential_for_agent_id(&self.recipient.agent_id)
                     .is_some_and(|(current, _)| {
                         current.target == self.recipient.target
+                            && current.owner_input_generation
+                                == self.recipient.owner_input_generation
                             && current.base_url == self.recipient.base_url
                             && current.workspace_key == self.recipient.workspace_key
                     })
@@ -74,7 +89,7 @@ impl Authority {
         }
         if self
             .expires_at_ms
-            .is_some_and(|expiry| expiry <= crate::relay::state::now_ms())
+            .is_some_and(|expiry| expiry <= core.owner_input_now_ms())
         {
             return Err(Failure::Waiting(
                 "Native input proof expired; waiting to reverify.",
@@ -87,6 +102,8 @@ impl Authority {
 impl Intent {
     fn new(registration: &Registration, delivery: &Delivery) -> Self {
         Self {
+            terminal: None,
+            owner_input_generation: registration.owner_input_generation.clone(),
             delivery_id: delivery.id.clone(),
             recipient_id: registration.agent_id.clone(),
             base_url: registration.base_url.clone(),
@@ -94,6 +111,14 @@ impl Intent {
             message_id: delivery.message_id.clone(),
             sender_id: delivery.sender_id.clone(),
         }
+    }
+
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.terminal = None;
+        b.terminal = None;
+        a == b
     }
 
     pub(crate) fn key(&self) -> (&str, &str, &str) {
@@ -110,17 +135,31 @@ impl Intent {
         )
     }
 
-    pub(crate) fn recipient_key(base_url: &str, recipient: &str) -> String {
-        format!(
-            "recipient:{:x}",
-            Sha256::digest(format!("{base_url}\0{recipient}"))
-        )
+    pub(crate) fn recipient_key(
+        base_url: &str,
+        recipient: &str,
+        generation: Option<&str>,
+    ) -> String {
+        match generation {
+            Some(generation) => format!(
+                "recipient-v2:{:x}",
+                Sha256::digest(format!("{base_url}\0{recipient}\0{generation}"))
+            ),
+            None => format!(
+                "recipient:{:x}",
+                Sha256::digest(format!("{base_url}\0{recipient}"))
+            ),
+        }
     }
 
     pub(crate) fn retired(&self, keys: Option<&BTreeSet<String>>) -> bool {
         keys.is_some_and(|keys| {
             keys.contains(&self.retirement_key())
-                || keys.contains(&Self::recipient_key(&self.base_url, &self.recipient_id))
+                || keys.contains(&Self::recipient_key(
+                    &self.base_url,
+                    &self.recipient_id,
+                    self.owner_input_generation.as_deref(),
+                ))
         })
     }
 }
@@ -137,18 +176,206 @@ impl crate::relay::store::Store {
         }
     }
 
-    pub(crate) fn retire_owner_input_recipient(&mut self, base_url: &str, recipient: &str) {
+    pub(crate) fn acknowledge_owner_input(
+        &mut self,
+        base: &str,
+        recipient: &str,
+        delivery_id: &str,
+    ) {
+        let pins: Vec<_> = self
+            .owner_input_intents
+            .iter()
+            .flatten()
+            .filter(|pin| {
+                pin.base_url == base
+                    && pin.recipient_id == recipient
+                    && pin.delivery_id == delivery_id
+            })
+            .cloned()
+            .collect();
+        self.retire_owner_inputs(&pins);
+    }
+
+    pub(crate) fn native_input_terminal(&self, id: &str) -> Option<NativeTerminal> {
+        self.owner_input_intents
+            .iter()
+            .flatten()
+            .filter(|pin| pin.delivery_id == id)
+            .filter_map(|pin| pin.terminal)
+            .max()
+    }
+
+    pub(crate) fn record_owner_input_terminal(&mut self, id: &str, terminal: NativeTerminal) {
+        for pin in self
+            .owner_input_intents
+            .iter_mut()
+            .flatten()
+            .filter(|pin| pin.delivery_id == id)
+        {
+            pin.terminal = Some(pin.terminal.map_or(terminal, |old| old.max(terminal)));
+        }
+    }
+
+    fn retire_owner_input_scope(
+        &mut self,
+        base_url: &str,
+        recipient: &str,
+        generation: Option<&str>,
+    ) {
         self.retired_owner_inputs
             .get_or_insert_with(BTreeSet::new)
-            .insert(Intent::recipient_key(base_url, recipient));
+            .insert(Intent::recipient_key(base_url, recipient, generation));
         let keys = self.retired_owner_inputs.as_ref();
         if let Some(pins) = self.owner_input_intents.as_mut() {
             pins.retain(|pin| !pin.retired(keys));
         }
     }
+
+    fn owner_input_registrations(&self) -> Vec<Registration> {
+        // A missing/rotating credential is not permanent registration removal.
+        self.registrations
+            .iter()
+            .flat_map(|r| {
+                std::iter::once(r.clone())
+                    .chain(r.alias_credential().map(|(r, _)| r))
+                    .chain(r.retired_credentials().map(|(r, _)| r))
+            })
+            .collect()
+    }
+
+    pub(crate) fn retire_owner_input_recipient(&mut self, base_url: &str, recipient: &str) {
+        let scopes: BTreeSet<_> = self
+            .owner_input_registrations()
+            .into_iter()
+            .filter(|r| r.base_url == base_url && r.agent_id == recipient)
+            .map(|r| r.owner_input_generation)
+            .chain(
+                self.owner_input_intents
+                    .iter()
+                    .flatten()
+                    .filter(|pin| pin.base_url == base_url && pin.recipient_id == recipient)
+                    .map(|pin| pin.owner_input_generation.clone()),
+            )
+            .collect();
+        for generation in scopes {
+            self.retire_owner_input_scope(base_url, recipient, generation.as_deref());
+        }
+    }
+
+    pub(crate) fn retire_displaced_owner_input_registrations(&mut self, old: &[Registration]) {
+        let kept: BTreeSet<_> = self
+            .owner_input_registrations()
+            .into_iter()
+            .map(|r| (r.base_url, r.agent_id, r.owner_input_generation))
+            .collect();
+        for r in old {
+            let mut prior = vec![r.clone()];
+            prior.extend(r.alias_credential().map(|(r, _)| r));
+            prior.extend(r.retired_credentials().map(|(r, _)| r));
+            for r in prior {
+                if !kept.contains(&(
+                    r.base_url.clone(),
+                    r.agent_id.clone(),
+                    r.owner_input_generation.clone(),
+                )) {
+                    self.retire_owner_input_scope(
+                        &r.base_url,
+                        &r.agent_id,
+                        r.owner_input_generation.as_deref(),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn retire_displaced_owner_inputs(&mut self, sources: &[&Self]) {
+        let old: Vec<_> = sources
+            .iter()
+            .flat_map(|s| s.registrations.iter().cloned())
+            .collect();
+        self.retire_displaced_owner_input_registrations(&old);
+    }
+}
+
+impl Registration {
+    pub(crate) fn reconcile_owner_input_generations(
+        &mut self,
+        old: Option<&Self>,
+        retired: Option<&BTreeSet<String>>,
+    ) {
+        // Existing/legacy instances keep their scope. An identity being
+        // enrolled again after permanent retirement gets a new local nonce;
+        // clearing a tombstone would let a stale writer revive old pins.
+        let reused = |id: &str| {
+            retired
+                .is_some_and(|keys| keys.contains(&Intent::recipient_key(&self.base_url, id, None)))
+        };
+        {
+            let same = old.filter(|r| {
+                r.agent_id == self.agent_id
+                    && r.base_url == self.base_url
+                    && r.target == self.target
+                    && r.registered_at == self.registered_at
+            });
+            if old.is_some() && same.is_none() {
+                self.owner_input_generation = Some(crate::relay::store::random_uuid());
+            } else if self.owner_input_generation.is_none() {
+                self.owner_input_generation = same
+                    .map(|r| r.owner_input_generation.clone())
+                    .unwrap_or_else(|| {
+                        reused(&self.agent_id).then(crate::relay::store::random_uuid)
+                    });
+            }
+        }
+        for alias in self.alias.iter_mut().chain(
+            self.retired_aliases
+                .iter_mut()
+                .flatten()
+                .map(|r| &mut r.alias),
+        ) {
+            if alias.owner_input_generation.is_none() {
+                alias.owner_input_generation = old
+                    .and_then(|r| {
+                        r.alias.iter().chain(r.retired()).find(|a| {
+                            a.agent_id == alias.agent_id && a.registered_at == alias.registered_at
+                        })
+                    })
+                    .map(|a| a.owner_input_generation.clone())
+                    .unwrap_or_else(|| {
+                        reused(&alias.agent_id).then(crate::relay::store::random_uuid)
+                    });
+            }
+        }
+    }
 }
 
 impl Core {
+    pub(crate) fn owner_input_now_ms(&self) -> i64 {
+        #[cfg(test)]
+        {
+            let fixed = self
+                .owner_input_clock
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if fixed != 0 {
+                return fixed;
+            }
+        }
+        crate::relay::state::now_ms()
+    }
+
+    pub(crate) fn native_input_selected(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        self.native_input_pinned(registration, delivery)
+            || self.owner_input_unsaved.lock().unwrap().contains(&(
+                registration.base_url.clone(),
+                registration.agent_id.clone(),
+                delivery.id.clone(),
+            ))
+    }
+
     pub(crate) fn native_input_pinned(
         &self,
         registration: &Registration,
@@ -172,8 +399,16 @@ impl Core {
         delivery: &Delivery,
     ) -> bool {
         let intent = Intent::new(registration, delivery);
+        let key = (
+            registration.base_url.clone(),
+            registration.agent_id.clone(),
+            delivery.id.clone(),
+        );
+        // Selection is conservative, not authority. Preserve it across a failed
+        // save without leaving the rejected pin in the transactional store.
+        self.owner_input_unsaved.lock().unwrap().insert(key.clone());
         let saved = matches!(
-            self.store.remember(|store| {
+            self.store.update(|store| {
                 if intent.retired(store.retired_owner_inputs.as_ref()) {
                     return false;
                 }
@@ -182,7 +417,6 @@ impl Core {
                     .as_deref()
                     .unwrap_or_default()
                     .iter()
-                    .filter(|old| !store.was_handled(&old.delivery_id))
                     .cloned()
                     .collect();
                 store.owner_input_intents = Some(pending);
@@ -191,7 +425,7 @@ impl Core {
                     return pending
                         .iter()
                         .filter(|old| old.key() == intent.key())
-                        .all(|old| *old == intent);
+                        .all(|old| old.same_selection(&intent));
                 }
                 // Never evict an unresolved pin into peer fallback.
                 if pending.len() >= crate::relay::store::REMEMBERED_DELIVERIES {
@@ -202,9 +436,9 @@ impl Core {
             }),
             Ok(true)
         );
-        // `remember` merges with other writers before it returns. A
+        // `update` merges with other writers before it returns. A
         // conflicting native pin from that merge must also fail closed.
-        saved
+        let pinned = saved
             && self.store.read(|store| {
                 let matching: Vec<_> = store
                     .owner_input_intents
@@ -213,8 +447,12 @@ impl Core {
                     .iter()
                     .filter(|old| old.key() == intent.key())
                     .collect();
-                !matching.is_empty() && matching.into_iter().all(|old| *old == intent)
-            })
+                !matching.is_empty() && matching.into_iter().all(|old| old.same_selection(&intent))
+            });
+        if pinned {
+            self.owner_input_unsaved.lock().unwrap().remove(&key);
+        }
+        pinned
     }
 
     pub(crate) fn native_input_retired(
@@ -236,12 +474,14 @@ mod tests {
     #[test]
     fn native_selection_survives_legacy_and_concurrent_store_writers() {
         let intent = Intent {
+            terminal: None,
             delivery_id: "d".into(),
             recipient_id: "recipient".into(),
             base_url: "https://relay.example".into(),
             target: Target::new(SessionKind::Codex, "session"),
             message_id: "m".into(),
             sender_id: Some("bot-id".into()),
+            owner_input_generation: None,
         };
         let base = Store {
             owner_input_intents: Some(vec![intent.clone()]),
@@ -256,20 +496,30 @@ mod tests {
         }
         let mut settled = base.clone();
         settled.record_injected("d");
+        let merged = Store::merged(&base, &legacy, &settled);
         assert_eq!(
-            Store::merged(&base, &legacy, &settled).owner_input_intents,
-            Some(vec![])
+            merged.owner_input_intents.as_ref().unwrap()[0].terminal,
+            Some(NativeTerminal::Injected)
         );
+        let mut acknowledged = merged;
+        acknowledged.acknowledge_owner_input(
+            &intent.base_url,
+            &intent.recipient_id,
+            &intent.delivery_id,
+        );
+        assert_eq!(acknowledged.owner_input_intents, Some(vec![]));
     }
 
     fn intent(id: usize) -> Intent {
         Intent {
+            terminal: None,
             delivery_id: format!("d-{id}"),
             recipient_id: "recipient".into(),
             base_url: "https://relay.example".into(),
             target: Target::new(SessionKind::Codex, "session"),
             message_id: format!("m-{id}"),
             sender_id: Some("owner".into()),
+            owner_input_generation: None,
         }
     }
 
@@ -316,5 +566,133 @@ mod tests {
         assert!(stale.save(&extra).is_err());
         let saved = StoreFile::new(path, "desk").load().0;
         assert_eq!(saved.owner_input_intents, full.owner_input_intents);
+    }
+    #[test]
+    fn reenrollment_and_replacement_retire_only_the_old_registration_instance() {
+        use crate::relay::workspace::Secret;
+        let registration: Registration = serde_json::from_value(serde_json::json!({
+            "name":"worker", "agentID":"recipient", "target":{"kind":"codex", "id":"session"},
+            "title":"worker", "baseURL":"https://relay.example", "registeredAt":"2026-12-06T00:00:00Z"
+        })).unwrap();
+        let mut store = Store::default();
+        assert!(store.add(registration.clone(), Secret::new("first")));
+        let pin = intent(1);
+        store.owner_input_intents = Some(vec![pin.clone()]);
+        let stale = store.clone();
+        let mut no_credential = stale.clone();
+        no_credential.tokens.clear();
+        for (ours, theirs) in [(&stale, &no_credential), (&no_credential, &stale)] {
+            assert_eq!(
+                Store::merged(&stale, ours, theirs)
+                    .owner_input_intents
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        store.remove("worker");
+        assert!(store.add(registration.clone(), Secret::new("second")));
+        let current = store.registration_named("worker").unwrap();
+        assert!(current.owner_input_generation.is_some());
+        let mut new_pin = intent(2);
+        new_pin.owner_input_generation = current.owner_input_generation.clone();
+        assert!(!new_pin.retired(store.retired_owner_inputs.as_ref()));
+        for (ours, theirs) in [(&store, &stale), (&stale, &store)] {
+            let merged = Store::merged(&stale, ours, theirs);
+            assert!(merged.owner_input_intents.as_ref().unwrap().is_empty());
+            assert!(!new_pin.retired(merged.retired_owner_inputs.as_ref()));
+        }
+        let mut replaced = stale.clone();
+        let mut next = registration;
+        next.agent_id = "replacement".into();
+        assert!(replaced.add(next, Secret::new("third")));
+        for (ours, theirs) in [(&replaced, &stale), (&stale, &replaced)] {
+            assert!(Store::merged(&stale, ours, theirs)
+                .owner_input_intents
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn unsatisfied_owner_acknowledgement_survives_bounded_history_eviction() {
+        for terminal in [
+            NativeTerminal::Injected,
+            NativeTerminal::InDoubt,
+            NativeTerminal::Refused,
+        ] {
+            let pin = intent(1);
+            let mut store = Store {
+                owner_input_intents: Some(vec![pin.clone()]),
+                ..Default::default()
+            };
+            let stale = store.clone();
+            match terminal {
+                NativeTerminal::Injected => store.record_injected(&pin.delivery_id),
+                NativeTerminal::InDoubt => store.record_in_doubt(&pin.delivery_id),
+                NativeTerminal::Refused => store.record_refused(&pin.delivery_id),
+            }
+            for i in 0..crate::relay::store::REMEMBERED_DELIVERIES + 1 {
+                store.record_injected(&format!("later-{i}"));
+            }
+            assert!(store.was_handled(&pin.delivery_id));
+            for (ours, theirs) in [(&store, &stale), (&stale, &store)] {
+                let merged = Store::merged(&stale, ours, theirs);
+                assert!(merged.was_handled(&pin.delivery_id));
+                assert_eq!(
+                    merged.native_input_terminal(&pin.delivery_id),
+                    Some(terminal)
+                );
+            }
+            let mut restarted: Store =
+                serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+            assert!(restarted.was_handled(&pin.delivery_id));
+            restarted.acknowledge_owner_input(
+                &pin.base_url,
+                "a-different-recipient",
+                &pin.delivery_id,
+            );
+            assert_eq!(restarted.owner_input_intents.as_ref().unwrap().len(), 1);
+            restarted.acknowledge_owner_input(&pin.base_url, &pin.recipient_id, &pin.delivery_id);
+            assert!(restarted.owner_input_intents.as_ref().unwrap().is_empty());
+            assert!(pin.retired(restarted.retired_owner_inputs.as_ref()));
+        }
+    }
+
+    #[test]
+    fn locked_adoption_cannot_write_an_over_capacity_union_but_can_repair_it() {
+        use crate::relay::store::StoreHandle;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("store.json");
+        let first = StoreHandle::open(path.clone(), "desk");
+        let stale = StoreHandle::open(path.clone(), "desk");
+        first
+            .update(|s| s.owner_input_intents = Some((0..800).map(intent).collect()))
+            .unwrap();
+        // Model a legacy dirty writer; current pin admission uses rollback.
+        assert!(stale
+            .remember(|s| s.owner_input_intents = Some((800..1600).map(intent).collect()))
+            .is_err());
+        assert!(stale.reload().is_err());
+        assert!(stale
+            .update_latest(|s| s.pending_name_markers = Some(vec!["unrelated".into()]))
+            .is_err());
+        assert_eq!(
+            StoreHandle::open(path, "desk").read(|s| s.owner_input_intents.as_ref().unwrap().len()),
+            800
+        );
+        stale
+            .update_latest(|s| {
+                s.owner_input_intents
+                    .as_mut()
+                    .unwrap()
+                    .retain(|p| p.delivery_id[2..].parse::<usize>().unwrap() < 800)
+            })
+            .unwrap();
+        assert_eq!(
+            stale.read(|s| s.owner_input_intents.as_ref().unwrap().len()),
+            800
+        );
     }
 }

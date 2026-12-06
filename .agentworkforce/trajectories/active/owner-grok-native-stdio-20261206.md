@@ -126,3 +126,32 @@ store 101 and the default-feature all-targets check passed through aw-heavy.
 All eight GitHub Actions workflows on e8e559a59 completed successfully;
 third-party review status is reported separately in the shared handoff.
 Root still owns the local successor's push and review writebacks.
+
+
+## Replacement writer review repair, 2026-12-06
+
+The replacement preserved the incumbent's uncommitted twelve-thread repair and
+its alias successor. The shared handoff records the completed affected test
+run and the final Codex receipt-state change requiring narrow revalidation.
+A review of the pin rollback found that a failed durable save must retain
+conservative native selection outside the transactional store. A per-Core
+retry fence now prevents a later unavailable bot verdict from selecting peer
+framing; a successful pin clears it, and complete authenticated queue snapshots
+retire absent pre-read fences. A failed-save/outage/recovery regression proves
+that no provider submission occurs without renewed authority. A Codex regression
+also proves that an already observed Started receipt wins a concurrent
+retryable admission denial. Both preserve the existing no-replay contract.
+Native Git operations fail because the environment cannot resolve UID 501;
+GitHub CLI cannot resolve api.github.com after escalation. Review reads use
+the connected GitHub API. Publication remains restricted to the assigned
+feature branch, with merge-train:hold retained.
+
+Replacement validation passed through aw-heavy with one Cargo build job and
+one test thread: owner-input 23, Codex native receipts 29, native continuation
+42, store 101, agents 28, source/dispatch 25, Claude pipe 9. Default-feature
+all-targets cargo check, changed-file rustfmt and whitespace checks passed.
+These overlap by test filter. The incumbent's complete affected run also
+covered raw-page decoding, OpenCode, mobile handoff, Devin and messaging.
+Logs: /Volumes/T7/agent-handoffs/pr2357-takeover-check-{0..7}.log.
+The broader production attestation, external headless adapter and live-proof
+work remain separate; completing this review batch does not close those gates.

@@ -187,10 +187,13 @@ impl Core {
             );
         }
         let authority = if source == InputSource::Owner {
-            let Some(authority) = self.native_input_authority(registration, delivery).await else {
-                return InjectOutcome::Waiting("Waiting to reverify native owner input.".into());
-            };
-            Some(authority)
+            match self
+                .native_input_authority_checked(registration, delivery)
+                .await
+            {
+                Ok(authority) => Some(authority),
+                Err(failure) => return failure.outcome(),
+            }
         } else {
             None
         };
@@ -268,13 +271,10 @@ impl Core {
             _ => text,
         };
         tokio::task::spawn_blocking(move || {
-            if authority
-                .as_ref()
-                .is_some_and(|authority| !authority.current(&core, &held))
-            {
-                return InjectOutcome::Waiting(
-                    "Native input authority changed before hand-over.".into(),
-                );
+            if let Some(authority) = &authority {
+                if let Err(failure) = authority.check(&core, &held) {
+                    return failure.outcome();
+                }
             }
             // The hand-over gate, on the thread that hands it over: a hold
             // that began while this waited for a blocking thread holds it.
@@ -292,7 +292,16 @@ impl Core {
             } else {
                 DeliveryRoute::of(&routed).native(native)
             };
-            spawner.deliver_registered(&*injector, &registered, &route, &text)
+            if let Some(authority) = &authority {
+                let admit = crate::relay::inject::CheckedAdmission(|| {
+                    authority
+                        .check(&core, &held)
+                        .map_err(|failure| failure.outcome())
+                });
+                spawner.deliver_registered_checked(&*injector, &registered, &route, &text, &admit)
+            } else {
+                spawner.deliver_registered(&*injector, &registered, &route, &text)
+            }
         })
         .await
         .unwrap_or_else(|_| InjectOutcome::InDoubt("the injection stopped unexpectedly".into()))

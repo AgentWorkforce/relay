@@ -188,6 +188,15 @@ impl ClaudeAdapter {
 
     /// A native turn into a spawned Claude's own input, once it is idle.
     fn deliver_native(&self, session: &str, message: &Message) -> InjectOutcome {
+        self.deliver_native_checked(session, message, &|| true)
+    }
+
+    fn deliver_native_checked(
+        &self,
+        session: &str,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> InjectOutcome {
         if !channel::reading(&self.logs, session) {
             return InjectOutcome::Waiting("Claude is not running".into());
         }
@@ -201,8 +210,10 @@ impl ClaudeAdapter {
         {
             return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
         }
-        match channel::submit(&self.logs, session, message.text, message.message_id) {
+        match channel::submit_checked(&self.logs, session, message.text, message.message_id, admit)
+        {
             Ok(()) => InjectOutcome::Delivered,
+            Err(SendError::Admission(outcome)) => outcome,
             Err(SendError::Closed) => InjectOutcome::Waiting("Claude is not running".into()),
             Err(SendError::NotWritten(reason)) => InjectOutcome::Retry(reason),
             Err(SendError::Partial(reason)) => InjectOutcome::InDoubt(reason),
@@ -400,6 +411,16 @@ impl SpawnFacet for ClaudeAdapter {
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
         (message.native && self.native_input(target))
             .then(|| self.deliver_native(&target.id, message))
+    }
+
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        (message.native && self.native_input(target))
+            .then(|| self.deliver_native_checked(&target.id, message, admit))
     }
 
     fn poll_requests(&self, target: &Target) -> Option<bool> {

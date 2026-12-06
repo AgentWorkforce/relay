@@ -35,7 +35,7 @@ impl CodexRoutes for SystemCodexRoutes {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Result<bool, TurnError> {
         hosts::window_native_turn(
             &self.config.ipc_socket,
@@ -52,7 +52,7 @@ impl CodexRoutes for SystemCodexRoutes {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
         let spelled = self.spelled(thread);
@@ -77,7 +77,7 @@ impl CodexRoutes for SystemCodexRoutes {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Result<bool, TurnError> {
         hosts::window_native_turn_fast(
             &self.config.ipc_socket,
@@ -94,7 +94,7 @@ impl CodexRoutes for SystemCodexRoutes {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         deadline: std::time::Instant,
     ) -> Result<bool, TurnError> {
         hosts::window_native_turn_fast_until(
@@ -113,7 +113,7 @@ impl CodexRoutes for SystemCodexRoutes {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         deadline: std::time::Instant,
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
@@ -139,7 +139,7 @@ impl CodexRoutes for SystemCodexRoutes {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
         let spelled = self.spelled(thread);
