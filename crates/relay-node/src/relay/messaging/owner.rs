@@ -45,6 +45,8 @@ impl Core {
             .await
             .map_err(|error| self.owner_error(expect, error))?;
         self.identity_is_owners(expect, &identity)?;
+        // Still signed in once the identity is accepted.
+        self.owner_signed_in(expect)?;
         Ok(identity)
     }
 
@@ -61,6 +63,8 @@ impl Core {
             .await
             .map_err(|error| self.owner_error(expect, error))?;
         self.identity_is_owners(expect, &identity)?;
+        // Still signed in once the identity is accepted.
+        self.owner_signed_in(expect)?;
         Ok(identity)
     }
 

@@ -368,7 +368,10 @@ recipient read after a pinned send is reported unknown once another account
 is signed in. Otherwise the call fails with `conflict` before anything reaches
 Relaycast, or, for a page already read, before it is returned. A failure met
 while resolving the identity across a switch, such as an enrolment cut short,
-is that `conflict` too. Without `expect` nothing changes.
+is that `conflict` too. Without `expect` the wire format and the checks
+above do not apply, with one change for every caller: a Cloud credential
+that arrives after the account switched or signed out is neither kept nor
+returned, and the call fails with `not_signed_in`.
 `messages.conversations` and `messages.inbox` take no `expect` yet.
 
 Read state is Relaycast's, so it is shared with the iOS app and the
