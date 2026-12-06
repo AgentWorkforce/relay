@@ -426,6 +426,29 @@ impl SpawnFacet for DevinAdapter {
         self.owns(target)
     }
 
+    fn deliver(
+        &self,
+        target: &Target,
+        message: &crate::relay::spawn::launch::Message<'_>,
+    ) -> Option<InjectOutcome> {
+        if !self.owns(target) || !message.native {
+            return None;
+        }
+        Some(
+            deliver_with_legacy_dev(
+                &self.config,
+                &*self.table,
+                &target.id,
+                message.message_id,
+                message.text,
+                self.build.is_development(),
+            )
+            .unwrap_or_else(|| {
+                InjectOutcome::Waiting("The verified Devin ACP host is unavailable.".into())
+            }),
+        )
+    }
+
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
         // Refused with the sentence alone: there is no launch to diagnose.
         if let Some(reason) = platform::unsupported(DESCRIPTOR.label) {

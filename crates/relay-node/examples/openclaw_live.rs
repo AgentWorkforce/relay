@@ -83,6 +83,7 @@ fn send(
         sender_id: None,
         sender_address: Some(&address),
         native: false,
+        require_native: false,
         voice_fast_until: None,
     };
     openclaw::send(
@@ -108,6 +109,7 @@ fn key_of(agent: &str, sender: &Sender) -> String {
             sender_id: None,
             sender_address: Some(&address),
             native: false,
+            require_native: false,
             voice_fast_until: None,
         },
     )

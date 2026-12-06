@@ -1128,20 +1128,53 @@ impl Core {
         registration: &Registration,
         delivery: &Delivery,
     ) -> Option<crate::relay::owner_input::Authority> {
+        self.native_input_authority_checked(registration, delivery)
+            .await
+            .ok()
+    }
+
+    pub(crate) async fn native_input_authority_checked(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
+        use crate::relay::owner_input::Failure::{Refused, Waiting};
         if !direct_from(delivery, delivery.sender_id.as_deref()) {
-            return None;
+            return Err(Refused("Native input requires an exact direct sender."));
         }
         let account = self
             .plugins
             .cloud
             .account()
-            .filter(|account| account.user_id.as_ref().is_some_and(|id| !id.is_empty()))?;
+            .filter(|account| account.user_id.as_ref().is_some_and(|id| !id.is_empty()))
+            .ok_or(Refused("Native input requires a signed-in owner."))?;
         let generation = self.plugins.cloud.identity_sync_generation();
-        let (_, owner_id) = self.verified_owner(registration).await?;
+        let workspace = self
+            .workspace()
+            .ok_or(Waiting("Waiting for the native workspace."))?;
+        if !self.owned_in(&workspace, registration) {
+            return Err(Refused("Native input ownership or workspace changed."));
+        }
+        let owner = self
+            .person_identity(false)
+            .await
+            .map_err(|_| Waiting("Waiting for the owner's Relay identity."))?;
+        let http = sdk_gaps::workspace_http(&workspace)
+            .map_err(|_| Waiting("Waiting for workspace verification."))?;
+        let record = sdk_gaps::get_agent(&http, &owner.name)
+            .await
+            .map_err(|_| Waiting("Waiting to verify the owner's immutable identity."))?
+            .ok_or(Waiting("Waiting for the owner's immutable identity."))?;
+        if owner.base_url != registration.base_url
+            || record["id"].as_str() != Some(owner.agent_id.as_str())
+        {
+            return Err(Refused("The owner's immutable identity binding changed."));
+        }
+        let owner_id = owner.agent_id;
         let expires_at_ms = if direct_from(delivery, Some(&owner_id)) {
             None
         } else {
-            let user = account.user_id.as_ref().filter(|id| !id.is_empty())?;
+            let user = account.user_id.as_ref().unwrap();
             let binding = crate::relay::cloud_session::OwnerInputBinding {
                 workspace_id: account.workspace_id.clone(),
                 owner_user_id: user.clone(),
@@ -1155,13 +1188,22 @@ impl Core {
                 self.plugins.cloud.attest_owner_input(binding.clone()),
             )
             .await
-            .ok()??;
+            .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?
+            .ok_or_else(|| {
+                if self.native_input_pinned(registration, delivery) {
+                    Waiting("Waiting to reverify the selected owner-bot input.")
+                } else {
+                    Refused("This sender has no verified owner-bot binding.")
+                }
+            })?;
             let now = crate::relay::state::now_ms();
-            if proof.binding != binding
-                || proof.expires_at_ms <= now
-                || proof.expires_at_ms > now.saturating_add(60_000)
-            {
-                return None;
+            if proof.binding != binding || proof.expires_at_ms > now.saturating_add(60_000) {
+                return Err(Refused(
+                    "The owner-bot proof names a different binding or invalid expiry.",
+                ));
+            }
+            if proof.expires_at_ms <= now {
+                return Err(Waiting("The owner-bot proof expired; waiting to reverify."));
             }
             Some(proof.expires_at_ms)
         };
@@ -1170,8 +1212,10 @@ impl Core {
             generation,
             expires_at_ms,
             recipient: registration.clone(),
+            owner_agent_id: owner_id,
         };
-        authority.current(self, registration).then_some(authority)
+        authority.check(self, registration)?;
+        Ok(authority)
     }
 
     /// Answers a pending request when `delivery` is the owner's (or an

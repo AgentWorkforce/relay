@@ -44,3 +44,73 @@ passed. Nine owner-input-focused checks include the production Claude
 launcher/stdin round trip, sender provenance, concurrent pin conflict and
 account/session changes. Changed-file Rust formatting and Git whitespace
 checks passed; whole-crate formatting exposed existing unrelated differences.
+
+PR #2357 review repair remains part of this active task. Nine findings were
+accepted: native Devin/OpenCode dispatch, unsupported owner head-of-line
+blocking, retirement and merge capacity, Grok reply context, exact recipient
+binding, pinning before a repeat lookup, and temporary lookup waiting.
+The request to mark the trajectory complete was declined because platform
+attestation, external headless admission and live proof are still open.
+The GitHub reply call was rejected; the separate trajectory resolution call
+completed. Its rationale is preserved here. Source publication and resolution
+of the nine repaired findings are tracked separately; the hold and remaining
+platform/headless integration gates stay in force.
+
+Review validation passed: all no-default-feature examples and integration test
+targets compile; owner-input/pin 15, source/dispatch 25, native continuation 37,
+mobile handoff 13, Devin ACP 8 (2 fixture-only helpers ignored), managed OpenCode
+1 and store 101. The real Claude stdin test now exercises the delivery loop's
+durable replay marker rather than assuming the raw FIFO deduplicates input.
+The default-feature all-targets check and changed-file formatting also pass.
+Publication through the connected GitHub tree API was rejected with
+`user rejected MCP tool call`; no alternate publication route was attempted.
+The nine source fixes therefore remain local, with the hold retained.
+Five later old-head comments were also evaluated: pin ordering and recipient
+retirement duplicate existing repairs; mobile verification now carries typed
+waiting/permanent-denial failures, native proof expiry before hand-over waits,
+and the FIFO regression waits for a sentinel echo before counting duplicates.
+The captured human owner ID remains the mobile queue's owner for attested bots.
+Provider acceptance, in-doubt and refusal receipts are not reinterpreted.
+
+Base reconciliation for #2357 includes exact main commit
+`9478fdc7b7a7370940f47f4edcc6e8822fc15287` (#2358). SSH fetch remained
+unavailable; its signed commit, blobs and trees were imported read-only with
+Git object hashes verified. The sole conflict was the unreleased changelog;
+both sets of Fixed entries remain under one heading, and the incoming
+settings source is unchanged.
+
+Validation passed again on the reconciled source through aw-heavy: all
+no-default-feature examples/integration targets compile; owner-input 15,
+source/dispatch 25, native continuation 37, mobile handoff 13, Devin 8
+(2 fixture-only helpers ignored), managed OpenCode 1, store 101 and the
+incoming gate-only settings regression 1. Default-feature cargo check
+--all-targets, changed-file rustfmt and whitespace checks pass. Logs and the
+successor bundle are indexed in
+`/Volumes/T7/agent-handoffs/pr2357-successor.md`.
+
+Remote publication remains rejected, so #2357 still points at e8e54cbf with
+fourteen unresolved threads and old failing checks; all fifteen dispositions
+are recorded in the handoff. The merge hold remains present. Production bot
+attestation, external headless admission, live proof, successor review and
+remote CI remain maintainer gates. No PR merge, deploy or release occurred.
+
+Main advanced during validation to
+`df5a649a87ed92d48355c2be5a5e3fee44a28a39` (#2361), adding Antigravity
+session liveness. Its exact signed commit and Git objects were again imported
+read-only and hash-verified. The only conflict was the changelog; incoming
+Antigravity source is unchanged. All checks were rerun against this newer
+base: no-default-feature compilation, the same focused owner/native/mobile/
+store/settings regressions, Antigravity 27, default-feature all-targets check,
+changed-file formatting and whitespace checks passed. Final logs are
+`/Volumes/T7/agent-handoffs/owner-grok-successor-check-{0..10}.log`.
+The successor bundle/handoff supersede the first reconciled head d9bb3ced7.
+
+Root's updated handoff requests rebased lineage and confirms that Root already
+owns the authorized source-branch push and review writebacks. This worker
+makes no further GitHub write calls and requests no new publication approval.
+The feature branch is rebased onto main df5a649a; the two review repair batches
+are consolidated into one repair commit. The Rust source is byte-for-byte
+identical to the previously validated 5a51a8dda tree. The changelog and prior
+validation record are retained. Final rebased checks and the full fifteen
+GraphQL thread-ID disposition are recorded in the shared result artifact.
+The merge hold, production integration and live-proof gates remain in force.

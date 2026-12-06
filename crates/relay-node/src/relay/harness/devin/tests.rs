@@ -12,6 +12,19 @@ fn descriptor_is_shared_and_unknown_or_other_sessions_are_not_owned() {
     assert!(adapter.owns(&Target::new(SessionKind::Devin, "true-session")));
     assert!(!adapter.owns(&Target::new(SessionKind::Codex, "true-session")));
     assert!(!adapter.owns(&Target::new(SessionKind::Devin, "../bad")));
+    let target = Target::new(SessionKind::Devin, "true-session");
+    let mut message = crate::relay::spawn::launch::Message {
+        delivery_id: "d",
+        message_id: "m",
+        text: "owner text",
+        native: true,
+    };
+    assert!(matches!(
+        adapter.deliver(&target, &message),
+        Some(InjectOutcome::Waiting(_))
+    ));
+    message.native = false;
+    assert_eq!(adapter.deliver(&target, &message), None);
 }
 
 #[test]
@@ -566,13 +579,14 @@ fn dev_upgrade_recovers_delivers_and_stops_legacy_spawned_dev_worker() {
     });
 
     assert_eq!(
-        deliver_with_legacy_dev(
-            &dev_adapter.config,
-            table.as_ref(),
-            "legacy-session",
-            "m1",
-            "hello",
-            true,
+        dev_adapter.deliver(
+            &target,
+            &crate::relay::spawn::launch::Message {
+                delivery_id: "d1",
+                message_id: "m1",
+                text: "hello",
+                native: true,
+            }
         ),
         Some(InjectOutcome::Delivered)
     );

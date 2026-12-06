@@ -1364,6 +1364,19 @@ impl Core {
             return None;
         }
         let held_before_read = self.claude_delivery.held_ids_for_agent(name);
+        let native_before_read = self.store.read(|store| {
+            store
+                .owner_input_intents
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|pin| {
+                    pin.recipient_id == registration.agent_id
+                        && pin.base_url == registration.base_url
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         let started = Instant::now();
         let result = client::deliveries(&registration.base_url, &token).await;
         self.observe_relaycast_result(&workspace, &result);
@@ -1393,6 +1406,19 @@ impl Core {
                     ),
                 }
                 let full = deliveries.len() >= client::QUEUE_PAGE as usize;
+                if !full {
+                    // A complete authenticated snapshot confirms these
+                    // pre-existing pending deliveries have settled/expired.
+                    // Never infer retirement from a truncated queue page or
+                    // a pin created while this read was in flight.
+                    let retired: Vec<_> = native_before_read
+                        .into_iter()
+                        .filter(|pin| !queued.contains(pin.delivery_id.as_str()))
+                        .collect();
+                    let _ = self
+                        .store
+                        .update(|store| store.retire_owner_inputs(&retired));
+                }
                 self.keep_queued(name, &queued, !full);
                 self.handle_pending(&deliveries, &registration).await;
                 return Some(QueueRead {
@@ -2126,6 +2152,11 @@ impl Core {
     ) {
         self.handle(delivery, registration, true).await;
         self.retry_native_settlements().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drain_native_fixture(self: &Arc<Self>, registration: &Registration) {
+        self.drain(&registration.name).await;
     }
 
     /// Retry terminal refusals even for absent/archived registrations. Never

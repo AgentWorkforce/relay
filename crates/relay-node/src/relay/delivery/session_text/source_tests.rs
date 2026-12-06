@@ -72,6 +72,20 @@ struct Routes {
     peer: Mutex<Vec<String>>,
 }
 impl Injector for Routes {
+    fn reply_hint(
+        &self,
+        target: &Target,
+        to: Option<&str>,
+        _: Option<&str>,
+        parent: &str,
+    ) -> Option<String> {
+        (target.kind == SessionKind::Grok).then(|| {
+            format!(
+                "[reply: send to={} reply_to={parent}]",
+                to.unwrap_or("owner")
+            )
+        })
+    }
     fn inject(&self, _: &Target, _: &str, text: &str) -> InjectOutcome {
         self.peer.lock().unwrap().push(text.into());
         InjectOutcome::Delivered
@@ -330,31 +344,16 @@ async fn requester_native_source_keeps_spawn_route_for_all_supported_kinds_and_m
 async fn spawned_opencode_owner_is_native_with_or_without_mobile_continuation() {
     for mobile in [false, true] {
         let f = fixture(SessionKind::OpenCode, mobile).await;
+        f.core
+            .store
+            .update(|store| store.accept_spawns = Some(false))
+            .unwrap();
         let (source, text) = deliver(&f, &f.owner).await;
-        assert_eq!(
-            source,
-            if mobile {
-                InputSource::Owner
-            } else {
-                InputSource::Requester
-            }
-        );
-        assert_eq!(f.routes.owner.lock().unwrap().len(), usize::from(mobile));
-        assert_eq!(
-            f.routes.requester.lock().unwrap().len(),
-            usize::from(!mobile)
-        );
+        assert_eq!(source, InputSource::Owner);
+        assert_eq!(f.routes.owner.lock().unwrap().len(), 1);
+        assert!(f.routes.requester.lock().unwrap().is_empty());
         assert!(f.routes.peer.lock().unwrap().is_empty());
-        if mobile {
-            assert_eq!(text, f.owner.text.clone().unwrap());
-        } else {
-            assert!(text.starts_with("[Agent Relay native input — from @owner"));
-            // The person's own message is theirs, not the spawning agent's.
-            assert!(
-                !crate::relay::delivery::policy::owner_framed(&text),
-                "{text}"
-            );
-        }
+        assert_eq!(text, f.owner.text.clone().unwrap());
     }
 }
 
@@ -390,14 +389,69 @@ async fn owner_messages_to_every_spawned_harness_are_native() {
     }
 }
 
-// A requester or owner of a spawned agent the person took over is a peer
-// again, like everyone else.
+// Taking over a spawn removes its native route, never the owner's identity.
 #[tokio::test]
 async fn a_taken_over_spawn_takes_no_native_input_from_the_owner_route() {
     let mut f = fixture(SessionKind::Grok, false).await;
     f.registration.spawn.as_mut().unwrap().taken_over_at = Some("2026-11-12T00:00:00Z".into());
-    assert_eq!(deliver(&f, &f.owner).await.0, InputSource::Peer);
-    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(matches!(
+        f.core
+            .deliver_session_text(&f.registration, &f.owner, text, source)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    assert!(f.routes.peer.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_grok_keeps_threaded_reply_hint_and_authorizes_the_parent() {
+    let f = fixture(SessionKind::Grok, false).await;
+    let (text, hint, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(hint
+        .as_ref()
+        .is_some_and(|hint| hint.contains(&f.owner.message_id)));
+    assert!(text.starts_with(f.owner.text.as_deref().unwrap()));
+    assert!(!text.contains("[via Agent Relay"));
+    assert!(!text.contains(crate::relay::codex::compact::PEER_AUTHORITY_NOTE));
+    f.core
+        .handle_native_fixture(&f.owner, &f.registration)
+        .await;
+    assert!(f.core.store.read(|s| s
+        .reply_route(&f.registration.agent_id, &f.owner.message_id)
+        .is_some()));
+}
+
+#[tokio::test]
+async fn a_full_queue_page_does_not_retire_an_absent_native_pin() {
+    let f = fixture(SessionKind::Codex, false).await;
+    assert!(f.core.pin_native_input(&f.registration, &f.owner));
+    for _ in 0..crate::relay::client::QUEUE_PAGE {
+        f._server.queue(
+            &f.registration.name,
+            "dm",
+            None,
+            "requester",
+            "queued requester work",
+        );
+    }
+    f.core.drain_native_fixture(&f.registration).await;
+    assert!(!f._server.calls("GET", "/v1/deliveries").is_empty());
+    assert!(!f.core.native_input_retired(&f.registration, &f.owner));
+    assert!(f.core.store.read(|s| s
+        .owner_input_intents
+        .as_deref()
+        .unwrap()
+        .iter()
+        .any(|p| p.delivery_id == f.owner.id)));
 }
 
 #[tokio::test]

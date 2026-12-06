@@ -10,6 +10,8 @@ An owner message contains the original text and attachments as native user
 input, without the peer wrapper or peer authority note. An unavailable
 route waits or reports its explicit refusal; it cannot use a peer injector.
 Ordinary peers keep their existing attribution and permission rules.
+Socket-reply harnesses retain their native threaded reply command and parent
+authorization. This adds no peer attribution or peer authority disclaimer.
 
 ## Owner-operated bots
 
@@ -37,21 +39,38 @@ contract into it; until then bot messages retain peer classification.
 
 Before handing new native input over, Core durably pins the delivery to
 its recipient, session, message and sender. The pin grants no authority.
+Selection is saved during classification before another asynchronous lookup
+can fail. A missing repeat verdict waits instead of permanently refusing a
+previously verified sender; a proven account or ownership change still refuses.
+The input verifier carries explicit waiting or permanent-denial outcomes.
+Mobile admission uses that result and the captured human owner binding, rather
+than treating an unavailable lookup as a permanent rejection. An input lease
+that expires during native preparation waits before submission. Existing
+provider acceptance, in-doubt and refusal receipts retain their meanings.
 If a later proof expires or is revoked, retries wait for verification;
 they cannot become peer input. A changed session or message cannot reuse
 the pin. Store merges retain unresolved pins across legacy writers. The
 bounded journal refuses new pins when full instead of evicting unresolved
 ones. Settled deliveries use the existing duplicate and in-doubt markers.
+The locked store save also rejects an over-cap union from concurrent writers.
+Recipient removal and confirmed absence from a complete authenticated pending
+queue retire pins using monotone hashed keys, so stale writers cannot revive
+them. Only pins captured before that queue read are considered; a full,
+potentially truncated page cannot retire an absent pin.
 
 Existing mobile receipts are observed before new authority is requested.
 Native continuation keeps its existing exact-turn settlement lane and
 provider receipt journals. A spawned harness that disappears before
 hand-over returns waiting instead of using the ordinary injector.
+An active managed OpenCode spawn uses its guarded native provider path
+independently of mobile continuation and new-spawn settings. Spawned Devin
+uses its verified ACP host without an inbox or remote fallback. A definitively
+unsupported owner route refuses promptly, allowing later peer DMs to proceed.
 
 ## External headless receivers
 
 An external `layered-agents/kit/headless.py` registration currently has no
-native adapter in Core. It now waits for a native route. Its private task
+native adapter in Core. It reports unsupported native owner input. Its private task
 socket's `sender` label is not authentication, and Core must not submit an
 owner message through that delegated-task operation. The receiving
 maintainer must add an authenticated, exact-session admission route that

@@ -27,6 +27,14 @@ pub(crate) fn eligible(registration: &Registration) -> bool {
             .is_none_or(|spawn| spawn.taken_over_at.is_some()))
 }
 
+pub(crate) fn active_managed_spawn(registration: &Registration) -> bool {
+    registration.target.kind == SessionKind::OpenCode
+        && registration
+            .spawn
+            .as_ref()
+            .is_some_and(|spawn| spawn.taken_over_at.is_none())
+}
+
 impl Core {
     pub(crate) fn native_continuation_account(&self) -> Option<CloudAccount> {
         self.plugins
@@ -153,6 +161,56 @@ impl Core {
             && self.native_continuation_registration(registration).as_ref() == Some(&canonical)
     }
 
+    /// An incumbent managed spawn owns a native route independently of
+    /// the person's mobile-continuation and new-spawn settings.
+    pub(crate) async fn deliver_managed_spawn_owner(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: String,
+    ) -> InjectOutcome {
+        let Some(authority) = self.native_input_authority(registration, delivery).await else {
+            return InjectOutcome::Waiting("Waiting to reverify native spawn input.".into());
+        };
+        let Some(core) = self.arc() else {
+            return InjectOutcome::Waiting("Agent Relay is stopping.".into());
+        };
+        let registration = registration.clone();
+        let delivery = delivery.clone();
+        let injector = self.plugins.injector.clone();
+        tokio::task::spawn_blocking(move || {
+            let admit = || {
+                authority.current(&core, &registration)
+                    && core.native_managed_binding_current(&registration)
+                    && core.store.read(|store| {
+                        store
+                            .credential_for_agent_id(&registration.agent_id)
+                            .is_some_and(|(current, _)| active_managed_spawn(&current))
+                    })
+            };
+            if !admit() {
+                return InjectOutcome::Waiting(
+                    "The managed spawn's native binding changed.".into(),
+                );
+            }
+            if let Some(held) = core.hand_over_held(&registration, &delivery) {
+                return held;
+            }
+            injector.inject_native(
+                &registration,
+                &DeliveryRoute::of(&delivery).require_native(),
+                &text,
+                &admit,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            InjectOutcome::InDoubt(
+                "Native spawn hand-over stopped unexpectedly; it will not be replayed.".into(),
+            )
+        })
+    }
+
     pub(crate) async fn deliver_native_continuation(
         &self,
         registration: &Registration,
@@ -170,10 +228,12 @@ impl Core {
         let Some((_, owner)) = self.verified_owner(&canonical).await else {
             return InjectOutcome::Waiting("Waiting to verify the signed-in machine owner.".into());
         };
-        let Some(authority) = self.native_input_authority(registration, delivery).await else {
-            return InjectOutcome::Refused(
-                "The native message's sender could not be verified.".into(),
-            );
+        let authority = match self
+            .native_input_authority_checked(registration, delivery)
+            .await
+        {
+            Ok(authority) => authority,
+            Err(failure) => return failure.outcome(),
         };
         if !self.native_account_current(&account)
             || self.native_continuation_registration(registration).as_ref() != Some(&canonical)
@@ -286,8 +346,10 @@ impl Core {
             delivery.message_id.clone(),
         );
         let outcome = tokio::task::spawn_blocking(move || {
-            if !authority.current(&core, &canonical)
-                || !core.native_account_current(&account)
+            if let Err(failure) = authority.check(&core, &authority.recipient) {
+                return failure.outcome();
+            }
+            if !core.native_account_current(&account)
                 || core.native_continuation_registration(&canonical).as_ref() != Some(&canonical)
                 || !core.native_managed_binding_current(&canonical)
             {
@@ -305,7 +367,7 @@ impl Core {
                 .require_native()
                 .voice_fast_until(voice_fast_until);
             let admit = || {
-                authority.current(&core, &canonical)
+                authority.current(&core, &authority.recipient)
                     && core.native_managed_binding_current(&canonical)
                     && core.native_account_current(&account)
                     && core.native_continuation_registration(&canonical).as_ref()

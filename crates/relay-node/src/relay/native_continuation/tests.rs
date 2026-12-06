@@ -96,6 +96,7 @@ impl Drop for BlockFixtureStore {
 
 #[derive(Default)]
 struct Native {
+    attempts: std::sync::atomic::AtomicUsize,
     ready: AtomicBool,
     receipts: AtomicBool,
     busy: AtomicBool,
@@ -178,6 +179,7 @@ impl Injector for Native {
         admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> InjectOutcome {
         assert!(route.native);
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         if !admit() {
             return InjectOutcome::Refused("authority changed".into());
         }

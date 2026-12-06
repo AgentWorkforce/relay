@@ -165,6 +165,27 @@ impl Core {
         }
         // Existing receipts above are observations, not new submissions.
         // Only a fresh hand-over needs a current sender verdict.
+        if self.native_input_retired(registration, delivery) {
+            return InjectOutcome::Refused(
+                "This native delivery or recipient has been retired.".into(),
+            );
+        }
+        if source == InputSource::Owner && !self.pin_native_input(registration, delivery) {
+            if self.store.read(|store| {
+                store
+                    .owner_input_intents
+                    .as_ref()
+                    .is_some_and(|pins| pins.len() >= crate::relay::store::REMEMBERED_DELIVERIES)
+            }) {
+                return InjectOutcome::Refused(
+                    "The unresolved native input journal is full; no peer fallback is permitted."
+                        .into(),
+                );
+            }
+            return InjectOutcome::Waiting(
+                "Waiting to save the exact native input binding.".into(),
+            );
+        }
         let authority = if source == InputSource::Owner {
             let Some(authority) = self.native_input_authority(registration, delivery).await else {
                 return InjectOutcome::Waiting("Waiting to reverify native owner input.".into());
@@ -173,11 +194,6 @@ impl Core {
         } else {
             None
         };
-        if source == InputSource::Owner && !self.pin_native_input(registration, delivery) {
-            return InjectOutcome::Waiting(
-                "Waiting to save the exact native input binding.".into(),
-            );
-        }
         if source.mobile_turn() && self.mobile_handoff_enabled(registration) {
             // A teammate's turn shows the same pointer a peer message does;
             // the person's own message is theirs, and shows whole.
@@ -188,6 +204,13 @@ impl Core {
             };
             return self
                 .deliver_mobile_turn(registration, delivery, &text, source == InputSource::Owner)
+                .await;
+        }
+        if source == InputSource::Owner
+            && crate::relay::native_continuation::active_managed_spawn(registration)
+        {
+            return self
+                .deliver_managed_spawn_owner(registration, delivery, text)
                 .await;
         }
         if source == InputSource::Owner && crate::relay::native_continuation::eligible(registration)
@@ -203,10 +226,17 @@ impl Core {
                 .is_some_and(|spawn| spawn.taken_over_at.is_none())
                 || !self.plugins.spawner.native_input(&registration.target))
         {
-            return InjectOutcome::Waiting(
-                "Native owner input is unavailable for this session; waiting for a native route."
-                    .into(),
-            );
+            return if registration
+                .spawn
+                .as_ref()
+                .is_some_and(|s| s.taken_over_at.is_none())
+            {
+                InjectOutcome::Waiting(
+                    "Waiting for the spawned session's native owner route.".into(),
+                )
+            } else {
+                InjectOutcome::Refused("Native owner input is unsupported for this session.".into())
+            };
         }
         if matches!(source, InputSource::Peer | InputSource::Leader) {
             if let Some(outcome) = self
@@ -441,11 +471,36 @@ impl Core {
         self.watch_spawned(registration);
         let message = saved.unwrap_or(delivery);
         if self.owner_native_turn(registration, delivery).await {
+            // Select durably before any further async lookup can fail.
+            // A failed save keeps conservative intent in memory; hand-over
+            // is gated on the durable pin below.
+            let _ = self.pin_native_input(registration, delivery);
             let text = with_attachments(
                 message.text.clone().unwrap_or_default(),
                 &message.attachments,
             );
-            return (text, None, InputSource::Owner);
+            // These harnesses answer through the session socket, without
+            // an automatic transcript answer. Keep native reply commands,
+            // never peer attribution or a peer authority disclaimer.
+            let hint = if registration
+                .spawn
+                .as_ref()
+                .is_some_and(|s| s.taken_over_at.is_none())
+                && !matches!(
+                    registration.target.kind,
+                    crate::relay::store::SessionKind::Codex
+                        | crate::relay::store::SessionKind::ClaudeTerminal
+                        | crate::relay::store::SessionKind::OpenCode
+                ) {
+                self.dm_reply_lines(registration, delivery).await
+            } else {
+                None
+            };
+            let text = match hint.as_deref() {
+                Some(hint) => format!("{text}\n\n{hint}"),
+                None => text,
+            };
+            return (text, hint, InputSource::Owner);
         }
         let hint = if via_webhook || via_integration {
             None

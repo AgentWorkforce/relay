@@ -1198,6 +1198,9 @@ pub struct Store {
     /// Native selection is not authority and cannot be downgraded on retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_input_intents: Option<Vec<OwnerInputIntent>>,
+    /// Monotone retirement keys: stale writers cannot resurrect native pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_owner_inputs: Option<BTreeSet<String>>,
     /// Explicit helper-read bindings and their durable consumption outbox.
     /// An omitted journal cannot create consumption evidence for old deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1447,6 +1450,9 @@ impl Store {
             .collect();
         for registration in removed {
             self.retire_native_read_recipients(&registration, &registration.agent_ids());
+            for id in registration.agent_ids() {
+                self.retire_owner_input_recipient(&registration.base_url, &id);
+            }
         }
         let retired: Vec<String> = self
             .registrations
@@ -2551,6 +2557,17 @@ impl StoreFile {
                     })
                 }
             };
+            if merged
+                .owner_input_intents
+                .as_ref()
+                .is_some_and(|pins| pins.len() > REMEMBERED_DELIVERIES)
+            {
+                return Err(StoreError::Write {
+                    path: file.path.clone(),
+                    reason: "The unresolved native input journal is full; no pins were evicted."
+                        .into(),
+                });
+            }
             file.write(&merged)?;
             file.baseline = merged.clone();
             Ok(merged)

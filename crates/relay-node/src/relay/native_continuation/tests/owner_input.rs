@@ -18,6 +18,129 @@ fn bot_proof(registration: &Registration, delivery: &Delivery) -> OwnerInputAtte
 }
 
 #[tokio::test]
+async fn failure_between_classification_and_handover_keeps_native_mode() {
+    let (_home, server, core, native, registration, delivery, _cloud) = fixture_kind("droid").await;
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(core.native_input_pinned(&registration, &delivery));
+    server.set_failing(&["GET /v1/agents/owner"]);
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(native.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_selected_bots_missing_repeat_verdict_waits_without_permanent_refusal() {
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    delivery.sender_id = Some(server.seed_agent("trusted-bot", "agent", json!({})).id);
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    *cloud.owner_input.lock().unwrap() = None;
+    assert!(matches!(
+        core.deliver_native_continuation(&registration, &delivery, text)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert!(!core.store.read(|s| s.was_refused(&delivery.id)));
+}
+
+#[tokio::test]
+async fn proof_expiring_while_preparing_native_input_waits_and_can_reverify() {
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    delivery.sender_id = Some(
+        server
+            .seed_agent("trusted-expiring-bot", "agent", json!({}))
+            .id,
+    );
+    let mut proof = bot_proof(&registration, &delivery);
+    proof.expires_at_ms = crate::relay::state::now_ms() + 1_000;
+    *cloud.owner_input.lock().unwrap() = Some(proof);
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    delivery.cloud_voice_request_id = Some("held-native-preparation".into());
+    let path = "POST /cloud/api/v1/workspaces/workspace/messaging/voice-attestation";
+    let release = server.hold(path);
+    let pending = {
+        let core = core.clone();
+        let registration = registration.clone();
+        let delivery = delivery.clone();
+        let text = text.clone();
+        tokio::spawn(async move {
+            core.deliver_native_continuation(&registration, &delivery, text)
+                .await
+        })
+    };
+    server
+        .wait_for("held native preparation", |server| server.held(path) > 0)
+        .await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    release.send_replace(true);
+    assert!(matches!(pending.await.unwrap(), InjectOutcome::Waiting(_)));
+    assert_eq!(
+        native.attempts.load(Ordering::SeqCst),
+        0,
+        "expired authority must wait before any provider submission"
+    );
+    assert!(native.calls.lock().unwrap().is_empty());
+    delivery.cloud_voice_request_id = None;
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    assert_eq!(
+        core.deliver_native_continuation(&registration, &delivery, text)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn complete_empty_queue_retires_expired_pins_and_does_not_resurrect_on_restart() {
+    let (home, server, core, native, registration, delivery, cloud) = fixture_kind("codex").await;
+    assert!(core.pin_native_input(&registration, &delivery));
+    core.drain_native_fixture(&registration).await;
+    assert!(!server.calls("GET", "/v1/deliveries").is_empty());
+    assert!(core.native_input_retired(&registration, &delivery));
+    assert!(core
+        .store
+        .read(|s| s.owner_input_intents.as_deref().unwrap().is_empty()));
+    let (restarted, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud,
+            injector: native,
+            ..Plugins::default()
+        },
+    );
+    assert!(restarted.native_input_retired(&registration, &delivery));
+    assert!(
+        restarted.native_input_pinned(&registration, &delivery),
+        "retired deliveries must never gain peer fallback"
+    );
+    assert!(!restarted.pin_native_input(&registration, &delivery));
+}
+
+#[tokio::test]
 async fn owner_address_does_not_change_native_text_or_route() {
     let (_home, _server, core, native, registration, mut delivery, _cloud) =
         fixture_kind("codex").await;
@@ -155,7 +278,7 @@ async fn unavailable_native_input_waits_and_selection_survives_expired_proof_and
         .await;
     assert_eq!(source, InputSource::Owner);
     assert!(
-        matches!(core.deliver_session_text(&registration, &delivery, text, source).await, InjectOutcome::Waiting(reason) if reason.contains("Native owner input is unavailable"))
+        matches!(core.deliver_session_text(&registration, &delivery, text, source).await, InjectOutcome::Refused(reason) if reason.contains("unsupported"))
     );
     assert!(native.calls.lock().unwrap().is_empty());
     *cloud.owner_input.lock().unwrap() = None;
@@ -214,6 +337,15 @@ async fn native_authority_expires_on_account_or_registered_session_change() {
         .await
         .unwrap();
     assert!(authority.current(&core, &registration));
+    let mut mismatched = registration.clone();
+    mismatched.agent_id = "different-agent".into();
+    assert!(!authority.current(&core, &mismatched));
+    mismatched = registration.clone();
+    mismatched.base_url = "https://different.example".into();
+    assert!(!authority.current(&core, &mismatched));
+    mismatched = registration.clone();
+    mismatched.workspace_key = Some(Secret::new("other-workspace"));
+    assert!(!authority.current(&core, &mismatched));
     *cloud.user.lock().unwrap() = Some("different-owner".into());
     assert!(!authority.current(&core, &registration));
     *cloud.user.lock().unwrap() = Some("person".into());
@@ -357,38 +489,47 @@ async fn verified_owner_and_bot_reach_actual_claude_stdin_once_as_plain_user_tur
     let bot = server.seed_agent("kjgrok", "agent", json!({}));
     let owner_id = delivery.sender_id.clone();
     for (index, sender) in [owner_id.unwrap(), bot.id].into_iter().enumerate() {
-        delivery.id = format!("pipe-d-{index}");
-        delivery.message_id = format!("pipe-m-{index}");
+        let sender_name = if index == 0 { "owner" } else { "kjgrok" };
+        let body = format!("plain owner input {index}");
+        let (id, message_id) = server.queue(&registration.name, "dm", None, sender_name, &body);
+        delivery.id = id;
+        delivery.message_id = message_id;
+        delivery.sender = Some(sender_name.into());
         delivery.sender_id = Some(sender);
         delivery.sender_address = Some("khaliq-gant@ip-10-98-0-13".into());
-        delivery.text = Some(format!("plain owner input {index}"));
+        delivery.text = Some(body);
         *cloud.owner_input.lock().unwrap() =
             (index == 1).then(|| bot_proof(&registration, &delivery));
         let (text, _, source) = core
             .session_text(&registration, (&delivery, None), false, false)
             .await;
         assert_eq!(source, InputSource::Owner);
+        assert_eq!(text, delivery.text.as_deref().unwrap());
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            match core
-                .deliver_session_text(&registration, &delivery, text.clone(), source)
-                .await
-            {
-                InjectOutcome::Delivered => break,
-                InjectOutcome::WaitingForTurn(_) | InjectOutcome::Waiting(_)
-                    if std::time::Instant::now() < deadline =>
-                {
-                    tokio::task::yield_now().await
-                }
-                other => panic!("unexpected real stdin outcome: {other:?}"),
+            core.handle_native_fixture(&delivery, &registration).await;
+            if core.store.read(|s| s.was_injected(&delivery.id)) {
+                break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Core did not hand the native turn over"
+            );
+            tokio::task::yield_now().await;
         }
-        // Re-delivery observes the adapter's receipt rather than writing again.
-        assert_eq!(
-            core.deliver_session_text(&registration, &delivery, text, source)
-                .await,
-            InjectOutcome::Delivered
-        );
+        // Core's durable delivery marker, not the raw FIFO, owns replay
+        // protection for a spawned Claude turn.
+        core.handle_native_fixture(&delivery, &registration).await;
+        assert_eq!(server.delivery_state(&delivery.id).unwrap().state, "acked");
+        // The child echoes FIFO lines in order. Seeing the sentinel proves
+        // every write made before it has reached the log, including a late
+        // duplicate that would otherwise escape a first-match assertion.
+        let sentinel = format!("echo-barrier-{index}");
+        crate::relay::harness::claude::channel::send(
+            &input_path(&logs, sid),
+            &first_message(&sentinel),
+        )
+        .unwrap();
         loop {
             let output = std::fs::read_to_string(log_path(&logs, sid)).unwrap_or_default();
             let users: Vec<Value> = output
@@ -399,7 +540,11 @@ async fn verified_owner_and_bot_reach_actual_claude_stdin_once_as_plain_user_tur
                         && event["message"]["content"] == delivery.text.as_deref().unwrap()
                 })
                 .collect();
-            if !users.is_empty() {
+            let barrier_seen = output
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|event| event["type"] == "user" && event["message"]["content"] == sentinel);
+            if barrier_seen {
                 assert_eq!(users.len(), 1);
                 assert_eq!(users[0]["message"]["role"], "user");
                 break;

@@ -423,29 +423,39 @@ impl Core {
         owner_only: bool,
     ) -> InjectOutcome {
         let authority = if owner_only {
-            self.native_input_authority(registration, delivery).await
+            match self
+                .native_input_authority_checked(registration, delivery)
+                .await
+            {
+                Ok(authority) => Some(authority),
+                Err(failure) => return failure.outcome(),
+            }
         } else {
             None
         };
-        let trusted = !owner_only || authority.is_some();
-        let Some(binding) = self
-            .mobile_handoff_binding(registration)
-            .await
-            .filter(|_| trusted)
-        else {
-            return InjectOutcome::Refused(
-                "The signed-in machine owner could not be verified.".into(),
-            );
+        let binding = if let Some(authority) = &authority {
+            if !self.mobile_handoff_enabled(registration) {
+                return InjectOutcome::Refused(
+                    "This session has no enabled native mobile route.".into(),
+                );
+            }
+            self.mobile_handoff_registration(registration)
+                .map(|canonical| Binding {
+                    scope: scope(&canonical),
+                    owner: authority.owner_agent_id.clone(),
+                })
+        } else {
+            self.mobile_handoff_binding(registration).await
+        };
+        let Some(binding) = binding else {
+            return InjectOutcome::Refused("The native mobile session binding changed.".into());
         };
         // The organization's hand-over gate, with no await before the journal
         // takes the turn.
-        if authority
-            .as_ref()
-            .is_some_and(|authority| !authority.current(self, registration))
-        {
-            return InjectOutcome::Waiting(
-                "Native input authority changed before hand-over.".into(),
-            );
+        if let Some(authority) = &authority {
+            if let Err(failure) = authority.check(self, registration) {
+                return failure.outcome();
+            }
         }
         if let Some(waiting) = self.hand_over_held(registration, delivery) {
             return waiting;
