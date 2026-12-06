@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: an automatic agent whose chat another build holds leaves after the usual grace. Agents a person added, and agents with a webhook or integration subscriptions, stay.
 - `agent-relay-node`: `/setup/status` reports `session.activated_elsewhere`, and the Claude Code SessionStart hook of a build that does not hold the chat says nothing.
 - `agent-relay-node`: `messages.send`, `messages.history` and `messages.mark_read` take an optional `expect` account (`site_url`, `workspace_id`, `user_id`). Given, the core refuses the call with `conflict`, before it reaches Relaycast, unless that account is signed in and the identity it would use was issued for it. A message or read an app started for one account then never goes out as, or shows, the account signed in after a switch. Calls without `expect` are unchanged.
+- `agent-relay-node`: a messaging credential that arrives after you signed out or switched account is no longer kept. Before, it could be kept as the identity of the account signed in when it was requested.
 
 ## [18.20.0] - 2026-12-05
 

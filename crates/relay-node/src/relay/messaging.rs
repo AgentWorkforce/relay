@@ -701,6 +701,12 @@ impl Core {
             Err(CloudError::SignedOut | CloudError::Rejected) => return Err(sign_in_required()),
             Err(error) => return Err(RpcError::cloud(&error)),
         };
+        // Signed out, or another account signed in, while it was asked
+        // for: the credential may be the next account's session's, and is
+        // not this account's to keep or hand out (as at the gate).
+        if self.plugins.cloud.account().map(|a| account_key(&a)) != Some(account_key(&account)) {
+            return Err(sign_in_required());
+        }
         let identity = &body["identity"];
         let (Some(name), Some(agent_id), Some(token), Some(base_url)) = (
             text(&identity["name"]),
@@ -1165,6 +1171,9 @@ impl Core {
             other => other.map(|m| (identity, m)),
         };
         let (identity, messages) = result.map_err(|e| self.person_error(&scope, &e))?;
+        // Read as the account meant, which may have been signed out of
+        // while it was read: then none of it is handed out.
+        self.owner_still_signed_in(expect)?;
         Ok(History {
             identity: identity.name,
             messages,

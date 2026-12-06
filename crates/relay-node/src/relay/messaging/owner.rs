@@ -40,7 +40,10 @@ impl Core {
         refresh: bool,
     ) -> Result<PersonIdentity, RpcError> {
         self.owner_signed_in(expect)?;
-        let identity = self.person_identity(refresh).await?;
+        let identity = self
+            .person_identity(refresh)
+            .await
+            .map_err(|error| self.owner_error(expect, error))?;
         self.identity_is_owners(expect, &identity)?;
         Ok(identity)
     }
@@ -53,9 +56,32 @@ impl Core {
         refused: &Secret,
     ) -> Result<PersonIdentity, RpcError> {
         self.owner_signed_in(expect)?;
-        let identity = self.person_identity_refused(refused).await?;
+        let identity = self
+            .person_identity_refused(refused)
+            .await
+            .map_err(|error| self.owner_error(expect, error))?;
         self.identity_is_owners(expect, &identity)?;
         Ok(identity)
+    }
+
+    /// Refuses unless `expect` (when given) is still signed in, once a read
+    /// made for it is done: what it read is handed out only then.
+    pub(crate) fn owner_still_signed_in(
+        &self,
+        expect: Option<&MessagingOwner>,
+    ) -> Result<(), RpcError> {
+        self.owner_signed_in(expect)
+    }
+
+    /// `error`, which resolving the identity for `expect` met: the account
+    /// switch it came from when `expect` is no longer signed in (an
+    /// enrolment or credential request cut short by the switch), else
+    /// itself.
+    fn owner_error(&self, expect: Option<&MessagingOwner>, error: RpcError) -> RpcError {
+        match self.owner_signed_in(expect) {
+            Err(changed) => changed,
+            Ok(()) => error,
+        }
     }
 
     /// Refuses unless `expect` (when given) is the account signed in now.
