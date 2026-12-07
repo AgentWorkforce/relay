@@ -4,6 +4,7 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn as spawnProcess } from 'node:child_process';
 import { createServer } from 'node:net';
+import { spawnLoginPty, type LoginPtyProcess } from './login-pty.js';
 
 export interface AuthSshRuntime {
   fetch: typeof fetch;
@@ -21,6 +22,22 @@ export interface AuthSshRuntime {
    * {@link MLKEM768X25519_SHA256}. The interactive session does not use ssh2.
    */
   systemOpenSshOffersMlkem768x25519: () => Promise<boolean>;
+  /**
+   * Probe one ssh executable and return its path. The session spawns this path
+   * so a later PATH change cannot start a different client.
+   */
+  probeSystemOpenSsh?: () => Promise<ProbedOpenSsh | null>;
+  /** Absolute path of the ssh client that passed {@link probeSystemOpenSsh}. */
+  sshExecutable?: string;
+  /**
+   * Run ssh on a local PTY so it can read the terminal size. Used when the
+   * process has a TTY. Tests supply a fake.
+   */
+  spawnLoginPty?: (
+    file: string,
+    args: string[],
+    options: { cwd?: string; env?: NodeJS.ProcessEnv; columns: number; rows: number }
+  ) => LoginPtyProcess;
   spawnProcess: typeof spawnProcess;
   createServer: typeof createServer;
   setTimeout: typeof setTimeout;
@@ -108,6 +125,18 @@ export function renderAskpassProgram(
   };
 }
 
+/** Directories this process created for askpass helpers. Recursive cleanup is limited to these. */
+const helperAskpassDirs = new Set<string>();
+
+function isTrackedAskpassDir(dir: string): boolean {
+  const resolved = path.resolve(dir);
+  return (
+    helperAskpassDirs.has(resolved) &&
+    path.dirname(resolved) === path.resolve(tmpdir()) &&
+    path.basename(resolved).startsWith('ar-askpass-')
+  );
+}
+
 /**
  * Create a temporary SSH_ASKPASS helper that echoes the given password.
  * Returns the program path. Caller must pass it to {@link cleanupAskpassScript}.
@@ -116,31 +145,48 @@ export function renderAskpassProgram(
  * @returns Path of the program to assign to SSH_ASKPASS
  */
 export function createAskpassScript(password: string): string {
-  const dir = path.join(
-    tmpdir(),
-    `ar-askpass-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`
+  const dir = path.resolve(
+    path.join(tmpdir(), `ar-askpass-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`)
   );
   fs.mkdirSync(dir, { mode: 0o700 });
-  const program = renderAskpassProgram(process.platform, password, process.execPath);
-  for (const file of program.files) {
-    fs.writeFileSync(path.join(dir, file.name), file.contents, { mode: 0o700 });
+  try {
+    const program = renderAskpassProgram(process.platform, password, process.execPath);
+    for (const file of program.files) {
+      fs.writeFileSync(path.join(dir, file.name), file.contents, { mode: 0o700 });
+    }
+    helperAskpassDirs.add(dir);
+    return path.join(dir, program.entryName);
+  } catch (err) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // The write error is the one callers see. The directory is already gone when this succeeds.
+    }
+    throw err;
   }
-  return path.join(dir, program.entryName);
 }
 
 /**
- * Remove the directory created for an askpass helper.
+ * Remove an askpass helper created by {@link createAskpassScript}.
+ * Removal errors are ignored so a completed login is not failed by cleanup.
+ * Only a directory this helper created, directly under the temp dir, is removed
+ * as a tree. Any other path is removed as a single file.
  *
  * @param askpassPath - Path returned by {@link createAskpassScript}, or any other path
- * @returns Nothing. A helper directory named `ar-askpass-*` is removed; any other path is removed as a single file.
+ * @returns Nothing
  */
 export function cleanupAskpassScript(askpassPath: string): void {
-  const dir = path.dirname(askpassPath);
-  if (path.basename(dir).startsWith('ar-askpass-')) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    return;
+  try {
+    const dir = path.resolve(path.dirname(askpassPath));
+    if (isTrackedAskpassDir(dir)) {
+      helperAskpassDirs.delete(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    }
+    fs.rmSync(askpassPath, { force: true });
+  } catch {
+    // Best-effort. A busy file must not fail a login that already finished.
   }
-  fs.rmSync(askpassPath, { force: true });
 }
 
 /**
@@ -178,7 +224,11 @@ interface CapturedSshOutput {
   error: Error | null;
 }
 
-function captureSshOutput(spawn: typeof spawnProcess, args: string[]): Promise<CapturedSshOutput> {
+function captureSshOutput(
+  spawn: typeof spawnProcess,
+  command: string,
+  args: string[]
+): Promise<CapturedSshOutput> {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result: CapturedSshOutput) => {
@@ -191,7 +241,7 @@ function captureSshOutput(spawn: typeof spawnProcess, args: string[]): Promise<C
     let stderr = '';
     let child: ReturnType<typeof spawnProcess>;
     try {
-      child = spawn('ssh', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (err) {
       finish({
         stdout: '',
@@ -223,21 +273,87 @@ function captureSshOutput(spawn: typeof spawnProcess, args: string[]): Promise<C
   });
 }
 
+export interface ProbedOpenSsh {
+  /** Absolute path of the ssh client that was executed for the probe. */
+  executable: string;
+  offersMlkem768x25519: boolean;
+}
+
+function sshCommandNames(env: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== 'win32') return ['ssh'];
+  const extensions = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter((ext) => ext.length > 0);
+  return extensions.map((ext) => `ssh${ext}`);
+}
+
 /**
- * Probe the system `ssh` client. `ssh -V` writes to stderr. `ssh -Q kex`
- * writes one algorithm name per line on stdout.
+ * Find the ssh client `spawn('ssh')` would execute.
+ *
+ * @param env - Environment whose PATH is searched. Defaults to `process.env`.
+ * @returns Absolute path, or null when ssh is not on PATH
+ */
+export function resolveSshExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
+  const pathEnv = env.PATH ?? env.Path ?? '';
+  const mode = process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK;
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of sshCommandNames(env)) {
+      const candidate = path.join(dir, name);
+      try {
+        fs.accessSync(candidate, mode);
+        return path.resolve(candidate);
+      } catch {
+        // Keep searching PATH.
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Probe one ssh executable. `ssh -V` writes to stderr. `ssh -Q kex` writes one
+ * algorithm name per line on stdout. The returned path is the client that was
+ * executed, so the session can spawn that file instead of searching PATH again.
  *
  * @param spawn - Process spawner. Defaults to `node:child_process` spawn.
- * @returns Whether `ssh -V` is OpenSSH 9.9 or newer and `ssh -Q kex` lists the hybrid KEX
+ * @param resolveCommand - Resolves the ssh executable. Defaults to a PATH search.
+ * @returns The probed client, or null when no ssh executable can be found
+ */
+export async function probeSystemOpenSsh(
+  spawn: typeof spawnProcess = spawnProcess,
+  resolveCommand: (env?: NodeJS.ProcessEnv) => string | null = resolveSshExecutable
+): Promise<ProbedOpenSsh | null> {
+  const executable = resolveCommand();
+  if (!executable) return null;
+  const version = await captureSshOutput(spawn, executable, ['-V']);
+  if (version.code !== 0 || version.error) {
+    return { executable, offersMlkem768x25519: false };
+  }
+  const kex = await captureSshOutput(spawn, executable, ['-Q', 'kex']);
+  if (kex.code !== 0 || kex.error) {
+    return { executable, offersMlkem768x25519: false };
+  }
+  return {
+    executable,
+    offersMlkem768x25519: opensshOffersMlkem768x25519(
+      `${version.stderr}\n${version.stdout}`,
+      `${kex.stdout}\n${kex.stderr}`
+    ),
+  };
+}
+
+/**
+ * Probe the system `ssh` client.
+ *
+ * @param spawn - Process spawner. Defaults to `node:child_process` spawn.
+ * @param resolveCommand - Resolves the ssh executable. Defaults to a PATH search.
+ * @returns Whether that executable is OpenSSH 9.9 or newer and `ssh -Q kex` lists the hybrid KEX
  */
 export async function systemOpenSshOffersMlkem768x25519(
-  spawn: typeof spawnProcess = spawnProcess
+  spawn: typeof spawnProcess = spawnProcess,
+  resolveCommand?: (env?: NodeJS.ProcessEnv) => string | null
 ): Promise<boolean> {
-  const version = await captureSshOutput(spawn, ['-V']);
-  if (version.code !== 0 || version.error) return false;
-  const kex = await captureSshOutput(spawn, ['-Q', 'kex']);
-  if (kex.code !== 0 || kex.error) return false;
-  return opensshOffersMlkem768x25519(`${version.stderr}\n${version.stdout}`, `${kex.stdout}\n${kex.stderr}`);
+  const probed = await probeSystemOpenSsh(spawn, resolveCommand);
+  return probed?.offersMlkem768x25519 === true;
 }
 
 /**
@@ -266,6 +382,10 @@ export function buildSystemSshArgs(options: {
     // enables ForwardAgent cannot hand the local agent to the sandbox.
     'ForwardAgent=no',
     '-o',
+    // A running ControlMaster skips key exchange, so KexAlgorithms would not
+    // apply. `none` turns multiplexing off for this session only.
+    'ControlPath=none',
+    '-o',
     PREFERRED_KEX_ALGORITHMS_OPTION,
     '-p',
     String(options.port),
@@ -286,6 +406,8 @@ export const DEFAULT_SSH_RUNTIME: AuthSshRuntime = {
   createAskpassScript,
   buildSystemSshArgs,
   systemOpenSshOffersMlkem768x25519: () => systemOpenSshOffersMlkem768x25519(),
+  probeSystemOpenSsh: () => probeSystemOpenSsh(),
+  spawnLoginPty,
   spawnProcess,
   createServer,
   setTimeout,

@@ -29,7 +29,9 @@ function useTty(): void {
 
 function restoreTty(): void {
   if (ttyDescriptors.stdin) Object.defineProperty(process.stdin, 'isTTY', ttyDescriptors.stdin);
+  else delete (process.stdin as { isTTY?: boolean }).isTTY;
   if (ttyDescriptors.stdout) Object.defineProperty(process.stdout, 'isTTY', ttyDescriptors.stdout);
+  else delete (process.stdout as { isTTY?: boolean }).isTTY;
 }
 
 describe('normalizeProvider', () => {
@@ -109,6 +111,94 @@ describe('connectProvider OpenSSH probe', () => {
     expect(result).toEqual({ provider: 'daytona', success: true });
     expect(probe).not.toHaveBeenCalled();
     expect(mocks.ensureAuthenticated).not.toHaveBeenCalled();
+  });
+
+  it('launches the ssh executable that passed the probe', async () => {
+    const spawnLoginPty = vi.fn(() => ({
+      write: vi.fn(),
+      resize: vi.fn(),
+      onData: vi.fn(),
+      onExit: (cb: (status: { exitCode: number | null; signal: string | null }) => void) => {
+        queueMicrotask(() => cb({ exitCode: 0, signal: null }));
+      },
+      kill: vi.fn(),
+    }));
+    mocks.ensureAuthenticated.mockResolvedValue({ token: 't' });
+    mocks.authorizedApiFetch.mockResolvedValue({
+      response: {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          sessionId: 'sess-1',
+          remoteCommand: 'claude',
+          ssh: { host: 'sandbox.example', port: 22, user: 'daytona', password: 'pw' },
+        }),
+      },
+      auth: { token: 't' },
+    });
+
+    await expect(
+      connectProvider({
+        provider: 'claude',
+        io: { log: vi.fn(), error: vi.fn() },
+        runtime: {
+          probeSystemOpenSsh: async () => ({
+            executable: '/opt/openssh/bin/ssh',
+            offersMlkem768x25519: true,
+          }),
+          spawnLoginPty,
+          createAskpassScript: () => '/tmp/ar-askpass-missing-connect',
+        },
+      })
+    ).rejects.toThrow(/did not complete/);
+
+    expect(spawnLoginPty.mock.calls[0]?.[0]).toBe('/opt/openssh/bin/ssh');
+    const args = spawnLoginPty.mock.calls[0]?.[1] as string[];
+    expect(args).toContain('ControlPath=none');
+    expect(args.join(' ')).not.toContain('claude');
+  });
+
+  it('marks the cloud session failed when the ssh session throws, and keeps that error', async () => {
+    const original = new Error('askpass failed');
+    mocks.ensureAuthenticated.mockResolvedValue({ token: 't' });
+    mocks.authorizedApiFetch
+      .mockResolvedValueOnce({
+        response: {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            sessionId: 'sess-9',
+            remoteCommand: 'claude',
+            ssh: { host: 'sandbox.example', port: 22, user: 'daytona', password: 'pw' },
+          }),
+        },
+        auth: { token: 't' },
+      })
+      .mockRejectedValueOnce(new Error('complete failed'));
+
+    await expect(
+      connectProvider({
+        provider: 'claude',
+        io: { log: vi.fn(), error: vi.fn() },
+        runtime: {
+          systemOpenSshOffersMlkem768x25519: async () => true,
+          createAskpassScript: () => {
+            throw original;
+          },
+        },
+      })
+    ).rejects.toBe(original);
+
+    expect(mocks.authorizedApiFetch).toHaveBeenLastCalledWith(
+      expect.anything(),
+      '/api/v1/cli/auth/complete',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ sessionId: 'sess-9', success: false }),
+      })
+    );
   });
 });
 

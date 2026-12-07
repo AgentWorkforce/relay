@@ -2,7 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { spawn as Spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   MLKEM768X25519_SHA256,
@@ -10,6 +12,7 @@ import {
   cleanupAskpassScript,
   createAskpassScript,
   opensshOffersMlkem768x25519,
+  probeSystemOpenSsh,
   renderAskpassProgram,
   systemOpenSshOffersMlkem768x25519,
 } from './ssh-runtime.js';
@@ -56,6 +59,7 @@ describe('buildSystemSshArgs', () => {
     expect(args).toContain('StrictHostKeyChecking=no');
     expect(args).toContain('UserKnownHostsFile=/dev/null');
     expect(args).toContain('ForwardAgent=no');
+    expect(args).toContain('ControlPath=none');
     expect(args.some((arg) => arg.startsWith('HostKeyAlgorithms'))).toBe(false);
     expect(args).toContain('1455:127.0.0.1:1455');
   });
@@ -106,6 +110,8 @@ describe('opensshOffersMlkem768x25519', () => {
   });
 });
 
+const useNamedSsh = () => 'ssh';
+
 function fakeSshSpawn(
   scripts: Record<string, { stdout?: string; stderr?: string; error?: Error; code?: number | null }>
 ): typeof Spawn {
@@ -135,14 +141,14 @@ describe('systemOpenSshOffersMlkem768x25519', () => {
       '-V': { stderr: 'OpenSSH_9.9p1, OpenSSL 3.4.0\n' },
       '-Q kex': { stdout: `sntrup761x25519-sha512\n${MLKEM768X25519_SHA256}\n` },
     });
-    await expect(systemOpenSshOffersMlkem768x25519(spawn)).resolves.toBe(true);
+    await expect(systemOpenSshOffersMlkem768x25519(spawn, useNamedSsh)).resolves.toBe(true);
   });
 
   it('returns false when ssh cannot be started', async () => {
     const spawn = fakeSshSpawn({
       '-V': { error: Object.assign(new Error('spawn ssh ENOENT'), { code: 'ENOENT' }) },
     });
-    await expect(systemOpenSshOffersMlkem768x25519(spawn)).resolves.toBe(false);
+    await expect(systemOpenSshOffersMlkem768x25519(spawn, useNamedSsh)).resolves.toBe(false);
   });
 
   it('rejects a nonzero version exit before accepting the banner', async () => {
@@ -150,7 +156,7 @@ describe('systemOpenSshOffersMlkem768x25519', () => {
       '-V': { stderr: 'OpenSSH_9.9p1\n', code: 1 },
       '-Q kex': { stdout: `${MLKEM768X25519_SHA256}\n` },
     });
-    await expect(systemOpenSshOffersMlkem768x25519(spawn)).resolves.toBe(false);
+    await expect(systemOpenSshOffersMlkem768x25519(spawn, useNamedSsh)).resolves.toBe(false);
   });
 
   it('rejects a nonzero kex-query exit before accepting the algorithm list', async () => {
@@ -158,33 +164,123 @@ describe('systemOpenSshOffersMlkem768x25519', () => {
       '-V': { stderr: 'OpenSSH_9.9p1\n' },
       '-Q kex': { stdout: `${MLKEM768X25519_SHA256}\n`, code: 2 },
     });
-    await expect(systemOpenSshOffersMlkem768x25519(spawn)).resolves.toBe(false);
+    await expect(systemOpenSshOffersMlkem768x25519(spawn, useNamedSsh)).resolves.toBe(false);
+  });
+
+  it('returns the ssh executable it probed', async () => {
+    const seen: string[] = [];
+    const spawn = ((command: string, args: readonly string[]) => {
+      seen.push(`${command} ${args.join(' ')}`);
+      const child = new EventEmitter();
+      const stdout = new EventEmitter();
+      const stderr = new EventEmitter();
+      Object.assign(child, { stdout, stderr, kill: () => true });
+      queueMicrotask(() => {
+        if (args[0] === '-V') stderr.emit('data', 'OpenSSH_9.9p1\n');
+        if (args[0] === '-Q') stdout.emit('data', `${MLKEM768X25519_SHA256}\n`);
+        child.emit('close', 0);
+      });
+      return child;
+    }) as typeof Spawn;
+
+    await expect(probeSystemOpenSsh(spawn, () => '/opt/openssh/bin/ssh')).resolves.toEqual({
+      executable: '/opt/openssh/bin/ssh',
+      offersMlkem768x25519: true,
+    });
+    expect(seen).toEqual(['/opt/openssh/bin/ssh -V', '/opt/openssh/bin/ssh -Q kex']);
   });
 });
+
+function runAskpass(program: string): string {
+  if (process.platform === 'win32') {
+    const shell = process.env.ComSpec ?? 'cmd.exe';
+    return execFileSync(shell, ['/d', '/s', '/c', program], { encoding: 'utf8' });
+  }
+  return execFileSync(program, { encoding: 'utf8' });
+}
 
 describe('createAskpassScript', () => {
   it('prints a password that contains shell quotes', () => {
     const password = `a'b`;
     const program = createAskpassScript(password);
     try {
-      expect(execFileSync(program, { encoding: 'utf8' })).toBe(`${password}\n`);
+      expect(runAskpass(program)).toBe(`${password}\n`);
     } finally {
-      cleanupAskpassScript(program);
+      try {
+        cleanupAskpassScript(program);
+      } catch {
+        // Cleanup is best-effort for the caller too.
+      }
       expect(fs.existsSync(program)).toBe(false);
     }
   });
 
-  it('gives Windows a cmd launcher that does not put the password on the command line', () => {
+  it('launches the Windows cmd entrypoint through cmd.exe', () => {
     const password = `p&ass% "word`;
-    const program = renderAskpassProgram('win32', password, 'C:\\Program Files\\nodejs\\node.exe');
-    const cmd = program.files.find((file) => file.name === 'askpass.cmd');
-    const js = program.files.find((file) => file.name === 'askpass.js');
+    const program = renderAskpassProgram('win32', password, process.execPath);
+    const dir = fs.mkdtempSync(path.join(tmpdir(), 'ar-askpass-win-'));
+    try {
+      for (const file of program.files) {
+        fs.writeFileSync(path.join(dir, file.name), file.contents, { mode: 0o700 });
+      }
+      const entry = path.join(dir, program.entryName);
+      expect(fs.readFileSync(entry, 'utf8')).not.toContain(password);
+      const shell = process.env.ComSpec ?? 'cmd.exe';
+      const args = ['/d', '/s', '/c', entry];
+      expect(path.basename(shell).toLowerCase()).toMatch(/^cmd(\.exe)?$/);
+      if (process.platform === 'win32') {
+        expect(execFileSync(shell, args, { encoding: 'utf8' })).toBe(`${password}\n`);
+      } else {
+        expect(execFileSync(process.execPath, [path.join(dir, 'askpass.js')], { encoding: 'utf8' })).toBe(
+          `${password}\n`
+        );
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-    expect(program.entryName).toBe('askpass.cmd');
-    expect(cmd?.contents).toContain('"C:\\Program Files\\nodejs\\node.exe"');
-    expect(cmd?.contents).toContain('"%~dp0askpass.js"');
-    expect(cmd?.contents).not.toContain(password);
-    expect(js).toBeDefined();
-    expect(execFileSync(process.execPath, ['-e', js!.contents], { encoding: 'utf8' })).toBe(`${password}\n`);
+  it('removes the helper directory when a file write fails', () => {
+    const before = new Set(fs.readdirSync(tmpdir()).filter((name) => name.startsWith('ar-askpass-')));
+    const write = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+    try {
+      expect(() => createAskpassScript('secret-password')).toThrow(/disk full/);
+    } finally {
+      write.mockRestore();
+    }
+    const leftover = fs
+      .readdirSync(tmpdir())
+      .filter((name) => name.startsWith('ar-askpass-') && !before.has(name));
+    expect(leftover).toEqual([]);
+  });
+
+  it('does not recursively remove an unrelated ar-askpass directory', () => {
+    const dir = path.join(tmpdir(), `ar-askpass-unrelated-${process.pid}-${Date.now()}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'keep.txt'), 'keep');
+    fs.writeFileSync(path.join(dir, 'askpass'), 'not-ours');
+    try {
+      expect(() => cleanupAskpassScript(path.join(dir, 'askpass'))).not.toThrow();
+      expect(fs.existsSync(dir)).toBe(true);
+      expect(fs.readFileSync(path.join(dir, 'keep.txt'), 'utf8')).toBe('keep');
+      expect(fs.existsSync(path.join(dir, 'askpass'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores a removal error', () => {
+    const program = createAskpassScript('pw');
+    const remove = vi.spyOn(fs, 'rmSync').mockImplementation(() => {
+      throw new Error('busy');
+    });
+    try {
+      expect(() => cleanupAskpassScript(program)).not.toThrow();
+    } finally {
+      remove.mockRestore();
+      fs.rmSync(path.dirname(program), { recursive: true, force: true });
+    }
   });
 });

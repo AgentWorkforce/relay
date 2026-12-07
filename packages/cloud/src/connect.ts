@@ -13,11 +13,7 @@ import { CLI_AUTH_CONFIG } from '@agent-relay/config/cli-auth-config';
 import { ensureAuthenticated, authorizedApiFetch } from './auth.js';
 import { defaultApiUrl, type AuthSessionResponse } from './types.js';
 import { runInteractiveSession } from './lib/ssh-interactive.js';
-import {
-  OPENSSH_MLKEM_KEX_REQUIRED,
-  systemOpenSshOffersMlkem768x25519,
-  type AuthSshRuntime,
-} from './lib/ssh-runtime.js';
+import { OPENSSH_MLKEM_KEX_REQUIRED, probeSystemOpenSsh, type AuthSshRuntime } from './lib/ssh-runtime.js';
 
 const PROVIDER_ALIASES: Record<string, string> = {
   claude: 'anthropic',
@@ -74,6 +70,27 @@ const color = {
   red: (s: string) => `\x1b[31m${s}\x1b[0m`,
   dim: (s: string) => `\x1b[2m${s}\x1b[0m`,
 };
+
+async function resolveConnectSsh(runtime: Partial<AuthSshRuntime> | undefined): Promise<string | undefined> {
+  if (runtime?.probeSystemOpenSsh) {
+    const probed = await runtime.probeSystemOpenSsh();
+    if (!probed?.offersMlkem768x25519 || !probed.executable) {
+      throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+    }
+    return probed.executable;
+  }
+  if (runtime?.systemOpenSshOffersMlkem768x25519) {
+    if (!(await runtime.systemOpenSshOffersMlkem768x25519())) {
+      throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+    }
+    return runtime.sshExecutable;
+  }
+  const probed = await probeSystemOpenSsh();
+  if (!probed?.offersMlkem768x25519 || !probed.executable) {
+    throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+  }
+  return probed.executable;
+}
 
 const DEFAULT_IO: ConnectProviderIo = {
   log: (...args: unknown[]) => console.log(...args),
@@ -142,12 +159,9 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
 
   // Reject an old OpenSSH before Cloud provisions a sandbox. A throw from
   // the session would skip the auth completion call and leave that sandbox up.
-  const offersMlkem = await (
-    options.runtime?.systemOpenSshOffersMlkem768x25519 ?? (() => systemOpenSshOffersMlkem768x25519())
-  )();
-  if (!offersMlkem) {
-    throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
-  }
+  // The executable from this probe is the one the session launches. The later
+  // boolean override only skips a second probe; it must not search PATH again.
+  const sshExecutable = await resolveConnectSsh(options.runtime);
 
   io.log('Requesting sandbox from cloud...');
 
@@ -202,11 +216,20 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
       io,
       runtime: {
         ...options.runtime,
+        ...(sshExecutable ? { sshExecutable } : {}),
         systemOpenSshOffersMlkem768x25519: async () => true,
       },
     });
   } catch (error) {
-    throw new Error(`Failed to connect via SSH: ${error instanceof Error ? error.message : String(error)}`);
+    try {
+      await authorizedApiFetch(auth, '/api/v1/cli/auth/complete', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: start.sessionId, success: false }),
+      });
+    } catch {
+      // A failed completion request must not replace the session error.
+    }
+    throw error;
   }
 
   io.log('');

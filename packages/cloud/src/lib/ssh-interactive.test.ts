@@ -2,14 +2,20 @@ import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
 import { formatShellInvocation, runInteractiveSession, wrapWithLaunchCheckpoint } from './ssh-interactive.js';
 import { MLKEM768X25519_SHA256 } from './ssh-runtime.js';
 
+function fakeStdin(): ChildProcess['stdin'] {
+  const stdin = new EventEmitter() as ChildProcess['stdin'];
+  stdin.write = vi.fn(() => true) as ChildProcess['stdin'] extends { write: infer W } ? W : never;
+  return stdin;
+}
+
 function exitingChild(code: number | null, signal: NodeJS.Signals | null = null): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
-  child.stdin = { write: vi.fn(() => true) } as unknown as ChildProcess['stdin'];
+  child.stdin = fakeStdin();
   child.kill = () => true;
   queueMicrotask(() => child.emit('exit', code, signal));
   return child;
@@ -29,6 +35,7 @@ function createSession(options?: {
   timeoutMs?: number;
   spawn?: ReturnType<typeof vi.fn>;
   setTimeout?: typeof setTimeout;
+  sshExecutable?: string;
 }) {
   const loadSSH2 = vi.fn(async () => {
     throw new Error('ssh2 must not be loaded for this session');
@@ -48,6 +55,7 @@ function createSession(options?: {
       loadSSH2,
       createAskpassScript,
       systemOpenSshOffersMlkem768x25519: async () => options?.offersMlkem ?? true,
+      ...(options?.sshExecutable ? { sshExecutable: options.sshExecutable } : {}),
       spawnProcess,
       ...(options?.setTimeout ? { setTimeout: options.setTimeout } : {}),
     },
@@ -99,6 +107,23 @@ describe('wrapWithLaunchCheckpoint', () => {
 });
 
 describe('runInteractiveSession — system OpenSSH', () => {
+  const ttyDescriptors = {
+    stdin: Object.getOwnPropertyDescriptor(process.stdin, 'isTTY'),
+    stdout: Object.getOwnPropertyDescriptor(process.stdout, 'isTTY'),
+  };
+
+  beforeEach(() => {
+    Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: false });
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
+  });
+
+  afterEach(() => {
+    if (ttyDescriptors.stdin) Object.defineProperty(process.stdin, 'isTTY', ttyDescriptors.stdin);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+    if (ttyDescriptors.stdout) Object.defineProperty(process.stdout, 'isTTY', ttyDescriptors.stdout);
+    else delete (process.stdout as { isTTY?: boolean }).isTTY;
+  });
+
   it('spawns ssh with mlkem768x25519-sha256 first and does not load ssh2', async () => {
     const { opts, loadSSH2, spawnProcess } = createSession();
 
@@ -113,6 +138,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
     expect(args).toContain('1455:127.0.0.1:1455');
     expect(args).toContain('StrictHostKeyChecking=no');
     expect(args).toContain('ForwardAgent=no');
+    expect(args).toContain('ControlPath=none');
     expect(args).toContain('-tt');
     expect(args.at(-1)).toBe('daytona@sandbox.example');
     expect(args.join(' ')).not.toContain('claude');
@@ -121,8 +147,16 @@ describe('runInteractiveSession — system OpenSSH', () => {
     expect(child.stdin?.write).toHaveBeenCalledWith(
       formatShellInvocation(wrapWithLaunchCheckpoint('claude'))
     );
-    expect(result.authDetected).toBe(true);
+    expect(result.authDetected).toBe(false);
     expect(result.exitCode).toBe(0);
+  });
+
+  it('spawns the ssh executable recorded by the probe', async () => {
+    const { opts, spawnProcess } = createSession({ sshExecutable: '/opt/openssh/bin/ssh' });
+
+    await runInteractiveSession(opts);
+
+    expect(spawnProcess.mock.calls[0]?.[0]).toBe('/opt/openssh/bin/ssh');
   });
 
   it('refuses to start when OpenSSH does not offer mlkem768x25519-sha256', async () => {
@@ -134,7 +168,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
     expect(spawnProcess).not.toHaveBeenCalled();
   });
 
-  it('reports auth from the ssh exit status', async () => {
+  it('reports a nonzero ssh exit without treating it as authentication', async () => {
     const { opts } = createSession({ exitCode: 1 });
     const result = await runInteractiveSession(opts);
     expect(result.authDetected).toBe(false);
@@ -151,7 +185,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
 
   it('clamps the timeout to Node’s timer limit and reports that delay', async () => {
     const child = new EventEmitter() as ChildProcess;
-    child.stdin = { write: vi.fn(() => true) } as unknown as ChildProcess['stdin'];
+    child.stdin = fakeStdin();
     child.kill = vi.fn(() => true);
     const spawn = vi.fn(() => child);
     let scheduled: (() => void) | undefined;
@@ -185,5 +219,106 @@ describe('runInteractiveSession — system OpenSSH', () => {
     await runInteractiveSession(opts);
 
     expect(delay).toBe(300_000);
+  });
+
+  it('finishes the session when ssh stdin emits EPIPE', async () => {
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = fakeStdin();
+    stdin.write = vi.fn(() => {
+      queueMicrotask(() => stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+      return true;
+    }) as ChildProcess['stdin'] extends { write: infer W } ? W : never;
+    child.stdin = stdin;
+    child.kill = vi.fn(() => true);
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+
+    const result = await runInteractiveSession(opts);
+
+    expect(result.authDetected).toBe(false);
+    expect(result.exitCode).toBe(1);
+  });
+
+  it('pauses stdin on release only when it was not already flowing', async () => {
+    const stdin = process.stdin;
+    const previous = Object.getOwnPropertyDescriptor(stdin, 'readableFlowing');
+    const pause = vi.spyOn(stdin, 'pause').mockImplementation(() => stdin);
+    Object.defineProperty(stdin, 'readableFlowing', { configurable: true, get: () => true });
+    try {
+      const { opts } = createSession();
+      await runInteractiveSession(opts);
+      expect(pause).not.toHaveBeenCalled();
+    } finally {
+      pause.mockRestore();
+      if (previous) Object.defineProperty(stdin, 'readableFlowing', previous);
+      else delete (stdin as { readableFlowing?: boolean | null }).readableFlowing;
+    }
+
+    const pauseAgain = vi.spyOn(stdin, 'pause').mockImplementation(() => stdin);
+    Object.defineProperty(stdin, 'readableFlowing', { configurable: true, get: () => null });
+    try {
+      const { opts } = createSession();
+      await runInteractiveSession(opts);
+      expect(pauseAgain).toHaveBeenCalled();
+    } finally {
+      pauseAgain.mockRestore();
+      if (previous) Object.defineProperty(stdin, 'readableFlowing', previous);
+      else delete (stdin as { readableFlowing?: boolean | null }).readableFlowing;
+    }
+  });
+
+  it('detects provider authentication from the output and forwards the window size', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+    const columns = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
+    const rows = Object.getOwnPropertyDescriptor(process.stdout, 'rows');
+    Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 100 });
+    Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 40 });
+    const writes: string[] = [];
+    const resizes: Array<{ columns: number; rows: number }> = [];
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    let onData: ((data: string) => void) | undefined;
+    let onExit: ((status: { exitCode: number | null; signal: string | null }) => void) | undefined;
+    const spawnLoginPty = vi.fn(() => ({
+      write: (data: string) => writes.push(data),
+      resize: (cols: number, nextRows: number) => resizes.push({ columns: cols, rows: nextRows }),
+      onData: (listener: (data: string) => void) => {
+        onData = listener;
+      },
+      onExit: (listener: (status: { exitCode: number | null; signal: string | null }) => void) => {
+        onExit = listener;
+      },
+      kill: vi.fn(),
+    }));
+    const { opts, spawnProcess } = createSession();
+    opts.runtime = { ...opts.runtime, spawnLoginPty };
+
+    const pending = runInteractiveSession(opts);
+    await Promise.resolve();
+    onData?.('You are authenticated\r\n');
+    process.stdout.emit('resize');
+    onExit?.({ exitCode: 0, signal: null });
+    const result = await pending;
+
+    expect(spawnProcess).not.toHaveBeenCalled();
+    expect(spawnLoginPty).toHaveBeenCalledWith(
+      'ssh',
+      expect.any(Array),
+      expect.objectContaining({ columns: 100, rows: 40 })
+    );
+    const args = spawnLoginPty.mock.calls[0]?.[1] as string[];
+    expect(args).toContain('ControlPath=none');
+    expect(args).toContain(`KexAlgorithms=^${MLKEM768X25519_SHA256}`);
+    expect(args.join(' ')).not.toContain('claude');
+    expect(writes[0]).toBe(formatShellInvocation(wrapWithLaunchCheckpoint('claude')));
+    expect(resizes).toEqual([{ columns: 100, rows: 40 }]);
+    expect(result.authDetected).toBe(true);
+    expect(result.exitCode).toBe(0);
+    stdoutWrite.mockRestore();
+
+    if (columns) Object.defineProperty(process.stdout, 'columns', columns);
+    else delete (process.stdout as { columns?: number }).columns;
+    if (rows) Object.defineProperty(process.stdout, 'rows', rows);
+    else delete (process.stdout as { rows?: number }).rows;
   });
 });

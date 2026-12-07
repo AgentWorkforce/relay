@@ -13,7 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `agent-relay cloud connect`: interactive provider login uses the system OpenSSH client, starts a login shell so the sandbox profile (including its nvm `PATH`) is loaded, and prefers the `mlkem768x25519-sha256` key exchange. The computer needs OpenSSH 9.9 or newer, including Windows OpenSSH, and `ssh -Q kex` must list that algorithm. The login is refused before a sandbox is requested when that client is missing. The local SSH agent is not forwarded. Host-key checking stays disabled (`StrictHostKeyChecking=no`).
+- `agent-relay cloud connect`: sandbox provider login starts a login shell, so the sandbox profile (including its nvm `PATH`) loads, and prefers `mlkem768x25519-sha256`. This session does not reuse a multiplexed SSH connection, so that key exchange is negotiated here.
+- `agent-relay cloud connect`: sandbox-backed provider login is refused before a sandbox is requested when OpenSSH is unavailable or does not offer `mlkem768x25519-sha256`. The local Daytona login does not use OpenSSH.
+- `agent-relay cloud connect`: the local SSH agent is not forwarded into the sandbox.
+- `agent-relay cloud connect`: host-key checking stays disabled for ephemeral sandbox hosts (`StrictHostKeyChecking=no`).
 - `agent-relay cloud connect`: login still completes when a Daytona sandbox resolves `localhost` to `::1`, because the OAuth callback is forwarded to `127.0.0.1`.
 
 ### Fixed

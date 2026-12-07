@@ -10,16 +10,17 @@
  */
 
 import { spawn as spawnProcess } from 'node:child_process';
-import type { ErrorPattern } from '@agent-relay/config/cli-auth-config';
-import type { ChildProcess } from 'node:child_process';
+import { findMatchingError, stripAnsiCodes, type ErrorPattern } from '@agent-relay/config/cli-auth-config';
 import {
   cleanupAskpassScript,
   createAskpassScript,
   buildSystemSshArgs,
+  probeSystemOpenSsh,
   systemOpenSshOffersMlkem768x25519,
   OPENSSH_MLKEM_KEX_REQUIRED,
   type AuthSshRuntime,
 } from './ssh-runtime.js';
+import { spawnLoginPty } from './login-pty.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -62,6 +63,7 @@ function dbg(event: string, fields: Record<string, unknown> = {}): void {
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 const color = {
+  green: (s: string) => `\x1b[32m${s}\x1b[0m`,
   yellow: (s: string) => `\x1b[33m${s}\x1b[0m`,
   red: (s: string) => `\x1b[31m${s}\x1b[0m`,
   dim: (s: string) => `\x1b[2m${s}\x1b[0m`,
@@ -90,12 +92,14 @@ const DEFAULT_RUNTIME: Pick<
   | 'buildSystemSshArgs'
   | 'systemOpenSshOffersMlkem768x25519'
   | 'spawnProcess'
+  | 'spawnLoginPty'
   | 'setTimeout'
 > = {
   createAskpassScript,
   buildSystemSshArgs,
   systemOpenSshOffersMlkem768x25519: () => systemOpenSshOffersMlkem768x25519(),
   spawnProcess,
+  spawnLoginPty,
   setTimeout,
 };
 
@@ -136,33 +140,42 @@ export function wrapWithLaunchCheckpoint(command: string): string {
   return `printf '\\033[2m[agent-relay] launching provider CLI…\\033[0m\\n' >&2; ${command}`;
 }
 
+function terminalSize(): { columns: number; rows: number } {
+  const columns = process.stdout.columns;
+  const rows = process.stdout.rows;
+  return {
+    columns: typeof columns === 'number' && columns > 0 ? columns : 80,
+    rows: typeof rows === 'number' && rows > 0 ? rows : 24,
+  };
+}
+
 /**
- * Write the provider invocation into the remote login shell, then copy the
- * local terminal's keystrokes after it. ssh owns the output side of the TTY.
+ * Copy the local keyboard to `write`. Remember whether stdin was flowing
+ * before the data listener and `resume()`, and pause on release only when it
+ * was not.
  */
-function forwardTerminalToLoginShell(child: ChildProcess, invocation: string): () => void {
-  if (!child.stdin) {
-    throw new Error(
-      'System ssh was started without a stdin pipe, so the login shell cannot receive the provider command.'
-    );
-  }
+function bindLocalStdin(write: (data: string) => void, onError: (error: Error) => void): () => void {
   const stdin = process.stdin;
   const wasRaw = (stdin as { isRaw?: boolean }).isRaw ?? false;
-  const wasPaused = stdin.isPaused();
+  const wasFlowing = stdin.readableFlowing === true;
   const onData = (data: Buffer | string) => {
-    child.stdin?.write(data);
+    const text = typeof data === 'string' ? data : data.toString('utf8');
+    try {
+      write(text);
+    } catch (error) {
+      onError(error instanceof Error ? error : new Error(String(error)));
+    }
   };
   const release = () => {
     stdin.off('data', onData);
     try {
       stdin.setRawMode?.(wasRaw);
     } catch {
-      // ignore
+      // stdin is not a TTY in tests and some CI jobs
     }
-    if (wasPaused) stdin.pause();
+    if (!wasFlowing) stdin.pause();
   };
   try {
-    child.stdin.write(invocation);
     stdin.on('data', onData);
     try {
       stdin.setRawMode?.(true);
@@ -177,6 +190,10 @@ function forwardTerminalToLoginShell(child: ChildProcess, invocation: string): (
   return release;
 }
 
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 /**
  * Run an interactive SSH session with a PTY via the system OpenSSH client.
  *
@@ -185,24 +202,43 @@ function forwardTerminalToLoginShell(child: ChildProcess, invocation: string): (
  * The constructed arguments place it first in KexAlgorithms and leave the
  * rest of OpenSSH's default list in place.
  *
- * Host-key checking is unchanged (`StrictHostKeyChecking=no`). Preferring a
+ * Host-key checking stays disabled (`StrictHostKeyChecking=no`). Preferring a
  * key-exchange algorithm does not authenticate the server. Restoring host-key
  * checks would change who can connect and is a separate defect.
  *
- * `successPatterns` and `errorPatterns` stay on the options so callers keep
- * compiling. System ssh inherits the terminal, so this process does not see
- * the provider's output. `authDetected` follows the ssh client's exit status.
+ * `authDetected` is a {@link InteractiveSessionOptions.successPatterns} match
+ * on the provider's output. A shell exit code of 0 is not authentication:
+ * the login shell stays up after a failed exec, and closing it with Ctrl+D
+ * exits 0 even when nothing was authenticated.
  */
 export async function runInteractiveSession(
   options: InteractiveSessionOptions
 ): Promise<InteractiveSessionResult> {
-  const { ssh, timeoutMs: requestedTimeoutMs, io, tunnelPort = 1455 } = options;
+  const {
+    ssh,
+    successPatterns,
+    errorPatterns,
+    timeoutMs: requestedTimeoutMs,
+    io,
+    tunnelPort = 1455,
+  } = options;
   const timeoutMs = normalizeSessionTimeoutMs(requestedTimeoutMs);
   const runtime = { ...DEFAULT_RUNTIME, ...options.runtime };
 
-  const offersMlkem = await runtime.systemOpenSshOffersMlkem768x25519();
-  if (!offersMlkem) {
-    throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+  let sshExecutable = runtime.sshExecutable;
+  if (sshExecutable) {
+    const offersMlkem = await runtime.systemOpenSshOffersMlkem768x25519();
+    if (!offersMlkem) throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+  } else if (options.runtime?.systemOpenSshOffersMlkem768x25519) {
+    const offersMlkem = await runtime.systemOpenSshOffersMlkem768x25519();
+    if (!offersMlkem) throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+    sshExecutable = 'ssh';
+  } else {
+    const probed = await probeSystemOpenSsh(runtime.spawnProcess);
+    if (!probed?.offersMlkem768x25519 || !probed.executable) {
+      throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+    }
+    sshExecutable = probed.executable;
   }
 
   // Visible checkpoint, then the provider CLI, delivered to the login shell.
@@ -219,10 +255,9 @@ export async function runInteractiveSession(
   io.log('');
 
   let execResult: InteractiveSessionResult | null = null;
-  let execError: Error | null = null;
-
-  const askpassPath = runtime.createAskpassScript(ssh.password);
+  let askpassPath: string | undefined;
   try {
+    askpassPath = runtime.createAskpassScript(ssh.password);
     const sshArgs = runtime.buildSystemSshArgs({
       host: ssh.host,
       port: ssh.port,
@@ -233,22 +268,218 @@ export async function runInteractiveSession(
     sshArgs.push('-tt');
     sshArgs.push(`${ssh.user}@${ssh.host}`);
 
-    dbg('system-ssh-spawn', { host: ssh.host, port: ssh.port });
+    const sshEnv = {
+      ...process.env,
+      SSH_ASKPASS: askpassPath,
+      SSH_ASKPASS_REQUIRE: 'force',
+      DISPLAY: process.env.DISPLAY || ':0',
+    };
+    dbg('system-ssh-spawn', { host: ssh.host, port: ssh.port, executable: sshExecutable });
 
-    // No remote command: ssh requests a login shell. The provider command is
-    // written to that shell so profile scripts run before exec.
-    const child = runtime.spawnProcess('ssh', sshArgs, {
-      stdio: ['pipe', 'inherit', 'inherit'],
-      env: {
-        ...process.env,
-        SSH_ASKPASS: askpassPath,
-        SSH_ASKPASS_REQUIRE: 'force',
-        DISPLAY: process.env.DISPLAY || ':0',
-      },
+    const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY && runtime.spawnLoginPty);
+    execResult = interactive
+      ? await runLoginPty(runtime.spawnLoginPty!, sshExecutable, sshArgs, sshEnv, shellInvocation, {
+          successPatterns,
+          errorPatterns,
+          timeoutMs,
+          io,
+          setTimeout: runtime.setTimeout,
+        })
+      : await runLoginPipe(runtime, sshExecutable, sshArgs, sshEnv, shellInvocation, timeoutMs, io);
+  } catch (err) {
+    const execError = asError(err);
+    io.log('');
+    io.error(color.red(`SSH error: ${execError.message}`));
+    throw execError;
+  } finally {
+    if (askpassPath) {
+      try {
+        cleanupAskpassScript(askpassPath);
+      } catch {
+        // A removal error must not replace a completed login or the original failure.
+      }
+    }
+  }
+
+  return execResult ?? { exitCode: null, exitSignal: null, authDetected: false };
+}
+
+interface SessionWatch {
+  successPatterns: RegExp[];
+  errorPatterns: ErrorPattern[];
+  timeoutMs: number;
+  io: InteractiveSessionOptions['io'];
+  setTimeout: typeof setTimeout;
+}
+
+function noteProviderOutput(
+  text: string,
+  state: { buffer: string; authDetected: boolean; enabled: boolean },
+  watch: SessionWatch
+): { authDetected: boolean; errorMessage: string | null } {
+  if (!state.enabled || state.authDetected) {
+    return { authDetected: state.authDetected, errorMessage: null };
+  }
+  state.buffer += text;
+  if (state.buffer.length > 8192) state.buffer = state.buffer.slice(-8192);
+  const clean = stripAnsiCodes(state.buffer);
+  for (const pattern of watch.successPatterns) {
+    if (pattern.test(clean)) {
+      state.authDetected = true;
+      process.stdout.write('\n');
+      process.stdout.write(color.green('  ✓ Authentication successful!') + '\n');
+      process.stdout.write(color.dim('  Press Escape or Ctrl+C to exit.') + '\n');
+      process.stdout.write('\n');
+      return { authDetected: true, errorMessage: null };
+    }
+  }
+  const matched = findMatchingError(state.buffer, watch.errorPatterns);
+  if (!matched) return { authDetected: false, errorMessage: null };
+  const hint = matched.hint ? ` ${matched.hint}` : '';
+  return { authDetected: false, errorMessage: matched.message + hint };
+}
+
+async function runLoginPty(
+  openPty: NonNullable<AuthSshRuntime['spawnLoginPty']>,
+  sshExecutable: string,
+  sshArgs: string[],
+  sshEnv: NodeJS.ProcessEnv,
+  shellInvocation: string,
+  watch: SessionWatch
+): Promise<InteractiveSessionResult> {
+  const size = terminalSize();
+  const pty = openPty(sshExecutable, sshArgs, {
+    cwd: process.cwd(),
+    env: sshEnv,
+    columns: size.columns,
+    rows: size.rows,
+  });
+  let release = () => {};
+  try {
+    return await new Promise<InteractiveSessionResult>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let totalBytes = 0;
+      const state = { buffer: '', authDetected: false, enabled: false };
+      const finish = (result: InteractiveSessionResult) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        resolve(result);
+      };
+      const onIoError = (error: Error) => {
+        dbg('ssh-stdin-error', { message: error.message });
+        queueMicrotask(() => {
+          if (settled) return;
+          try {
+            pty.kill('SIGTERM');
+          } catch {
+            // already exited
+          }
+          finish({ exitCode: 1, exitSignal: null, authDetected: state.authDetected });
+        });
+      };
+
+      pty.onData((data) => {
+        totalBytes += data.length;
+        process.stdout.write(data);
+        const noted = noteProviderOutput(data, state, watch);
+        if (noted.errorMessage) {
+          watch.io.error(color.red(noted.errorMessage));
+          try {
+            pty.kill('SIGTERM');
+          } catch {
+            // already exited
+          }
+          finish({ exitCode: 1, exitSignal: null, authDetected: false });
+        }
+      });
+      pty.onExit((status) => {
+        if (totalBytes === 0 && !state.authDetected) {
+          watch.io.log('');
+          watch.io.error(
+            color.red('No output received from the remote auth command before the session closed.')
+          );
+          watch.io.error(
+            color.dim(
+              '  This usually means the remote CLI failed to start. Re-run with AGENT_RELAY_DEBUG_SSH=1 for details.'
+            )
+          );
+        }
+        finish({
+          exitCode: status.exitCode,
+          exitSignal: status.signal,
+          authDetected: state.authDetected,
+        });
+      });
+
+      const onResize = () => {
+        const next = terminalSize();
+        try {
+          pty.resize(next.columns, next.rows);
+        } catch {
+          // ssh has already exited
+        }
+      };
+      process.stdout.on('resize', onResize);
+
+      try {
+        pty.write(shellInvocation);
+      } catch (error) {
+        onIoError(asError(error));
+      }
+      state.buffer = '';
+      state.enabled = true;
+
+      const releaseStdin = bindLocalStdin((data) => {
+        if (state.authDetected && (data.charCodeAt(0) === 0x1b || data.charCodeAt(0) === 0x03)) {
+          try {
+            pty.kill('SIGTERM');
+          } catch {
+            // already exited
+          }
+          return;
+        }
+        pty.write(data);
+      }, onIoError);
+      release = () => {
+        releaseStdin();
+        process.stdout.off('resize', onResize);
+      };
+
+      timer = watch.setTimeout(() => {
+        try {
+          pty.kill('SIGTERM');
+        } catch {
+          // already exited
+        }
+        watch.io.error(color.red(`Authentication timed out after ${Math.floor(watch.timeoutMs / 1000)}s`));
+        finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: false });
+      }, watch.timeoutMs);
     });
-    const releaseTerminal = forwardTerminalToLoginShell(child, shellInvocation);
+  } finally {
+    release();
+  }
+}
 
-    execResult = await new Promise<InteractiveSessionResult>((resolve) => {
+async function runLoginPipe(
+  runtime: Pick<AuthSshRuntime, 'spawnProcess' | 'setTimeout'>,
+  sshExecutable: string,
+  sshArgs: string[],
+  sshEnv: NodeJS.ProcessEnv,
+  shellInvocation: string,
+  timeoutMs: number,
+  io: InteractiveSessionOptions['io']
+): Promise<InteractiveSessionResult> {
+  // No remote command: ssh requests a login shell. The provider command is
+  // written to that shell so profile scripts run before exec.
+  const child = runtime.spawnProcess(sshExecutable, sshArgs, {
+    stdio: ['pipe', 'inherit', 'inherit'],
+    env: sshEnv,
+  });
+  let release = () => {};
+  try {
+    return await new Promise<InteractiveSessionResult>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (result: InteractiveSessionResult) => {
@@ -257,12 +488,48 @@ export async function runInteractiveSession(
         if (timer !== undefined) clearTimeout(timer);
         resolve(result);
       };
+      const onIoError = (error: Error) => {
+        dbg('ssh-stdin-error', { message: error.message });
+        queueMicrotask(() => {
+          if (settled) return;
+          const code = child.exitCode;
+          const signal = child.signalCode;
+          if (typeof code === 'number' || signal) {
+            finish({
+              exitCode: typeof code === 'number' ? code : null,
+              exitSignal: signal ? String(signal) : null,
+              authDetected: false,
+            });
+            return;
+          }
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // already exited
+          }
+          finish({ exitCode: 1, exitSignal: null, authDetected: false });
+        });
+      };
+
+      if (!child.stdin) {
+        finish({ exitCode: 1, exitSignal: null, authDetected: false });
+        return;
+      }
+      child.stdin.on('error', (error) => onIoError(asError(error)));
+      try {
+        child.stdin.write(shellInvocation);
+      } catch (error) {
+        onIoError(asError(error));
+      }
+      release = bindLocalStdin((data) => {
+        child.stdin?.write(data);
+      }, onIoError);
 
       timer = runtime.setTimeout(() => {
         try {
           child.kill('SIGTERM');
         } catch {
-          // ignore
+          // already exited
         }
         io.error(color.red(`Authentication timed out after ${Math.floor(timeoutMs / 1000)}s`));
         finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: false });
@@ -272,25 +539,15 @@ export async function runInteractiveSession(
         finish({
           exitCode: code,
           exitSignal: signal ? String(signal) : null,
-          authDetected: code === 0,
+          authDetected: false,
         });
       });
       child.on('error', (err) => {
         io.error(color.red(`Failed to launch ssh: ${err.message}`));
         finish({ exitCode: 1, exitSignal: null, authDetected: false });
       });
-    }).finally(releaseTerminal);
-  } catch (err) {
-    execError = err instanceof Error ? err : new Error(String(err));
-    io.log('');
-    io.error(color.red(`SSH error: ${execError.message}`));
+    });
   } finally {
-    cleanupAskpassScript(askpassPath);
+    release();
   }
-
-  return {
-    exitCode: execError ? 1 : (execResult?.exitCode ?? null),
-    exitSignal: execResult?.exitSignal ?? null,
-    authDetected: execError === null && execResult?.authDetected === true,
-  };
 }
