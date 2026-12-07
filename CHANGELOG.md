@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: an idle Antigravity desktop chat (Antigravity 2.38 or later) now takes relayed messages for as long as it stays open after a turn, not only for about 30 seconds. Antigravity closes an idle chat's database soon after its turn and keeps only its presence lock, which the core now counts for the desktop app as it already did for `agy`. Before, the waiting stop hook gave up once the database closed, and later messages waited for your next prompt.
+- `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
 
 ## [18.21.0] - 2026-12-07
 

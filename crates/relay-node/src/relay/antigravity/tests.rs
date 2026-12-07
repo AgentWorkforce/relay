@@ -403,6 +403,64 @@ fn ambiguous_caller_fails_closed_even_when_env_var_is_set() {
 /// the database closes, the hook stops waiting, and later messages wait for
 /// the user's next prompt.
 #[test]
+fn an_idle_desktop_chat_beside_a_running_one_leaves_its_commands_unambiguous() {
+    // A desktop chat that runs a turn has its database open; an idle chat
+    // beside it holds only its presence lock. The idle chat is live and
+    // wakeable, but the running chat's command is still its own.
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let presence = config.presence_of(Host::Desktop).unwrap();
+    std::fs::create_dir_all(&presence).unwrap();
+    let lock = presence.join(format!("{SID_B}.lock"));
+    std::fs::write(&lock, b"").unwrap();
+    let mut ls = table.process_record(ls_pid).unwrap();
+    ls.opened_files.as_mut().unwrap().push(OpenedFile {
+        birth_ns: crate::relay::process::file_birth_ns(&lock),
+        path: lock,
+    });
+    table.insert(ls_pid, ls);
+    if proof::SUPPORTED {
+        let mut held = proof::held(&config, &table, ls_pid, 501);
+        held.sort();
+        let mut both = vec![SID_A.to_string(), SID_B.to_string()];
+        both.sort();
+        assert_eq!(held, both);
+    }
+    assert_eq!(
+        proof::attributable(&config, &table, ls_pid, 501),
+        vec![SID_A.to_string()]
+    );
+    table.insert(
+        102,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 30,
+            executable: Some(PathBuf::from("/bin/zsh")),
+            arguments: vec!["zsh".into(), "-c".into(), "agent-relay-probe whoami".into()],
+            ..Default::default()
+        },
+    );
+    let host = table.process(ls_pid).unwrap();
+    for platform in [proof::Platform::Windows, proof::Platform::MacOs] {
+        assert_eq!(
+            caller::identify_on(
+                platform,
+                &config,
+                &table,
+                501,
+                102,
+                host.clone(),
+                table.process(102),
+            )
+            .as_deref(),
+            Some(SID_A),
+            "{platform:?}"
+        );
+    }
+}
+
+#[test]
 fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages() {
     if !proof::SUPPORTED {
         return;
